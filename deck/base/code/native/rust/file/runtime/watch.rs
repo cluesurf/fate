@@ -220,7 +220,7 @@ mod watch_file {
                         };
                         this.tries = this.tries.saturating_add(1);
                         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-                        crate::__TERM_WAKE.with(|wake| {
+                        crate::__FATE_WAKE.with(|wake| {
                             wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
                         });
                     }

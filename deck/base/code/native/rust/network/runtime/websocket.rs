@@ -70,7 +70,7 @@ mod websocket {
     fn wait(fd: i32, write: bool, _tries: &mut u32) {
         if fd < 0 {
             let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
-            crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+            crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
             return;
         }
         crate::__term_wait_ready(fd, write);
@@ -86,7 +86,7 @@ mod websocket {
         };
         *tries = tries.saturating_add(1);
         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-        crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+        crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
     }
 
     // the descriptor of the plain stream under a socket (connect refuses any other), -1 when it cannot be read

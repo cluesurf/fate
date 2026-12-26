@@ -66,7 +66,7 @@ mod job {
     pub struct Job {
         state: &'static str,
         result: Option<Rc<dyn Any>>,
-        raised: Option<super::TermException>,
+        raised: Option<super::FateException>,
         waiters: Vec<Waker>,
         group_waiters: Vec<Rc<GroupWaiter>>,
     }
@@ -97,7 +97,7 @@ mod job {
         }
 
         // the job's outcome, once: a cancel that came first keeps the job cancelled
-        fn settle(&self, state: &'static str, result: Option<Rc<dyn Any>>, raised: Option<super::TermException>) {
+        fn settle(&self, state: &'static str, result: Option<Rc<dyn Any>>, raised: Option<super::FateException>) {
             let (waiters, group_waiters) = {
                 let mut job = self.0.borrow_mut();
                 if job.state != "running" {
@@ -134,16 +134,16 @@ mod job {
             if !self.job.running() {
                 return Poll::Ready(());
             }
-            let held = super::__TERM_CATCHING.with(|c| c.replace(true));
-            let prev = super::__TERM_JOB_RAISED.with(|slot| slot.borrow_mut().take());
+            let held = super::__FATE_CATCHING.with(|c| c.replace(true));
+            let prev = super::__FATE_JOB_RAISED.with(|slot| slot.borrow_mut().take());
             let polled = self.work.as_mut().poll(context);
-            let raised = super::__TERM_JOB_RAISED.with(|slot| {
+            let raised = super::__FATE_JOB_RAISED.with(|slot| {
                 let mut slot = slot.borrow_mut();
                 let got = slot.take();
                 *slot = prev;
                 got
             });
-            super::__TERM_CATCHING.with(|c| c.set(held));
+            super::__FATE_CATCHING.with(|c| c.set(held));
             if let Some(raised) = raised {
                 self.job.settle("failed", None, Some(raised));
                 return Poll::Ready(());
@@ -186,7 +186,7 @@ mod job {
                 return Poll::Ready(());
             }
             self.job.register_waiter(context.waker());
-            if !super::__TERM_STEPPING.with(|s| s.get()) {
+            if !super::__FATE_STEPPING.with(|s| s.get()) {
                 super::__term_step();
                 if !self.job.running() {
                     super::__term_progressed();
@@ -259,7 +259,7 @@ mod job {
                 return Poll::Ready(());
             }
             self.waiter.register_waker(context.waker());
-            if !super::__TERM_STEPPING.with(|s| s.get()) {
+            if !super::__FATE_STEPPING.with(|s| s.get()) {
                 super::__term_step();
                 if self.waiter.is_done() {
                     super::__term_progressed();
@@ -344,7 +344,7 @@ mod job {
     }
 
     // Re-raises a failed job's typed exception unchanged via native/rust/job.fate.
-    pub fn raised(job: SeedJob) -> Option<super::TermException> {
+    pub fn raised(job: SeedJob) -> Option<super::FateException> {
         job.0.borrow().raised.clone()
     }
 
@@ -352,12 +352,12 @@ mod job {
         job.0.borrow().raised.is_some()
     }
 
-    pub fn take_raised(job: SeedJob) -> super::TermException {
+    pub fn take_raised(job: SeedJob) -> super::FateException {
         job.0
             .borrow()
             .raised
             .clone()
-            .unwrap_or_else(|| super::term_fail("a job that did not fail was asked for its raise"))
+            .unwrap_or_else(|| super::fate_fail("a job that did not fail was asked for its raise"))
     }
 
     pub fn cancel(job: SeedJob) {

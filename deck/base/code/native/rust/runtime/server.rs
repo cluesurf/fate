@@ -11,7 +11,7 @@ mod runtime {
     use std::time::Duration;
 
     type Texts = Rc<RefCell<Vec<String>>>;
-    type Headers = Rc<RefCell<crate::TermMap<String, String>>>;
+    type Headers = Rc<RefCell<crate::FateMap<String, String>>>;
     pub type Handler =
         Rc<dyn Fn(String, String, String, String, Headers, String, Rc<dyn std::any::Any>) -> Texts>;
 
@@ -88,12 +88,12 @@ mod runtime {
         host: String,
         handler: Handler,
         limits: ServerLimits,
-    ) -> Result<(), crate::TermException> {
+    ) -> Result<(), crate::FateException> {
         if port < 0 || port > 65535 {
-            return Err(crate::term_fail(format!("server: invalid port {}", port)));
+            return Err(crate::fate_fail(format!("server: invalid port {}", port)));
         }
         let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
-            .map_err(|error| crate::term_fail(format!("server: bind {}:{} failed: {}", host, port, error)))?;
+            .map_err(|error| crate::fate_fail(format!("server: bind {}:{} failed: {}", host, port, error)))?;
 
         for stream in listener.incoming() {
             let stream = match stream {
@@ -172,9 +172,9 @@ mod runtime {
         };
 
         let headers: std::rc::Rc<
-            std::cell::RefCell<crate::TermMap<String, String>>,
+            std::cell::RefCell<crate::FateMap<String, String>>,
         > = std::rc::Rc::new(std::cell::RefCell::new(
-            crate::TermMap::new(),
+            crate::FateMap::new(),
         ));
         let mut length: usize = 0;
         let mut header_count: usize = 0;
