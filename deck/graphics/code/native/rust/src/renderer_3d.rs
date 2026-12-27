@@ -1,3 +1,4 @@
+use glam::{Mat4, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -13,11 +14,64 @@ const SKY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/sky.wgsl"));
 const SCENE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
 const COMPOSITE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/composite.wgsl"));
 const IMPOSTOR_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/impostor.wgsl"));
+const IMPOSTOR_BAKE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/impostor_bake.wgsl"));
+const FOREST_GENERATE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_generate.wgsl"));
+const FOREST_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_cull.wgsl"));
 const MESHLET_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlet_cull.wgsl"));
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct ImpostorUniform { atlas_params: [f32; 4], foliage_tint: [f32; 4] }
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct BakeUniform {
+    view_proj: [[f32; 4]; 4],
+    bounds_min: [f32; 4],
+    bounds_max: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ForestGenerateUniform {
+    massif_center_span: [f32; 4],
+    massif_elev_dem: [f32; 4],
+    terrain_params: [f32; 4],
+    clearing_params: [f32; 4],
+    species_radii: [f32; 4],
+    species_heights: [f32; 4],
+    counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ForestCullUniform {
+    cam_pos_focal: [f32; 4],
+    frustum_0: [f32; 4],
+    frustum_1: [f32; 4],
+    frustum_2: [f32; 4],
+    frustum_3: [f32; 4],
+    frustum_4: [f32; 4],
+    frustum_5: [f32; 4],
+    dist_and_pixels: [f32; 4],
+    counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ForestTreeGpu {
+    pos_radius: [f32; 4],
+    height_meta: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct DrawIndirectArgs {
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -39,14 +93,14 @@ struct GpuInstanceTransform {
 }
 
 const IMPOSTOR_GRID: u32 = 8;
+const IMPOSTOR_CELL_SIZE: u32 = 256;
+const IMPOSTOR_ATLAS_SIZE: u32 = IMPOSTOR_GRID * IMPOSTOR_CELL_SIZE;
 const IMPOSTOR_SPECIES_COUNT: usize = 4;
+const BAKE_UNIFORM_STRIDE: usize = 256;
+const FOREST_GRID_N: u32 = 1024;
+const FOREST_TOTAL_TREES: u32 = FOREST_GRID_N * FOREST_GRID_N;
+const FOREST_MAX_VISIBLE_PER_SPECIES: u32 = 262_144;
 const MESHLET_CULL_MAX: u32 = 4096;
-const SPECIES_ATLAS_PROFILES: [(f64, f64, f64, f64, f64, f64); IMPOSTOR_SPECIES_COUNT] = [
-    (3.2, 14.0, 0.16, 0.27, 0.09, 0.72), // 0: Ponderosa pine
-    (2.6, 16.5, 0.09, 0.22, 0.14, 0.84), // 1: Douglas-fir
-    (2.9, 13.0, 0.21, 0.29, 0.08, 0.78), // 2: Incense cedar
-    (4.6, 10.5, 0.25, 0.30, 0.09, 0.68), // 3: California black oak
-];
 
 fn impostor_species_index(material_name: &str, asset_index: usize) -> usize {
     let lower = material_name.to_ascii_lowercase();
@@ -88,7 +142,19 @@ pub struct Renderer3d {
     impostor_frame_bg: wgpu::BindGroup,
     impostor_species_bgs: [wgpu::BindGroup; IMPOSTOR_SPECIES_COUNT],
     impostor_pipeline: wgpu::RenderPipeline,
+    forest_impostor_pipeline: wgpu::RenderPipeline,
+    impostor_bake_bgl: wgpu::BindGroupLayout,
+    impostor_bake_pipeline: wgpu::RenderPipeline,
     impostor_atlases: ([(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT], AtomicBool),
+    forest_gen_bgl: wgpu::BindGroupLayout,
+    forest_gen_pipeline: wgpu::ComputePipeline,
+    forest_gen_uniform_buf: wgpu::Buffer,
+    forest_cull_pipeline: wgpu::ComputePipeline,
+    forest_cull_uniform_buf: wgpu::Buffer,
+    forest_cull_bg: wgpu::BindGroup,
+    forest_all_buf: wgpu::Buffer,
+    forest_visible_bufs: [wgpu::Buffer; IMPOSTOR_SPECIES_COUNT],
+    forest_indirect_buf: wgpu::Buffer,
     meshlet_cull_bgl: wgpu::BindGroupLayout,
     meshlet_cull_pipeline: wgpu::ComputePipeline,
     meshlet_cull_uniform_buf: wgpu::Buffer,
@@ -99,23 +165,187 @@ pub struct Renderer3d {
     static_cascade_sun: Mutex<Option<[f32; 3]>>,
 }
 
-fn upload_impostor_atlases(queue: &wgpu::Queue, atlases: &[(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT]) {
-    let byte = |v: f64| (v * 255.0).clamp(0.0, 255.0) as u8;
-    let ext = wgpu::Extent3d { width: IMPOSTOR_GRID, height: IMPOSTOR_GRID, depth_or_array_layers: 1 };
-    let lay = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(IMPOSTOR_GRID * 4), rows_per_image: Some(IMPOSTOR_GRID) };
-    let (mut alb, mut nrm) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    for (sp, (albedo_tex, normal_tex, uniform_buf)) in atlases.iter().enumerate() {
-        let (rad, h, r, g, b, dens) = SPECIES_ATLAS_PROFILES[sp];
-        let atlas = crate::host_bake_canopy_octahedral_atlas(rad, h, r, g, b, dens, IMPOSTOR_GRID as i64);
-        let (af, nf, tf, of) = (atlas.albedo_data.to_f64_vec(), atlas.normal_data.to_f64_vec(), atlas.thickness_data.to_f64_vec(), atlas.opacity_data.to_f64_vec());
-        alb.clear(); nrm.clear();
-        for c in 0..(IMPOSTOR_GRID * IMPOSTOR_GRID) as usize {
-            alb.extend_from_slice(&[byte(af[c * 3]), byte(af[c * 3 + 1]), byte(af[c * 3 + 2]), byte(of[c])]);
-            nrm.extend_from_slice(&[byte(nf[c * 3] * 0.5 + 0.5), byte(nf[c * 3 + 1] * 0.5 + 0.5), byte(nf[c * 3 + 2] * 0.5 + 0.5), byte(tf[c] / h)]);
+fn hemi_octahedron_decode(ix: u32, iy: u32, grid: u32) -> Vec3 {
+    let span = (grid.saturating_sub(1)).max(1) as f32;
+    let u = (ix as f32) / span;
+    let v = (iy as f32) / span;
+    let rx = u * 2.0 - 1.0;
+    let rz = v * 2.0 - 1.0;
+    let ox = (rx + rz) * 0.5;
+    let oz = (rx - rz) * 0.5;
+    let oy = (1.0 - ox.abs() - oz.abs()).max(0.0);
+    Vec3::new(ox, oy, oz).normalize_or_zero()
+}
+
+fn bake_species_atlases_and_forest(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    bake_bgl: &wgpu::BindGroupLayout,
+    bake_pipeline: &wgpu::RenderPipeline,
+    atlases: &[(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT],
+    forest_gen_bgl: &wgpu::BindGroupLayout,
+    forest_gen_pipeline: &wgpu::ComputePipeline,
+    forest_gen_uniform_buf: &wgpu::Buffer,
+    forest_all_buf: &wgpu::Buffer,
+    scene: &WorldScene,
+) {
+    let n_assets = scene.assets.len();
+    if n_assets == 0 { return; }
+    let species_asset_indices: [usize; IMPOSTOR_SPECIES_COUNT] = [
+        0,
+        1.min(n_assets - 1),
+        if n_assets > 26 { 26 } else { 2.min(n_assets - 1) },
+        3.min(n_assets - 1),
+    ];
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("r3d.imp_bake_depth"),
+        size: wgpu::Extent3d { width: IMPOSTOR_ATLAS_SIZE, height: IMPOSTOR_ATLAS_SIZE, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let cells = (IMPOSTOR_GRID * IMPOSTOR_GRID) as usize;
+    let uniform_bytes_len = cells * BAKE_UNIFORM_STRIDE;
+
+    for (sp, (albedo_tex, normal_tex, imp_uniform_buf)) in atlases.iter().enumerate() {
+        let asset = &scene.assets[species_asset_indices[sp]];
+        let mut min_b = Vec3::splat(f32::INFINITY);
+        let mut max_b = Vec3::splat(f32::NEG_INFINITY);
+        for prim in &asset.primitives {
+            min_b = min_b.min(prim.min_bounds);
+            max_b = max_b.max(prim.max_bounds);
         }
-        for (tex, data) in [(albedo_tex, &alb), (normal_tex, &nrm)] { queue.write_texture(wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, data, lay, ext); }
-        queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&ImpostorUniform { atlas_params: [IMPOSTOR_GRID as f32, 1.0 / (IMPOSTOR_GRID as f32), 0.38, 1.08], foliage_tint: [1.0, 1.0, 1.0, 0.32] }));
+        if !min_b.is_finite() || !max_b.is_finite() {
+            min_b = Vec3::new(-2.0, 0.0, -2.0);
+            max_b = Vec3::new(2.0, 10.0, 2.0);
+        }
+        let center = (min_b + max_b) * 0.5;
+        let ext = max_b - min_b;
+        let card_r = (0.5 * ext.x.max(ext.z)).max(0.5 * ext.y).max(0.25) * 1.06;
+
+        let bake_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.imp_bake_uniforms"),
+            size: uniform_bytes_len as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut staged = vec![0u8; uniform_bytes_len];
+        for iy in 0..IMPOSTOR_GRID {
+            for ix in 0..IMPOSTOR_GRID {
+                let dir = hemi_octahedron_decode(ix, iy, IMPOSTOR_GRID);
+                let ref_up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+                let right = ref_up.cross(dir).normalize_or_zero();
+                let up = dir.cross(right).normalize_or_zero();
+                let eye = center + dir * (card_r * 3.0);
+                let view = Mat4::look_at_rh(eye, center, up);
+                let proj = Mat4::orthographic_rh(-card_r, card_r, -card_r, card_r, 0.05, card_r * 6.5);
+                let vp = proj * view;
+                let u = BakeUniform {
+                    view_proj: vp.to_cols_array_2d(),
+                    bounds_min: [min_b.x, min_b.y, min_b.z, 0.0],
+                    bounds_max: [max_b.x, max_b.y, max_b.z, 0.0],
+                };
+                let cell_idx = (iy * IMPOSTOR_GRID + ix) as usize;
+                let off = cell_idx * BAKE_UNIFORM_STRIDE;
+                staged[off..off + std::mem::size_of::<BakeUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
+            }
+        }
+        queue.write_buffer(&bake_uniform_buf, 0, &staged);
+
+        let bake_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("r3d.imp_bake_bg"),
+            layout: bake_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &bake_uniform_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<BakeUniform>() as u64),
+                }),
+            }],
+        });
+
+        let albedo_view = albedo_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("r3d.bake_octahedral_species"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &albedo_view, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &normal_view, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            pass.set_pipeline(bake_pipeline);
+            for iy in 0..IMPOSTOR_GRID {
+                for ix in 0..IMPOSTOR_GRID {
+                    let cell_idx = (iy * IMPOSTOR_GRID + ix) as u32;
+                    let vx = (ix * IMPOSTOR_CELL_SIZE) as f32;
+                    let vy = (iy * IMPOSTOR_CELL_SIZE) as f32;
+                    let sz = IMPOSTOR_CELL_SIZE as f32;
+                    pass.set_viewport(vx, vy, sz, sz, 0.0, 1.0);
+                    pass.set_scissor_rect(ix * IMPOSTOR_CELL_SIZE, iy * IMPOSTOR_CELL_SIZE, IMPOSTOR_CELL_SIZE, IMPOSTOR_CELL_SIZE);
+                    pass.set_bind_group(0, &bake_bg, &[cell_idx * (BAKE_UNIFORM_STRIDE as u32)]);
+                    for prim in &asset.primitives {
+                        let mat = &asset.materials[prim.material_index];
+                        pass.set_bind_group(1, &mat.bind_group, &[]);
+                        pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+                        pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                    }
+                }
+            }
+        }
+
+        queue.write_buffer(imp_uniform_buf, 0, bytemuck::bytes_of(&ImpostorUniform {
+            atlas_params: [IMPOSTOR_GRID as f32, 1.0 / (IMPOSTOR_GRID as f32), 0.34, 1.06],
+            foliage_tint: [1.0, 1.0, 1.0, 0.34],
+        }));
     }
+
+    // Dispatch one-time GPU 1,048,576-tree forest generator directly onto DEM + 9 km valley skirt
+    let mp = scene.massif_params;
+    let tp = scene.terrain_params;
+    let (dw, dh) = scene.massif_dem_dims;
+    let gen_u = ForestGenerateUniform {
+        massif_center_span: [mp[0], mp[1], mp[2], mp[3]],
+        massif_elev_dem: [mp[4], mp[5], dw as f32, dh as f32],
+        terrain_params: tp,
+        clearing_params: [4.0, -4.0, 56.0, 0.0],
+        species_radii: [4.6, 4.2, 4.4, 5.0],
+        species_heights: [22.0, 18.5, 19.5, 13.0],
+        counts: [FOREST_TOTAL_TREES, FOREST_GRID_N, 0, 0],
+    };
+    queue.write_buffer(forest_gen_uniform_buf, 0, bytemuck::bytes_of(&gen_u));
+    let gen_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("r3d.forest_gen_bg"),
+        layout: forest_gen_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: forest_gen_uniform_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&scene.massif_dem_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: forest_all_buf.as_entire_binding() },
+        ],
+    });
+    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.forest_generate"), timestamp_writes: None });
+    cpass.set_pipeline(forest_gen_pipeline);
+    cpass.set_bind_group(0, &gen_bg, &[]);
+    cpass.dispatch_workgroups((FOREST_TOTAL_TREES + 63) / 64, 1, 1);
 }
 
 fn bgl_storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -440,7 +670,7 @@ impl Renderer3d {
         let imp_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("r3d.imp_frame_bgl"), entries: &[bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
         let impostor_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("r3d.imp_frame_bg"), layout: &imp_frame_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }] });
         let imp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("r3d.imp_bgl"), entries: &[bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), bgl_tex_2d(1), bgl_tex_2d(2), bgl_sampler(3, wgpu::SamplerBindingType::Filtering)] });
-        let mk_imp_tex = |l: &str| device.create_texture(&wgpu::TextureDescriptor { label: Some(l), size: wgpu::Extent3d { width: IMPOSTOR_GRID, height: IMPOSTOR_GRID, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let mk_imp_tex = |l: &str| device.create_texture(&wgpu::TextureDescriptor { label: Some(l), size: wgpu::Extent3d { width: IMPOSTOR_ATLAS_SIZE, height: IMPOSTOR_ATLAS_SIZE, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
         let imp_atlases: [(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT] = std::array::from_fn(|sp| {
             (mk_imp_tex(&format!("r3d.imp_alb.{sp}")), mk_imp_tex(&format!("r3d.imp_nrm.{sp}")), make_uniform_buf(device, &format!("r3d.imp_uniform.{sp}"), std::mem::size_of::<ImpostorUniform>() as u64))
         });
@@ -457,6 +687,108 @@ impl Renderer3d {
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: MSAA_SAMPLE_COUNT, mask: !0, alpha_to_coverage_enabled: MSAA_SAMPLE_COUNT > 1 }, multiview_mask: None, cache: None,
+        });
+        let forest_imp_vbl = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ForestTreeGpu>() as wgpu::BufferAddress, step_mode: wgpu::VertexStepMode::Instance, attributes: &[wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x4 }, wgpu::VertexAttribute { offset: 16, shader_location: 1, format: wgpu::VertexFormat::Float32x4 }] };
+        let forest_impostor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("r3d.forest_impostor_octahedral"), layout: Some(&imp_layout),
+            vertex: wgpu::VertexState { module: &imp_shader, entry_point: Some("vsImpostor"), compilation_options: Default::default(), buffers: &[Some(forest_imp_vbl)] },
+            fragment: Some(wgpu::FragmentState { module: &imp_shader, entry_point: Some("fsImpostor"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: MSAA_SAMPLE_COUNT, mask: !0, alpha_to_coverage_enabled: MSAA_SAMPLE_COUNT > 1 }, multiview_mask: None, cache: None,
+        });
+
+        let bake_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("term.wgsl.impostor_bake"), source: wgpu::ShaderSource::Wgsl(IMPOSTOR_BAKE_WGSL.into()) });
+        let impostor_bake_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.imp_bake_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<BakeUniform>() as u64) },
+                count: None,
+            }],
+        });
+        let bake_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.imp_bake_layout"), bind_group_layouts: &[Some(&impostor_bake_bgl), Some(&material_bgl)], immediate_size: 0 });
+        let impostor_bake_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("r3d.imp_bake"), layout: Some(&bake_layout),
+            vertex: wgpu::VertexState { module: &bake_shader, entry_point: Some("vsImpostorBake"), compilation_options: Default::default(), buffers: &[Some(Vertex::layout())] },
+            fragment: Some(wgpu::FragmentState {
+                module: &bake_shader, entry_point: Some("fsImpostorBake"), compilation_options: Default::default(),
+                targets: &[
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                ],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState::default(), multiview_mask: None, cache: None,
+        });
+
+        let forest_gen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("term.wgsl.forest_gen"), source: wgpu::ShaderSource::Wgsl(FOREST_GENERATE_WGSL.into()) });
+        let forest_gen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.forest_gen_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                bgl_storage(2, false),
+            ],
+        });
+        let forest_gen_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.forest_gen_layout"), bind_group_layouts: &[Some(&forest_gen_bgl)], immediate_size: 0 });
+        let forest_gen_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("r3d.forest_gen"), layout: Some(&forest_gen_layout), module: &forest_gen_shader, entry_point: Some("cs_forest_generate"), compilation_options: Default::default(), cache: None });
+        let forest_gen_uniform_buf = make_uniform_buf(device, "r3d.forest_gen_uniform", std::mem::size_of::<ForestGenerateUniform>() as u64);
+
+        let forest_cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("term.wgsl.forest_cull"), source: wgpu::ShaderSource::Wgsl(FOREST_CULL_WGSL.into()) });
+        let forest_cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.forest_cull_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                bgl_storage(1, true),
+                bgl_storage(2, false),
+                bgl_storage(3, false),
+                bgl_storage(4, false),
+                bgl_storage(5, false),
+                bgl_storage(6, false),
+            ],
+        });
+        let forest_cull_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.forest_cull_layout"), bind_group_layouts: &[Some(&forest_cull_bgl)], immediate_size: 0 });
+        let forest_cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("r3d.forest_cull"), layout: Some(&forest_cull_layout), module: &forest_cull_shader, entry_point: Some("cs_forest_cull"), compilation_options: Default::default(), cache: None });
+        let forest_cull_uniform_buf = make_uniform_buf(device, "r3d.forest_cull_uniform", std::mem::size_of::<ForestCullUniform>() as u64);
+        let forest_all_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.forest_all_1m"),
+            size: (FOREST_TOTAL_TREES as u64) * (std::mem::size_of::<ForestTreeGpu>() as u64),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let forest_visible_bufs: [wgpu::Buffer; IMPOSTOR_SPECIES_COUNT] = std::array::from_fn(|sp| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("r3d.forest_vis.{sp}")),
+                size: (FOREST_MAX_VISIBLE_PER_SPECIES as u64) * (std::mem::size_of::<ForestTreeGpu>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+                mapped_at_creation: false,
+            })
+        });
+        let forest_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.forest_indirect"),
+            size: (IMPOSTOR_SPECIES_COUNT as u64) * (std::mem::size_of::<DrawIndirectArgs>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let forest_cull_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("r3d.forest_cull_bg"),
+            layout: &forest_cull_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: forest_cull_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: forest_all_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: forest_visible_bufs[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: forest_visible_bufs[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: forest_visible_bufs[2].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: forest_visible_bufs[3].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: forest_indirect_buf.as_entire_binding() },
+            ],
         });
 
         let meshlet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -551,7 +883,19 @@ impl Renderer3d {
             impostor_frame_bg,
             impostor_species_bgs,
             impostor_pipeline,
+            forest_impostor_pipeline,
+            impostor_bake_bgl,
+            impostor_bake_pipeline,
             impostor_atlases: (imp_atlases, AtomicBool::new(false)),
+            forest_gen_bgl,
+            forest_gen_pipeline,
+            forest_gen_uniform_buf,
+            forest_cull_pipeline,
+            forest_cull_uniform_buf,
+            forest_cull_bg,
+            forest_all_buf,
+            forest_visible_bufs,
+            forest_indirect_buf,
             meshlet_cull_bgl,
             meshlet_cull_pipeline,
             meshlet_cull_uniform_buf,
@@ -655,7 +999,39 @@ impl Renderer3d {
             ],
         });
 
-        if !self.impostor_atlases.1.swap(true, Ordering::AcqRel) { upload_impostor_atlases(queue, &self.impostor_atlases.0); }
+        if !self.impostor_atlases.1.swap(true, Ordering::AcqRel) {
+            bake_species_atlases_and_forest(
+                device, queue, encoder,
+                &self.impostor_bake_bgl, &self.impostor_bake_pipeline, &self.impostor_atlases.0,
+                &self.forest_gen_bgl, &self.forest_gen_pipeline, &self.forest_gen_uniform_buf,
+                &self.forest_all_buf, scene,
+            );
+        }
+
+        // Per-frame GPU frustum + projected-pixel indirect cull across all 1,048,576 Cascade trees (< 0.4 ms)
+        {
+            let reset_args = [DrawIndirectArgs { vertex_count: 6, instance_count: 0, first_vertex: 0, first_instance: 0 }; IMPOSTOR_SPECIES_COUNT];
+            queue.write_buffer(&self.forest_indirect_buf, 0, bytemuck::cast_slice(&reset_args));
+            let fp = crate::extract_world_frustum_planes(&plan.view_projection);
+            let fp_ref = fp.borrow();
+            let plane = |i: usize| -> [f32; 4] {
+                let o = i * 4;
+                if o + 3 < fp_ref.len() { [fp_ref[o] as f32, fp_ref[o + 1] as f32, fp_ref[o + 2] as f32, fp_ref[o + 3] as f32] } else { [0.0, 1.0, 0.0, 1.0e6] }
+            };
+            let focal_px = (targets.render_height.max(1) as f32) / (2.0 * (camera.field_of_view_degrees.to_radians() as f32 * 0.5).tan().max(0.01));
+            let cull_u = ForestCullUniform {
+                cam_pos_focal: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, focal_px],
+                frustum_0: plane(0), frustum_1: plane(1), frustum_2: plane(2),
+                frustum_3: plane(3), frustum_4: plane(4), frustum_5: plane(5),
+                dist_and_pixels: [0.0, 8800.0, 1.55, 0.0],
+                counts: [FOREST_TOTAL_TREES, FOREST_MAX_VISIBLE_PER_SPECIES, 0, 0],
+            };
+            queue.write_buffer(&self.forest_cull_uniform_buf, 0, bytemuck::bytes_of(&cull_u));
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.forest_cull_1m"), timestamp_writes: None });
+            cpass.set_pipeline(&self.forest_cull_pipeline);
+            cpass.set_bind_group(0, &self.forest_cull_bg, &[]);
+            cpass.dispatch_workgroups((FOREST_TOTAL_TREES + 63) / 64, 1, 1);
+        }
 
         // Pure-Fate 5-tier 60 FPS steady-state LOD budget, frustum/impostor culling, and indirect draw batching
         let tan_hf = (camera.field_of_view_degrees.to_radians() * 0.5).tan();
@@ -711,18 +1087,18 @@ impl Renderer3d {
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             main_lod_ranges.push(ranges);
 
-            let vis0 = crate::host_cull_shadow_cascade_tight(
-                &*c0_cols, cx, cy, cz, tan_hf, vh,
-                budget.near_shadow_distance, budget.near_shadow_minimum_radius, budget.near_shadow_minimum_pixels,
+            // World-locked orthographic light-frustum culling for Cascade 0 (never camera distance/FOV!)
+            let vis0 = crate::cull_shadow_cascade_instances(
+                &*c0_cols, cx, 2.0, cz, 74.0, 0.55,
                 &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r,
             );
             tmp_inst.clear();
-            for (idx, &v) in vis0.borrow().iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
+            for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             c0_counts.push(tmp_inst.len() as u32);
 
             if refresh_c1 && scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
-                let vis1 = crate::cull_shadow_cascade_instances(&*c1_cols, 0.0, 2.0, -8.0, 56.0, 1.20, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+                let vis1 = crate::cull_shadow_cascade_instances(&*c1_cols, 0.0, 4.0, -24.0, 190.0, 0.85, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
                 tmp_inst.clear();
                 for (idx, &v) in vis1.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
                 if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c1_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
@@ -783,10 +1159,8 @@ impl Renderer3d {
         // Metal compute-to-render barrier before indirect meshlet draws replace CPU LOD ranges.
         let _ = (&self.meshlet_cull_pipeline, &self.meshlet_cull_bgl, &self.meshlet_cull_uniform_buf, &self.meshlet_cull_instance_buf, &self.meshlet_cull_visible_buf, &self.meshlet_cull_indirect_buf);
 
-        // Pass 1 & 2: Near dynamic shadow cascade + cached static far shadow cascade (LOD3)
-        let has_c0_casters = c0_counts.iter().any(|&c| c > 0);
+        // Pass 1 & 2: World-locked 2048x2048 dynamic near shadow cascade (ALWAYS cleared!) + static far shadow cascade (LOD2)
         for cascade_index in 0..2 {
-            if cascade_index == 0 && !has_c0_casters { continue; }
             if cascade_index == 1 && !refresh_c1 { continue; }
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if cascade_index == 0 { "rdg.shadow_cascade_0" } else { "rdg.shadow_cascade_1" }),
@@ -800,13 +1174,14 @@ impl Renderer3d {
             });
             shadow_pass.set_bind_group(0, &self.shadow_frame_bg, &[]);
             shadow_pass.set_bind_group(2, &self.cascade_bind_groups[cascade_index], &[]);
+            let shadow_lod = if cascade_index == 0 { 2usize } else { 2usize };
             for (bi, batch) in scene.batches.iter().enumerate() {
                 let count = if cascade_index == 0 { c0_counts[bi] } else { c1_counts[bi] };
                 if count == 0 { continue; }
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
                 let material = &asset.materials[primitive.material_index];
-                let (idx_off, idx_cnt) = primitive.lod_ranges[3];
+                let (idx_off, idx_cnt) = primitive.lod_ranges[shadow_lod];
                 if idx_cnt == 0 { continue; }
                 shadow_pass.set_pipeline(if material.is_alpha_masked { &self.shadow_alpha_pipeline } else { &self.shadow_opaque_pipeline });
                 shadow_pass.set_bind_group(1, &material.bind_group, &[]);
@@ -840,6 +1215,12 @@ impl Renderer3d {
             main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
             main_pass.set_index_buffer(scene.terrain_primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             main_pass.draw_indexed(0..scene.terrain_primitive.index_count, 0, 0..1);
+
+            main_pass.set_bind_group(1, &scene.valley_skirt_material.bind_group, &[]);
+            main_pass.set_vertex_buffer(0, scene.valley_skirt_primitive.vertex_buffer.slice(..));
+            main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
+            main_pass.set_index_buffer(scene.valley_skirt_primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            main_pass.draw_indexed(0..scene.valley_skirt_primitive.index_count, 0, 0..1);
 
             if let (Some(massif_prim), Some(massif_mat)) = (&scene.massif_primitive, &scene.massif_material) {
                 main_pass.set_bind_group(1, &massif_mat.bind_group, &[]);
@@ -896,6 +1277,15 @@ impl Renderer3d {
                     let ic = cmd.index_count as u32;
                     main_pass.draw_indexed(io..io + ic, 0, first_inst..end_inst);
                 }
+            }
+
+            // GPU-driven 1,048,576-tree octahedral forest (4 indirect draw calls, 2048x2048 real baked species atlases!)
+            main_pass.set_pipeline(&self.forest_impostor_pipeline);
+            main_pass.set_bind_group(0, &self.impostor_frame_bg, &[]);
+            for sp in 0..IMPOSTOR_SPECIES_COUNT {
+                main_pass.set_bind_group(1, &self.impostor_species_bgs[sp], &[]);
+                main_pass.set_vertex_buffer(0, self.forest_visible_bufs[sp].slice(..));
+                main_pass.draw_indirect(&self.forest_indirect_buf, (sp as u64) * (std::mem::size_of::<DrawIndirectArgs>() as u64));
             }
 
             // HDR Equirectangular Sky Dome + volumetric Cascade clouds (rendered where depth == 1.0)

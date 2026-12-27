@@ -116,7 +116,11 @@ impl WorldManifest {
     }
 
     pub fn terrain_height(&self, x: f32, z: f32) -> f32 {
-        crate::eval_manifest_terrain_height(x as f64, z as f64, &self.fate_terrain(), &self.fate_hydrology()) as f32
+        if x.abs() > 128.0 || z.abs() > 128.0 {
+            crate::evaluate_world_valley_height(x as f64, z as f64, &self.fate_terrain()) as f32
+        } else {
+            crate::eval_manifest_terrain_height(x as f64, z as f64, &self.fate_terrain(), &self.fate_hydrology()) as f32
+        }
     }
 
     pub fn creek_wetness(&self, x: f32, z: f32) -> f32 {
@@ -153,8 +157,11 @@ pub struct WorldScene {
     pub lighting: LightingManifest, pub campfire: CampfireManifest, pub campfire_world_pos: Vec3,
     pub asset_cast_far_shadow: Vec<bool>, pub assets: Vec<LoadedGltfAsset>,
     pub terrain_primitive: GpuMeshPrimitive, pub terrain_material: GpuMaterial, pub terrain_instance_buffer: wgpu::Buffer,
+    pub valley_skirt_primitive: GpuMeshPrimitive, pub valley_skirt_material: GpuMaterial,
     pub water_primitive: Option<GpuMeshPrimitive>, pub water_material: Option<GpuMaterial>,
     pub massif_primitive: Option<GpuMeshPrimitive>, pub massif_material: Option<GpuMaterial>,
+    pub massif_dem_texture: wgpu::Texture, pub massif_dem_view: wgpu::TextureView, pub massif_dem_dims: (u32, u32),
+    pub massif_params: [f32; 6], pub terrain_params: [f32; 4],
     pub campfire_primitive: Option<GpuMeshPrimitive>, pub campfire_material: Option<GpuMaterial>,
     pub batches: Vec<DrawBatch>,
 }
@@ -283,11 +290,56 @@ fn load_binary_dem(path: &Path) -> Result<(usize, usize, Vec<f32>)> {
     Ok((width, height, grid))
 }
 
+fn build_manifest_valley_skirt(
+    device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout,
+    defaults: &DefaultTextures, manifest: &WorldManifest,
+) -> Result<(GpuMeshPrimitive, GpuMaterial)> {
+    let tr = &manifest.terrain;
+    let pbr_dir = resolve_asset_path(&tr.pbr_directory)?;
+    let stem = pbr_dir.file_name().and_then(|s| s.to_str()).unwrap_or("forest_ground_04");
+    let mesh = crate::build_world_valley_skirt(4500.0, 126.0, 192, 1.0, &manifest.fate_terrain());
+    let (vertices, indices, min_b, max_b) = unpack_world_vertex_mesh(&mesh);
+    let primitive = upload_mesh_primitive(device, queue, "world.valley_skirt", &vertices, &indices, min_b, max_b);
+    let load_opt = |suffix: &str, srgb: bool, norm: bool| load_texture_from_path(device, queue, &pbr_dir.join(format!("{stem}_{suffix}")), srgb, norm).ok();
+    let texs = [load_opt("diff_2k.jpg", true, false), load_opt("nor_gl_2k.jpg", false, true), load_opt("rough_2k.jpg", false, false), load_opt("ao_2k.jpg", false, false)];
+    let views: Vec<_> = texs.iter().map(|t| t.as_ref().map(|x| x.create_view(&wgpu::TextureViewDescriptor::default()))).collect();
+    let uniform = MaterialUniform {
+        base_color_factor: [0.30, 0.34, 0.24, 1.0],
+        pbr_factors: [0.0, 0.96, 0.55, 0.96], foliage_params: [0.0, 0.0, 0.0, 30.0], emissive_factor: [0.0, 0.0, 0.0, 1.0],
+    };
+    let material = make_world_material(
+        device, queue, material_bgl, defaults, "world.valley_skirt", "world_valley_skirt", &uniform, false,
+        views[0].as_ref(), views[1].as_ref(), views[2].as_ref(), views[3].as_ref(),
+        &defaults.material_sampler, texs.into_iter().flatten().collect(),
+    );
+    Ok((primitive, material))
+}
+
+fn upload_dem_r32f_texture(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, grid: &[f32]) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("world.massif_dem_r32f"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(grid),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
 fn build_manifest_massif(
     device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout,
     defaults: &DefaultTextures, massif: &MassifManifest,
-) -> Result<(GpuMeshPrimitive, GpuMaterial)> {
+) -> Result<(GpuMeshPrimitive, GpuMaterial, wgpu::Texture, wgpu::TextureView, (u32, u32))> {
     let (w, h, grid) = load_binary_dem(&resolve_asset_path(&massif.dem_path)?)?;
+    let (dem_tex, dem_view) = upload_dem_r32f_texture(device, queue, w as u32, h as u32, &grid);
     let grid_f64: Vec<f64> = grid.iter().map(|&v| v as f64).collect();
     let built = crate::build_shasta_massif_mesh(
         &grid_f64, w as i64, h as i64, 1, massif.center_x as f64, massif.center_z as f64,
@@ -319,7 +371,7 @@ fn build_manifest_massif(
         device, queue, material_bgl, defaults, "world.massif", "world_dem_ortho_massif", &uniform, false,
         ov.as_ref(), nv.as_ref(), None, None, &clamp_sampler, [ortho_tex, normal_tex].into_iter().flatten().collect(),
     );
-    Ok((primitive, material))
+    Ok((primitive, material, dem_tex, dem_view, (w as u32, h as u32)))
 }
 
 fn build_manifest_campfire(
@@ -361,12 +413,26 @@ impl WorldScene {
         }
 
         let (terrain_primitive, terrain_material) = build_manifest_terrain(device, queue, material_bgl, defaults, manifest)?;
+        let (valley_skirt_primitive, valley_skirt_material) = build_manifest_valley_skirt(device, queue, material_bgl, defaults, manifest)?;
         let (water_primitive, water_material) = if manifest.hydrology.active {
             let (p, m) = build_manifest_water(device, queue, material_bgl, defaults, manifest); (Some(p), Some(m))
         } else { (None, None) };
-        let (massif_primitive, massif_material) = if manifest.massif.enabled {
-            let (p, m) = build_manifest_massif(device, queue, material_bgl, defaults, &manifest.massif)?; (Some(p), Some(m))
-        } else { (None, None) };
+        let (massif_primitive, massif_material, massif_dem_texture, massif_dem_view, massif_dem_dims) = if manifest.massif.enabled {
+            let (p, m, dt, dv, dims) = build_manifest_massif(device, queue, material_bgl, defaults, &manifest.massif)?;
+            (Some(p), Some(m), dt, dv, dims)
+        } else {
+            let (dt, dv) = upload_dem_r32f_texture(device, queue, 2, 2, &[0.0f32; 4]);
+            (None, None, dt, dv, (2, 2))
+        };
+        let massif_params = [
+            manifest.massif.center_x, manifest.massif.center_z,
+            manifest.massif.span_x, manifest.massif.span_z,
+            manifest.massif.base_y, manifest.massif.peak_relief,
+        ];
+        let terrain_params = [
+            manifest.terrain.undulation_primary, manifest.terrain.undulation_secondary,
+            manifest.terrain.flank_start, manifest.terrain.flank_slope,
+        ];
         let (campfire_world_pos, campfire_primitive, campfire_material) = if manifest.campfire.enabled {
             let (pos, p, m) = build_manifest_campfire(device, queue, material_bgl, defaults, manifest); (pos, Some(p), Some(m))
         } else { (Vec3::ZERO, None, None) };
@@ -438,7 +504,10 @@ impl WorldScene {
         Ok(Self {
             lighting: manifest.lighting.clone(), campfire: manifest.campfire.clone(), campfire_world_pos,
             asset_cast_far_shadow, assets, terrain_primitive, terrain_material, terrain_instance_buffer,
-            water_primitive, water_material, massif_primitive, massif_material, campfire_primitive, campfire_material, batches,
+            valley_skirt_primitive, valley_skirt_material,
+            water_primitive, water_material, massif_primitive, massif_material,
+            massif_dem_texture, massif_dem_view, massif_dem_dims, massif_params, terrain_params,
+            campfire_primitive, campfire_material, batches,
         })
     }
 }
