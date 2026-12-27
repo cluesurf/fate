@@ -1,0 +1,621 @@
+# Incremental Swift host and `delta_<revision>.dylib` builder
+# for Apple stateful hot reload (`ios`, `macos`, and `swift`).
+#
+# Compiles the debug host executable with
+# `-Xfrontend -enable-implicit-dynamic` and `-emit-module`,
+# emits `FateHotReload.swift` and `@_dynamicReplacement(for:)`
+# delta wrappers declaratively via `lace`, compiles incremental
+# edits into `delta_<revision>.dylib` with
+# `-emit-library -enable-testing` and
+# `-undefined dynamic_lookup`, and atomically writes
+# reload/error trigger manifests for the running iOS Simulator
+# or macOS app.
+mark stable
+
+load @fate/base/bytes
+  find to-text, name builder-bytes-to-text
+
+load @fate/base/file/blocking
+  find rename-path, name builder-file-rename
+  find write-path, name builder-file-write
+
+load @fate/base/file/create
+  find make-folder, name builder-make-folder
+
+load @fate/base/json
+  find format, name builder-json-format
+  find from-text, name builder-json-from-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find directory, name builder-path-directory
+  find join, name builder-path-join
+
+load @fate/base/process/run-wait
+  find run-wait, name builder-run-wait
+
+load @fate/base/text
+  find trim, name builder-text-trim
+
+load @fate/command/cask-plan
+  find simulator-entitlements
+
+load @fate/command/exception
+  find command-file-failure
+  find command-process-failure
+
+load @fate/command/work/cask/host-value
+  find now-ms, name builder-now-ms
+
+load ./runtime-swift
+  find render-hot-reload-runtime-swift
+
+# ---- Public Data Forms ----
+
+# Configuration for compiling the initial debug Swift host
+# binary with implicit dynamic dispatch enabled.
+form swift-host-compile-request
+  link target, like text
+  link module-name, like text
+  link working-directory, like text
+  link runtime-source-path, like text
+  link application-source-path, like text
+  link output-executable, like text
+
+  link simulator-sdk-path, like text
+    fall ''
+
+  link bundle-identifier, like text
+    fall ''
+
+  link extra-flags, like list text
+    fall make list
+
+# Configuration for compiling an incremental
+# `delta_<revision>.dylib`.
+form swift-delta-compile-request
+  link target, like text
+  link module-name, like text
+  link revision, like number
+  link working-directory, like text
+  link delta-source-path, like text
+  link output-library, like text
+
+  link simulator-sdk-path, like text
+    fall ''
+
+  link extra-flags, like list text
+    fall make list
+
+# Planned `swiftc` or `xcrun` invocation for deterministic
+# testing and direct subprocess execution.
+form swift-command-plan
+  link executable, like text
+  link arguments, like list text
+  link output-path, like text
+  link target-triple, like text
+
+# One Swift function or view replacement entry emitted with
+# `@_dynamicReplacement(for:)`.
+form swift-delta-patch-entry
+  link original-symbol, like text
+  link replacement-name, like text
+  link parameter-list, like text
+  link return-clause, like text
+  link body-lines, like list text
+
+# Declarative specification for a `delta_<revision>.swift` patch
+# file.
+form swift-delta-patch-request
+  link host-module-name, like text
+  link revision, like number
+  link entries, like list swift-delta-patch-entry
+  link changed-symbols, like list text
+
+# Atomic command payload written to `hot-reload-command.json`
+# for `FateHotReloadClient`.
+form hot-reload-trigger-payload
+  link revision, like number
+  link action, like text
+
+  link library-path, like text
+    fall ''
+
+  link symbols, like list text
+    fall make list
+
+  link message, like text
+    fall ''
+
+# Outcome of a host or incremental delta Swift compilation.
+form apple-build-outcome
+  case built
+    link output-path, like text
+    link duration-milliseconds, like number
+    link swift-module-path, like text
+  case failed
+    link stage, like text
+    link reason, like text
+    link duration-milliseconds, like number
+
+# ---- Declarative `lace` Emitters ----
+
+firm delta-open-brace, '\{'
+
+firm delta-close-brace, '\}'
+
+# Quote a string as a JSON literal for Swift array and manifest
+# emission.
+task quote-swift-json-string
+  take raw, like text
+  like text
+
+  back builder-json-format(builder-json-from-text(raw))
+
+# Declarative `lace` emitter for a single
+# `@_dynamicReplacement(for:)` replacement function inside a
+# delta Swift file.
+lace emit-swift-replacement-entry
+  take entry, like swift-delta-patch-entry
+
+  '@_dynamicReplacement(for: {entry.original-symbol})'
+  line
+  'public func {entry.replacement-name}({entry.parameter-list}){entry.return-clause} {delta-open-brace}'
+  indent
+    walk entry.body-lines
+      take body-line
+
+      line
+      '{body-line}'
+  line
+  '{delta-close-brace}'
+  line
+
+# Declarative `lace` emitter for a complete
+# `delta_<revision>.swift` dynamic replacement patch and
+# registration hook.
+lace emit-swift-delta-patch
+  take request, like swift-delta-patch-request
+
+  '// Generated by Fate Apple Stateful Hot Reload (revision {request.revision}).'
+  line
+  'import Foundation'
+  line
+  'import {request.host-module-name}'
+  line
+  walk request.entries
+    take entry
+
+    line
+
+    lace
+      emit-swift-replacement-entry(entry)
+  line
+  '@_cdecl("fate_hot_reload_register")'
+  line
+  'public func fateHotReloadRegister() {delta-open-brace}'
+  indent line, 'let symbols: [String] = ['
+    indent
+      walk request.changed-symbols
+        take symbol-name
+
+        line
+        '{quote-swift-json-string(symbol-name)},'
+    line
+    ']'
+    line
+    'FateHotReloadRegistry.shared.recordDeltaRegistration(revision: {request.revision}, symbols: symbols)'
+  line
+  '{delta-close-brace}'
+  line
+
+# Declarative `lace` emitter for the atomic
+# `hot-reload-command.json` manifest consumed by
+# `FateHotReloadClient`.
+lace emit-hot-reload-trigger-json
+  take payload, like hot-reload-trigger-payload
+
+  '{delta-open-brace}'
+  indent line, '"revision": {payload.revision},', line
+    '"action": {quote-swift-json-string(payload.action)},'
+    line
+    '"libraryPath": {quote-swift-json-string(payload.library-path)},'
+    line
+    '"message": {quote-swift-json-string(payload.message)},'
+    line
+    '"symbols": ['
+    indent
+      flex symbol-index, 0
+      walk payload.symbols
+        take symbol-name
+
+        line
+        '{quote-swift-json-string(symbol-name)}'
+
+        case is-below(add(symbol-index, 1), payload.symbols.length)
+          ','
+
+        save symbol-index, add(symbol-index, 1)
+    line
+    ']'
+  line
+  '{delta-close-brace}'
+  line
+
+# Render the `delta_<revision>.swift` source text for a patch
+# request.
+task render-swift-delta-patch
+  take request, like swift-delta-patch-request
+  like text
+
+  back emit-swift-delta-patch(request)
+
+# Render the `hot-reload-command.json` trigger manifest text.
+task render-hot-reload-trigger-json
+  take payload, like hot-reload-trigger-payload
+  like text
+
+  back emit-hot-reload-trigger-json(payload)
+
+# ---- Command Planning (Pure, Zero Subprocesses) ----
+
+# Canonical Apple Swift target triple for `ios`, `macos`, or
+# `swift`.
+task apple-target-triple
+  take target, like text
+  like text
+
+  case is-same(target, 'ios')
+    back 'arm64-apple-ios17.0-simulator'
+
+  back 'arm64-apple-macosx14.0'
+
+# Plan the `swiftc` (or `xcrun -sdk iphonesimulator swiftc`)
+# command that compiles the debug hot-reload host binary with
+# implicit dynamic dispatch enabled.
+task plan-host-compile-command
+  take request, like swift-host-compile-request
+  like swift-command-plan
+
+  firm triple, apple-target-triple(request.target)
+
+  firm swift-module-path
+    builder-path-join request.working-directory
+      '{request.module-name}.swiftmodule'
+
+  flex arguments, like list text
+    make list
+
+  flex executable, 'swiftc'
+
+  case is-same(request.target, 'ios')
+    save executable, 'xcrun'
+
+    arguments.push('-sdk')
+    arguments.push('iphonesimulator')
+    arguments.push('swiftc')
+
+  arguments.push('-target')
+  arguments.push(triple)
+
+  case
+    and
+      is-same(request.target, 'ios')
+      is-present(request.simulator-sdk-path)
+
+    arguments.push('-sdk')
+    arguments.push(request.simulator-sdk-path)
+
+  arguments.push('-Onone')
+  arguments.push('-Xfrontend')
+  arguments.push('-enable-implicit-dynamic')
+  arguments.push('-module-name')
+  arguments.push(request.module-name)
+  arguments.push('-emit-executable')
+  arguments.push('-emit-module')
+  arguments.push('-emit-module-path')
+  arguments.push(swift-module-path)
+  arguments.push('-Xlinker')
+  arguments.push('-export_dynamic')
+
+  walk request.extra-flags
+    take flag
+
+    arguments.push(flag)
+
+  arguments.push('-o')
+  arguments.push(request.output-executable)
+  arguments.push(request.runtime-source-path)
+  arguments.push(request.application-source-path)
+
+  back
+    make swift-command-plan
+      bind executable
+      bind arguments
+      bind output-path, request.output-executable
+      bind target-triple, triple
+
+# Plan the incremental `swiftc` command that compiles ONLY the
+# delta Swift patch into `delta_<revision>.dylib` in under 400
+# ms.
+task plan-delta-compile-command
+  take request, like swift-delta-compile-request
+  like swift-command-plan
+
+  firm triple, apple-target-triple(request.target)
+  firm install-name, '@rpath/delta_{request.revision}.dylib'
+
+  flex arguments, like list text
+    make list
+
+  flex executable, 'swiftc'
+
+  case is-same(request.target, 'ios')
+    save executable, 'xcrun'
+
+    arguments.push('-sdk')
+    arguments.push('iphonesimulator')
+    arguments.push('swiftc')
+
+  arguments.push('-target')
+  arguments.push(triple)
+
+  case
+    and
+      is-same(request.target, 'ios')
+      is-present(request.simulator-sdk-path)
+
+    arguments.push('-sdk')
+    arguments.push(request.simulator-sdk-path)
+
+  arguments.push('-Onone')
+  arguments.push('-emit-library')
+  arguments.push('-enable-testing')
+  arguments.push('-I')
+  arguments.push(request.working-directory)
+  arguments.push('-Xlinker')
+  arguments.push('-undefined')
+  arguments.push('-Xlinker')
+  arguments.push('dynamic_lookup')
+  arguments.push('-Xlinker')
+  arguments.push('-install_name')
+  arguments.push('-Xlinker')
+  arguments.push(install-name)
+
+  walk request.extra-flags
+    take flag
+
+    arguments.push(flag)
+
+  arguments.push('-o')
+  arguments.push(request.output-library)
+  arguments.push(request.delta-source-path)
+
+  back
+    make swift-command-plan
+      bind executable
+      bind arguments
+      bind output-path, request.output-library
+      bind target-triple, triple
+
+# ---- Disk & Subprocess Execution ----
+
+task write-builder-file, mark private
+  take path, like text
+  take body, like text
+
+  case not(builder-file-write(path, body))
+    halt command-file-failure
+      bind operation, 'write'
+      bind path
+
+# Resolve the active Xcode iPhoneSimulator SDK path via `xcrun`.
+task resolve-ios-simulator-sdk
+  like text
+
+  firm arguments, like list text
+    make list
+      '-sdk'
+      'iphonesimulator'
+      '--show-sdk-path'
+
+  firm outcome, builder-run-wait('xcrun', arguments)
+
+  case is-different(outcome.code, 0)
+    halt command-process-failure
+      bind command, 'xcrun -sdk iphonesimulator --show-sdk-path'
+      bind exit-code, outcome.code
+      bind reason, builder-bytes-to-text(outcome.error)
+
+  back builder-text-trim(builder-bytes-to-text(outcome.output))
+
+# Materialize `FateHotReload.swift` into the hot-reload working
+# directory and return its absolute file path.
+task write-hot-reload-runtime
+  take working-directory, like text
+  take module-name, like text
+  like text
+
+  builder-make-folder(working-directory)
+
+  firm runtime-path
+    builder-path-join(working-directory, 'FateHotReload.swift')
+
+  firm runtime-source, render-hot-reload-runtime-swift(module-name)
+
+  write-builder-file(runtime-path, runtime-source)
+  back runtime-path
+
+# Atomically write `hot-reload-command.json` via temporary write
+# plus POSIX rename so the running iOS Simulator or macOS app
+# never reads partial JSON.
+task write-atomic-trigger
+  take working-directory, like text
+  take payload, like hot-reload-trigger-payload
+  like text
+
+  builder-make-folder(working-directory)
+
+  firm temporary-path
+    builder-path-join(working-directory, 'hot-reload-command.json.tmp')
+
+  firm final-path
+    builder-path-join(working-directory, 'hot-reload-command.json')
+
+  firm body, render-hot-reload-trigger-json(payload)
+
+  write-builder-file(temporary-path, body)
+  builder-file-rename(temporary-path, final-path)
+
+  back final-path
+
+# Compile the debug Swift host executable with implicit dynamic
+# dispatch and module emission enabled.
+task build-swift-hot-reload-host
+  take request, like swift-host-compile-request
+  like apple-build-outcome
+
+  firm started, builder-now-ms()
+
+  builder-make-folder(request.working-directory)
+  builder-make-folder(builder-path-directory(request.output-executable))
+
+  flex sdk-path, request.simulator-sdk-path
+
+  case
+    and
+      is-same(request.target, 'ios')
+      is-absent(sdk-path)
+
+    save sdk-path, resolve-ios-simulator-sdk()
+
+  flex extra-flags, like list text
+    make list
+
+  walk request.extra-flags
+    take flag
+
+    extra-flags.push(flag)
+
+  case
+    and
+      is-same(request.target, 'ios')
+      is-present(request.bundle-identifier)
+
+    firm entitlements-path
+      builder-path-join(request.working-directory, 'entitlements.plist')
+
+    write-builder-file
+      bind path, entitlements-path
+      bind body, simulator-entitlements(request.bundle-identifier)
+
+    extra-flags.push('-Xlinker')
+    extra-flags.push('-sectcreate')
+    extra-flags.push('-Xlinker')
+    extra-flags.push('__TEXT')
+    extra-flags.push('-Xlinker')
+    extra-flags.push('__entitlements')
+    extra-flags.push('-Xlinker')
+    extra-flags.push(entitlements-path)
+
+  firm resolved-request
+    make swift-host-compile-request
+      bind target, request.target
+      bind module-name, request.module-name
+      bind working-directory, request.working-directory
+      bind runtime-source-path, request.runtime-source-path
+      bind application-source-path, request.application-source-path
+      bind output-executable, request.output-executable
+      bind simulator-sdk-path, sdk-path
+      bind bundle-identifier, request.bundle-identifier
+      bind extra-flags
+
+  firm command-plan, plan-host-compile-command(resolved-request)
+
+  firm outcome
+    builder-run-wait(command-plan.executable, command-plan.arguments)
+
+  firm elapsed, subtract(builder-now-ms(), started)
+
+  case is-different(outcome.code, 0)
+    flex reason, builder-text-trim(builder-bytes-to-text(outcome.error))
+
+    case is-absent(reason)
+      save reason, builder-text-trim(builder-bytes-to-text(outcome.output))
+
+    back
+      make apple-build-outcome.failed
+        bind stage, 'swiftc-host'
+        bind reason
+        bind duration-milliseconds, elapsed
+
+  firm swift-module-path
+    builder-path-join request.working-directory
+      '{request.module-name}.swiftmodule'
+
+  back
+    make apple-build-outcome.built
+      bind output-path, request.output-executable
+      bind duration-milliseconds, elapsed
+      bind swift-module-path
+
+# Compile an incremental `delta_<revision>.dylib` linking
+# against the running host binary's exported symbols.
+task build-swift-delta-dylib
+  take request, like swift-delta-compile-request
+  like apple-build-outcome
+
+  firm started, builder-now-ms()
+
+  builder-make-folder(request.working-directory)
+
+  flex sdk-path, request.simulator-sdk-path
+
+  case
+    and
+      is-same(request.target, 'ios')
+      is-absent(sdk-path)
+
+    save sdk-path, resolve-ios-simulator-sdk()
+
+  firm resolved-request
+    make swift-delta-compile-request
+      bind target, request.target
+      bind module-name, request.module-name
+      bind revision, request.revision
+      bind working-directory, request.working-directory
+      bind delta-source-path, request.delta-source-path
+      bind output-library, request.output-library
+      bind simulator-sdk-path, sdk-path
+      bind extra-flags, request.extra-flags
+
+  firm command-plan, plan-delta-compile-command(resolved-request)
+
+  firm outcome
+    builder-run-wait(command-plan.executable, command-plan.arguments)
+
+  firm elapsed, subtract(builder-now-ms(), started)
+
+  case is-different(outcome.code, 0)
+    flex reason, builder-text-trim(builder-bytes-to-text(outcome.error))
+
+    case is-absent(reason)
+      save reason, builder-text-trim(builder-bytes-to-text(outcome.output))
+
+    back
+      make apple-build-outcome.failed
+        bind stage, 'swiftc-delta'
+        bind reason
+        bind duration-milliseconds, elapsed
+
+  firm swift-module-path
+    builder-path-join request.working-directory
+      '{request.module-name}.swiftmodule'
+
+  back
+    make apple-build-outcome.built
+      bind output-path, request.output-library
+      bind duration-milliseconds, elapsed
+      bind swift-module-path

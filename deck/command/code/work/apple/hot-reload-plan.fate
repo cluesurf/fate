@@ -1,0 +1,880 @@
+# Stateful hot-reload edit classifier and module-graph
+# snapshotter for Apple (iOS Simulator, macOS, and native Swift)
+# live sessions.
+#
+# Classifies `.fate` edits using exact AST structural and body
+# fingerprints into:
+#
+# - `hot-reload`: body-only task, view, style, or handler edits that
+#   compile into an incremental `delta_<revision>.dylib` preserving
+#   100% of live signal and navigation state in memory.
+# - `hot-restart`: structural `form` layout edits, ABI signature
+#   changes, added/removed tasks, top-level initializer edits, or
+#   native framework binding changes that rebuild the `.app` in the
+#   background while preserving a state snapshot across relaunch.
+# - `compile-error`: parse or mint failures that leave the running
+#   app and live signal state untouched and push an error overlay.
+# - `no-change`: formatting or comment-only edits with identical AST.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text/casing
+  find camelize-hyphenated
+
+load @fate/compiler/compile/minting
+  find mill, name apple-mint-mill
+
+load @fate/compiler/compile/node
+  find view-node
+
+load @fate/compiler/compile/node/json
+  find program-json, name apple-program-json
+  find statement-json, name apple-statement-json
+  find view-json, name apple-view-json
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name apple-parse-tree
+
+load @fate/compiler/term/hash
+  find hash-key, name apple-hash-key
+
+# ---- Public Data Forms ----
+
+# Structural and body fingerprints captured from one parsed
+# module.
+form apple-module-snapshot
+  link module-path, like text
+  link form-signatures, like hash text, text
+  link form-names, like list text
+  link function-signatures, like hash text, text
+  link function-bodies, like hash text, text
+  link function-names, like list text
+  link view-signatures, like hash text, text
+  link view-bodies, like hash text, text
+  link view-names, like list text
+  link native-signatures, like hash text, text
+  link native-names, like list text
+  link initializer-hash, like text
+  link imports, like list text
+
+# Result of snapshotting one `.fate` source file.
+form apple-snapshot-result
+  case parsed
+    link snapshot, like apple-module-snapshot
+  case failed
+    link file, like text
+    link line, like number
+    link column, like number
+    link message, like text
+    link diagnostics, like list text
+
+# Stateful hot-reload decision produced by AST diff
+# classification.
+form hot-reload-decision
+  case hot-reload
+    link changed-modules, like list text
+    link changed-functions, like list text
+    link changed-views, like list text
+    link swift-symbols, like list text
+    link reason, like text
+  case hot-restart
+    link changed-modules, like list text
+    link structural-changes, like list text
+    link reason, like text
+  case compile-error
+    link file, like text
+    link line, like number
+    link column, like number
+    link message, like text
+    link diagnostics, like list text
+  case no-change
+    link reason, like text
+
+# Live module-graph snapshot cache maintained across reload
+# turns.
+form apple-module-graph
+  link snapshots, like hash text, apple-module-snapshot
+  link revision, like number
+
+# ---- Stable Key and Swift Symbol Helpers ----
+
+# Compute the deterministic persistent key for a reactive signal
+# in `FateSignalStore` across incremental `.dylib` hot reloads.
+task stable-signal-key
+  take module-name, like text
+  take signal-name, like text
+  like text
+
+  back '{module-name}::{signal-name}'
+
+# Convert a Fate kebab-case task or view identifier into its
+# emitted Swift camelCase function name for
+# `@_dynamicReplacement(for:)`.
+task swift-symbol-name
+  take fate-name, like text
+  like text
+
+  back camelize-hyphenated(fate-name)
+
+# Create an empty live module graph for a new Apple hot-reload
+# session.
+task make-apple-module-graph
+  like apple-module-graph
+
+  back
+    make apple-module-graph
+      bind snapshots, make hash
+      bind revision, 0
+
+# Record or replace one module's snapshot inside the live graph.
+task record-module-snapshot
+  take graph, like apple-module-graph
+  take snapshot, like apple-module-snapshot
+
+  firm module-key, snapshot.module-path
+  save graph.snapshots.{module-key}, snapshot
+
+# ---- Internal Fingerprinting Helpers ----
+
+task signature-skip-keys, mark private
+  like list text
+
+  firm keys, like list text
+    make list
+      'span', 'placeRow', 'body', 'stubBody'
+
+  back keys
+
+task body-skip-keys, mark private
+  like list text
+
+  firm keys, like list text
+    make list, 'span', 'placeRow'
+
+  back keys
+
+task hash-view-nodes, mark private
+  take nodes, like list view-node
+  take skip-keys, like list text
+  like text
+
+  flex pieces, like list text
+    make list
+
+  walk nodes
+    take item
+
+    pieces.push(apple-view-json(skip-keys, item))
+
+  back apple-hash-key(pieces.join('\n'))
+
+task format-diagnostic-line, mark private
+  take item, like diagnostic
+  like text
+
+  firm file, item.file
+  firm line, item.span.start.line
+  firm column, item.span.start.column
+  firm message, item.message
+
+  back '{file}:{line}:{column}: {message}'
+
+task is-entry-function, mark private
+  take name, like text
+  like boolean
+
+  back or(is-same(name, 'main'), is-same(name, 'boot'))
+
+task push-unique-text, mark private
+  take items, like list text
+  take seen, like hash text, boolean
+  take value, like text
+
+  case not(seen.has(value))
+    save seen.{value}, true
+
+    items.push(value)
+
+task hash-entries-differ, mark private
+  take left-names, like list text
+  take left-map, like hash text, text
+  take right-names, like list text
+  take right-map, like hash text, text
+  take label-prefix, like text
+  take reasons, like list text
+  like boolean
+
+  flex changed, false
+
+  walk left-names
+    take name
+
+    fork
+      case not(right-map.has(name))
+        reasons.push('{label-prefix} removed: {name}')
+
+        save changed, true
+      miss
+        firm left-value, left-map.get(name)
+        firm right-value, right-map.get(name)
+
+        case is-different(left-value, right-value)
+          reasons.push('{label-prefix} layout changed: {name}')
+
+          save changed, true
+
+  walk right-names
+    take name
+
+    case not(left-map.has(name))
+      reasons.push('{label-prefix} added: {name}')
+
+      save changed, true
+
+  back changed
+
+# ---- Module Snapshotting ----
+
+# Parse and mint one `.fate` file into its span-independent
+# structural and body fingerprints, returning `compile-error`
+# details on failure.
+task snapshot-module-source
+  take module-path, like text
+  take source-text, like text
+  like apple-snapshot-result
+
+  firm parsed
+    apple-parse-tree
+      make token-source
+        bind file, module-path
+        bind text, source-text
+
+  case not(parsed.ok)
+    flex lines, like list text
+      make list
+
+    flex first-line, 1
+    flex first-column, 1
+    flex first-message, 'Syntax error while parsing module'
+
+    case is-present(parsed.diagnostics)
+      firm first, parsed.diagnostics.get(0)
+      save first-line, first.span.start.line
+      save first-column, first.span.start.column
+      save first-message, first.message
+
+    walk parsed.diagnostics
+      take item
+
+      lines.push(format-diagnostic-line(item))
+
+    back
+      make apple-snapshot-result.failed
+        bind file, module-path
+        bind line, first-line
+        bind column, first-column
+        bind message, first-message
+        bind diagnostics, lines
+
+  firm empty-role, like maybe text
+    make none
+
+  firm minted
+    apple-mint-mill
+      bind tree, parsed.tree
+      bind file, module-path
+      bind role, empty-role
+      bind lean, true
+
+  case not(minted.ok)
+    flex lines, like list text
+      make list
+
+    flex first-line, 1
+    flex first-column, 1
+    flex first-message, 'Mint error while lowering module'
+
+    walk minted.diagnostics
+      take item
+
+      case is-different(item.severity, make severity.warning)
+        case is-absent(lines)
+          save first-line, item.span.start.line
+          save first-column, item.span.start.column
+          save first-message, item.message
+
+        lines.push(format-diagnostic-line(item))
+
+    back
+      make apple-snapshot-result.failed
+        bind file, module-path
+        bind line, first-line
+        bind column, first-column
+        bind message, first-message
+        bind diagnostics, lines
+
+  firm skip-signature, signature-skip-keys()
+  firm skip-body, body-skip-keys()
+
+  flex form-signatures, like hash text, text
+    make hash
+
+  flex form-names, like list text
+    make list
+
+  flex form-seen, like hash text, boolean
+    make hash
+
+  flex function-signatures, like hash text, text
+    make hash
+
+  flex function-bodies, like hash text, text
+    make hash
+
+  flex function-names, like list text
+    make list
+
+  flex function-seen, like hash text, boolean
+    make hash
+
+  flex view-signatures, like hash text, text
+    make hash
+
+  flex view-bodies, like hash text, text
+    make hash
+
+  flex view-names, like list text
+    make list
+
+  flex view-seen, like hash text, boolean
+    make hash
+
+  flex native-signatures, like hash text, text
+    make hash
+
+  flex native-names, like list text
+    make list
+
+  flex native-seen, like hash text, boolean
+    make hash
+
+  flex initializer-pieces, like list text
+    make list
+
+  flex imports, like list text
+    make list
+
+  walk minted.program
+    take item
+
+    sift item
+      case record-type
+        take name
+
+        firm fingerprint, apple-hash-key(apple-statement-json(skip-body, item))
+        save form-signatures.{name}, fingerprint
+
+        push-unique-text
+          bind items, form-names
+          bind seen, form-seen
+          bind value, name
+
+      case mask
+        take name
+
+        firm fingerprint, apple-hash-key(apple-statement-json(skip-body, item))
+        firm key, 'mask:{name}'
+        save form-signatures.{key}, fingerprint
+
+        push-unique-text
+          bind items, form-names
+          bind seen, form-seen
+          bind value, key
+
+      case instance
+        take mask
+        take target
+
+        firm fingerprint, apple-hash-key(apple-statement-json(skip-body, item))
+        firm key, 'instance:{mask}:{target}'
+        save form-signatures.{key}, fingerprint
+
+        push-unique-text
+          bind items, form-names
+          bind seen, form-seen
+          bind value, key
+
+      case function
+        take name
+        take body
+
+        firm signature-hash
+          apple-hash-key(apple-statement-json(skip-signature, item))
+
+        firm body-hash, apple-hash-key(apple-program-json(skip-body, body))
+        save function-signatures.{name}, signature-hash
+        save function-bodies.{name}, body-hash
+
+        push-unique-text
+          bind items, function-names
+          bind seen, function-seen
+          bind value, name
+
+      case view
+        take name
+        take body
+
+        firm signature-hash
+          apple-hash-key(apple-statement-json(skip-signature, item))
+
+        firm body-hash, hash-view-nodes(body, skip-body)
+        save view-signatures.{name}, signature-hash
+        save view-bodies.{name}, body-hash
+
+        push-unique-text
+          bind items, view-names
+          bind seen, view-seen
+          bind value, name
+
+      case native
+        take module
+        take alias
+
+        firm key, 'native:{module}:{alias}'
+        firm fingerprint, apple-hash-key(apple-statement-json(skip-body, item))
+        save native-signatures.{key}, fingerprint
+
+        push-unique-text
+          bind items, native-names
+          bind seen, native-seen
+          bind value, key
+
+        imports.push(module)
+
+      case
+        bind
+        take name
+
+        firm key, 'bind:{name}'
+        firm fingerprint, apple-hash-key(apple-statement-json(skip-body, item))
+        save native-signatures.{key}, fingerprint
+
+        push-unique-text
+          bind items, native-names
+          bind seen, native-seen
+          bind value, key
+
+      case let
+        initializer-pieces.push(apple-statement-json(skip-body, item))
+      case expression
+        initializer-pieces.push(apple-statement-json(skip-body, item))
+      case dock
+        initializer-pieces.push(apple-statement-json(skip-body, item))
+      miss firm ignored, 0
+
+  firm initializer-hash, apple-hash-key(initializer-pieces.join('\n'))
+
+  back
+    make apple-snapshot-result.parsed
+      bind snapshot
+        make apple-module-snapshot
+          bind module-path
+          bind form-signatures
+          bind form-names
+          bind function-signatures
+          bind function-bodies
+          bind function-names
+          bind view-signatures
+          bind view-bodies
+          bind view-names
+          bind native-signatures
+          bind native-names
+          bind initializer-hash
+          bind imports
+
+# ---- Edit Classification ----
+
+# Classify a single module edit from its previous snapshot and
+# new source text into `hot-reload`, `hot-restart`,
+# `compile-error`, or `no-change`.
+task classify-module-edit
+  take previous, like maybe apple-module-snapshot
+  take module-path, like text
+  take next-source, like text
+  like hot-reload-decision
+
+  firm next-result, snapshot-module-source(module-path, next-source)
+
+  sift next-result
+    case failed
+      take file
+      take line
+      take column
+      take message
+      take diagnostics
+
+      back
+        make hot-reload-decision.compile-error
+          bind file
+          bind line
+          bind column
+          bind message
+          bind diagnostics
+
+    case parsed
+      take next-snapshot
+
+      sift previous
+        case none
+          flex modules, like list text
+            make list
+
+          modules.push(module-path)
+
+          flex changes, like list text
+            make list
+
+          changes.push('new module added: {module-path}')
+
+          back
+            make hot-reload-decision.hot-restart
+              bind changed-modules, modules
+              bind structural-changes, changes
+              bind reason, 'New module requires host app rebuild'
+
+        case some
+          take prior-snapshot
+          back compare-module-snapshots(prior-snapshot, next-snapshot)
+
+# Compare two parsed module snapshots and decide whether
+# incremental `.dylib` hot reload preserves memory layout
+# safely.
+task compare-module-snapshots
+  take prior, like apple-module-snapshot
+  take next, like apple-module-snapshot
+  like hot-reload-decision
+
+  flex modules, like list text
+    make list
+
+  modules.push(next.module-path)
+
+  flex structural-changes, like list text
+    make list
+
+  firm form-changed
+    hash-entries-differ
+      bind left-names, prior.form-names
+      bind left-map, prior.form-signatures
+      bind right-names, next.form-names
+      bind right-map, next.form-signatures
+      bind label-prefix, 'form'
+      bind reasons, structural-changes
+
+  firm native-changed
+    hash-entries-differ
+      bind left-names, prior.native-names
+      bind left-map, prior.native-signatures
+      bind right-names, next.native-names
+      bind right-map, next.native-signatures
+      bind label-prefix, 'native binding'
+      bind reasons, structural-changes
+
+  firm signature-changed
+    hash-entries-differ
+      bind left-names, prior.function-names
+      bind left-map, prior.function-signatures
+      bind right-names, next.function-names
+      bind right-map, next.function-signatures
+      bind label-prefix, 'task signature'
+      bind reasons, structural-changes
+
+  firm view-signature-changed
+    hash-entries-differ
+      bind left-names, prior.view-names
+      bind left-map, prior.view-signatures
+      bind right-names, next.view-names
+      bind right-map, next.view-signatures
+      bind label-prefix, 'view signature'
+      bind reasons, structural-changes
+
+  case is-different(prior.initializer-hash, next.initializer-hash)
+    structural-changes.push('top-level module initializer changed')
+
+  case
+    or
+      form-changed
+      native-changed
+      signature-changed
+      view-signature-changed
+      is-present(structural-changes)
+
+    back
+      make hot-reload-decision.hot-restart
+        bind changed-modules, modules
+        bind structural-changes
+        bind reason, structural-changes.join('; ')
+
+  flex changed-functions, like list text
+    make list
+
+  flex changed-views, like list text
+    make list
+
+  flex swift-symbols, like list text
+    make list
+
+  flex symbol-seen, like hash text, boolean
+    make hash
+
+  walk next.function-names
+    take name
+
+    firm prior-body, prior.function-bodies.get(name)
+    firm next-body, next.function-bodies.get(name)
+
+    case is-different(prior-body, next-body)
+      case is-entry-function(name)
+        structural-changes.push('entry task body changed: {name}')
+
+      case not(is-entry-function(name))
+        changed-functions.push(name)
+
+        push-unique-text
+          bind items, swift-symbols
+          bind seen, symbol-seen
+          bind value, swift-symbol-name(name)
+
+  case is-present(structural-changes)
+    back
+      make hot-reload-decision.hot-restart
+        bind changed-modules, modules
+        bind structural-changes
+        bind reason, structural-changes.join('; ')
+
+  walk next.view-names
+    take name
+
+    firm prior-body, prior.view-bodies.get(name)
+    firm next-body, next.view-bodies.get(name)
+
+    case is-different(prior-body, next-body)
+      changed-views.push(name)
+
+      push-unique-text
+        bind items, swift-symbols
+        bind seen, symbol-seen
+        bind value, swift-symbol-name(name)
+
+  case
+    and
+      is-absent(changed-functions)
+      is-absent(changed-views)
+
+    back
+      make hot-reload-decision.no-change
+        bind reason, 'No AST or body change detected'
+
+  back
+    make hot-reload-decision.hot-reload
+      bind changed-modules, modules
+      bind changed-functions
+      bind changed-views
+      bind swift-symbols
+      bind reason, 'Body-only edit safe for incremental dylib swap'
+
+# Classify a batch of edited `.fate` files against the live
+# module graph, prioritizing `compile-error` over `hot-restart`
+# over `hot-reload`, and updating snapshots only when valid.
+task classify-workspace-edits
+  take graph, like apple-module-graph
+  take edited-paths, like list text
+  take read-source
+    like task
+      take path, like text
+      like text
+  like hot-reload-decision
+
+  flex reload-modules, like list text
+    make list
+
+  flex reload-functions, like list text
+    make list
+
+  flex reload-views, like list text
+    make list
+
+  flex reload-symbols, like list text
+    make list
+
+  flex restart-modules, like list text
+    make list
+
+  flex restart-reasons, like list text
+    make list
+
+  flex next-snapshots, like list apple-module-snapshot
+    make list
+
+  flex seen-functions, like hash text, boolean
+    make hash
+
+  flex seen-views, like hash text, boolean
+    make hash
+
+  flex seen-symbols, like hash text, boolean
+    make hash
+
+  walk edited-paths
+    take path
+
+    firm source, read-source(path)
+    firm parsed-result, snapshot-module-source(path, source)
+
+    sift parsed-result
+      case failed
+        take file
+        take line
+        take column
+        take message
+        take diagnostics
+
+        back
+          make hot-reload-decision.compile-error
+            bind file
+            bind line
+            bind column
+            bind message
+            bind diagnostics
+
+      case parsed
+        take next-snapshot
+
+        next-snapshots.push(next-snapshot)
+
+        flex prior-maybe, like maybe apple-module-snapshot
+          make none
+
+        case graph.snapshots.has(path)
+          save prior-maybe, make some, graph.snapshots.get(path)
+
+        firm decision
+          sift prior-maybe
+            case none
+              make hot-reload-decision.hot-restart
+                bind changed-modules, make list
+                bind structural-changes, make list
+                bind reason, 'New module added: {path}'
+
+            case some
+              take prior-snapshot
+              compare-module-snapshots(prior-snapshot, next-snapshot)
+
+        sift decision
+          case compile-error
+            take file
+            take line
+            take column
+            take message
+            take diagnostics
+
+            back
+              make hot-reload-decision.compile-error
+                bind file
+                bind line
+                bind column
+                bind message
+                bind diagnostics
+
+          case hot-restart
+            take structural-changes
+            take reason
+
+            restart-modules.push(path)
+
+            fork
+              case is-present(structural-changes)
+                walk structural-changes
+                  take change
+
+                  restart-reasons.push(change)
+              miss
+                restart-reasons.push(reason)
+
+          case hot-reload
+            take changed-functions
+            take changed-views
+            take swift-symbols
+
+            reload-modules.push(path)
+
+            walk changed-functions
+              take item
+
+              push-unique-text
+                bind items, reload-functions
+                bind seen, seen-functions
+                bind value, item
+
+            walk changed-views
+              take item
+
+              push-unique-text
+                bind items, reload-views
+                bind seen, seen-views
+                bind value, item
+
+            walk swift-symbols
+              take item
+
+              push-unique-text
+                bind items, reload-symbols
+                bind seen, seen-symbols
+                bind value, item
+
+          case no-change
+            firm ignored, 0
+
+  walk next-snapshots
+    take item
+
+    record-module-snapshot(graph, item)
+
+  case is-present(restart-modules)
+    save graph.revision, add(graph.revision, 1)
+
+    back
+      make hot-reload-decision.hot-restart
+        bind changed-modules, restart-modules
+        bind structural-changes, restart-reasons
+        bind reason, restart-reasons.join('; ')
+
+  case is-present(reload-modules)
+    save graph.revision, add(graph.revision, 1)
+
+    back
+      make hot-reload-decision.hot-reload
+        bind changed-modules, reload-modules
+        bind changed-functions, reload-functions
+        bind changed-views, reload-views
+        bind swift-symbols, reload-symbols
+        bind reason, 'Incremental Swift dylib reload ready'
+
+  back
+    make hot-reload-decision.no-change
+      bind reason, 'All edited modules have identical AST'
