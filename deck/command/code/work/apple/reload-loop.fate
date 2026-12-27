@@ -1,0 +1,986 @@
+# Live stateful hot-reload development loop for Apple native
+# targets (`fate develop --target ios|macos|swift`).
+#
+# Watches `.fate` source files, debounces edits, classifies each
+# save through `hot-reload-plan`, compiles body-only edits into
+# incremental `delta_<revision>.dylib` patches while preserving
+# 100% of live `FateSignalStore` and navigation state, falls
+# back cleanly to background `hot-restart` with state snapshot
+# restoration on structural `form`/ABI edits, and keeps the last
+# good app running with a non-blocking compile-error overlay on
+# syntax or type errors. Supports interactive `r` (hot reload),
+# `R` (hot restart), and `q` (quit) commands during a live
+# terminal session.
+mark stable
+
+load @fate/base/atomic
+  find atomic
+  find make-atomic
+
+load @fate/base/channel
+  find channel
+  find make-channel
+
+load @fate/base/clock
+  find sleep, name apple-sleep
+
+load @fate/base/console
+  find log, name apple-console-log
+
+load @fate/base/environment
+  find directory, name apple-current-directory
+
+load @fate/base/file/blocking
+  find exists, name apple-file-exists
+  find read, name apple-file-read
+  find write-path, name apple-file-write
+
+load @fate/base/file/create
+  find make-folder, name apple-make-folder
+
+load @fate/base/file/watch
+  find close, name apple-close-watch
+  find next, name apple-next-watch-event
+  find watch, name apple-watch-path
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name apple-path-join
+  find relative-path, name apple-relative-path
+  find resolve-path, name apple-resolve-path
+
+load @fate/base/process/current
+  find listen, name apple-listen-signal
+  find stop-listening, name apple-stop-listening
+
+load @fate/base/text
+  find contains, name apple-text-contains
+  find ends-with, name apple-ends-with
+  find starts-with, name apple-starts-with
+  find trim, name apple-text-trim
+
+load @fate/command/work/cask/apple
+  find assemble-bundle
+  find assemble-ios-bundle
+  find ios-bundle-ask
+  find launch-on-simulator
+  find mac-bundle-ask
+  find sign-ask
+  find sign-bundle
+  find simulator
+  find simulator-ask
+
+load @fate/command/work/cask/host-value
+  find now-ms, name apple-now-ms
+
+load @fate/command/work/cask/identity
+  find app-identity
+  find swift-module
+
+load @fate/command/work/cask/toolchain
+  find swift-flags, name apple-swift-flags
+
+load @fate/compiler/compile/program/entry
+  find compile-request
+  find compile-text
+  find default-lean
+  find no-deck
+  find no-mark
+  find no-role
+
+load @fate/compiler/compile/program/warnings
+  find wake-group
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/command/work/build/project/compiling
+  find project-hands
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load ./hot-reload-plan
+  find apple-module-graph
+  find classify-workspace-edits
+  find make-apple-module-graph
+  find record-module-snapshot
+  find snapshot-module-source
+
+load ./swift-delta-builder
+  find build-swift-delta-dylib
+  find build-swift-hot-reload-host
+  find hot-reload-trigger-payload
+  find render-swift-delta-patch
+  find swift-delta-compile-request
+  find swift-delta-patch-request
+  find swift-host-compile-request
+  find write-atomic-trigger
+  find write-hot-reload-runtime
+
+# ---- Public Forms ----
+
+# Configuration handed to `start-apple-work`, `work-ios`, and
+# `work-macos`.
+form apple-work-ask
+  link root, like text
+  link target, like text
+  link entry, like maybe text
+
+  link on-event
+    like task
+      take event, like apple-reload-event
+      like void
+
+# Lifecycle and reload telemetry events emitted by the Apple
+# live loop.
+form apple-reload-event
+  case hot-reloaded
+    link revision, like number
+    link duration-milliseconds, like number
+    link changed-symbols, like list text
+    link library-path, like text
+  case hot-restarted
+    link revision, like number
+    link duration-milliseconds, like number
+    link reason, like text
+  case compile-failed
+    link file, like text
+    link line, like number
+    link column, like number
+    link message, like text
+  case launched
+    link target, like text
+    link application-path, like text
+    link duration-milliseconds, like number
+  case stopped
+    link reason, like text
+
+# Interactive terminal key commands (`r`, `R`, `q`).
+form interactive-reload-command
+  case trigger-hot-reload
+  case trigger-hot-restart
+  case trigger-quit
+  case ignore-command
+
+# Control handle returned by `start-apple-work`.
+form apple-work-face
+  link stop
+    like task
+      mark async
+      like void
+
+  link trigger-reload
+    like task
+      mark async
+      like void
+
+  link trigger-restart
+    like task
+      mark async
+      like void
+
+# Internal session state owned by one live Apple hot-reload
+# loop.
+form apple-session-state, mark private
+  link root, like text
+  link target, like text
+  link entry-path, like text
+  link working-directory, like text
+  link module-name, like text
+  link application-name, like text
+  link bundle-identifier, like text
+  link graph, like apple-module-graph
+  link revision, like number
+
+  link on-event
+    like task
+      take event, like apple-reload-event
+      like void
+
+form apple-session-command, mark private
+  case file-changed
+    link file-path, like text
+  case manual-reload
+  case manual-restart
+  case stop-session
+
+# ---- Pure Formatting & Interactive Command Helpers ----
+
+# Parse a single terminal command line (`r`, `R`, `q`) into a
+# typed interactive hot-reload action.
+task parse-interactive-command
+  take raw-line, like text
+  like interactive-reload-command
+
+  firm cleaned, apple-text-trim(raw-line)
+
+  sift cleaned
+    case 'r'
+      back make interactive-reload-command.trigger-hot-reload
+    case 'R'
+      back make interactive-reload-command.trigger-hot-restart
+    case 'q'
+      back make interactive-reload-command.trigger-quit
+    miss back make interactive-reload-command.ignore-command
+
+# Format one concise, Flutter-grade status line for terminal
+# output.
+task format-reload-status-line
+  take event, like apple-reload-event
+  like text
+
+  sift event
+    case hot-reloaded
+      take revision
+      take duration-milliseconds
+      back 'Hot reload #{revision} applied in {duration-milliseconds} ms (state preserved)'
+
+    case hot-restarted
+      take revision
+      take duration-milliseconds
+      back 'Hot restart #{revision} applied in {duration-milliseconds} ms (state restored)'
+
+    case compile-failed
+      take file
+      take line
+      take column
+      take message
+      back 'Compile error at {file}:{line}:{column}: {message} (running app and state preserved)'
+
+    case launched
+      take target
+      take application-path
+      take duration-milliseconds
+      back 'Launched {target} app ({application-path}) in {duration-milliseconds} ms'
+
+    case stopped
+      take reason
+      back 'Stopped Apple hot-reload session: {reason}'
+
+# Decide whether a file-watcher path refers to a user `.fate`
+# source module rather than generated build artifacts.
+task is-watched-fate-source
+  take root, like text
+  take changed-path, like text
+  like boolean
+
+  case
+    and
+      not(apple-ends-with(changed-path, '.fate'))
+      not(apple-ends-with(changed-path, '.term'))
+
+    back false
+
+  firm relative, apple-relative-path(root, changed-path)
+
+  case
+    or
+      apple-starts-with(relative, 'host/')
+      apple-starts-with(relative, '.git/')
+      apple-starts-with(relative, 'tmp/')
+      apple-text-contains(relative, '/host/')
+      apple-text-contains(relative, '/.git/')
+
+    back false
+
+  back true
+
+# ---- Internal Build & Session Execution Helpers ----
+
+task entry-or-default, mark private
+  take root, like text
+  take entry, like maybe text
+  like text
+
+  sift entry
+    case some
+      take explicit
+
+      case is-present(explicit)
+        back apple-resolve-path(root, explicit)
+
+    case none
+      firm ignored, 0
+
+  firm candidate-app, apple-path-join(root, 'code/app.fate')
+
+  case apple-file-exists(candidate-app)
+    back candidate-app
+
+  firm candidate-boot, apple-path-join(root, 'code/boot.fate')
+
+  case apple-file-exists(candidate-boot)
+    back candidate-boot
+
+  firm candidate-root-app, apple-path-join(root, 'app.fate')
+
+  case apple-file-exists(candidate-root-app)
+    back candidate-root-app
+
+  back candidate-app
+
+task empty-wake-list, mark private
+  like list wake-group
+  back make list
+
+task compile-entry-to-swift, mark private
+  take root, like text
+  take entry-path, like text
+  take target, like text
+  like text
+
+  firm source-text, apple-file-read(entry-path)
+  flex environment-name, 'macos'
+
+  case is-same(target, 'ios')
+    save environment-name, 'ios'
+
+  firm resolver, make-project-resolver(root, environment-name)
+  firm hands, project-hands(resolver)
+
+  firm request
+    make compile-request
+      bind file, entry-path
+      bind source, make some, source-text
+      bind deck-of, no-deck
+      bind role-of, no-role
+      bind lean-of, default-lean
+      bind mark-of, no-mark
+      bind env, environment-name
+      bind hands, make some, hands
+
+  firm compiled, compile-text(request)
+
+  case not(compiled.ok)
+    back ''
+
+  back emit-swift(compiled.program, empty-wake-list(), false)
+
+task read-source-for-graph, mark private
+  take path, like text
+  like text
+
+  case apple-file-exists(path)
+    back apple-file-read(path)
+
+  back ''
+
+task emit-reload-event, mark private
+  take session, like apple-session-state
+  take event, like apple-reload-event
+
+  firm callback, session.on-event
+
+  callback(event)
+
+task perform-full-apple-build, mark private
+  take session, like apple-session-state
+  take is-restart, like boolean
+  like boolean
+
+  firm started, apple-now-ms()
+
+  case is-restart
+    save session.revision, add(session.revision, 1)
+
+    write-atomic-trigger
+      bind working-directory, session.working-directory
+      bind payload
+        make hot-reload-trigger-payload
+          bind revision, session.revision
+          bind action, 'snapshot'
+          bind library-path, ''
+          bind symbols, make list
+          bind message, 'Persisting signal store before hot restart'
+
+  firm runtime-path
+    write-hot-reload-runtime(session.working-directory, session.module-name)
+
+  firm swift-code
+    compile-entry-to-swift
+      bind root, session.root
+      bind entry-path, session.entry-path
+      bind target, session.target
+
+  case is-absent(swift-code)
+    emit-reload-event
+      bind session
+      bind event
+        make apple-reload-event.compile-failed
+          bind file, session.entry-path
+          bind line, 1
+          bind column, 1
+          bind message, 'Failed to compile Fate entry module to Swift'
+
+    back false
+
+  firm application-swift-path
+    apple-path-join(session.working-directory, 'app.swift')
+
+  firm written, apple-file-write(application-swift-path, swift-code)
+
+  case not(written)
+    emit-reload-event
+      bind session
+      bind event
+        make apple-reload-event.compile-failed
+          bind file, application-swift-path
+          bind line, 1
+          bind column, 1
+          bind message, 'Could not write generated Swift source file'
+
+    back false
+
+  flex executable-path
+    apple-path-join(session.working-directory, session.application-name)
+
+  flex bundle-path, executable-path
+
+  case is-same(session.target, 'ios')
+    firm ios-bundle
+      assemble-ios-bundle
+        make ios-bundle-ask
+          bind out, session.working-directory
+          bind name, session.application-name
+          bind identifier, session.bundle-identifier
+          bind version, '0.0.1'
+          bind native, swift-code
+
+    save executable-path, ios-bundle.exe
+    save bundle-path, ios-bundle.app
+
+  case is-same(session.target, 'macos')
+    firm mac-bundle
+      assemble-bundle
+        make mac-bundle-ask
+          bind out, session.working-directory
+          bind name, session.application-name
+          bind identifier, session.bundle-identifier
+          bind version, '0.0.1'
+
+    save executable-path, mac-bundle.exe
+    save bundle-path, mac-bundle.app
+
+  flex extra-flags, like list text
+    make list
+
+  case is-different(session.target, 'ios')
+    walk apple-swift-flags()
+      take flag
+
+      extra-flags.push(flag)
+
+  firm built
+    build-swift-hot-reload-host
+      make swift-host-compile-request
+        bind target, session.target
+        bind module-name, session.module-name
+        bind working-directory, session.working-directory
+        bind runtime-source-path, runtime-path
+        bind application-source-path, application-swift-path
+        bind output-executable, executable-path
+        bind simulator-sdk-path, ''
+        bind bundle-identifier, session.bundle-identifier
+        bind extra-flags
+
+  sift built
+    case failed
+      take reason
+
+      emit-reload-event
+        bind session
+        bind event
+          make apple-reload-event.compile-failed
+            bind file, session.entry-path
+            bind line, 1
+            bind column, 1
+            bind message, reason
+
+      back false
+
+    case built
+      take output-path
+
+      case is-same(session.target, 'ios')
+        firm found-device, simulator()
+
+        case is-present(found-device.udid)
+          launch-on-simulator
+            make simulator-ask
+              bind udid, found-device.udid
+              bind app, bundle-path
+              bind identifier, session.bundle-identifier
+
+      case is-same(session.target, 'macos')
+        sign-bundle
+          make sign-ask
+            bind app, bundle-path
+            bind identity, make none
+
+      firm elapsed, subtract(apple-now-ms(), started)
+
+      fork
+        case is-restart
+          emit-reload-event
+            bind session
+            bind event
+              make apple-reload-event.hot-restarted
+                bind revision, session.revision
+                bind duration-milliseconds, elapsed
+                bind reason, 'Rebuilt host app with restored signal state'
+        miss
+          emit-reload-event
+            bind session
+            bind event
+              make apple-reload-event.launched
+                bind target, session.target
+                bind application-path, output-path
+                bind duration-milliseconds, elapsed
+
+      back true
+
+task perform-incremental-delta-reload, mark private
+  take session, like apple-session-state
+  take swift-symbols, like list text
+  like boolean
+
+  firm started, apple-now-ms()
+  save session.revision, add(session.revision, 1)
+
+  firm patch-source
+    render-swift-delta-patch
+      make swift-delta-patch-request
+        bind host-module-name, session.module-name
+        bind revision, session.revision
+        bind entries, make list
+        bind changed-symbols, swift-symbols
+
+  firm delta-swift-path
+    apple-path-join session.working-directory
+      'delta_{session.revision}.swift'
+
+  firm delta-dylib-path
+    apple-path-join session.working-directory
+      'delta_{session.revision}.dylib'
+
+  firm written, apple-file-write(delta-swift-path, patch-source)
+
+  case not(written)
+    back false
+
+  firm built
+    build-swift-delta-dylib
+      make swift-delta-compile-request
+        bind target, session.target
+        bind module-name, session.module-name
+        bind revision, session.revision
+        bind working-directory, session.working-directory
+        bind delta-source-path, delta-swift-path
+        bind output-library, delta-dylib-path
+        bind simulator-sdk-path, ''
+        bind extra-flags, make list
+
+  sift built
+    case failed
+      take reason
+
+      write-atomic-trigger
+        bind working-directory, session.working-directory
+        bind payload
+          make hot-reload-trigger-payload
+            bind revision, session.revision
+            bind action, 'error'
+            bind library-path, ''
+            bind symbols, make list
+            bind message, reason
+
+      emit-reload-event
+        bind session
+        bind event
+          make apple-reload-event.compile-failed
+            bind file, session.entry-path
+            bind line, 1
+            bind column, 1
+            bind message, reason
+
+      back false
+
+    case built
+      take output-path
+
+      write-atomic-trigger
+        bind working-directory, session.working-directory
+        bind payload
+          make hot-reload-trigger-payload
+            bind revision, session.revision
+            bind action, 'reload'
+            bind library-path, output-path
+            bind symbols, swift-symbols
+            bind message, ''
+
+      firm elapsed, subtract(apple-now-ms(), started)
+
+      emit-reload-event
+        bind session
+        bind event
+          make apple-reload-event.hot-reloaded
+            bind revision, session.revision
+            bind duration-milliseconds, elapsed
+            bind changed-symbols, swift-symbols
+            bind library-path, output-path
+
+      back true
+
+task handle-changed-file, mark private
+  take session, like apple-session-state
+  take changed-path, like text
+
+  flex paths, like list text
+    make list
+
+  paths.push(changed-path)
+
+  firm decision
+    classify-workspace-edits
+      bind graph, session.graph
+      bind edited-paths, paths
+      bind read-source, read-source-for-graph
+
+  sift decision
+    case no-change
+      firm ignored, 0
+
+    case compile-error
+      take file
+      take line
+      take column
+      take message
+
+      save session.revision, add(session.revision, 1)
+
+      write-atomic-trigger
+        bind working-directory, session.working-directory
+        bind payload
+          make hot-reload-trigger-payload
+            bind revision, session.revision
+            bind action, 'error'
+            bind library-path, ''
+            bind symbols, make list
+            bind message, '{file}:{line}:{column}: {message}'
+
+      emit-reload-event
+        bind session
+        bind event
+          make apple-reload-event.compile-failed
+            bind file
+            bind line
+            bind column
+            bind message
+
+    case hot-restart
+      firm restarted, perform-full-apple-build(session, true)
+      firm ignored, restarted
+
+    case hot-reload
+      take swift-symbols
+
+      firm applied, perform-incremental-delta-reload(session, swift-symbols)
+      firm ignored, applied
+
+task watch-apple-sources
+  mark private
+  mark async
+  take root, like text
+  take commands, like channel apple-session-command
+  take stopped-flag, like atomic
+
+  fork
+    mark unsafe
+    firm active-watch, apple-watch-path(root)
+
+    walk case, is-same(stopped-flag.load(), 0)
+      firm event, apple-next-watch-event(active-watch)
+
+      case is-different(stopped-flag.load(), 0)
+        halt
+
+      firm changed-path, event.path
+
+      case is-watched-fate-source(root, changed-path)
+        commands.send
+          make apple-session-command.file-changed
+            bind file-path, changed-path
+
+    apple-close-watch(active-watch)
+
+  halt take
+    take problem
+    firm ignored, problem
+
+task run-apple-session-actor
+  mark private
+  mark async
+  take session, like apple-session-state
+  take commands, like channel apple-session-command
+  take stopped-flag, like atomic
+
+  case apple-file-exists(session.entry-path)
+    firm initial-source, apple-file-read(session.entry-path)
+
+    firm initial-snapshot
+      snapshot-module-source(session.entry-path, initial-source)
+
+    sift initial-snapshot
+      case parsed
+        take snapshot
+        record-module-snapshot(session.graph, snapshot)
+      case failed
+        firm ignored, 0
+
+  firm initial-ok, perform-full-apple-build(session, false)
+  firm ignored-initial, initial-ok
+
+  walk case, is-same(stopped-flag.load(), 0)
+    firm command, commands.receive()
+
+    sift command
+      case stop-session
+        emit-reload-event
+          bind session
+          bind event
+            make apple-reload-event.stopped
+              bind reason, 'Session stopped'
+
+        back
+
+      case file-changed
+        take file-path
+
+        # 40 ms debounce window to coalesce multi-write editor
+        # saves.
+        apple-sleep(40)
+        handle-changed-file(session, file-path)
+
+      case manual-reload
+        flex symbols, like list text
+          make list
+
+        firm applied, perform-incremental-delta-reload(session, symbols)
+        firm ignored, applied
+
+      case manual-restart
+        firm restarted, perform-full-apple-build(session, true)
+        firm ignored, restarted
+
+task run-apple-session-actor-safe
+  mark private
+  mark async
+  take session, like apple-session-state
+  take commands, like channel apple-session-command
+  take stopped-flag, like atomic
+
+  fork
+    mark unsafe
+    run-apple-session-actor
+      bind session
+      bind commands
+      bind stopped-flag
+
+  halt take
+    take ignored-actor-error
+    firm ignored, ignored-actor-error
+
+# ---- Public Live Loop Entrypoints ----
+
+# Start an Apple stateful hot-reload session programmatically
+# and return a control handle (`stop`, `trigger-reload`,
+# `trigger-restart`).
+task start-apple-work, mark async
+  take ask, like apple-work-ask
+  like apple-work-face
+
+  firm root, apple-resolve-path(apple-current-directory(), ask.root)
+  firm entry-path, entry-or-default(root, ask.entry)
+  firm identity, app-identity(root)
+
+  firm working-directory
+    apple-path-join apple-path-join(root, 'host'), '{ask.target}-hot-reload'
+
+  apple-make-folder(working-directory)
+
+  firm session
+    make apple-session-state
+      bind root
+      bind target, ask.target
+      bind entry-path
+      bind working-directory
+      bind module-name, swift-module()
+      bind application-name, identity.name
+      bind bundle-identifier, identity.identifier
+      bind graph, make-apple-module-graph()
+      bind revision, 0
+      bind on-event, ask.on-event
+
+  firm commands, like channel apple-session-command
+    make-channel()
+
+  firm stopped-flag, make-atomic(0)
+
+  tick
+    watch-apple-sources
+      bind root
+      bind commands
+      bind stopped-flag
+
+  firm actor-handle
+    tick
+      run-apple-session-actor-safe
+        bind session
+        bind commands
+        bind stopped-flag
+
+  firm stop
+    task
+      mark async
+
+      firm prior, stopped-flag.load()
+
+      stopped-flag.store(1)
+
+      case is-same(prior, 0)
+        fork
+          mark unsafe
+          commands.send(make apple-session-command.stop-session)
+
+        halt take
+          take ignored-stop-error
+          firm ignored, ignored-stop-error
+
+      fork
+        mark unsafe
+        actor-handle.wait()
+
+      halt take
+        take ignored-wait-error
+        firm ignored, ignored-wait-error
+
+  firm trigger-reload
+    task
+      mark async
+
+      case is-same(stopped-flag.load(), 0)
+        fork
+          mark unsafe
+          commands.send(make apple-session-command.manual-reload)
+
+        halt take
+          take ignored-reload-error
+          firm ignored, ignored-reload-error
+
+  firm trigger-restart
+    task
+      mark async
+
+      case is-same(stopped-flag.load(), 0)
+        fork
+          mark unsafe
+          commands.send(make apple-session-command.manual-restart)
+
+        halt take
+          take ignored-restart-error
+          firm ignored, ignored-restart-error
+
+  back
+    make apple-work-face
+      bind stop
+      bind trigger-reload
+      bind trigger-restart
+
+# Run a stateful hot-reload CLI session for `ios`, `macos`, or
+# `swift` until Ctrl-C, printing millisecond reload timings on
+# every save.
+task work-apple, mark async
+  take ask, like apple-work-ask
+
+  firm root, apple-resolve-path(apple-current-directory(), ask.root)
+
+  apple-console-log 'Fate Apple stateful hot reload active for --target {ask.target}. Press r (hot reload), R (hot restart), or Ctrl-C / q to stop.'
+
+  firm on-event
+    task
+      take event, like apple-reload-event
+
+      fork
+        mark unsafe
+        apple-console-log(format-reload-status-line(event))
+
+      halt take
+        take ignored-log-error
+        firm ignored, ignored-log-error
+
+  firm handle
+    start-apple-work
+      make apple-work-ask
+        bind root
+        bind target, ask.target
+        bind entry, ask.entry
+        bind on-event
+
+  firm stop-gate, like channel boolean
+    make-channel()
+
+  firm interrupt-id
+    apple-listen-signal 'interrupt'
+      task
+        tick stop-gate.send(true)
+
+  firm finished, stop-gate.receive()
+  firm ignored-finish, finished
+
+  apple-stop-listening(interrupt-id)
+
+  firm stop-fn, handle.stop
+
+  stop-fn()
+
+# Convenience entrypoint for `fate develop --target ios`.
+task work-ios, mark async
+  take root, like text
+  take entry, like maybe text
+
+  firm noop-event
+    task
+      take event, like apple-reload-event
+
+      firm ignored, event
+
+  work-apple
+    make apple-work-ask
+      bind root
+      bind target, 'ios'
+      bind entry
+      bind on-event, noop-event
+
+# Convenience entrypoint for `fate develop --target macos`.
+task work-macos, mark async
+  take root, like text
+  take entry, like maybe text
+
+  firm noop-event
+    task
+      take event, like apple-reload-event
+
+      firm ignored, event
+
+  work-apple
+    make apple-work-ask
+      bind root
+      bind target, 'macos'
+      bind entry
+      bind on-event, noop-event
