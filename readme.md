@@ -537,7 +537,10 @@ This repository is a monorepo of modular decks under `deck/`:
 └── deck.fate             workspace manifest
 ```
 
-Framework and domain packages (web SSR and routing, UI components, 2D/3D graphics, security middleware, databases, and infrastructure) live in the companion `@tool/*` repository (`cluesurf/tool`).
+Framework and domain packages live alongside core compiler decks directly under `deck/` in the same `@fate/*` namespace:
+
+- **Platform and infrastructure (`evolving`):** `@fate/web`, `@fate/network`, `@fate/database`, `@fate/display`, `@fate/graphics`, `@fate/interface`, `@fate/security`, `@fate/secret`, `@fate/identity`, `@fate/storage`, `@fate/workspace`, `@fate/cluster`, `@fate/messaging`, `@fate/provider`, `@fate/container`, `@fate/build`, `@fate/call`, `@fate/media`, `@fate/telemetry`, and `@fate/infrastructure`.
+- **Domain and research models (`experimental`):** `@fate/algebra`, `@fate/book`, `@fate/cinema`, `@fate/earth`, `@fate/farm`, `@fate/game`, `@fate/intelligence`, `@fate/lean`, `@fate/physics`, `@fate/plot`, `@fate/robotics`, `@fate/sound`, `@fate/space`, and `@fate/world`.
 
 ## Editor support
 
@@ -605,7 +608,7 @@ Full documentation, runnable examples, and compiler architecture guides live at 
 | [Proofs](https://fate.surf/guides/proofs) | `fate prove`, contracts, theorems, induction, indexed families, Lean 4 export |
 | [Tests](https://fate.surf/guides/tests) | unit tests, laws, property checks, deterministic simulation, fuzzing, benchmarks |
 | [Library](https://fate.surf/guides/library) | `@fate/base` module by module |
-| [Applications](https://fate.surf/guides/applications) | CLIs, `@tool/*` web and UI frameworks, `@fate/native`, Compose, UIKit, terminal |
+| [Applications](https://fate.surf/guides/applications) | CLIs, `@fate/web` and `@fate/display` frameworks, `@fate/native`, Compose, UIKit, terminal |
 | [Parsers](https://fate.surf/guides/parsers) | `@fate/grammar` single-grammar multi-mode mills, `lace` serializers, cursors |
 | [Packages](https://fate.surf/guides/packages) | `deck.fate`, `lock.fate`, signed OCI bundles, publishing |
 | [Commands](https://fate.surf/guides/commands) | one reference page per `fate` command |

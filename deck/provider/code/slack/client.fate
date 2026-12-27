@@ -1,0 +1,360 @@
+# Slack Web API connector for `@fate/provider/slack` with
+# automatic normalization of Slack `ok: false` envelopes into
+# typed `provider-error` failures.
+mark stable
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-object
+  find is-text
+  find make-object
+  find parse, name json-parse
+  find set-field
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find trim
+
+load @fate/provider/intelligence/base
+  find error-kind
+  find provider-error
+
+load @fate/provider/transport
+  find encode-query-string
+  find field-pair
+  find join-url
+  find make-bearer-headers
+  find send-service-call
+  find service-call
+
+# Bot token credentials and base URL for the Slack Web API.
+form slack-credentials
+  link bot-token, like text
+  link base-url, like text
+    fall 'https://slack.com/api'
+
+# Input fields for posting a Slack message via
+# `chat.postMessage`.
+form slack-post-input
+  link channel, like text
+  link text, like text
+  link thread-timestamp, like text
+    fall ''
+
+# Decoded Slack message reply returned by `chat.postMessage` and
+# `chat.update`.
+form slack-message-reply
+  link delivered, like boolean
+  link channel, like text
+  link timestamp, like text
+  link error-code, like text
+
+# Channel summary returned by `conversations.list`.
+form slack-channel-summary
+  link identifier, like text
+  link name, like text
+  link is-private, like boolean
+
+# Construct a non-retryable parse error.
+task parse-failure, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.parse-error
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# Map a Slack `ok: false` error code into a typed
+# `provider-error`.
+task classify-slack-error, mark private
+  take error-code, like text
+  like provider-error
+
+  firm normalized
+    fork
+      case is-equal(trim(error-code), '')
+        'unknown_error'
+      miss
+        trim(error-code)
+
+  case
+    or
+      is-equal(normalized, 'invalid_auth')
+      is-equal(normalized, 'not_authed')
+      is-equal(normalized, 'token_revoked')
+      is-equal(normalized, 'account_inactive')
+
+    back
+      make provider-error
+        bind kind, make error-kind.unauthorized
+        bind status-code, 401
+        bind message, normalized
+        bind retryable, false
+  case is-equal(normalized, 'ratelimited')
+    back
+      make provider-error
+        bind kind, make error-kind.rate-limited
+        bind status-code, 429
+        bind message, normalized
+        bind retryable, true
+
+  back
+    make provider-error
+      bind kind, make error-kind.bad-request
+      bind status-code, 400
+      bind message, normalized
+      bind retryable, false
+
+# Decode a Slack message response envelope and normalize
+# `ok: false` into `provider-error`.
+task decode-message-reply, mark private
+  take raw-body, like text
+  like result
+    like slack-message-reply
+    like provider-error
+
+  firm parsed, json-parse(raw-body)
+
+  case not(is-object(parsed))
+    back
+      make error
+        bind value, parse-failure('slack response is not a JSON object')
+
+  flex is-ok, false
+  firm ok-raw, get-field(parsed, 'ok')
+
+  case is-boolean(ok-raw)
+    save is-ok, as-boolean(ok-raw)
+
+  case not(is-ok)
+    flex error-code, ''
+    firm error-raw, get-field(parsed, 'error')
+
+    case is-text(error-raw)
+      save error-code, as-text(error-raw)
+
+    back
+      make error
+        bind value, classify-slack-error(error-code)
+
+  flex channel, ''
+  firm channel-raw, get-field(parsed, 'channel')
+
+  case is-text(channel-raw)
+    save channel, as-text(channel-raw)
+
+  flex timestamp, ''
+  firm ts-raw, get-field(parsed, 'ts')
+
+  case is-text(ts-raw)
+    save timestamp, as-text(ts-raw)
+
+  back
+    make okay
+      bind value
+        make slack-message-reply
+          bind delivered, true
+          bind channel, channel
+          bind timestamp, timestamp
+          bind error-code, ''
+
+# Build default production Slack credentials from a bot token.
+task workspace-endpoint
+  take bot-token, like text
+  like slack-credentials
+
+  back
+    make slack-credentials
+      bind bot-token, bot-token
+      bind base-url, 'https://slack.com/api'
+
+# Post a message to a Slack channel via
+# `POST /chat.postMessage`.
+task post-channel-message, mark async
+  take credentials, like slack-credentials
+  take input, like slack-post-input
+  like result
+    like slack-message-reply
+    like provider-error
+
+  firm payload, make-object()
+
+  set-field(payload, 'channel', from-text(input.channel))
+  set-field(payload, 'text', from-text(input.text))
+
+  case is-unequal(trim(input.thread-timestamp), '')
+    set-field(payload, 'thread_ts', from-text(input.thread-timestamp))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/chat.postMessage')
+        bind body, json-format(payload)
+        bind headers
+          make-bearer-headers(credentials.bot-token, 'application/json; charset=utf-8')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      take value, name failure
+      back make error, bind value, failure
+    case okay
+      take value, name reply
+      back decode-message-reply(reply.body)
+
+# Update an existing Slack message via `POST /chat.update`.
+task update-channel-message, mark async
+  take credentials, like slack-credentials
+  take channel, like text
+  take timestamp, like text
+  take message-text, like text
+  like result
+    like slack-message-reply
+    like provider-error
+
+  firm payload, make-object()
+
+  set-field(payload, 'channel', from-text(channel))
+  set-field(payload, 'ts', from-text(timestamp))
+  set-field(payload, 'text', from-text(message-text))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/chat.update')
+        bind body, json-format(payload)
+        bind headers
+          make-bearer-headers(credentials.bot-token, 'application/json; charset=utf-8')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      take value, name failure
+      back make error, bind value, failure
+    case okay
+      take value, name reply
+      back decode-message-reply(reply.body)
+
+# List Slack workspace channels via `GET /conversations.list`.
+task list-workspace-channels, mark async
+  take credentials, like slack-credentials
+  take limit, like number
+    fall 100
+  like result
+    like list, like slack-channel-summary
+    like provider-error
+
+  flex query-pairs, like list, like field-pair
+    make list
+
+  case is-above(limit, 0)
+    query-pairs.push
+      make field-pair
+        bind key, 'limit'
+        bind value, '{limit}'
+
+  firm query, encode-query-string(query-pairs)
+  firm endpoint-url, join-url(credentials.base-url, '/conversations.list{query}')
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, endpoint-url
+        bind body, ''
+        bind headers, make-bearer-headers(credentials.bot-token, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      take value, name failure
+      back make error, bind value, failure
+
+    case okay
+      take value, name reply
+      firm parsed, json-parse(reply.body)
+
+      case not(is-object(parsed))
+        back
+          make error
+            bind value, parse-failure('slack channels response is not a JSON object')
+
+      flex channels-ok, false
+      firm channels-ok-raw, get-field(parsed, 'ok')
+
+      case is-boolean(channels-ok-raw)
+        save channels-ok, as-boolean(channels-ok-raw)
+
+      case not(channels-ok)
+        flex channels-error, ''
+        firm channels-error-raw, get-field(parsed, 'error')
+
+        case is-text(channels-error-raw)
+          save channels-error, as-text(channels-error-raw)
+
+        back
+          make error
+            bind value, classify-slack-error(channels-error)
+
+      flex channels, like list, like slack-channel-summary
+        make list
+      firm items, get-field(parsed, 'channels')
+
+      case is-array(items)
+        firm count, array-size(items)
+        flex index, 0
+
+        walk case, is-below(index, count)
+          firm entry, array-item(items, index)
+          flex channel-id, ''
+          flex channel-name, ''
+          flex channel-private, false
+
+          case is-object(entry)
+            firm id-raw, get-field(entry, 'id')
+
+            case is-text(id-raw)
+              save channel-id, as-text(id-raw)
+
+            firm name-raw, get-field(entry, 'name')
+
+            case is-text(name-raw)
+              save channel-name, as-text(name-raw)
+
+            firm private-raw, get-field(entry, 'is_private')
+
+            case is-boolean(private-raw)
+              save channel-private, as-boolean(private-raw)
+
+          channels.push
+            make slack-channel-summary
+              bind identifier, channel-id
+              bind name, channel-name
+              bind is-private, channel-private
+
+          save index, add(index, 1)
+
+      back make okay, bind value, channels

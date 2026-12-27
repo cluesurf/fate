@@ -1,0 +1,382 @@
+# Declarative `lace` WGSL 2-bounce hardware ray-query path
+# tracing compute shader generator for `wgpu 30.0.2`
+# (`Features::EXPERIMENTAL_RAY_QUERY`, Apple Silicon MetalRT and
+# Vulkan KHR acceleration structures). Traces primary rays,
+# next-event-estimation shadow rays with early first-hit
+# termination, and cosine-weighted hemisphere indirect bounces
+# with sky/sun illumination and ACES filmic tonemapping.
+mark stable
+
+lace hardware-rt-pathtrace-wgsl-template
+  mark braces, 2
+
+  'enable wgpu_ray_query;'
+  line
+  line
+  'struct HardwareRtPathtraceUniform {'
+  line
+  indent 'cam_origin_fov: vec4<f32>,'
+    line
+    'cam_forward_aspect: vec4<f32>,'
+    line
+    'cam_right_pad: vec4<f32>,'
+    line
+    'cam_up_pad: vec4<f32>,'
+    line
+    'viewport_flags: vec4<u32>,'
+    line
+    'sun_direction_intensity: vec4<f32>,'
+    line
+    'sky_color_exposure: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  'struct HardwareRtTriangle {'
+  line
+  indent 'v0: vec3<f32>,'
+    line
+    'material_index: u32,'
+    line
+    'v1: vec3<f32>,'
+    line
+    'object_id: u32,'
+    line
+    'v2: vec3<f32>,'
+    line
+    'area: f32,'
+    line
+    'n0: vec3<f32>,'
+    line
+    'u0: f32,'
+    line
+    'n1: vec3<f32>,'
+    line
+    'v0_uv: f32,'
+    line
+    'n2: vec3<f32>,'
+    line
+    'flags: u32,'
+    line
+  '};'
+  line
+  line
+  'struct HardwareRtMaterial {'
+  line
+  indent 'base_color_roughness: vec4<f32>,'
+    line
+    'emission_metallic: vec4<f32>,'
+    line
+    'optics: vec4<f32>,'
+    line
+    'environment_state: vec4<f32>,'
+    line
+    'flags_and_extra: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_pt: HardwareRtPathtraceUniform;'
+  line
+  '@group(0) @binding(1) var tlas: acceleration_structure;'
+  line
+  '@group(0) @binding(2) var<storage, read> triangles: array<HardwareRtTriangle>;'
+  line
+  '@group(0) @binding(3) var<storage, read> materials: array<HardwareRtMaterial>;'
+  line
+  '@group(0) @binding(4) var<storage, read_write> out_radiance: array<vec4<f32>>;'
+  line
+  '@group(0) @binding(5) var<storage, read_write> out_stats: array<atomic<u32>>;'
+  line
+  line
+  'fn pcg_next(state: ptr<function, u32>) -> f32 {'
+  line
+  indent 'let old = *state;'
+    line
+    '*state = old * 747796405u + 2891336453u;'
+    line
+    'let word = ((old >> ((old >> 28u) + 4u)) ^ old) * 277803737u;'
+    line
+    'let hashed = (word >> 22u) ^ word;'
+    line
+    'return f32(hashed) / 4294967296.0;'
+    line
+  '}'
+  line
+  line
+  'fn build_orthonormal_tangent(normal: vec3<f32>) -> vec3<f32> {'
+  line
+  indent 'let reference_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(normal.x) > 0.8);'
+    line
+    'return normalize(cross(reference_axis, normal));'
+    line
+  '}'
+  line
+  line
+  'fn sample_cosine_hemisphere(normal: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {'
+  line
+  indent 'let radial = sqrt(max(u1, 0.0));'
+    line
+    'let azimuth = 6.28318530718 * u2;'
+    line
+    'let local_x = radial * cos(azimuth);'
+    line
+    'let local_y = radial * sin(azimuth);'
+    line
+    'let local_z = sqrt(max(0.0, 1.0 - u1));'
+    line
+    'let tangent = build_orthonormal_tangent(normal);'
+    line
+    'let bitangent = cross(normal, tangent);'
+    line
+    'return normalize(tangent * local_x + bitangent * local_y + normal * local_z);'
+    line
+  '}'
+  line
+  line
+  'fn evaluate_sky_radiance(direction: vec3<f32>) -> vec3<f32> {'
+  line
+  indent 'let up_factor = clamp(direction.y * 0.5 + 0.5, 0.0, 1.0);'
+    line
+    'let horizon_color = vec3<f32>(0.78, 0.85, 0.94);'
+    line
+    'let zenith_color = u_pt.sky_color_exposure.xyz;'
+    line
+    'var sky = mix(horizon_color * 0.35, zenith_color, up_factor);'
+    line
+    'let sun_dir = normalize(u_pt.sun_direction_intensity.xyz);'
+    line
+    'let sun_dot = max(dot(direction, sun_dir), 0.0);'
+    line
+    'let sun_glow = pow(sun_dot, 96.0) * u_pt.sun_direction_intensity.w * 0.5;'
+    line
+    'sky = sky + vec3<f32>(1.0, 0.94, 0.84) * sun_glow;'
+    line
+    'return sky;'
+    line
+  '}'
+  line
+  line
+  'fn aces_tonemap(color: vec3<f32>) -> vec3<f32> {'
+  line
+  indent 'let mapped = (color * (2.51 * color + vec3<f32>(0.03))) / (color * (2.43 * color + vec3<f32>(0.59)) + vec3<f32>(0.14));'
+    line
+    'return clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0));'
+    line
+  '}'
+  line
+  line
+  'fn trace_shadow_unoccluded(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> bool {'
+  line
+  indent 'atomicAdd(&out_stats[1], 1u);'
+    line
+    'var shadow_rq: ray_query;'
+    line
+    'rayQueryInitialize(&shadow_rq, tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xFFu, 0.002, max_distance, origin, direction));'
+    line
+    'rayQueryProceed(&shadow_rq);'
+    line
+    'let shadow_hit = rayQueryGetCommittedIntersection(&shadow_rq);'
+    line
+    'return shadow_hit.kind == RAY_QUERY_INTERSECTION_NONE;'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_hardware_rt_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let width = u_pt.viewport_flags.x;'
+    line
+    'let height = u_pt.viewport_flags.y;'
+    line
+    'if (gid.x >= width || gid.y >= height) {'
+    line
+    indent 'return;', line
+    '}'
+    line
+    'let pixel_index = gid.y * width + gid.x;'
+    line
+    'let samples_per_pixel = max(u_pt.viewport_flags.z, 1u);'
+    line
+    'let frame_seed = u_pt.viewport_flags.w;'
+    line
+    'var rng_state = (pixel_index + 1u) * 1664525u + frame_seed * 1013904223u + 374761393u;'
+    line
+    'let tan_half_fov = u_pt.cam_origin_fov.w;'
+    line
+    'let aspect = u_pt.cam_forward_aspect.w;'
+    line
+    'let sun_dir = normalize(u_pt.sun_direction_intensity.xyz);'
+    line
+    'let sun_intensity = u_pt.sun_direction_intensity.w;'
+    line
+    'let sun_color = vec3<f32>(1.0, 0.95, 0.86) * sun_intensity;'
+    line
+    'let tri_count = arrayLength(&triangles);'
+    line
+    'let mat_count = arrayLength(&materials);'
+    line
+    'var accum_radiance = vec3<f32>(0.0, 0.0, 0.0);'
+    line
+    'for (var sample_idx: u32 = 0u; sample_idx < samples_per_pixel; sample_idx = sample_idx + 1u) {'
+    line
+    indent 'let jitter_x = pcg_next(&rng_state);'
+      line
+      'let jitter_y = pcg_next(&rng_state);'
+      line
+      'let ndc_x = ((f32(gid.x) + jitter_x) / f32(width)) * 2.0 - 1.0;'
+      line
+      'let ndc_y = 1.0 - ((f32(gid.y) + jitter_y) / f32(height)) * 2.0;'
+      line
+      'let ray_origin = u_pt.cam_origin_fov.xyz;'
+      line
+      'let ray_dir = normalize('
+      line
+      indent 'u_pt.cam_forward_aspect.xyz'
+        line
+        '+ u_pt.cam_right_pad.xyz * (ndc_x * aspect * tan_half_fov)'
+        line
+        '+ u_pt.cam_up_pad.xyz * (ndc_y * tan_half_fov)'
+        line
+      ');'
+      line
+      'var primary_rq: ray_query;'
+      line
+      'rayQueryInitialize(&primary_rq, tlas, RayDesc(0u, 0xFFu, 0.001, 10000.0, ray_origin, ray_dir));'
+      line
+      'rayQueryProceed(&primary_rq);'
+      line
+      'let hit0 = rayQueryGetCommittedIntersection(&primary_rq);'
+      line
+      'if (hit0.kind != RAY_QUERY_INTERSECTION_TRIANGLE || tri_count == 0u || mat_count == 0u) {'
+      line
+      indent 'accum_radiance = accum_radiance + evaluate_sky_radiance(ray_dir);'
+        line
+        'continue;'
+        line
+      '}'
+      line
+      'atomicAdd(&out_stats[0], 1u);'
+      line
+      'let tri0 = triangles[min(hit0.primitive_index, tri_count - 1u)];'
+      line
+      'let mat0 = materials[min(tri0.material_index, mat_count - 1u)];'
+      line
+      'let b0 = hit0.barycentrics;'
+      line
+      'let w0 = 1.0 - b0.x - b0.y;'
+      line
+      'var normal0 = normalize(tri0.n0 * w0 + tri0.n1 * b0.x + tri0.n2 * b0.y);'
+      line
+      'if (dot(normal0, ray_dir) > 0.0) {'
+      line
+      indent 'normal0 = -normal0;', line
+      '}'
+      line
+      'let hit_pos0 = ray_origin + ray_dir * hit0.t;'
+      line
+      'let albedo0 = mat0.base_color_roughness.xyz;'
+      line
+      'let emit0 = mat0.emission_metallic.xyz * mat0.flags_and_extra.y;'
+      line
+      'var sample_radiance = emit0;'
+      line
+      'let ndotl0 = max(dot(normal0, sun_dir), 0.0);'
+      line
+      'if (sun_intensity > 0.0 && ndotl0 > 0.0) {'
+      line
+      indent 'if (trace_shadow_unoccluded(hit_pos0 + normal0 * 0.002, sun_dir, 10000.0)) {'
+        line
+        indent 'sample_radiance = sample_radiance + (albedo0 / 3.14159265) * sun_color * ndotl0;', line
+        '}'
+        line
+      '}'
+      line
+      'let u1 = pcg_next(&rng_state);'
+      line
+      'let u2 = pcg_next(&rng_state);'
+      line
+      'let bounce_dir = sample_cosine_hemisphere(normal0, u1, u2);'
+      line
+      'atomicAdd(&out_stats[2], 1u);'
+      line
+      'var bounce_rq: ray_query;'
+      line
+      'rayQueryInitialize(&bounce_rq, tlas, RayDesc(0u, 0xFFu, 0.002, 10000.0, hit_pos0 + normal0 * 0.002, bounce_dir));'
+      line
+      'rayQueryProceed(&bounce_rq);'
+      line
+      'let hit1 = rayQueryGetCommittedIntersection(&bounce_rq);'
+      line
+      'if (hit1.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {'
+      line
+      indent 'atomicAdd(&out_stats[3], 1u);'
+        line
+        'let tri1 = triangles[min(hit1.primitive_index, tri_count - 1u)];'
+        line
+        'let mat1 = materials[min(tri1.material_index, mat_count - 1u)];'
+        line
+        'let b1 = hit1.barycentrics;'
+        line
+        'let w1 = 1.0 - b1.x - b1.y;'
+        line
+        'var normal1 = normalize(tri1.n0 * w1 + tri1.n1 * b1.x + tri1.n2 * b1.y);'
+        line
+        'if (dot(normal1, bounce_dir) > 0.0) {'
+        line
+        indent 'normal1 = -normal1;', line
+        '}'
+        line
+        'let hit_pos1 = hit_pos0 + normal0 * 0.002 + bounce_dir * hit1.t;'
+        line
+        'let albedo1 = mat1.base_color_roughness.xyz;'
+        line
+        'let emit1 = mat1.emission_metallic.xyz * mat1.flags_and_extra.y;'
+        line
+        'var indirect_radiance = emit1;'
+        line
+        'let ndotl1 = max(dot(normal1, sun_dir), 0.0);'
+        line
+        'if (sun_intensity > 0.0 && ndotl1 > 0.0) {'
+        line
+        indent 'if (trace_shadow_unoccluded(hit_pos1 + normal1 * 0.002, sun_dir, 10000.0)) {'
+          line
+          indent 'indirect_radiance = indirect_radiance + (albedo1 / 3.14159265) * sun_color * ndotl1;', line
+          '}'
+          line
+        '}'
+        line
+        'indirect_radiance = indirect_radiance + albedo1 * u_pt.sky_color_exposure.xyz * 0.12;'
+        line
+        'sample_radiance = sample_radiance + albedo0 * indirect_radiance;'
+        line
+      '} else {'
+      line
+      indent 'sample_radiance = sample_radiance + albedo0 * evaluate_sky_radiance(bounce_dir);', line
+      '}'
+      line
+      'accum_radiance = accum_radiance + sample_radiance;'
+      line
+    '}'
+    line
+    'let linear_rgb = (accum_radiance / f32(samples_per_pixel)) * u_pt.sky_color_exposure.w;'
+    line
+    'let tonemapped = aces_tonemap(max(linear_rgb, vec3<f32>(0.0)));'
+    line
+    'let srgb = pow(tonemapped, vec3<f32>(1.0 / 2.2));'
+    line
+    'out_radiance[pixel_index] = vec4<f32>(srgb, 1.0);'
+    line
+  '}'
+  line
+
+# Emit the complete Naga-valid `wgpu 30.0.2` 2-bounce hardware
+# ray-query path tracing WGSL compute shader via declarative
+# streaming `lace`.
+task render-hardware-rt-pathtrace-wgsl
+  like text
+
+  back
+    lace hardware-rt-pathtrace-wgsl-template()

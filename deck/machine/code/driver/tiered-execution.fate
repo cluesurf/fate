@@ -23,21 +23,38 @@
 load @fate/base/cryptography/digest
   find digest-sha256-text
 
+load @fate/base/file/blocking
+  find exists, name tiered-path-exists
+  find rename-path, name tiered-rename-path
+  find try-read, name tiered-try-read
+  find write-path, name tiered-write-path
+
+load @fate/base/file/directory
+  find make, name tiered-make-directory
+
 load @fate/base/hash
   find hash
 
 load @fate/base/list
+  find join, name tiered-list-join
   find list
 
 load @fate/base/maybe
   find maybe
 
 load @fate/base/path
+  find is-absolute, name tiered-path-is-absolute
   find join, name tiered-path-join
+
+load @fate/base/process/current
+  find read, name tiered-current-process
 
 load @fate/base/text
   find contains, name tiered-text-contains
+  find index-of, name tiered-index-of
+  find starts-with, name tiered-starts-with
   find substring, name tiered-text-slice
+  find trim, name tiered-text-trim
 
 load @fate/machine/driver/compile
   find compile-tir-to-machine
@@ -95,7 +112,7 @@ form canonical-abi-contract
   link abi-digest, like text
 
 # One content-addressed precompiled development stdlib artifact
-# (`libfate_base_dev-<digest>.{dylib,so}`).
+# (`libfate_base_dev-<digest>.{dylib,so,a}`).
 form base-dev-library-entry
   link digest, like text
   link file-name, like text
@@ -104,6 +121,15 @@ form base-dev-library-entry
   link abi-digest, like text
   link cache-hit, like boolean
 
+  link metadata-seal-path, like text
+    fall ''
+
+  link metadata-seal-digest, like text
+    fall ''
+
+  link materialized-on-disk, like boolean
+    fall false
+
 # Persistent content-addressed registry of precompiled
 # development standard-library dynamic artifacts.
 form base-dev-library-cache
@@ -111,6 +137,18 @@ form base-dev-library-cache
   link entries, like hash text, base-dev-library-entry
   link hit-count, like number
   link miss-count, like number
+
+  link persist-to-disk, like boolean
+    fall false
+
+# Result of scanning TIR fragment gaps or machine compiler
+# diagnostics for constructs requiring fail-closed Tier-2
+# (`rustc`) fallback.
+form fragment-gap-fallback-check
+  link requires-rustc-fallback, like boolean
+  link constructs, like list text
+  link gap-details, like list text
+  link diagnostic-note, like text
 
 # Return value of resolving or populating one dev stdlib cache
 # entry (returns updated cache by value for value semantics).
@@ -158,6 +196,15 @@ form tiered-execution-outcome
   link updated-cache, like base-dev-library-cache
   link diagnostics, like list text
 
+  link requires-rustc-fallback, like boolean
+    fall false
+
+  link fallback-target, like text
+    fall ''
+
+  link fragment-gap-constructs, like list text
+    fall make list
+
 # ---- Canonical ABI & Dev Stdlib Cache Helpers ----
 
 # Return the canonical label for an `execution-tier`.
@@ -173,7 +220,7 @@ task execution-tier-name
     case tier-two-optimizing
       back 'tier-two-optimizing'
 
-# Return the platform dynamic-library suffix (`dylib`, `so`, or
+# Return the platform library suffix (`dylib`, `so`, `a`, or
 # `dll`) for `target-name`.
 task dev-stdlib-extension-for-target
   take target-name, like text
@@ -181,10 +228,31 @@ task dev-stdlib-extension-for-target
 
   case tiered-text-contains(target-name, 'darwin')
     back 'dylib'
+
+  case
+    or
+      tiered-text-contains(target-name, 'wasm')
+      tiered-text-contains(target-name, 'static')
+      tiered-text-contains(target-name, 'archive')
+
+    back 'a'
+
   case tiered-text-contains(target-name, 'windows')
     back 'dll'
 
   back 'so'
+
+# Return the canonical project on-disk cache path for
+# precompiled dev stdlib artifacts
+# (`.base/@fate/code/dev-stdlib`).
+task default-dev-stdlib-cache-directory
+  take project-root, like text
+  like text
+
+  case is-absent(project-root)
+    back '.base/@fate/code/dev-stdlib'
+
+  back tiered-path-join(project-root, '.base/@fate/code/dev-stdlib')
 
 task calling-convention-for-target, mark private
   take target-name, like text
@@ -269,7 +337,10 @@ task compute-dev-stdlib-digest
       bind end-index, 16
 
 # Construct an empty `base-dev-library-cache` rooted at
-# `cache-directory`.
+# `cache-directory`. Automatically enables on-disk artifact +
+# SHA-256 metadata seal persistence when `cache-directory` is an
+# absolute path or uses the canonical
+# `.base/@fate/code/dev-stdlib` directory.
 task make-base-dev-library-cache
   take cache-directory, like text
   like base-dev-library-cache
@@ -277,15 +348,175 @@ task make-base-dev-library-cache
   flex empty-entries, like hash text, base-dev-library-entry
     make hash
 
+  firm disk-backed
+    or
+      tiered-path-is-absolute(cache-directory)
+      tiered-text-contains(cache-directory, '.base/@fate/code/dev-stdlib')
+
   back
     make base-dev-library-cache
       bind cache-directory
       bind entries, empty-entries
       bind hit-count, 0
       bind miss-count, 0
+      bind persist-to-disk, disk-backed
 
-# Resolve (or register on miss) the content-addressed
-# `libfate_base_dev-<digest>.{dylib,so}` stdlib cache artifact.
+# Construct an on-disk `base-dev-library-cache` rooted at
+# `<project-root>/.base/@fate/code/dev-stdlib`.
+task make-disk-base-dev-library-cache
+  take project-root, like text
+  like base-dev-library-cache
+
+  flex empty-entries, like hash text, base-dev-library-entry
+    make hash
+
+  back
+    make base-dev-library-cache
+      bind cache-directory, default-dev-stdlib-cache-directory(project-root)
+      bind entries, empty-entries
+      bind hit-count, 0
+      bind miss-count, 0
+      bind persist-to-disk, true
+
+task build-dev-stdlib-artifact-payload, mark private
+  take digest, like text
+  take file-name, like text
+  take abi, like canonical-abi-contract
+  take stdlib-source-digest, like text
+  take compiler-digest, like text
+  like text
+
+  flex lines, like list text
+    make list
+
+  lines.push('FATE-DEV-STDLIB-V1')
+  lines.push('file={file-name}')
+  lines.push('digest={digest}')
+  lines.push('target={abi.target-name}')
+  lines.push('abi={abi.abi-digest}')
+  lines.push('calling-convention={abi.calling-convention-label}')
+  lines.push('pointer-width={abi.pointer-width}')
+  lines.push('stack-alignment={abi.stack-alignment}')
+  lines.push('stdlib-source={stdlib-source-digest}')
+  lines.push('compiler={compiler-digest}')
+
+  firm payload-body, tiered-list-join(lines, '\n')
+  back '{payload-body}\n'
+
+task build-dev-stdlib-seal-body, mark private
+  take digest, like text
+  take file-name, like text
+  take abi, like canonical-abi-contract
+  take stdlib-source-digest, like text
+  take compiler-digest, like text
+  take artifact-sha256, like text
+  like text
+
+  flex header-lines, like list text
+    make list
+
+  header-lines.push('schema=fate-dev-stdlib-seal-v1')
+  header-lines.push('digest={digest}')
+  header-lines.push('file-name={file-name}')
+  header-lines.push('target={abi.target-name}')
+  header-lines.push('abi-digest={abi.abi-digest}')
+  header-lines.push('stdlib-source-digest={stdlib-source-digest}')
+  header-lines.push('compiler-digest={compiler-digest}')
+  header-lines.push('artifact-sha256={artifact-sha256}')
+
+  firm header-body, tiered-list-join(header-lines, '\n')
+  firm seal-sha256, digest-sha256-text(header-body)
+
+  back '{header-body}\nseal-sha256={seal-sha256}\n'
+
+# Verify that the cached on-disk dev stdlib artifact at
+# `artifact-path` and its companion SHA-256 metadata seal at
+# `seal-path` exist, match the expected SHA-256 keying inputs,
+# and have not been modified or truncated. Fails closed
+# (`false`) on any mismatch.
+task verify-dev-stdlib-seal
+  take artifact-path, like text
+  take seal-path, like text
+  take expected-digest, like text
+  take expected-file-name, like text
+  take abi, like canonical-abi-contract
+  take stdlib-source-digest, like text
+  take compiler-digest, like text
+  like boolean
+
+  case
+    or
+      not(tiered-path-exists(artifact-path))
+      not(tiered-path-exists(seal-path))
+
+    back false
+
+  firm maybe-artifact, tiered-try-read(artifact-path)
+  firm maybe-seal, tiered-try-read(seal-path)
+
+  flex artifact-body, ''
+  flex has-artifact, false
+
+  sift maybe-artifact
+    case some
+      take value, name text-body
+
+      save artifact-body, text-body
+      save has-artifact, true
+
+    case none
+      save has-artifact, false
+
+  case or(not(has-artifact), is-absent(artifact-body))
+    back false
+
+  flex seal-body, ''
+  flex has-seal, false
+
+  sift maybe-seal
+    case some
+      take value, name text-body
+
+      save seal-body, text-body
+      save has-seal, true
+
+    case none
+      save has-seal, false
+
+  case or(not(has-seal), is-absent(seal-body))
+    back false
+
+  firm actual-artifact-sha256, digest-sha256-text(artifact-body)
+
+  firm expected-seal
+    build-dev-stdlib-seal-body
+      bind digest, expected-digest
+      bind file-name, expected-file-name
+      bind abi
+      bind stdlib-source-digest
+      bind compiler-digest
+      bind artifact-sha256, actual-artifact-sha256
+
+  back is-same(seal-body, expected-seal)
+
+task write-atomic-dev-stdlib-file, mark private
+  take target-path, like text
+  take content, like text
+  like boolean
+
+  firm process-identifier, tiered-current-process().id
+  firm temporary-path, '{target-path}.{process-identifier}.tmp'
+
+  case not(tiered-write-path(temporary-path, content))
+    back false
+
+  back tiered-rename-path(temporary-path, target-path)
+
+# Resolve (or materialize and seal on miss) the
+# content-addressed `libfate_base_dev-<digest>.{dylib,so,a}`
+# stdlib cache artifact under `.base/@fate/code/dev-stdlib/`
+# with deterministic SHA-256 keying and tamper-evident metadata
+# seal verification.
 task resolve-dev-stdlib-library
   take cache, like base-dev-library-cache
   take target-name, like text
@@ -305,6 +536,7 @@ task resolve-dev-stdlib-library
     'libfate_base_dev-{digest}.{abi.dynamic-library-extension}'
 
   firm relative-path, tiered-path-join(cache.cache-directory, file-name)
+  firm seal-path, '{relative-path}.seal'
 
   flex updated-entries, like hash text, base-dev-library-entry
     make hash
@@ -323,8 +555,40 @@ task resolve-dev-stdlib-library
 
     updated-entries.set(key, cache.entries.get-or(key, fallback-entry))
 
-  case updated-entries.has(digest)
-    firm fallback-hit
+  # Check on-disk cache first when disk persistence is enabled
+  # so cross-process invocations hit immediately after seal
+  # check.
+  firm disk-verified
+    fork
+      case cache.persist-to-disk
+        verify-dev-stdlib-seal
+          bind artifact-path, relative-path
+          bind seal-path
+          bind expected-digest, digest
+          bind expected-file-name, file-name
+          bind abi
+          bind stdlib-source-digest
+          bind compiler-digest
+      miss
+        false
+
+  firm memory-hit
+    and
+      updated-entries.has(digest)
+      or not(cache.persist-to-disk), disk-verified
+
+  case or(memory-hit, disk-verified)
+    flex seal-digest, ''
+
+    case disk-verified
+      sift tiered-try-read(seal-path)
+        case some
+          take value, name seal-text
+          save seal-digest, digest-sha256-text(seal-text)
+        case none
+          save seal-digest, ''
+
+    firm hit-entry
       make base-dev-library-entry
         bind digest
         bind file-name
@@ -332,17 +596,11 @@ task resolve-dev-stdlib-library
         bind target-name
         bind abi-digest, abi.abi-digest
         bind cache-hit, true
+        bind metadata-seal-path, seal-path
+        bind metadata-seal-digest, seal-digest
+        bind materialized-on-disk, disk-verified
 
-    firm existing, updated-entries.get-or(digest, fallback-hit)
-
-    firm hit-entry
-      make base-dev-library-entry
-        bind digest, existing.digest
-        bind file-name, existing.file-name
-        bind cache-relative-path, existing.cache-relative-path
-        bind target-name, existing.target-name
-        bind abi-digest, existing.abi-digest
-        bind cache-hit, true
+    updated-entries.set(digest, hit-entry)
 
     firm next-cache
       make base-dev-library-cache
@@ -350,11 +608,48 @@ task resolve-dev-stdlib-library
         bind entries, updated-entries
         bind hit-count, add(cache.hit-count, 1)
         bind miss-count, cache.miss-count
+        bind persist-to-disk, cache.persist-to-disk
 
     back
       make dev-stdlib-lookup-result
         bind entry, hit-entry
         bind cache, next-cache
+
+  # Cache miss: materialize deterministic dev stdlib artifact +
+  # companion SHA-256 metadata seal on disk when disk-backed.
+  flex materialized, false
+  flex written-seal-digest, ''
+
+  case cache.persist-to-disk
+    tiered-make-directory(cache.cache-directory)
+
+    firm payload
+      build-dev-stdlib-artifact-payload
+        bind digest
+        bind file-name
+        bind abi
+        bind stdlib-source-digest
+        bind compiler-digest
+
+    firm artifact-sha256, digest-sha256-text(payload)
+
+    firm seal-body
+      build-dev-stdlib-seal-body
+        bind digest
+        bind file-name
+        bind abi
+        bind stdlib-source-digest
+        bind compiler-digest
+        bind artifact-sha256
+
+    firm wrote-artifact
+      write-atomic-dev-stdlib-file(relative-path, payload)
+
+    firm wrote-seal, write-atomic-dev-stdlib-file(seal-path, seal-body)
+
+    case and(wrote-artifact, wrote-seal)
+      save materialized, true
+      save written-seal-digest, digest-sha256-text(seal-body)
 
   firm fresh-entry
     make base-dev-library-entry
@@ -364,6 +659,9 @@ task resolve-dev-stdlib-library
       bind target-name
       bind abi-digest, abi.abi-digest
       bind cache-hit, false
+      bind metadata-seal-path, seal-path
+      bind metadata-seal-digest, written-seal-digest
+      bind materialized-on-disk, materialized
 
   updated-entries.set(digest, fresh-entry)
 
@@ -373,11 +671,130 @@ task resolve-dev-stdlib-library
       bind entries, updated-entries
       bind hit-count, cache.hit-count
       bind miss-count, add(cache.miss-count, 1)
+      bind persist-to-disk, cache.persist-to-disk
 
   back
     make dev-stdlib-lookup-result
       bind entry, fresh-entry
       bind cache, next-cache
+
+# ---- Region-SSA Fragment-Gap Detection & Tier-2 Fallback ----
+
+# Collect unique construct names (`closure`, `view`, `dock`,
+# etc.) recorded in `module.fragment-gaps`.
+task collect-fragment-gap-constructs
+  take module, like tir-module
+  like list text
+
+  flex seen, like hash text, boolean
+    make hash
+
+  flex constructs, like list text
+    make list
+
+  walk module.fragment-gaps
+    take gap
+
+    case
+      and
+        is-present(gap.construct)
+        not(seen.has(gap.construct))
+
+      seen.set(gap.construct, true)
+      constructs.push(gap.construct)
+
+  back constructs
+
+# Format a clear diagnostic explaining why Tier-1 direct native
+# failed closed on a Region-SSA fragment gap and routed to
+# Tier-2 (`rustc`).
+task format-rustc-fallback-diagnostic
+  take constructs, like list text
+  take gap-details, like list text
+  like text
+
+  flex label, 'unsupported construct'
+
+  case is-above(constructs.length, 0)
+    save label, tiered-list-join(constructs, ', ')
+
+  case is-above(gap-details.length, 0)
+    firm first-detail, gap-details.get(0)
+    back 'tier-one-dev-native fell back fail-closed to tier-two rustc ({label}): {first-detail}'
+
+  back 'tier-one-dev-native fell back fail-closed to tier-two rustc ({label})'
+
+task extract-construct-from-gap-diagnostic, mark private
+  take diagnostic-line, like text
+  like text
+
+  firm open-index, tiered-index-of(diagnostic-line, '(')
+  firm close-index, tiered-index-of(diagnostic-line, ')')
+
+  case
+    and
+      not(is-below(open-index, 0))
+      is-above(close-index, add(open-index, 1))
+
+    back
+      tiered-text-trim
+        tiered-text-slice
+          bind value, diagnostic-line
+          bind start-index, add(open-index, 1)
+          bind end-index, close-index
+
+  back 'fragment-gap'
+
+# Inspect machine compiler diagnostics for `record-fragment-gap`
+# reports (`fragment gap in <fn> (<construct>): <reason>`) and
+# build a typed Tier-2 (`rustc`) fallback decision.
+task detect-fragment-gap-in-diagnostics
+  take diagnostics, like list text
+  like fragment-gap-fallback-check
+
+  flex seen, like hash text, boolean
+    make hash
+
+  flex constructs, like list text
+    make list
+
+  flex gap-details, like list text
+    make list
+
+  walk diagnostics
+    take line
+
+    firm cleaned, tiered-text-trim(line)
+
+    case
+      or
+        tiered-starts-with(cleaned, 'fragment gap in ')
+        tiered-text-contains(cleaned, 'fragment gap in ')
+
+      firm construct, extract-construct-from-gap-diagnostic(cleaned)
+
+      gap-details.push(cleaned)
+
+      case not(seen.has(construct))
+        seen.set(construct, true)
+        constructs.push(construct)
+
+  case is-same(gap-details.length, 0)
+    back
+      make fragment-gap-fallback-check
+        bind requires-rustc-fallback, false
+        bind constructs
+        bind gap-details
+        bind diagnostic-note, ''
+
+  firm note, format-rustc-fallback-diagnostic(constructs, gap-details)
+
+  back
+    make fragment-gap-fallback-check
+      bind requires-rustc-fallback, true
+      bind constructs
+      bind gap-details
+      bind diagnostic-note, note
 
 # Construct a default `tiered-execution-request` for one tier
 # and target triple.
@@ -681,6 +1098,44 @@ task execute-tiered-module
           bind stdlib-source-digest, request.stdlib-source-digest
           bind compiler-digest, request.compiler-digest
 
+      case is-above(module.fragment-gaps.length, 0)
+        firm gap-constructs, collect-fragment-gap-constructs(module)
+
+        flex gap-details, like list text
+          make list
+
+        walk module.fragment-gaps
+          take gap
+
+          firm gap-line
+            'fragment gap in {gap.function-name} ({gap.construct}): {gap.reason}'
+
+          gap-details.push(gap-line)
+          diagnostics.push(gap-line)
+
+        firm fallback-note
+          format-rustc-fallback-diagnostic(gap-constructs, gap-details)
+
+        diagnostics.push(fallback-note)
+
+        back
+          make tiered-execution-outcome
+            bind ok, false
+            bind requested-tier, request.requested-tier
+            bind executed-tier, make execution-tier.tier-one-dev-native
+            bind fell-back-to-baseline, false
+            bind fallback-reason, fallback-note
+            bind abi, plan.abi
+            bind base-library, make some, lookup.entry
+            bind validation-verdict, make-valid-verdict()
+            bind vm-result, no-vm
+            bind native-result, no-native
+            bind updated-cache, lookup.cache
+            bind diagnostics
+            bind requires-rustc-fallback, true
+            bind fallback-target, 'rust'
+            bind fragment-gap-constructs, gap-constructs
+
       firm pre-verdict, verify-tir-ownership-module(module)
 
       case not(validation-verdict-is-valid(pre-verdict))
@@ -729,6 +1184,51 @@ task execute-tiered-module
           bind diagnostics
 
     case tier-two-optimizing
+      case is-above(module.fragment-gaps.length, 0)
+        firm lookup
+          resolve-dev-stdlib-library
+            bind cache
+            bind target-name, request.target-name
+            bind stdlib-source-digest, request.stdlib-source-digest
+            bind compiler-digest, request.compiler-digest
+
+        firm gap-constructs, collect-fragment-gap-constructs(module)
+
+        flex gap-details, like list text
+          make list
+
+        walk module.fragment-gaps
+          take gap
+
+          firm gap-line
+            'fragment gap in {gap.function-name} ({gap.construct}): {gap.reason}'
+
+          gap-details.push(gap-line)
+          diagnostics.push(gap-line)
+
+        firm fallback-note
+          format-rustc-fallback-diagnostic(gap-constructs, gap-details)
+
+        diagnostics.push(fallback-note)
+
+        back
+          make tiered-execution-outcome
+            bind ok, false
+            bind requested-tier, request.requested-tier
+            bind executed-tier, make execution-tier.tier-two-optimizing
+            bind fell-back-to-baseline, false
+            bind fallback-reason, fallback-note
+            bind abi, plan.abi
+            bind base-library, make some, lookup.entry
+            bind validation-verdict, make-valid-verdict()
+            bind vm-result, no-vm
+            bind native-result, no-native
+            bind updated-cache, lookup.cache
+            bind diagnostics
+            bind requires-rustc-fallback, true
+            bind fallback-target, 'rust'
+            bind fragment-gap-constructs, gap-constructs
+
       firm opt-report, optimize-tir-module-with-report(module)
 
       back

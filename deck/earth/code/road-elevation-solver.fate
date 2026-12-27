@@ -1,0 +1,725 @@
+# Monotone fixpoint road and overpass elevation solver for
+# `@fate/earth`: starts every road vertex at bare-earth digital
+# elevation height and applies strictly monotone non-decreasing
+# upward constraints for grade-separation clearances
+# (`>= 6.6 m`), longitudinal ramp grade caps (`3.5%` to `6%`),
+# parabolic crest/dip vertical curvature limits,
+# parallel-carriageway leveling, and LiDAR bridge-deck pinning.
+# Extracts exact provenance contradiction cycles when
+# constraints form an impossible loop and verifies zero overpass
+# overlap.
+mark stable
+
+load @fate/base/list
+  find list
+
+# Minimum mandatory grade-separation vertical clearance in
+# meters.
+firm minimum-overpass-clearance-meters, 6.6
+
+# Default longitudinal grade limits (3.5% highway ramp to 6.0%
+# urban).
+firm default-highway-grade-fraction, 0.035
+
+firm default-urban-grade-fraction, 0.06
+
+firm relaxed-maximum-grade-fraction, 0.1
+
+# Default parabolic vertical curvature radii in meters.
+firm default-crest-radius-meters, 700.0
+
+firm default-dip-radius-meters, 1100.0
+
+# Convergence tolerance in meters between consecutive fixpoint
+# sweeps.
+firm default-convergence-epsilon-meters, 0.001
+
+# One road vertex initialized on bare-earth terrain height.
+form road-vertex-input
+  link vertex-index, like number
+  link ground-elevation-meters, like float
+
+# Grade-separation crossing requiring `upper-vertex` to clear
+# `lower-vertex` by at least `clearance-meters` (clamped
+# `>= 6.6 m`).
+form road-crossing-constraint
+  link upper-vertex, like number
+  link lower-vertex, like number
+  link clearance-meters, like float
+
+# Adjacent road segment capping longitudinal slope between two
+# vertices.
+form road-segment-edge
+  link first-vertex, like number
+  link second-vertex, like number
+  link horizontal-distance-meters, like float
+  link maximum-grade-fraction, like float
+
+# Three consecutive road vertices governed by parabolic crest
+# and sag vertical curvature radii.
+form road-curvature-triple
+  link previous-vertex, like number
+  link middle-vertex, like number
+  link next-vertex, like number
+  link first-distance-meters, like float
+  link second-distance-meters, like float
+
+# Parallel carriageway vertices leveled within an elevation
+# band.
+form parallel-road-pair
+  link first-vertex, like number
+  link second-vertex, like number
+  link maximum-difference-meters, like float
+
+# LiDAR-measured bridge deck elevation pin for a vertex.
+form lidar-deck-pin
+  link vertex-index, like number
+  link measured-elevation-meters, like float
+
+# Full constraint set for solving a road and interchange
+# network.
+form road-elevation-problem
+  link vertices, like list road-vertex-input
+  link crossings, like list road-crossing-constraint
+  link segments, like list road-segment-edge
+  link curvature-triples, like list road-curvature-triple
+  link parallel-pairs, like list parallel-road-pair
+  link lidar-pins, like list lidar-deck-pin
+  link crest-radius-meters, like float
+  link dip-radius-meters, like float
+  link maximum-iterations, like number
+  link convergence-epsilon-meters, like float
+
+# Constraint relaxation flags used during priority relaxation.
+form road-solver-flags
+  link enable-dips, like boolean
+  link enable-parallel, like boolean
+  link enable-crests, like boolean
+  link grade-override-fraction, like float
+  link clearance-scale, like float
+
+# Output produced by the monotone fixpoint road elevation
+# solver.
+form road-elevation-solution
+  link elevations-meters, like list float
+  link converged, like boolean
+  link iterations, like number
+  link cycle-detected, like boolean
+  link cycle-vertices, like list number
+  link relaxation-level, like number
+
+# Zero-overlap verification report across all grade-separated
+# crossings.
+form overpass-verification-report
+  link valid, like boolean
+  link crossing-count, like number
+  link violation-count, like number
+  link minimum-observed-clearance-meters, like float
+
+# Default full-strictness solver flags with zero relaxation.
+task default-road-solver-flags
+  like road-solver-flags
+
+  back
+    make road-solver-flags
+      bind enable-dips, true
+      bind enable-parallel, true
+      bind enable-crests, true
+      bind grade-override-fraction, 0.0
+      bind clearance-scale, 1.0
+
+# Clamp a float value into `[minimum-value, maximum-value]`.
+task clamp-road-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Extract the exact provenance cycle in O(V) time starting from
+# a vertex that was still rising on the final iteration.
+task extract-provenance-cycle, mark private
+  take start-vertex, like number
+  take provenance-sources, like list number
+  take vertex-count, like number
+  like list number
+
+  flex visited-position, like list number
+    make list
+
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, vertex-count)
+    visited-position.push(-1)
+
+    save fill-index, add(fill-index, 1)
+
+  flex trail, like list number
+    make list
+
+  flex cursor, start-vertex
+  flex step, 0
+  flex cycle-start, -1
+  flex stopped, false
+  firm limit, add(vertex-count, 1)
+
+  walk case, is-below(step, limit)
+    case not(stopped)
+      fork
+        case
+          or
+            is-below(cursor, 0)
+            is-minimum(cursor, vertex-count)
+
+          save stopped, true
+        case is-minimum(visited-position.get(cursor), 0)
+          save cycle-start, visited-position.get(cursor)
+          save stopped, true
+        miss
+          visited-position.set(cursor, trail.length)
+          trail.push(cursor)
+
+          save cursor, provenance-sources.get(cursor)
+
+    save step, add(step, 1)
+
+  flex cycle, like list number
+    make list
+
+  case is-below(cycle-start, 0)
+    back cycle
+
+  # Reverse the backward provenance slice so edges follow
+  # forward constraint direction `u -> v` around the closed
+  # loop.
+  flex cursor-index, subtract(trail.length, 1)
+
+  walk case, is-minimum(cursor-index, cycle-start)
+    cycle.push(trail.get(cursor-index))
+
+    save cursor-index, subtract(cursor-index, 1)
+
+  case is-present(cycle)
+    cycle.push(cycle.get(0))
+
+  back cycle
+
+# Core monotone fixpoint solver with explicit constraint flags.
+task solve-road-elevations-with-flags
+  take problem, like road-elevation-problem
+  take flags, like road-solver-flags
+  like road-elevation-solution
+
+  firm vertex-count, problem.vertices.length
+
+  flex elevations, like list float
+    make list
+
+  flex grounds, like list float
+    make list
+
+  flex provenance-sources, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, vertex-count)
+    firm ground, problem.vertices.get(index).ground-elevation-meters
+
+    elevations.push(ground)
+    grounds.push(ground)
+    provenance-sources.push(-1)
+
+    save index, add(index, 1)
+
+  # Apply initial LiDAR deck floor constraints before iterating.
+  walk problem.lidar-pins
+    take pin
+
+    case
+      and
+        is-minimum(pin.vertex-index, 0)
+        is-below(pin.vertex-index, vertex-count)
+
+      firm current, elevations.get(pin.vertex-index)
+
+      case is-above(pin.measured-elevation-meters, current)
+        elevations.set(pin.vertex-index, pin.measured-elevation-meters)
+
+  firm safe-epsilon
+    fork
+      case is-above(problem.convergence-epsilon-meters, 0.0)
+        problem.convergence-epsilon-meters
+      miss
+        default-convergence-epsilon-meters
+
+  firm safe-limit
+    fork
+      case is-above(problem.maximum-iterations, 0)
+        problem.maximum-iterations
+      miss
+        128
+
+  firm safe-crest-radius
+    fork
+      case is-above(problem.crest-radius-meters, 1.0)
+        problem.crest-radius-meters
+      miss
+        default-crest-radius-meters
+
+  firm safe-dip-radius
+    fork
+      case is-above(problem.dip-radius-meters, 1.0)
+        problem.dip-radius-meters
+      miss
+        default-dip-radius-meters
+
+  flex iteration, 0
+  flex converged, false
+  flex last-changed-vertex, -1
+
+  walk case
+    and
+      is-below(iteration, safe-limit)
+      not(converged)
+
+    flex changed, false
+    flex iteration-mover, -1
+
+    # 1. Grade-separation vertical clearance (`upper >= lower + clearance`).
+    walk problem.crossings
+      take crossing
+
+      firm valid-upper
+        and
+          is-minimum(crossing.upper-vertex, 0)
+          is-below(crossing.upper-vertex, vertex-count)
+
+      firm valid-lower
+        and
+          is-minimum(crossing.lower-vertex, 0)
+          is-below(crossing.lower-vertex, vertex-count)
+
+      case and(valid-upper, valid-lower)
+        firm base-clearance
+          fork
+            case
+              is-above(crossing.clearance-meters, minimum-overpass-clearance-meters)
+              crossing.clearance-meters
+            miss
+              minimum-overpass-clearance-meters
+
+        firm effective-clearance
+          multiply(base-clearance, flags.clearance-scale)
+
+        firm lower-height, elevations.get(crossing.lower-vertex)
+        firm required-upper, add(lower-height, effective-clearance)
+        firm current-upper, elevations.get(crossing.upper-vertex)
+
+        case is-above(subtract(required-upper, current-upper), safe-epsilon)
+          elevations.set(crossing.upper-vertex, required-upper)
+          provenance-sources.set(crossing.upper-vertex, crossing.lower-vertex)
+
+          save changed, true
+          save iteration-mover, crossing.upper-vertex
+
+    # 2. Longitudinal ramp grade caps (`|z[a] - z[b]| <= grade * distance`).
+    walk problem.segments
+      take segment
+
+      firm valid-first
+        and
+          is-minimum(segment.first-vertex, 0)
+          is-below(segment.first-vertex, vertex-count)
+
+      firm valid-second
+        and
+          is-minimum(segment.second-vertex, 0)
+          is-below(segment.second-vertex, vertex-count)
+
+      case
+        and
+          valid-first
+          valid-second
+          is-above(segment.horizontal-distance-meters, 0.0)
+
+        firm clamped-grade
+          clamp-road-float
+            bind value, segment.maximum-grade-fraction
+            bind minimum-value, default-highway-grade-fraction
+            bind maximum-value, default-urban-grade-fraction
+
+        firm active-grade
+          fork
+            case is-above(flags.grade-override-fraction, clamped-grade)
+              flags.grade-override-fraction
+            miss
+              clamped-grade
+
+        firm max-delta
+          multiply(active-grade, segment.horizontal-distance-meters)
+
+        firm first-height, elevations.get(segment.first-vertex)
+        firm second-height, elevations.get(segment.second-vertex)
+        firm required-first, subtract(second-height, max-delta)
+        firm required-second, subtract(first-height, max-delta)
+
+        case is-above(subtract(required-first, first-height), safe-epsilon)
+          elevations.set(segment.first-vertex, required-first)
+          provenance-sources.set(segment.first-vertex, segment.second-vertex)
+
+          save changed, true
+          save iteration-mover, segment.first-vertex
+
+        case is-above(subtract(required-second, second-height), safe-epsilon)
+          elevations.set(segment.second-vertex, required-second)
+          provenance-sources.set(segment.second-vertex, segment.first-vertex)
+
+          save changed, true
+          save iteration-mover, segment.second-vertex
+
+    # 3. Parabolic crest and sag-dip vertical curvature limits.
+    walk problem.curvature-triples
+      take triple
+
+      firm valid-triple
+        and
+          is-minimum(triple.previous-vertex, 0)
+          is-below(triple.previous-vertex, vertex-count)
+          is-minimum(triple.middle-vertex, 0)
+          is-below(triple.middle-vertex, vertex-count)
+          is-minimum(triple.next-vertex, 0)
+          is-below(triple.next-vertex, vertex-count)
+          is-above(triple.first-distance-meters, 0.0)
+          is-above(triple.second-distance-meters, 0.0)
+
+      case valid-triple
+        firm d1, triple.first-distance-meters
+        firm d2, triple.second-distance-meters
+        firm chord, add(d1, d2)
+        firm z-prev, elevations.get(triple.previous-vertex)
+        firm z-mid, elevations.get(triple.middle-vertex)
+        firm z-next, elevations.get(triple.next-vertex)
+
+        # Monotone sag-dip lift: keep middle above parabolic dip
+        # floor.
+        case flags.enable-dips
+          firm chord-height
+            divide(add(multiply(z-prev, d2), multiply(z-next, d1)), chord)
+
+          firm dip-allowance
+            divide(multiply(d1, d2), multiply(2.0, safe-dip-radius))
+
+          firm required-mid, subtract(chord-height, dip-allowance)
+
+          case is-above(subtract(required-mid, z-mid), safe-epsilon)
+            elevations.set(triple.middle-vertex, required-mid)
+
+            firm source-vertex
+              fork
+                case is-minimum(z-prev, z-next)
+                  triple.previous-vertex
+                miss
+                  triple.next-vertex
+
+            provenance-sources.set(triple.middle-vertex, source-vertex)
+
+            save changed, true
+            save iteration-mover, triple.middle-vertex
+
+        # Monotone crest lift: raise low shoulders to cap crest
+        # sharpness.
+        case flags.enable-crests
+          firm mid-now, elevations.get(triple.middle-vertex)
+
+          firm crest-drop-prev
+            divide(multiply(d1, chord), multiply(2.0, safe-crest-radius))
+
+          firm crest-drop-next
+            divide(multiply(d2, chord), multiply(2.0, safe-crest-radius))
+
+          firm required-prev, subtract(mid-now, crest-drop-prev)
+          firm required-next, subtract(mid-now, crest-drop-next)
+
+          case is-above(subtract(required-prev, z-prev), safe-epsilon)
+            elevations.set(triple.previous-vertex, required-prev)
+            provenance-sources.set(triple.previous-vertex, triple.middle-vertex)
+
+            save changed, true
+            save iteration-mover, triple.previous-vertex
+
+          case is-above(subtract(required-next, z-next), safe-epsilon)
+            elevations.set(triple.next-vertex, required-next)
+            provenance-sources.set(triple.next-vertex, triple.middle-vertex)
+
+            save changed, true
+            save iteration-mover, triple.next-vertex
+
+    # 4. Parallel-carriageway leveling.
+    case flags.enable-parallel
+      walk problem.parallel-pairs
+        take pair
+
+        firm valid-pair
+          and
+            is-minimum(pair.first-vertex, 0)
+            is-below(pair.first-vertex, vertex-count)
+            is-minimum(pair.second-vertex, 0)
+            is-below(pair.second-vertex, vertex-count)
+
+        case valid-pair
+          firm tolerance
+            fork
+              case is-minimum(pair.maximum-difference-meters, 0.0)
+                pair.maximum-difference-meters
+              miss
+                0.0
+
+          firm z-first, elevations.get(pair.first-vertex)
+          firm z-second, elevations.get(pair.second-vertex)
+          firm need-first, subtract(z-second, tolerance)
+          firm need-second, subtract(z-first, tolerance)
+
+          case is-above(subtract(need-first, z-first), safe-epsilon)
+            elevations.set(pair.first-vertex, need-first)
+            provenance-sources.set(pair.first-vertex, pair.second-vertex)
+
+            save changed, true
+            save iteration-mover, pair.first-vertex
+
+          case is-above(subtract(need-second, z-second), safe-epsilon)
+            elevations.set(pair.second-vertex, need-second)
+            provenance-sources.set(pair.second-vertex, pair.first-vertex)
+
+            save changed, true
+            save iteration-mover, pair.second-vertex
+
+    save iteration, add(iteration, 1)
+
+    fork
+      case not(changed)
+        save converged, true
+      miss
+        save last-changed-vertex, iteration-mover
+
+  # Pin converged LiDAR-measured bridge decks cleanly above bare
+  # earth.
+  case converged
+    walk problem.lidar-pins
+      take pin
+
+      case
+        and
+          is-minimum(pin.vertex-index, 0)
+          is-below(pin.vertex-index, vertex-count)
+
+        firm ground-floor, grounds.get(pin.vertex-index)
+
+        firm pinned-height
+          fork
+            case is-above(pin.measured-elevation-meters, ground-floor)
+              pin.measured-elevation-meters
+            miss
+              ground-floor
+
+        elevations.set(pin.vertex-index, pinned-height)
+
+  flex cycle, like list number
+    make list
+
+  case
+    and
+      not(converged)
+      is-minimum(last-changed-vertex, 0)
+
+    save cycle
+      extract-provenance-cycle
+        bind start-vertex, last-changed-vertex
+        bind provenance-sources
+        bind vertex-count
+
+  back
+    make road-elevation-solution
+      bind elevations-meters, elevations
+      bind converged
+      bind iterations, iteration
+      bind cycle-detected, is-present(cycle)
+      bind cycle-vertices, cycle
+      bind relaxation-level, 0
+
+# Solve a road elevation network with full strict monotone
+# constraints.
+task solve-road-elevations
+  take problem, like road-elevation-problem
+  like road-elevation-solution
+
+  back
+    solve-road-elevations-with-flags
+      bind problem
+      bind flags, default-road-solver-flags()
+
+# Priority-ordered relaxation solver: when strict constraints
+# form a cycle, relaxes in physical priority order (1: dips, 2:
+# parallel leveling, 3: crest sharpness, 4: ramp grade up to
+# 10%, 5: crossing clearance scale) until convergence or exact
+# cycle reporting.
+task solve-road-elevations-with-relaxation
+  take problem, like road-elevation-problem
+  like road-elevation-solution
+
+  firm strict-result, solve-road-elevations(problem)
+
+  case strict-result.converged
+    back strict-result
+
+  flex stage, 1
+
+  walk case, is-maximum(stage, 5)
+    firm stage-flags
+      fork
+        case is-same(stage, 1)
+          make road-solver-flags
+            bind enable-dips, false
+            bind enable-parallel, true
+            bind enable-crests, true
+            bind grade-override-fraction, 0.0
+            bind clearance-scale, 1.0
+        case is-same(stage, 2)
+          make road-solver-flags
+            bind enable-dips, false
+            bind enable-parallel, false
+            bind enable-crests, true
+            bind grade-override-fraction, 0.0
+            bind clearance-scale, 1.0
+        case is-same(stage, 3)
+          make road-solver-flags
+            bind enable-dips, false
+            bind enable-parallel, false
+            bind enable-crests, false
+            bind grade-override-fraction, 0.0
+            bind clearance-scale, 1.0
+        case is-same(stage, 4)
+          make road-solver-flags
+            bind enable-dips, false
+            bind enable-parallel, false
+            bind enable-crests, false
+            bind grade-override-fraction, relaxed-maximum-grade-fraction
+            bind clearance-scale, 1.0
+        miss
+          make road-solver-flags
+            bind enable-dips, false
+            bind enable-parallel, false
+            bind enable-crests, false
+            bind grade-override-fraction, relaxed-maximum-grade-fraction
+            bind clearance-scale, 0.5
+
+    firm attempt
+      solve-road-elevations-with-flags
+        bind problem
+        bind flags, stage-flags
+
+    case attempt.converged
+      back
+        make road-elevation-solution
+          bind elevations-meters, attempt.elevations-meters
+          bind converged, true
+          bind iterations, attempt.iterations
+          bind cycle-detected, false
+          bind cycle-vertices, make list
+          bind relaxation-level, stage
+
+    save stage, add(stage, 1)
+
+  back strict-result
+
+# Verify that every grade-separated overpass maintains at least
+# its required vertical clearance (`>= 6.6 m`) with zero
+# overlap.
+task verify-overpass-clearances
+  take problem, like road-elevation-problem
+  take solution, like road-elevation-solution
+  like overpass-verification-report
+
+  firm crossing-count, problem.crossings.length
+  firm vertex-count, solution.elevations-meters.length
+
+  flex violation-count, 0
+  flex minimum-observed, 1000000.0
+  flex saw-crossing, false
+
+  walk problem.crossings
+    take crossing
+
+    firm in-bounds
+      and
+        is-minimum(crossing.upper-vertex, 0)
+        is-below(crossing.upper-vertex, vertex-count)
+        is-minimum(crossing.lower-vertex, 0)
+        is-below(crossing.lower-vertex, vertex-count)
+
+    fork
+      case not(in-bounds)
+        save violation-count, add(violation-count, 1)
+      miss
+        firm required
+          fork
+            case
+              is-above(crossing.clearance-meters, minimum-overpass-clearance-meters)
+              crossing.clearance-meters
+            miss
+              minimum-overpass-clearance-meters
+
+        firm upper-height, solution.elevations-meters.get(crossing.upper-vertex)
+        firm lower-height, solution.elevations-meters.get(crossing.lower-vertex)
+        firm observed, subtract(upper-height, lower-height)
+
+        case
+          or
+            not(saw-crossing)
+            is-below(observed, minimum-observed)
+
+          save minimum-observed, observed
+          save saw-crossing, true
+
+        case is-below(add(observed, 0.002), required)
+          save violation-count, add(violation-count, 1)
+
+  case not(saw-crossing)
+    save minimum-observed, 0.0
+
+  back
+    make overpass-verification-report
+      bind valid, is-same(violation-count, 0)
+      bind crossing-count
+      bind violation-count
+      bind minimum-observed-clearance-meters, minimum-observed
+
+# Emit compact RFC 8259 JSON telemetry for a solved road
+# elevation network using declarative streaming `lace`.
+lace render-road-elevation-solution-json
+  mark braces, 2
+  take solution, like road-elevation-solution
+
+  '{"converged":{{solution.converged}},'
+  '"iterations":{{solution.iterations}},'
+  '"cycle_detected":{{solution.cycle-detected}},'
+  '"relaxation_level":{{solution.relaxation-level}},'
+  '"cycle_vertices":['
+  walk solution.cycle-vertices
+    take vertex
+
+    join ','
+    '{{vertex}}'
+  '],"elevations_meters":['
+  walk solution.elevations-meters
+    take elevation
+
+    join ','
+    '{{elevation}}'
+  ']}'

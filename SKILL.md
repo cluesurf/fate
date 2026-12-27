@@ -105,13 +105,21 @@ All 11 project tools: `fate_check`, `fate_test`, `fate_prove`, `fate_inspect`, `
 
 Pinned 1-to-1 to `deck/command/code/line/base.fate`:
 
-- **Build**: `create`, `run`, `replay`, `develop`, `stop`, `serve`, `interact`, `build`, `bundle`, `package`, `release`, `clean`
+- **Build**: `create`, `run`, `replay`, `develop`, `stop`, `serve`, `interact`, `build`, `bundle`, `package`, `release`, `bind`, `clean`
 - **Verify**: `check`, `fix`, `status`, `format`, `lint`, `refactor`, `test`, `prove`, `fuzz`, `synthesize`
 - **Measure**: `benchmark`, `profile`, `trace`, `debug`
 - **Packages**: `install`, `add`, `remove`, `link`, `unlink`, `audit`, `publish`, `login`, `logout`, `bump`, `trust`, `untrust`, `ping`
 - **Inspect**: `inspect`, `list`, `compare`, `document`, `convert`, `show`
 - **Toolchain**: `upgrade`, `rollback`, `use`, `default`, `fetch`, `pin`, `unpin`, `prune`, `verify`, `search`, `teach`, `remember`, `recall`, `forget`
 - **Workspace**: `wrap`, `zone`, `set`, `get`, `pull`, `push`, `load`, `complete`, `host`, `grammar`, `work`, `contract`, `diagnose`, `help`
+
+## Unified `@fate/*` Monorepo
+
+All compiler, standard library, infrastructure, and domain packages live under `deck/` in one unified `@fate/*` namespace:
+
+- **Compiler and runtime**: `@fate/base`, `@fate/compiler`, `@fate/command`, `@fate/package`, `@fate/proof`, `@fate/grammar`, `@fate/machine`, `@fate/audit`, `@fate/runtime`, `@fate/platform`, `@fate/native`, `@fate/language-server`, `@fate/data`, `@fate/math`, `@fate/device`, `@fate/test`, `@fate/benchmark`
+- **Platform and infrastructure**: `@fate/web`, `@fate/network`, `@fate/database`, `@fate/display`, `@fate/graphics`, `@fate/interface`, `@fate/security`, `@fate/secret`, `@fate/identity`, `@fate/storage`, `@fate/workspace`, `@fate/cluster`, `@fate/messaging`, `@fate/provider`, `@fate/container`, `@fate/build`, `@fate/call`, `@fate/media`, `@fate/telemetry`, `@fate/infrastructure`
+- **Domain and research**: `@fate/algebra`, `@fate/book`, `@fate/cinema`, `@fate/earth`, `@fate/farm`, `@fate/game`, `@fate/intelligence`, `@fate/lean`, `@fate/physics`, `@fate/plot`, `@fate/robotics`, `@fate/sound`, `@fate/space`, `@fate/world`
 
 ## Verification Checklist Before Finishing Edits
 

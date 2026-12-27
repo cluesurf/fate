@@ -1,0 +1,714 @@
+# STAC spatial bounding-box pruner, HTTP `Range` request planner
+# for remote GeoParquet, Cloud-Optimized GeoTIFF, and Entwine
+# Point Tile LiDAR archives, and bare-earth digital elevation
+# recovery for `@fate/world/studio`: strips phantom skyscraper
+# bulges baked into global DEMs and smoothly restores clipped
+# alpine ridges and summits with cubic shoulders.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name byte-length
+
+load @fate/base/float
+  find square-root
+
+load @fate/base/json
+  find format
+  find from-text
+
+load @fate/base/list
+  find list
+
+# Default cubic shoulder radius for mountain summit restoration
+# (600 m).
+firm default-peak-shoulder-radius-meters, 600.0
+
+# Safety cap preventing catalog elevation typos from creating
+# spikes.
+firm default-maximum-peak-boost-meters, 150.0
+
+# Remote spatial tile container format fetched via HTTP byte
+# ranges.
+form remote-tile-format
+  case format-geoparquet
+  case format-cloud-optimized-geotiff
+  case format-entwine-point-tile
+
+# Axis-aligned WGS84 geographic bounding box in decimal degrees.
+form geographic-bounding-box
+  link west-longitude, like float
+  link south-latitude, like float
+  link east-longitude, like float
+  link north-latitude, like float
+
+# Single STAC catalog item describing a remote GeoParquet, COG,
+# or EPT byte-range slice.
+form stac-tile-item
+  link item-identifier, like text
+  link asset-url, like text
+  link tile-format, like remote-tile-format
+  link bounds, like geographic-bounding-box
+  link byte-offset, like number
+  link byte-length, like number
+
+# Coalesced HTTP `Range` request scheduled for remote streaming
+# fetch.
+form http-range-request
+  link item-identifier, like text
+  link asset-url, like text
+  link tile-format, like remote-tile-format
+  link byte-start, like number
+  link byte-end-inclusive, like number
+  link byte-length, like number
+  link range-header-value, like text
+
+# Complete range-fetch plan produced after STAC pruning and
+# coalescing.
+form stac-range-fetch-plan
+  link scanned-item-count, like number
+  link intersecting-item-count, like number
+  link request-count, like number
+  link total-planned-bytes, like number
+  link truncated-by-budget, like boolean
+  link requests, like list http-range-request
+
+# One metric digital elevation sample point
+# `(east, north, elevation)`.
+form dem-height-sample
+  link east-meters, like float
+  link north-meters, like float
+  link elevation-meters, like float
+
+# Tall building footprint zone used to detect and strip phantom
+# DEM tower bulges.
+form building-footprint-zone
+  link zone-identifier, like text
+  link center-east-meters, like float
+  link center-north-meters, like float
+  link radius-meters, like float
+  link building-height-meters, like float
+
+# Result of stripping urban skyscraper bulges from a DEM sample
+# set.
+form bare-earth-recovery-result
+  link samples, like list dem-height-sample
+  link stripped-sample-count, like number
+  link maximum-bulge-removed-meters, like float
+
+# Recorded mountain peak used to restore clipped alpine summits
+# in a coarse digital elevation model.
+form mountain-peak-record
+  link peak-identifier, like text
+  link east-meters, like float
+  link north-meters, like float
+  link recorded-summit-elevation-meters, like float
+  link shoulder-radius-meters, like float
+
+# Result of restoring clipped mountain summits with smooth cubic
+# shoulders.
+form summit-restoration-result
+  link samples, like list dem-height-sample
+  link restored-peak-count, like number
+  link maximum-boost-applied-meters, like float
+
+# Format a canonical RFC 9110 HTTP `Range` header value using
+# declarative streaming `lace`.
+lace format-http-range-header
+  take byte-start, like number
+  take byte-end-inclusive, like number
+
+  'bytes={byte-start}-{byte-end-inclusive}'
+
+# Return true when two geographic bounding boxes intersect or
+# touch.
+task geographic-boxes-intersect
+  take first, like geographic-bounding-box
+  take second, like geographic-bounding-box
+  like boolean
+
+  back
+    and
+      is-maximum(first.west-longitude, second.east-longitude)
+      is-minimum(first.east-longitude, second.west-longitude)
+      is-maximum(first.south-latitude, second.north-latitude)
+      is-minimum(first.north-latitude, second.south-latitude)
+
+# Prune STAC catalog items to those intersecting `query-bounds`
+# in O(N).
+task prune-stac-tiles
+  take items, like list stac-tile-item
+  take query-bounds, like geographic-bounding-box
+  like list stac-tile-item
+
+  flex kept, like list stac-tile-item
+    make list
+
+  walk items
+    take item
+
+    case
+      and
+        geographic-boxes-intersect(item.bounds, query-bounds)
+        is-above(item.byte-length, 0)
+
+      kept.push(item)
+
+  back kept
+
+# Lexicographic text comparison returning `-1`, `0`, or `1`.
+task compare-text-order, mark private
+  take left, like text
+  take right, like text
+  like number
+
+  firm left-bytes, bytes-from-text(left)
+  firm right-bytes, bytes-from-text(right)
+  firm left-length, byte-length(left-bytes)
+  firm right-length, byte-length(right-bytes)
+
+  firm shared-length
+    fork
+      case is-below(left-length, right-length)
+        left-length
+      miss
+        right-length
+
+  flex index, 0
+
+  walk case, is-below(index, shared-length)
+    firm left-code, byte-at-or(left-bytes, index, 0)
+    firm right-code, byte-at-or(right-bytes, index, 0)
+
+    case is-below(left-code, right-code)
+      back -1
+    case is-above(left-code, right-code)
+      back 1
+
+    save index, add(index, 1)
+
+  case is-below(left-length, right-length)
+    back -1
+  case is-above(left-length, right-length)
+    back 1
+
+  back 0
+
+# Deterministic ordering for STAC items by
+# `(asset-url, byte-offset)`.
+task stac-item-precedes, mark private
+  take left, like stac-tile-item
+  take right, like stac-tile-item
+  like boolean
+
+  firm url-order, compare-text-order(left.asset-url, right.asset-url)
+
+  case is-below(url-order, 0)
+    back true
+  case is-above(url-order, 0)
+    back false
+
+  back is-maximum(left.byte-offset, right.byte-offset)
+
+# O(N log N) iterative bottom-up merge sort for STAC tile items
+# so adjacent byte ranges on the same asset coalesce cleanly.
+task sort-stac-items-by-asset-and-offset, mark private
+  take items, like list stac-tile-item
+  like list stac-tile-item
+
+  firm count, items.length
+
+  case is-maximum(count, 1)
+    back items
+
+  flex current, like list stac-tile-item
+    make list
+
+  walk items
+    take entry
+
+    current.push(entry)
+
+  flex width, 1
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, 63)
+    case is-below(width, count)
+      flex next-pass, like list stac-tile-item
+        make list
+
+      firm span, multiply(width, 2)
+      firm block-count, divide(add(count, subtract(span, 1)), span)
+      flex block-index, 0
+
+      walk case, is-below(block-index, block-count)
+        firm left-start, multiply(block-index, span)
+        flex middle, add(left-start, width)
+
+        case is-above(middle, count)
+          save middle, count
+
+        flex right-end, add(left-start, span)
+
+        case is-above(right-end, count)
+          save right-end, count
+
+        firm segment-length, subtract(right-end, left-start)
+        flex left-cursor, left-start
+        flex right-cursor, middle
+        flex merge-step, 0
+
+        walk case, is-below(merge-step, segment-length)
+          fork
+            case is-minimum(left-cursor, middle)
+              next-pass.push(current.get(right-cursor))
+
+              save right-cursor, add(right-cursor, 1)
+            case is-minimum(right-cursor, right-end)
+              next-pass.push(current.get(left-cursor))
+
+              save left-cursor, add(left-cursor, 1)
+            case
+              stac-item-precedes(current.get(left-cursor), current.get(right-cursor))
+              next-pass.push(current.get(left-cursor))
+
+              save left-cursor, add(left-cursor, 1)
+            miss
+              next-pass.push(current.get(right-cursor))
+
+              save right-cursor, add(right-cursor, 1)
+
+          save merge-step, add(merge-step, 1)
+
+        save block-index, add(block-index, 1)
+
+      save current, next-pass
+      save width, span
+
+    save pass-index, add(pass-index, 1)
+
+  back current
+
+# Prune STAC items by spatial bounding box, coalesce nearby HTTP
+# byte ranges on the same remote GeoParquet/COG/EPT asset within
+# `merge-gap-bytes`, and cap total transfer at
+# `maximum-total-bytes`.
+task plan-http-range-requests
+  take items, like list stac-tile-item
+  take query-bounds, like geographic-bounding-box
+  take merge-gap-bytes, like number
+  take maximum-total-bytes, like number
+  like stac-range-fetch-plan
+
+  firm intersecting, prune-stac-tiles(items, query-bounds)
+  firm ordered, sort-stac-items-by-asset-and-offset(intersecting)
+
+  firm safe-gap
+    fork
+      case is-minimum(merge-gap-bytes, 0)
+        merge-gap-bytes
+      miss
+        0
+
+  flex requests, like list http-range-request
+    make list
+
+  flex total-bytes, 0
+  flex truncated, false
+
+  walk ordered
+    take item
+
+    firm item-start, item.byte-offset
+    firm item-end, subtract(add(item.byte-offset, item.byte-length), 1)
+    flex merged-into-previous, false
+
+    case is-present(requests)
+      firm last-index, subtract(requests.length, 1)
+      firm previous, requests.get(last-index)
+      firm same-asset, is-same(previous.asset-url, item.asset-url)
+
+      firm gap-bytes
+        subtract(item-start, add(previous.byte-end-inclusive, 1))
+
+      case and(same-asset, is-maximum(gap-bytes, safe-gap))
+        firm combined-end
+          fork
+            case is-above(item-end, previous.byte-end-inclusive)
+              item-end
+            miss
+              previous.byte-end-inclusive
+
+        firm combined-length
+          add(subtract(combined-end, previous.byte-start), 1)
+
+        firm delta-bytes, subtract(combined-length, previous.byte-length)
+        firm projected, add(total-bytes, delta-bytes)
+
+        fork
+          case
+            or
+              is-maximum(maximum-total-bytes, 0)
+              is-maximum(projected, maximum-total-bytes)
+
+            firm header, format-http-range-header(previous.byte-start, combined-end)
+
+            requests.set
+              bind index, last-index
+              bind value
+                make http-range-request
+                  bind item-identifier, previous.item-identifier
+                  bind asset-url, previous.asset-url
+                  bind tile-format, previous.tile-format
+                  bind byte-start, previous.byte-start
+                  bind byte-end-inclusive, combined-end
+                  bind byte-length, combined-length
+                  bind range-header-value, header
+
+            save total-bytes, projected
+            save merged-into-previous, true
+          miss
+            save truncated, true
+            save merged-into-previous, true
+
+    case not(merged-into-previous)
+      firm projected-new, add(total-bytes, item.byte-length)
+
+      fork
+        case
+          or
+            is-maximum(maximum-total-bytes, 0)
+            is-maximum(projected-new, maximum-total-bytes)
+
+          firm header, format-http-range-header(item-start, item-end)
+
+          requests.push
+            make http-range-request
+              bind item-identifier, item.item-identifier
+              bind asset-url, item.asset-url
+              bind tile-format, item.tile-format
+              bind byte-start, item-start
+              bind byte-end-inclusive, item-end
+              bind byte-length, item.byte-length
+              bind range-header-value, header
+
+          save total-bytes, projected-new
+        miss
+          save truncated, true
+
+  back
+    make stac-range-fetch-plan
+      bind scanned-item-count, items.length
+      bind intersecting-item-count, intersecting.length
+      bind request-count, requests.length
+      bind total-planned-bytes, total-bytes
+      bind truncated-by-budget, truncated
+      bind requests
+
+# Compute Euclidean horizontal distance in meters between two 2D
+# points.
+task horizontal-distance-meters, mark private
+  take first-east, like float
+  take first-north, like float
+  take second-east, like float
+  take second-north, like float
+  like float
+
+  firm delta-east, subtract(first-east, second-east)
+  firm delta-north, subtract(first-north, second-north)
+
+  back
+    square-root
+      add(multiply(delta-east, delta-east), multiply(delta-north, delta-north))
+
+# Strip phantom skyscraper bulges baked into urban digital
+# elevation models by replacing elevated interior footprint
+# samples with the mean bare-ground elevation measured in the
+# surrounding ring
+# `[ring-inner-radius-meters, ring-outer-radius-meters]`.
+task strip-skyscraper-dem-bulge
+  take samples, like list dem-height-sample
+  take building-zones, like list building-footprint-zone
+  take ring-inner-radius-meters, like float
+  take ring-outer-radius-meters, like float
+  take minimum-bulge-meters, like float
+  like bare-earth-recovery-result
+
+  firm sample-count, samples.length
+
+  # Mark which samples lie inside any tall building footprint so
+  # ring bare-ground references never average in adjacent
+  # skyscraper roofs.
+  flex inside-building, like list boolean
+    make list
+
+  flex working, like list dem-height-sample
+    make list
+
+  walk samples
+    take sample
+
+    flex covered, false
+
+    walk building-zones
+      take zone
+
+      firm distance
+        horizontal-distance-meters
+          bind first-east, sample.east-meters
+          bind first-north, sample.north-meters
+          bind second-east, zone.center-east-meters
+          bind second-north, zone.center-north-meters
+
+      case is-maximum(distance, zone.radius-meters)
+        save covered, true
+
+    inside-building.push(covered)
+    working.push(sample)
+
+  flex stripped-count, 0
+  flex maximum-removed, 0.0
+
+  walk building-zones
+    take zone
+
+    flex ring-sum, 0.0
+    flex ring-count, 0
+    flex sample-index, 0
+
+    walk case, is-below(sample-index, sample-count)
+      case not(inside-building.get(sample-index))
+        firm probe, samples.get(sample-index)
+
+        firm distance
+          horizontal-distance-meters
+            bind first-east, probe.east-meters
+            bind first-north, probe.north-meters
+            bind second-east, zone.center-east-meters
+            bind second-north, zone.center-north-meters
+
+        case
+          and
+            is-minimum(distance, ring-inner-radius-meters)
+            is-maximum(distance, ring-outer-radius-meters)
+
+          save ring-sum, add(ring-sum, probe.elevation-meters)
+          save ring-count, add(ring-count, 1)
+
+      save sample-index, add(sample-index, 1)
+
+    case is-above(ring-count, 0)
+      firm bare-reference, divide(ring-sum, to-decimal-count(ring-count))
+      flex edit-index, 0
+
+      walk case, is-below(edit-index, sample-count)
+        firm current, working.get(edit-index)
+
+        firm distance
+          horizontal-distance-meters
+            bind first-east, current.east-meters
+            bind first-north, current.north-meters
+            bind second-east, zone.center-east-meters
+            bind second-north, zone.center-north-meters
+
+        case is-maximum(distance, zone.radius-meters)
+          firm bulge, subtract(current.elevation-meters, bare-reference)
+
+          case is-above(bulge, minimum-bulge-meters)
+            working.set
+              bind index, edit-index
+              bind value
+                make dem-height-sample
+                  bind east-meters, current.east-meters
+                  bind north-meters, current.north-meters
+                  bind elevation-meters, bare-reference
+
+            save stripped-count, add(stripped-count, 1)
+
+            case is-above(bulge, maximum-removed)
+              save maximum-removed, bulge
+
+        save edit-index, add(edit-index, 1)
+
+  back
+    make bare-earth-recovery-result
+      bind samples, working
+      bind stripped-sample-count, stripped-count
+      bind maximum-bulge-removed-meters, maximum-removed
+
+# Convert a non-negative integer count to float cleanly in pure
+# Fate.
+task to-decimal-count, mark private
+  take count, like number
+  like float
+
+  back multiply(1.0, add(0.0, multiply(count, 1.0)))
+
+# Restore eroded or clipped alpine mountain peaks using a C1
+# smooth cubic Hermite shoulder (`1 - 3 t^2 + 2 t^3`) capped at
+# `maximum-boost-meters` (default 150 m) to guard against
+# catalog typos.
+task restore-clipped-mountain-peak
+  take samples, like list dem-height-sample
+  take peaks, like list mountain-peak-record
+  take maximum-boost-meters, like float
+  like summit-restoration-result
+
+  firm boost-cap
+    fork
+      case is-above(maximum-boost-meters, 0.0)
+        maximum-boost-meters
+      miss
+        default-maximum-peak-boost-meters
+
+  firm sample-count, samples.length
+
+  flex working, like list dem-height-sample
+    make list
+
+  walk samples
+    take sample
+
+    working.push(sample)
+
+  flex restored-count, 0
+  flex maximum-applied, 0.0
+
+  walk peaks
+    take peak
+
+    firm shoulder-radius
+      fork
+        case is-above(peak.shoulder-radius-meters, 1.0)
+          peak.shoulder-radius-meters
+        miss
+          default-peak-shoulder-radius-meters
+
+    # Locate the nearest DEM sample to the peak center to
+    # measure the existing clipped summit height.
+    flex nearest-distance, 1000000000.0
+    flex nearest-elevation, 0.0
+    flex found-nearest, false
+    flex scan-index, 0
+
+    walk case, is-below(scan-index, sample-count)
+      firm current, working.get(scan-index)
+
+      firm distance
+        horizontal-distance-meters
+          bind first-east, current.east-meters
+          bind first-north, current.north-meters
+          bind second-east, peak.east-meters
+          bind second-north, peak.north-meters
+
+      case
+        or
+          not(found-nearest)
+          is-below(distance, nearest-distance)
+
+        save nearest-distance, distance
+        save nearest-elevation, current.elevation-meters
+        save found-nearest, true
+
+      save scan-index, add(scan-index, 1)
+
+    case found-nearest
+      firm raw-deficit
+        subtract(peak.recorded-summit-elevation-meters, nearest-elevation)
+
+      case is-above(raw-deficit, 0.0)
+        firm applied-boost
+          fork
+            case is-above(raw-deficit, boost-cap)
+              boost-cap
+            miss
+              raw-deficit
+
+        save restored-count, add(restored-count, 1)
+
+        case is-above(applied-boost, maximum-applied)
+          save maximum-applied, applied-boost
+
+        flex edit-index, 0
+
+        walk case, is-below(edit-index, sample-count)
+          firm current, working.get(edit-index)
+
+          firm distance
+            horizontal-distance-meters
+              bind first-east, current.east-meters
+              bind first-north, current.north-meters
+              bind second-east, peak.east-meters
+              bind second-north, peak.north-meters
+
+          case is-below(distance, shoulder-radius)
+            firm normalized, divide(distance, shoulder-radius)
+            firm squared, multiply(normalized, normalized)
+            firm cubed, multiply(squared, normalized)
+
+            firm weight
+              add(subtract(1.0, multiply(3.0, squared)), multiply(2.0, cubed))
+
+            firm lifted
+              add(current.elevation-meters, multiply(applied-boost, weight))
+
+            working.set
+              bind index, edit-index
+              bind value
+                make dem-height-sample
+                  bind east-meters, current.east-meters
+                  bind north-meters, current.north-meters
+                  bind elevation-meters, lifted
+
+          save edit-index, add(edit-index, 1)
+
+  back
+    make summit-restoration-result
+      bind samples, working
+      bind restored-peak-count, restored-count
+      bind maximum-boost-applied-meters, maximum-applied
+
+# Format a remote tile format variant into a canonical JSON
+# label.
+task remote-tile-format-label
+  take tile-format, like remote-tile-format
+  like text
+
+  sift tile-format
+    case format-geoparquet
+      back 'geoparquet'
+    case format-cloud-optimized-geotiff
+      back 'cog'
+    case format-entwine-point-tile
+      back 'ept'
+
+# Quote a string as a valid RFC 8259 JSON string literal for
+# `lace`.
+task quote-stac-json-text
+  take value, like text
+  like text
+
+  back format(from-text(value))
+
+# Emit compact RFC 8259 JSON telemetry for a STAC HTTP
+# range-fetch plan via declarative streaming `lace`.
+lace render-range-fetch-plan-json
+  mark braces, 2
+  take plan, like stac-range-fetch-plan
+
+  '{"scanned_item_count":{{plan.scanned-item-count}},'
+  '"intersecting_item_count":{{plan.intersecting-item-count}},'
+  '"request_count":{{plan.request-count}},'
+  '"total_planned_bytes":{{plan.total-planned-bytes}},'
+  '"truncated_by_budget":{{plan.truncated-by-budget}},'
+  '"requests":['
+  walk plan.requests
+    take request
+
+    join ','
+    '{"item_identifier":{{quote-stac-json-text(request.item-identifier)}},'
+    '"format":{{quote-stac-json-text(remote-tile-format-label(request.tile-format))}},'
+    '"range":{{quote-stac-json-text(request.range-header-value)}},'
+    '"byte_length":{{request.byte-length}}}'
+  ']}'

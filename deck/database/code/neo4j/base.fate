@@ -1,0 +1,757 @@
+# Neo4j Bolt connection configuration, Cypher query and schema
+# builders, and deterministic in-memory property graph store.
+#
+# Transport capability: Cypher query-builder and in-memory graph
+# evaluator only (no native Bolt wire socket driver).
+mark stable
+
+load @fate/database/mask
+  find database-engine-profile
+  find database-error
+  find engine-transport-capability
+  find make-unsupported-database-error
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/text
+  find replace-all
+  find rune-code-at
+  find rune-count
+
+# Connection configuration for a Neo4j Bolt endpoint.
+form neo4j-connection
+  link host, like text
+    fall '127.0.0.1'
+  link port, like number
+    fall 7687
+  link database, like text
+    fall 'neo4j'
+  link username, like text
+    fall 'neo4j'
+  link password, like text
+    fall ''
+  link use-tls, like boolean
+    fall false
+
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1F` or `0x7F`, including NUL, CR, and LF).
+task has-cypher-control-rune, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(value, index)
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Return whether `name` is a strict ASCII Cypher identifier
+# matching `^[A-Za-z_][A-Za-z0-9_]*$`.
+task is-valid-cypher-identifier
+  take name, like text
+  like boolean
+
+  firm total, rune-count(name)
+
+  case or(is-equal(total, 0), is-above(total, 128))
+    back false
+
+  firm first, rune-code-at(name, 0)
+  firm first-ok
+    or
+      and is-minimum(first, 65), is-maximum(first, 90)
+      and is-minimum(first, 97), is-maximum(first, 122)
+      is-equal(first, 95)
+
+  case not(first-ok)
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(name, index)
+    firm char-ok
+      or
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-equal(code, 95)
+
+    case not(char-ok)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Halt with `defect` when `name` is not a valid Cypher
+# identifier.
+task assert-cypher-identifier, mark private
+  take name, like text
+  take role, like text
+
+  case not(is-valid-cypher-identifier(name))
+    halt defect
+      bind thing, role
+      bind expected, 'ASCII Cypher identifier matching [A-Za-z_][A-Za-z0-9_]*'
+
+# Return whether `value` is safe as a Bolt URI host segment.
+task assert-valid-neo4j-segment, mark private
+  take value, like text
+  take role, like text
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(value, index)
+    firm forbidden
+      or
+        is-maximum(code, 32)
+        is-equal(code, 127)
+        is-equal(code, 64)
+        is-equal(code, 47)
+        is-equal(code, 63)
+        is-equal(code, 35)
+        is-equal(code, 92)
+
+    case forbidden
+      halt defect
+        bind thing, role
+        bind expected, 'URI-safe Neo4j connection segment without delimiters or control bytes'
+
+    save index, add(index, 1)
+
+# Build a Bolt URI (`bolt://` or `bolt+s://`) from a `neo4j-connection`.
+task build-neo4j-url
+  take connection, like neo4j-connection
+  like text
+
+  assert-valid-neo4j-segment(connection.host, 'neo4j-host')
+  assert-valid-neo4j-segment(connection.database, 'neo4j-database')
+
+  flex scheme, 'bolt'
+
+  case connection.use-tls
+    save scheme, 'bolt+s'
+
+  case is-present(connection.database)
+    back '{scheme}://{connection.host}:{connection.port}/{connection.database}'
+
+  back '{scheme}://{connection.host}:{connection.port}'
+
+# Backtick-escape a Cypher identifier, rejecting control characters.
+task quote-cypher-identifier
+  take name, like text
+  like text
+
+  case or(is-absent(name), has-cypher-control-rune(name))
+    halt defect
+      bind thing, 'cypher-identifier'
+      bind expected, 'non-empty Cypher identifier without control characters'
+
+  firm escaped, replace-all(name, '`', '``')
+  back '`{escaped}`'
+
+# Escape backslashes, single quotes, and control sequences inside a
+# Cypher string literal, escaping `\` strictly before `'` and
+# rejecting NUL bytes.
+task escape-cypher-literal
+  take value, like text
+  like text
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(rune-code-at(value, index), 0)
+      halt defect
+        bind thing, 'cypher-literal'
+        bind expected, 'Cypher string literal without NUL bytes'
+
+    save index, add(index, 1)
+
+  flex escaped, replace-all(value, '\\', '\\\\')
+  save escaped, replace-all(escaped, '\'', '\\\'')
+  save escaped, replace-all(escaped, '\r', '\\r')
+  save escaped, replace-all(escaped, '\n', '\\n')
+  save escaped, replace-all(escaped, '\t', '\\t')
+  back escaped
+
+# Build a parameterized Cypher `CREATE` node statement.
+task cypher-create-node
+  take variable, like text
+  take label, like text
+  take key-property, like text
+  take key-param, like text
+  like text
+
+  assert-cypher-identifier(variable, 'cypher-variable')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(key-property, 'cypher-property')
+  assert-cypher-identifier(key-param, 'cypher-parameter')
+
+  firm quoted-label, quote-cypher-identifier(label)
+  firm quoted-key, quote-cypher-identifier(key-property)
+  firm pattern, '({variable}:{quoted-label} \{{quoted-key}: ${key-param}\})'
+  back 'CREATE {pattern} RETURN {variable}'
+
+# Build a parameterized Cypher `MATCH` node statement.
+task cypher-match-node
+  take variable, like text
+  take label, like text
+  take key-property, like text
+  take key-param, like text
+  like text
+
+  assert-cypher-identifier(variable, 'cypher-variable')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(key-property, 'cypher-property')
+  assert-cypher-identifier(key-param, 'cypher-parameter')
+
+  firm quoted-label, quote-cypher-identifier(label)
+  firm quoted-key, quote-cypher-identifier(key-property)
+  firm pattern, '({variable}:{quoted-label} \{{quoted-key}: ${key-param}\})'
+  back 'MATCH {pattern} RETURN {variable}'
+
+# Build a parameterized Cypher `CREATE` relationship statement between
+# two matched nodes.
+task cypher-create-relationship
+  take from-label, like text
+  take from-key, like text
+  take rel-type, like text
+  take to-label, like text
+  take to-key, like text
+  like text
+
+  assert-cypher-identifier(from-label, 'cypher-from-label')
+  assert-cypher-identifier(from-key, 'cypher-from-key')
+  assert-cypher-identifier(rel-type, 'cypher-relationship-type')
+  assert-cypher-identifier(to-label, 'cypher-to-label')
+  assert-cypher-identifier(to-key, 'cypher-to-key')
+
+  firm quoted-from-label, quote-cypher-identifier(from-label)
+  firm quoted-from-key, quote-cypher-identifier(from-key)
+  firm quoted-relationship, quote-cypher-identifier(rel-type)
+  firm quoted-to-label, quote-cypher-identifier(to-label)
+  firm quoted-to-key, quote-cypher-identifier(to-key)
+  firm head, 'MATCH (source:{quoted-from-label} \{{quoted-from-key}: $fromKey\}), '
+  firm middle, '(target:{quoted-to-label} \{{quoted-to-key}: $toKey\}) '
+  firm tail
+    'CREATE (source)-[relation:{quoted-relationship}]->(target) RETURN relation'
+  back '{head}{middle}{tail}'
+
+# Build a Cypher `CREATE CONSTRAINT ... IS UNIQUE` statement.
+task cypher-create-unique-constraint
+  take constraint-name, like text
+  take label, like text
+  take property, like text
+  take safe, like boolean
+    fall true
+  like text
+
+  assert-cypher-identifier(constraint-name, 'cypher-constraint-name')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(property, 'cypher-property')
+
+  firm quoted-name, quote-cypher-identifier(constraint-name)
+  firm quoted-label, quote-cypher-identifier(label)
+  firm quoted-property, quote-cypher-identifier(property)
+  flex clause, 'CREATE CONSTRAINT {quoted-name} '
+
+  case safe
+    save clause, '{clause}IF NOT EXISTS '
+
+  back '{clause}FOR (node:{quoted-label}) REQUIRE node.{quoted-property} IS UNIQUE'
+
+# Build a Cypher `DROP CONSTRAINT` statement.
+task cypher-drop-constraint
+  take constraint-name, like text
+  take safe, like boolean
+    fall true
+  like text
+
+  assert-cypher-identifier(constraint-name, 'cypher-constraint-name')
+  firm quoted-name, quote-cypher-identifier(constraint-name)
+
+  case safe
+    back 'DROP CONSTRAINT {quoted-name} IF EXISTS'
+
+  back 'DROP CONSTRAINT {quoted-name}'
+
+# Build a Cypher `CREATE INDEX` statement.
+task cypher-create-index
+  take index-name, like text
+  take label, like text
+  take property, like text
+  take safe, like boolean
+    fall true
+  like text
+
+  assert-cypher-identifier(index-name, 'cypher-index-name')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(property, 'cypher-property')
+
+  firm quoted-name, quote-cypher-identifier(index-name)
+  firm quoted-label, quote-cypher-identifier(label)
+  firm quoted-property, quote-cypher-identifier(property)
+  flex clause, 'CREATE INDEX {quoted-name} '
+
+  case safe
+    save clause, '{clause}IF NOT EXISTS '
+
+  back '{clause}FOR (node:{quoted-label}) ON (node.{quoted-property})'
+
+# Build a Cypher `DROP INDEX` statement.
+task cypher-drop-index
+  take index-name, like text
+  take safe, like boolean
+    fall true
+  like text
+
+  assert-cypher-identifier(index-name, 'cypher-index-name')
+  firm quoted-name, quote-cypher-identifier(index-name)
+
+  case safe
+    back 'DROP INDEX {quoted-name} IF EXISTS'
+
+  back 'DROP INDEX {quoted-name}'
+
+# One node inside an in-memory `neo4j-store` property graph.
+form graph-node
+  link identifier, like text
+  link label, like text
+  link properties
+    like hash
+      like text
+      like text
+
+# One directed relationship inside an in-memory `neo4j-store`.
+form graph-edge
+  link identifier, like text
+  link from-identifier, like text
+  link to-identifier, like text
+  link relationship-type, like text
+  link properties
+    like hash
+      like text
+      like text
+
+# Deterministic in-memory Neo4j property graph store with BFS shortest
+# path traversal, schema constraint/index registry, and Cypher log.
+form neo4j-store, mark shared
+  link nodes
+    like hash
+      like text
+      like graph-node
+  link node-order, like list, like text
+  link edges, like list, like graph-edge
+  link constraints
+    like hash
+      like text
+      like text
+  link indexes
+    like hash
+      like text
+      like text
+  link executed-cypher, like list, like text
+  link next-edge-number, like number
+
+  # Record an arbitrary Cypher statement in `executed-cypher`.
+  task record-cypher
+    take self
+    take statement, like text
+
+    self.executed-cypher.push(statement)
+
+  # Insert or replace a node by `identifier` and record its Cypher.
+  task create-node
+    take self
+    take identifier, like text
+    take label, like text
+    take properties
+      like hash
+        like text
+        like text
+    like graph-node
+
+    assert-cypher-identifier(label, 'cypher-label')
+    firm quoted-label, quote-cypher-identifier(label)
+    firm existed, self.nodes.has(identifier)
+    firm node
+      make graph-node
+        bind identifier, identifier
+        bind label, label
+        bind properties, properties
+    self.nodes.set(identifier, node)
+
+    case not(existed)
+      self.node-order.push(identifier)
+
+    firm statement
+      'CREATE (node:{quoted-label} \{identifier: $identifier\})'
+    self.executed-cypher.push(statement)
+    back node
+
+  # Delete a node by `identifier` along with its incident edges.
+  task delete-node
+    take self
+    take identifier, like text
+    like boolean
+
+    case not(self.nodes.has(identifier))
+      back false
+
+    self.nodes.delete(identifier)
+    flex remaining-order, like list, like text
+      make list
+
+    walk self.node-order
+      take current-identifier
+
+      case is-unequal(current-identifier, identifier)
+        remaining-order.push(current-identifier)
+
+    save self.node-order, remaining-order
+    flex remaining-edges, like list, like graph-edge
+      make list
+
+    walk self.edges
+      take edge
+
+      firm touches-from, is-equal(edge.from-identifier, identifier)
+      firm touches-to, is-equal(edge.to-identifier, identifier)
+
+      case not(or(touches-from, touches-to))
+        remaining-edges.push(edge)
+
+    save self.edges, remaining-edges
+    back true
+
+  # Return all nodes carrying `label` in deterministic insertion order.
+  task find-nodes-by-label
+    take self
+    take label, like text
+    like list, like graph-node
+
+    flex matched, like list, like graph-node
+      make list
+
+    walk self.node-order
+      take identifier
+
+      case self.nodes.has(identifier)
+        firm node, self.nodes.get(identifier)
+
+        case is-equal(node.label, label)
+          matched.push(node)
+
+    back matched
+
+  # Create a directed relationship edge between two nodes.
+  task create-edge
+    take self
+    take from-identifier, like text
+    take to-identifier, like text
+    take relationship-type, like text
+    take properties
+      like hash
+        like text
+        like text
+    like graph-edge
+
+    assert-cypher-identifier(relationship-type, 'cypher-relationship-type')
+    firm quoted-relationship, quote-cypher-identifier(relationship-type)
+    firm edge-number, self.next-edge-number
+    save self.next-edge-number, add(edge-number, 1)
+    firm edge-identifier, 'edge-{edge-number}'
+    firm edge
+      make graph-edge
+        bind identifier, edge-identifier
+        bind from-identifier, from-identifier
+        bind to-identifier, to-identifier
+        bind relationship-type, relationship-type
+        bind properties, properties
+    self.edges.push(edge)
+    firm match-head, 'MATCH (a \{identifier: $fromIdentifier\}), '
+    firm match-tail, '(b \{identifier: $toIdentifier\}) '
+    firm create-part, 'CREATE (a)-[:{quoted-relationship}]->(b)'
+    self.executed-cypher.push('{match-head}{match-tail}{create-part}')
+    back edge
+
+  # Return outgoing neighbor nodes of `node-identifier`. When
+  # `relationship-type` is empty, matches all relationship types.
+  task neighbors
+    take self
+    take node-identifier, like text
+    take relationship-type, like text
+      fall ''
+    like list, like graph-node
+
+    flex found, like list, like graph-node
+      make list
+
+    walk self.edges
+      take edge
+
+      firm matches-source, is-equal(edge.from-identifier, node-identifier)
+      firm matches-type
+        or
+          is-absent(relationship-type)
+          is-equal(edge.relationship-type, relationship-type)
+
+      case and(matches-source, matches-type)
+        case self.nodes.has(edge.to-identifier)
+          found.push(self.nodes.get(edge.to-identifier))
+
+    back found
+
+  # Compute the shortest directed path of node identifiers from
+  # `start-identifier` to `target-identifier` using breadth-first
+  # search. Returns an empty list when no path exists.
+  task shortest-path
+    take self
+    take start-identifier, like text
+    take target-identifier, like text
+    like list, like text
+
+    flex empty-path, like list, like text
+      make list
+
+    case not(self.nodes.has(start-identifier))
+      back empty-path
+
+    case not(self.nodes.has(target-identifier))
+      back empty-path
+
+    case is-equal(start-identifier, target-identifier)
+      flex trivial-path, like list, like text
+        make list
+      trivial-path.push(start-identifier)
+      back trivial-path
+
+    flex queue, like list, like text
+      make list
+    queue.push(start-identifier)
+    flex head-index, 0
+    flex visited
+      like hash
+        like text
+        like boolean
+      make hash
+    visited.set(start-identifier, true)
+    flex parent-map
+      like hash
+        like text
+        like text
+      make hash
+    flex reached, false
+    firm node-limit, self.node-order.length
+    flex step, 0
+
+    walk case, is-below(step, node-limit)
+      save step, add(step, 1)
+
+      case
+        and
+          is-below(head-index, queue.length)
+          not(reached)
+
+        firm current, get(queue, head-index)
+        save head-index, add(head-index, 1)
+
+        walk self.edges
+          take edge
+
+          case
+            and
+              is-equal(edge.from-identifier, current)
+              not(reached)
+
+            firm next-identifier, edge.to-identifier
+
+            case
+              and
+                self.nodes.has(next-identifier)
+                not(visited.has(next-identifier))
+
+              visited.set(next-identifier, true)
+              parent-map.set(next-identifier, current)
+
+              fork
+                case is-equal(next-identifier, target-identifier)
+                  save reached, true
+                miss
+                  queue.push(next-identifier)
+
+    case not(reached)
+      back empty-path
+
+    flex reversed-path, like list, like text
+      make list
+    flex cursor, target-identifier
+    reversed-path.push(cursor)
+    flex hop, 0
+
+    walk case, is-below(hop, node-limit)
+      save hop, add(hop, 1)
+
+      case is-unequal(cursor, start-identifier)
+        save cursor, parent-map.get(cursor)
+        reversed-path.push(cursor)
+
+    flex path, like list, like text
+      make list
+    firm path-length, reversed-path.length
+    flex reverse-index, 0
+
+    walk case, is-below(reverse-index, path-length)
+      firm source-index, subtract(subtract(path-length, 1), reverse-index)
+      path.push(get(reversed-path, source-index))
+      save reverse-index, add(reverse-index, 1)
+
+    back path
+
+  # Register a uniqueness constraint in the store and log its Cypher.
+  task add-constraint
+    take self
+    take constraint-name, like text
+    take label, like text
+    take property, like text
+    take safe, like boolean
+      fall true
+    like text
+
+    firm statement
+      cypher-create-unique-constraint
+        bind constraint-name, constraint-name
+        bind label, label
+        bind property, property
+        bind safe, safe
+    self.constraints.set(constraint-name, '{label}.{property}')
+    self.executed-cypher.push(statement)
+    back statement
+
+  # Drop a constraint from the store and log its Cypher.
+  task drop-constraint
+    take self
+    take constraint-name, like text
+    take safe, like boolean
+      fall true
+    like text
+
+    firm statement
+      cypher-drop-constraint
+        bind constraint-name, constraint-name
+        bind safe, safe
+    self.constraints.delete(constraint-name)
+    self.executed-cypher.push(statement)
+    back statement
+
+  # Register a property index in the store and log its Cypher.
+  task add-index
+    take self
+    take index-name, like text
+    take label, like text
+    take property, like text
+    take safe, like boolean
+      fall true
+    like text
+
+    firm statement
+      cypher-create-index
+        bind index-name, index-name
+        bind label, label
+        bind property, property
+        bind safe, safe
+    self.indexes.set(index-name, '{label}.{property}')
+    self.executed-cypher.push(statement)
+    back statement
+
+  # Drop an index from the store and log its Cypher.
+  task drop-index
+    take self
+    take index-name, like text
+    take safe, like boolean
+      fall true
+    like text
+
+    firm statement
+      cypher-drop-index
+        bind index-name, index-name
+        bind safe, safe
+    self.indexes.delete(index-name)
+    self.executed-cypher.push(statement)
+    back statement
+
+# Construct an empty in-memory `neo4j-store`.
+task make-neo4j-store
+  like neo4j-store
+
+  flex nodes
+    like hash
+      like text
+      like graph-node
+    make hash
+  flex node-order, like list, like text
+    make list
+  flex edges, like list, like graph-edge
+    make list
+  flex constraints
+    like hash
+      like text
+      like text
+    make hash
+  flex indexes
+    like hash
+      like text
+      like text
+    make hash
+  flex executed-cypher, like list, like text
+    make list
+
+  back
+    make neo4j-store
+      bind nodes, nodes
+      bind node-order, node-order
+      bind edges, edges
+      bind constraints, constraints
+      bind indexes, indexes
+      bind executed-cypher, executed-cypher
+      bind next-edge-number, 1
+
+# Advertise that `@fate/database/neo4j` provides Cypher builders and
+# an in-memory property graph store without a live Bolt wire socket.
+task neo4j-engine-profile
+  like database-engine-profile
+
+  back
+    make database-engine-profile
+      bind engine-name, 'neo4j'
+      bind capability, make engine-transport-capability.transport-query-builder-only
+      bind summary, 'Neo4j Cypher query/schema builders and in-memory property graph store only; no native Bolt socket driver'
+
+# Typed `database-error.unsupported` returned when a caller requests
+# a live Neo4j Bolt socket from this query-builder module.
+task neo4j-socket-unsupported-error
+  like database-error
+
+  back
+    make-unsupported-database-error
+      bind engine-name, 'neo4j'
+      bind reason, 'query-builder and in-memory graph store only; no native Bolt wire socket driver is configured'

@@ -1,0 +1,466 @@
+# SparseDelta `.roll` World Mutation Journal Codec,
+# Deterministic Replay, and Compaction
+# (`@fate/earth/archive/roll-journal-codec`).
+#
+# Encodes and decodes append-only world edit journals
+# (`W = G(S, V) + Delta`) using declarative `lace, mark bytes`
+# with `ROLL` magic and per-record CRC-32 verification,
+# deterministic O(N) hash-backed replay, and minimal snapshot
+# compaction.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/earth/address
+  find region-key
+
+load @fate/earth/archive/rack-slab-codec
+  find compute-crc32
+
+firm roll-header-bytes, 32
+
+firm roll-record-fixed-bytes, 36
+
+# Canonical world mutation operations recorded in a `.roll`
+# journal.
+form roll-mutation-kind
+  case roll-put
+  case roll-patch
+  case roll-remove
+
+# Single sparse delta edit record in a `.roll` world mutation
+# journal.
+form sparse-delta-record
+  link sequence-number, like number
+  link operation, like roll-mutation-kind
+  link region, like region-key
+  link entity-identifier, like text
+  link payload-bytes, like bytes
+
+form roll-record-wire, mark private
+  link sequence-number, like number
+  link operation-code, like number
+  link region-high, like number
+  link region-low, like number
+  link entity-length, like number
+  link payload-length, like number
+  link record-crc32, like number
+  link entity-bytes, like bytes
+  link payload-bytes, like bytes
+
+form roll-journal-wire, mark private
+  link format-version, like number
+  link world-seed, like number
+  link record-count, like number
+  link journal-crc32, like number
+  link records, like list roll-record-wire
+
+# Decoded `.roll` journal verification outcome.
+form roll-journal-decode-result
+  link valid, like boolean
+  link error-code, like text
+  link world-seed, like number
+  link records, like list sparse-delta-record
+
+# Materialized active world state produced by deterministic
+# `.roll` replay.
+form roll-replay-snapshot
+  link highest-sequence-number, like number
+  link total-replayed-count, like number
+  link active-entity-count, like number
+  link active-records, like list sparse-delta-record
+
+# Declarative `.roll` binary record serializer via
+# `lace, mark bytes`.
+lace encode-roll-record-wire, mark bytes
+  take record, like roll-record-wire
+
+  u32-le record.sequence-number
+  u32-le record.operation-code
+  u32-le record.region-high
+  u32-le record.region-low
+  u32-le record.entity-length
+  u32-le record.payload-length
+  u32-le record.record-crc32
+  u32-le 0
+  u32-le 0
+  bytes record.entity-bytes
+  bytes record.payload-bytes
+
+lace encode-roll-records-block, mark bytes
+  take records, like list roll-record-wire
+
+  walk records
+    take record
+
+    lace
+      encode-roll-record-wire(record)
+
+# Declarative `.roll` journal binary serializer (`ROLL` magic +
+# 32-byte header + frames).
+lace encode-roll-journal-wire, mark bytes
+  take journal, like roll-journal-wire
+
+  u8 82
+  u8 79
+  u8 76
+  u8 76
+  u32-le journal.format-version
+  u32-le journal.world-seed
+  u32-le journal.record-count
+  u32-le journal.journal-crc32
+  u32-le 0
+  u32-le 0
+  u32-le 0
+  lace
+    encode-roll-records-block(journal.records)
+
+task mask-u32, mark private
+  take value, like number
+  like number
+
+  firm masked, bitwise-and(value, 4294967295)
+
+  case is-below(masked, 0)
+    back add(masked, 4294967296)
+
+  back masked
+
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0
+    byte-at-or
+      bind value, data
+      bind index, offset
+      bind fallback, 0
+
+  firm b1
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 1)
+      bind fallback, 0
+
+  firm b2
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 2)
+      bind fallback, 0
+
+  firm b3
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 3)
+      bind fallback, 0
+
+  firm low-half, bitwise-or(b0, shift-left(b1, 8))
+  firm high-half, bitwise-or(shift-left(b2, 16), shift-left(b3, 24))
+
+  back mask-u32(bitwise-or(low-half, high-half))
+
+task operation-to-code
+  take operation, like roll-mutation-kind
+  like number
+
+  sift operation
+    case roll-put
+      back 1
+    case roll-patch
+      back 2
+    case roll-remove
+      back 3
+
+task code-to-operation
+  take code, like number
+  like roll-mutation-kind
+
+  fork
+    case is-same(code, 1)
+      back make roll-put
+    case is-same(code, 2)
+      back make roll-patch
+    miss back make roll-remove
+
+# Encode a list of `sparse-delta-record` mutations into a
+# verified `.roll` binary journal.
+task encode-roll-journal
+  take world-seed, like number
+  take records, like list sparse-delta-record
+  like bytes
+
+  flex wire-records, like list roll-record-wire
+    make list
+
+  walk records
+    take rec
+
+    firm entity-bytes, from-text(rec.entity-identifier)
+    firm payload-crc, compute-crc32(rec.payload-bytes)
+
+    wire-records.push
+      make roll-record-wire
+        bind sequence-number, rec.sequence-number
+        bind operation-code, operation-to-code(rec.operation)
+        bind region-high, mask-u32(rec.region.high)
+        bind region-low, mask-u32(rec.region.low)
+        bind entity-length, bytes-length(entity-bytes)
+        bind payload-length, bytes-length(rec.payload-bytes)
+        bind record-crc32, payload-crc
+        bind entity-bytes
+        bind payload-bytes, rec.payload-bytes
+
+  firm body-bytes
+    lace
+      encode-roll-records-block(wire-records)
+
+  firm journal-crc, compute-crc32(body-bytes)
+
+  firm journal-wire
+    make roll-journal-wire
+      bind format-version, 1
+      bind world-seed, mask-u32(world-seed)
+      bind record-count, wire-records.length
+      bind journal-crc32, journal-crc
+      bind records, wire-records
+
+  back
+    lace
+      encode-roll-journal-wire(journal-wire)
+
+# Fail-closed `.roll` journal decoder verifying magic, frame
+# bounds, and CRC-32 checksums.
+task decode-roll-journal
+  take data, like bytes
+  like roll-journal-decode-result
+
+  flex empty-records, like list sparse-delta-record
+    make list
+
+  firm total, bytes-length(data)
+
+  case is-below(total, roll-header-bytes)
+    back
+      make roll-journal-decode-result
+        bind valid, false
+        bind error-code, 'roll-truncated-header'
+        bind world-seed, 0
+        bind records, empty-records
+
+  firm m0
+    byte-at-or
+      bind value, data
+      bind index, 0
+      bind fallback, 0
+
+  firm m1
+    byte-at-or
+      bind value, data
+      bind index, 1
+      bind fallback, 0
+
+  firm m2
+    byte-at-or
+      bind value, data
+      bind index, 2
+      bind fallback, 0
+
+  firm m3
+    byte-at-or
+      bind value, data
+      bind index, 3
+      bind fallback, 0
+
+  firm magic-ok
+    and
+      is-same(m0, 82)
+      is-same(m1, 79)
+      is-same(m2, 76)
+      is-same(m3, 76)
+
+  case not(magic-ok)
+    back
+      make roll-journal-decode-result
+        bind valid, false
+        bind error-code, 'roll-invalid-magic'
+        bind world-seed, 0
+        bind records, empty-records
+
+  firm world-seed, read-u32-le(data, 8)
+  firm record-count, read-u32-le(data, 12)
+  firm expected-journal-crc, read-u32-le(data, 16)
+
+  firm body-slice
+    bytes-slice
+      bind value, data
+      bind start, roll-header-bytes
+      bind end, total
+
+  firm actual-journal-crc, compute-crc32(body-slice)
+
+  case is-different(actual-journal-crc, expected-journal-crc)
+    back
+      make roll-journal-decode-result
+        bind valid, false
+        bind error-code, 'roll-journal-crc32-mismatch'
+        bind world-seed
+        bind records, empty-records
+
+  flex decoded, like list sparse-delta-record
+    make list
+
+  flex cursor, roll-header-bytes
+  flex index, 0
+
+  walk case, is-below(index, record-count)
+    case is-above(add(cursor, roll-record-fixed-bytes), total)
+      back
+        make roll-journal-decode-result
+          bind valid, false
+          bind error-code, 'roll-truncated-record'
+          bind world-seed
+          bind records, empty-records
+
+    firm sequence-number, read-u32-le(data, cursor)
+    firm op-code, read-u32-le(data, add(cursor, 4))
+    firm region-high, read-u32-le(data, add(cursor, 8))
+    firm region-low, read-u32-le(data, add(cursor, 12))
+    firm entity-len, read-u32-le(data, add(cursor, 16))
+    firm payload-len, read-u32-le(data, add(cursor, 20))
+    firm expected-rec-crc, read-u32-le(data, add(cursor, 24))
+    firm entity-start, add(cursor, roll-record-fixed-bytes)
+    firm payload-start, add(entity-start, entity-len)
+    firm record-end, add(payload-start, payload-len)
+
+    case is-above(record-end, total)
+      back
+        make roll-journal-decode-result
+          bind valid, false
+          bind error-code, 'roll-payload-out-of-bounds'
+          bind world-seed
+          bind records, empty-records
+
+    firm entity-bytes
+      bytes-slice
+        bind value, data
+        bind start, entity-start
+        bind end, payload-start
+
+    firm payload-bytes
+      bytes-slice
+        bind value, data
+        bind start, payload-start
+        bind end, record-end
+
+    case is-different(compute-crc32(payload-bytes), expected-rec-crc)
+      back
+        make roll-journal-decode-result
+          bind valid, false
+          bind error-code, 'roll-record-crc32-mismatch'
+          bind world-seed
+          bind records, empty-records
+
+    decoded.push
+      make sparse-delta-record
+        bind sequence-number
+        bind operation, code-to-operation(op-code)
+        bind region
+          make region-key
+            bind high, region-high
+            bind low, region-low
+        bind entity-identifier, to-text(entity-bytes)
+        bind payload-bytes
+
+    save cursor, record-end
+    save index, add(index, 1)
+
+  back
+    make roll-journal-decode-result
+      bind valid, true
+      bind error-code, ''
+      bind world-seed
+      bind records, decoded
+
+# Deterministically replay a `.roll` mutation log in O(N) into a
+# compacted active snapshot.
+task replay-and-compact-roll-journal
+  take records, like list sparse-delta-record
+  like roll-replay-snapshot
+
+  flex order-keys, like list text
+    make list
+
+  flex latest-index, like hash text, number
+    make hash
+
+  flex alive-state, like hash text, boolean
+    make hash
+
+  flex highest-sequence, 0
+  flex index, 0
+
+  walk case, is-below(index, records.length)
+    firm rec, records.get(index)
+
+    case is-above(rec.sequence-number, highest-sequence)
+      save highest-sequence, rec.sequence-number
+
+    firm key, rec.entity-identifier
+
+    case not(latest-index.has(key))
+      order-keys.push(key)
+
+    latest-index.set(key, index)
+
+    sift rec.operation
+      case roll-put
+        alive-state.set(key, true)
+      case roll-patch
+        alive-state.set(key, true)
+      case roll-remove
+        alive-state.set(key, false)
+
+    save index, add(index, 1)
+
+  flex compacted, like list sparse-delta-record
+    make list
+
+  walk order-keys
+    take key
+
+    case and(alive-state.has(key), alive-state.get(key))
+      firm rec-index, latest-index.get(key)
+      firm rec, records.get(rec-index)
+
+      compacted.push
+        make sparse-delta-record
+          bind sequence-number, rec.sequence-number
+          bind operation, make roll-put
+          bind region, rec.region
+          bind entity-identifier, rec.entity-identifier
+          bind payload-bytes, rec.payload-bytes
+
+  back
+    make roll-replay-snapshot
+      bind highest-sequence-number, highest-sequence
+      bind total-replayed-count, records.length
+      bind active-entity-count, compacted.length
+      bind active-records, compacted

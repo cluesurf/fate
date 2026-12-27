@@ -60,7 +60,68 @@ let forceNodeWorkers =
   readBridgeEnv('FATE_NODE_WORKERS', 'TERM_NODE_WORKERS') === '1' ||
   readBridgeEnv('FATE_NODE_WORKERS', 'TERM_NODE_WORKERS') === 'true'
 let enableCpuProf = readBridgeEnv('FATE_LAUNCH_CPU_PROF', 'TERM_LAUNCH_CPU_PROF') === '1'
+let launchAllErrors = false
+let launchMaximumErrors = null
 let startIndex = 0
+
+function parseNonNegativeIntegerOption(rawValue) {
+  if (typeof rawValue !== 'string') {
+    return null
+  }
+  const trimmed = rawValue.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    return null
+  }
+  return Number.parseInt(trimmed, 10)
+}
+
+function isTruthyFlagValue(rawValue) {
+  if (typeof rawValue !== 'string') {
+    return false
+  }
+  const normalized = rawValue.trim().toLowerCase()
+  return normalized === '1' || normalized === 'true'
+}
+
+function resolveMaximumDiagnostics(initialAllErrors, initialMaximumErrors, restArguments) {
+  let allErrors = Boolean(initialAllErrors)
+  let explicitLimit = initialMaximumErrors
+
+  for (let index = 0; index < restArguments.length; index += 1) {
+    const token = restArguments[index]
+    if (token === '--all-errors') {
+      allErrors = true
+    } else if (token === '--maximum-errors' && index + 1 < restArguments.length) {
+      const parsed = parseNonNegativeIntegerOption(restArguments[index + 1])
+      if (parsed !== null) {
+        explicitLimit = parsed
+      }
+      index += 1
+    } else if (token.startsWith('--maximum-errors=')) {
+      const parsed = parseNonNegativeIntegerOption(token.slice('--maximum-errors='.length))
+      if (parsed !== null) {
+        explicitLimit = parsed
+      }
+    }
+  }
+
+  if (allErrors) {
+    return 0
+  }
+  if (explicitLimit !== null) {
+    return explicitLimit
+  }
+  if (isTruthyFlagValue(readBridgeEnv('FATE_ALL_ERRORS', 'TERM_ALL_ERRORS'))) {
+    return 0
+  }
+  const environmentLimit = parseNonNegativeIntegerOption(
+    readBridgeEnv('FATE_MAXIMUM_ERRORS', 'TERM_MAXIMUM_ERRORS'),
+  )
+  if (environmentLimit !== null) {
+    return environmentLimit
+  }
+  return 50
+}
 
 while (startIndex < rawArguments.length) {
   const token = rawArguments[startIndex]
@@ -78,6 +139,21 @@ while (startIndex < rawArguments.length) {
     startIndex += 1
   } else if (token === '--cpu-prof') {
     enableCpuProf = true
+    startIndex += 1
+  } else if (token === '--all-errors') {
+    launchAllErrors = true
+    startIndex += 1
+  } else if (token === '--maximum-errors' && startIndex + 1 < rawArguments.length) {
+    const parsed = parseNonNegativeIntegerOption(rawArguments[startIndex + 1])
+    if (parsed !== null) {
+      launchMaximumErrors = parsed
+    }
+    startIndex += 2
+  } else if (token.startsWith('--maximum-errors=')) {
+    const parsed = parseNonNegativeIntegerOption(token.slice('--maximum-errors='.length))
+    if (parsed !== null) {
+      launchMaximumErrors = parsed
+    }
     startIndex += 1
   } else {
     break
@@ -153,9 +229,13 @@ const NON_BUILD_TERM_ENV_VARS = new Set([
   'FATE_REMOTE_CACHE_READ_ONLY',
   'FATE_BINARY_UNIT_CACHE',
   'FATE_UNIT_CACHE_COMPRESS',
+  'FATE_ALL_ERRORS',
+  'FATE_MAXIMUM_ERRORS',
   'FATE_MEMO',
   'FATE_TASK_PROGRAM',
   'FATE_STAGE0',
+  'TERM_ALL_ERRORS',
+  'TERM_MAXIMUM_ERRORS',
   'TERM_LAUNCH_TRACE',
   'TERM_LAUNCH_TIMINGS',
   'TERM_LAUNCH_TIMINGS_FILE',
@@ -870,17 +950,20 @@ const compileMs = Math.round((performance.now() - compileStartMs) * 10) / 10
 
 if (!result.ok) {
   const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : []
-  const maximumDiagnostics = 50
+  const maximumDiagnostics = resolveMaximumDiagnostics(launchAllErrors, launchMaximumErrors, rest)
+  const visibleDiagnostics = maximumDiagnostics === 0 ? diagnostics : diagnostics.slice(0, maximumDiagnostics)
   console.error(`launch: ${file.startsWith(ROOT) ? file.slice(ROOT.length + 1) : file} does not compile (stage0.compile=${compileMs}ms)`)
 
-  for (const d of diagnostics.slice(0, maximumDiagnostics)) {
+  for (const d of visibleDiagnostics) {
     const at = d.file ? ` (${d.file.startsWith(ROOT) ? d.file.slice(ROOT.length + 1) : d.file}${d.span ? `:${d.span.start.line + 1}` : ''})` : ''
 
     console.error(`  ${d.name}${at}: ${d.message}`)
   }
 
-  if (diagnostics.length > maximumDiagnostics) {
-    console.error(`  ... showing first ${maximumDiagnostics} of ${diagnostics.length} diagnostics`)
+  if (maximumDiagnostics > 0 && diagnostics.length > maximumDiagnostics) {
+    console.error(
+      `  ... showing first ${maximumDiagnostics} of ${diagnostics.length} diagnostics (use --all-errors or FATE_ALL_ERRORS=1 to show all)`,
+    )
   }
 
   process.exit(1)

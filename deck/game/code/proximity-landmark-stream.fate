@@ -1,0 +1,692 @@
+# Hysteresis-guarded proximity landmark streamer, zero-key embeddable
+# surface camera URL state (`?at=lat,lon,height,facing`), and
+# cross-region roaming handoff for `@fate/game`:
+# streams detailed landmarks inside `560 m`, retains them across the
+# `60 m` hysteresis band up to `620 m` to prevent load/evict thrashing,
+# keeps skyline silhouettes out to `1,000 m`, and enforces strict
+# simultaneous triangle and VRAM ceilings.
+mark stable
+
+load @fate/base/float
+  find square-root
+
+load @fate/base/json
+  find format
+  find from-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+  find strip-prefix
+  find trim
+
+load @fate/base/text/number
+  find read-number
+  find to-fixed
+
+# Default hysteresis-guarded landmark streaming radii in meters.
+firm default-load-radius-meters, 560.0
+firm default-evict-radius-meters, 620.0
+firm default-skyline-radius-meters, 1000.0
+
+# Default desktop and mobile simultaneous triangle and VRAM ceilings.
+firm desktop-triangle-ceiling, 650000
+firm desktop-vram-megabytes-ceiling, 250.0
+firm mobile-triangle-ceiling, 140000
+firm mobile-vram-megabytes-ceiling, 45.0
+
+# Default neighboring region preload distance before administrative
+# border crossing (1,500 m).
+firm default-region-preload-distance-meters, 1500.0
+
+# Active detail tier of a proximity-streamed landmark.
+form landmark-stream-tier
+  case tier-unloaded
+  case tier-far-skyline
+  case tier-near-detail
+
+# Streaming configuration governing proximity hysteresis and GPU caps.
+form proximity-stream-configuration
+  link load-radius-meters, like float
+  link evict-radius-meters, like float
+  link skyline-radius-meters, like float
+  link maximum-triangles, like number
+  link maximum-vram-megabytes, like float
+
+# One landmark tracked by the proximity streaming governor.
+form landmark-stream-entry
+  link landmark-identifier, like text
+  link east-meters, like float
+  link north-meters, like float
+  link near-triangle-count, like number
+  link near-vram-megabytes, like float
+  link far-triangle-count, like number
+  link far-vram-megabytes, like float
+  link current-tier, like landmark-stream-tier
+  link last-used-frame, like number
+
+# Evaluated landmark streaming step with exact GPU usage totals.
+form proximity-stream-step-result
+  link entries, like list landmark-stream-entry
+  link near-detail-count, like number
+  link far-skyline-count, like number
+  link unloaded-count, like number
+  link active-triangle-count, like number
+  link active-vram-megabytes, like float
+  link budget-demoted-count, like number
+
+# Zero-key embeddable surface camera pose serialized in
+# `?at=latitude,longitude,height,facing`.
+form surface-camera-pose
+  link latitude-degrees, like float
+  link longitude-degrees, like float
+  link height-meters, like float
+  link facing-degrees, like float
+
+# Neighboring geographic region descriptor carrying its sea-level datum.
+form roaming-region-descriptor
+  link region-identifier, like text
+  link center-east-meters, like float
+  link center-north-meters, like float
+  link half-extent-meters, like float
+  link sea-level-datum-meters, like float
+
+# Player kinematic state transferred across region borders.
+form roaming-player-kinematics
+  link east-meters, like float
+  link north-meters, like float
+  link elevation-meters, like float
+  link velocity-east-meters-per-second, like float
+  link velocity-north-meters-per-second, like float
+  link heading-degrees, like float
+  link active-region-identifier, like text
+
+# Outcome of evaluating cross-region preload and seamless border
+# handoff.
+form region-handoff-result
+  link player, like roaming-player-kinematics
+  link distance-to-border-meters, like float
+  link should-preload-neighbor, like boolean
+  link handoff-completed, like boolean
+
+# Internal scored landmark record used during O(N log N) budget sorting.
+form scored-landmark-candidate, mark private
+  link entry-index, like number
+  link distance-meters, like float
+  link desired-near, like boolean
+  link desired-skyline, like boolean
+  link was-near, like boolean
+
+# Default desktop proximity streaming configuration (`560 m` load,
+# `620 m` evict, `1,000 m` skyline, `650k` triangles, `250 MB` VRAM).
+task default-desktop-stream-configuration
+  like proximity-stream-configuration
+
+  back
+    make proximity-stream-configuration
+      bind load-radius-meters, default-load-radius-meters
+      bind evict-radius-meters, default-evict-radius-meters
+      bind skyline-radius-meters, default-skyline-radius-meters
+      bind maximum-triangles, desktop-triangle-ceiling
+      bind maximum-vram-megabytes, desktop-vram-megabytes-ceiling
+
+# Default mobile proximity streaming configuration (`560 m` load,
+# `620 m` evict, `1,000 m` skyline, `140k` triangles, `45 MB` VRAM).
+task default-mobile-stream-configuration
+  like proximity-stream-configuration
+
+  back
+    make proximity-stream-configuration
+      bind load-radius-meters, default-load-radius-meters
+      bind evict-radius-meters, default-evict-radius-meters
+      bind skyline-radius-meters, default-skyline-radius-meters
+      bind maximum-triangles, mobile-triangle-ceiling
+      bind maximum-vram-megabytes, mobile-vram-megabytes-ceiling
+
+# Return true when a landmark tier is `tier-near-detail`.
+task is-near-detail-tier
+  take tier, like landmark-stream-tier
+  like boolean
+
+  sift tier
+    case tier-near-detail
+      back true
+    miss back false
+
+# Return true when a landmark tier is `tier-far-skyline`.
+task is-far-skyline-tier
+  take tier, like landmark-stream-tier
+  like boolean
+
+  sift tier
+    case tier-far-skyline
+      back true
+    miss back false
+
+# Deterministic ordering favoring closer landmarks, breaking ties in
+# favor of already-resident near-detail entries to prevent thrashing.
+task candidate-precedes, mark private
+  take left, like scored-landmark-candidate
+  take right, like scored-landmark-candidate
+  like boolean
+
+  case is-below(left.distance-meters, right.distance-meters)
+    back true
+
+  case is-above(left.distance-meters, right.distance-meters)
+    back false
+
+  case and(left.was-near, not(right.was-near))
+    back true
+
+  case and(not(left.was-near), right.was-near)
+    back false
+
+  back is-maximum(left.entry-index, right.entry-index)
+
+# O(N log N) iterative bottom-up merge sort for landmark candidates.
+task sort-candidates-by-distance, mark private
+  take candidates, like list scored-landmark-candidate
+  like list scored-landmark-candidate
+
+  firm count, candidates.length
+
+  case is-maximum(count, 1)
+    back candidates
+
+  flex current, like list scored-landmark-candidate
+    make list
+
+  walk candidates
+    take item
+
+    current.push(item)
+
+  flex width, 1
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, 63)
+    case is-below(width, count)
+      flex next-pass, like list scored-landmark-candidate
+        make list
+
+      firm span, multiply(width, 2)
+      firm block-count, divide(add(count, subtract(span, 1)), span)
+      flex block-index, 0
+
+      walk case, is-below(block-index, block-count)
+        firm left-start, multiply(block-index, span)
+        flex middle, add(left-start, width)
+
+        case is-above(middle, count)
+          save middle, count
+
+        flex right-end, add(left-start, span)
+
+        case is-above(right-end, count)
+          save right-end, count
+
+        firm segment-length, subtract(right-end, left-start)
+        flex left-cursor, left-start
+        flex right-cursor, middle
+        flex merge-step, 0
+
+        walk case, is-below(merge-step, segment-length)
+          fork
+            case is-minimum(left-cursor, middle)
+              next-pass.push(current.get(right-cursor))
+
+              save right-cursor, add(right-cursor, 1)
+            case is-minimum(right-cursor, right-end)
+              next-pass.push(current.get(left-cursor))
+
+              save left-cursor, add(left-cursor, 1)
+            case
+              candidate-precedes(current.get(left-cursor), current.get(right-cursor))
+              next-pass.push(current.get(left-cursor))
+
+              save left-cursor, add(left-cursor, 1)
+            miss
+              next-pass.push(current.get(right-cursor))
+
+              save right-cursor, add(right-cursor, 1)
+
+          save merge-step, add(merge-step, 1)
+
+        save block-index, add(block-index, 1)
+
+      save current, next-pass
+      save width, span
+
+    save pass-index, add(pass-index, 1)
+
+  back current
+
+# Advance the hysteresis-guarded proximity landmark streamer by one
+# frame, enforcing `load-radius` (560 m), `evict-radius` (620 m), far
+# skyline ring (`1,000 m`), and simultaneous triangle and VRAM ceilings.
+task step-proximity-landmark-stream
+  take entries, like list landmark-stream-entry
+  take camera-east-meters, like float
+  take camera-north-meters, like float
+  take current-frame, like number
+  take configuration, like proximity-stream-configuration
+  like proximity-stream-step-result
+
+  firm count, entries.length
+
+  # Guarantee `evict-radius >= load-radius` so hysteresis stays intact.
+  firm safe-evict-radius
+    fork
+      case
+        is-minimum configuration.evict-radius-meters
+          configuration.load-radius-meters
+
+        configuration.evict-radius-meters
+      miss
+        configuration.load-radius-meters
+
+  firm safe-skyline-radius
+    fork
+      case is-minimum(configuration.skyline-radius-meters, safe-evict-radius)
+        configuration.skyline-radius-meters
+      miss
+        safe-evict-radius
+
+  flex candidates, like list scored-landmark-candidate
+    make list
+
+  flex assigned-tiers, like list landmark-stream-tier
+    make list
+
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, count)
+    firm entry, entries.get(scan-index)
+    firm delta-east, subtract(entry.east-meters, camera-east-meters)
+    firm delta-north, subtract(entry.north-meters, camera-north-meters)
+    firm distance
+      square-root
+        add(multiply(delta-east, delta-east), multiply(delta-north, delta-north))
+    firm was-near, is-near-detail-tier(entry.current-tier)
+
+    firm wants-near
+      fork
+        case was-near
+          is-maximum(distance, safe-evict-radius)
+        miss
+          is-maximum(distance, configuration.load-radius-meters)
+
+    firm wants-skyline, is-maximum(distance, safe-skyline-radius)
+
+    candidates.push
+      make scored-landmark-candidate
+        bind entry-index, scan-index
+        bind distance-meters, distance
+        bind desired-near, wants-near
+        bind desired-skyline, wants-skyline
+        bind was-near
+
+    assigned-tiers.push(make tier-unloaded)
+
+    save scan-index, add(scan-index, 1)
+
+  firm ordered, sort-candidates-by-distance(candidates)
+
+  flex active-triangles, 0
+  flex active-vram, 0.0
+  flex budget-demoted, 0
+
+  # Pass 1: admit closest near-detail landmarks strictly within
+  # simultaneous triangle and VRAM ceilings.
+  walk ordered
+    take candidate
+
+    case candidate.desired-near
+      firm entry, entries.get(candidate.entry-index)
+      firm projected-triangles
+        add(active-triangles, entry.near-triangle-count)
+      firm projected-vram, add(active-vram, entry.near-vram-megabytes)
+
+      firm fits-near
+        and
+          is-maximum(projected-triangles, configuration.maximum-triangles)
+          is-maximum(projected-vram, configuration.maximum-vram-megabytes)
+
+      fork
+        case fits-near
+          assigned-tiers.set(candidate.entry-index, make tier-near-detail)
+
+          save active-triangles, projected-triangles
+          save active-vram, projected-vram
+        miss
+          save budget-demoted, add(budget-demoted, 1)
+
+  # Pass 2: admit far-skyline stand-ins for landmarks inside the skyline
+  # ring (including any near-detail landmark demoted by budget) while
+  # staying strictly inside the simultaneous ceilings.
+  walk ordered
+    take candidate
+
+    firm current-assignment, assigned-tiers.get(candidate.entry-index)
+
+    case
+      and
+        not(is-near-detail-tier(current-assignment))
+        candidate.desired-skyline
+
+      firm entry, entries.get(candidate.entry-index)
+
+      firm projected-triangles
+        add(active-triangles, entry.far-triangle-count)
+
+      firm projected-vram, add(active-vram, entry.far-vram-megabytes)
+
+      firm fits-skyline
+        and
+          is-maximum(projected-triangles, configuration.maximum-triangles)
+          is-maximum(projected-vram, configuration.maximum-vram-megabytes)
+
+      case fits-skyline
+        assigned-tiers.set(candidate.entry-index, make tier-far-skyline)
+
+        save active-triangles, projected-triangles
+        save active-vram, projected-vram
+
+  flex updated-entries, like list landmark-stream-entry
+    make list
+
+  flex near-count, 0
+  flex skyline-count, 0
+  flex unloaded-count, 0
+  flex write-index, 0
+
+  walk case, is-below(write-index, count)
+    firm entry, entries.get(write-index)
+    firm tier, assigned-tiers.get(write-index)
+
+    sift tier
+      case tier-near-detail
+        save near-count, add(near-count, 1)
+      case tier-far-skyline
+        save skyline-count, add(skyline-count, 1)
+      case tier-unloaded
+        save unloaded-count, add(unloaded-count, 1)
+
+    firm next-frame
+      fork
+        case is-near-detail-tier(tier)
+          current-frame
+        miss
+          entry.last-used-frame
+
+    updated-entries.push
+      make landmark-stream-entry
+        bind landmark-identifier, entry.landmark-identifier
+        bind east-meters, entry.east-meters
+        bind north-meters, entry.north-meters
+        bind near-triangle-count, entry.near-triangle-count
+        bind near-vram-megabytes, entry.near-vram-megabytes
+        bind far-triangle-count, entry.far-triangle-count
+        bind far-vram-megabytes, entry.far-vram-megabytes
+        bind current-tier, tier
+        bind last-used-frame, next-frame
+
+    save write-index, add(write-index, 1)
+
+  back
+    make proximity-stream-step-result
+      bind entries, updated-entries
+      bind near-detail-count, near-count
+      bind far-skyline-count, skyline-count
+      bind unloaded-count
+      bind active-triangle-count, active-triangles
+      bind active-vram-megabytes, active-vram
+      bind budget-demoted-count, budget-demoted
+
+# Normalize a compass heading in degrees into `[0.0, 360.0)`.
+task normalize-facing-degrees
+  take degrees, like float
+  like float
+
+  flex angle, degrees
+  flex guard, 0
+
+  walk case, and(is-below(angle, 0.0), is-below(guard, 64))
+    save angle, add(angle, 360.0)
+    save guard, add(guard, 1)
+
+  save guard, 0
+
+  walk case
+    and
+      is-minimum(angle, 360.0)
+      is-below(guard, 64)
+
+    save angle, subtract(angle, 360.0)
+    save guard, add(guard, 1)
+
+  back angle
+
+# Format a surface camera pose into a zero-key embeddable URL query
+# parameter `?at=latitude,longitude,height,facing` via declarative
+# streaming `lace`.
+lace format-camera-query-state
+  take pose, like surface-camera-pose
+
+  '?at={to-fixed(pose.latitude-degrees, 5)},{to-fixed(pose.longitude-degrees, 5)},{to-fixed(pose.height-meters, 2)},{to-fixed(normalize-facing-degrees(pose.facing-degrees), 1)}'
+
+# Parse a zero-key embeddable surface camera URL or query string
+# containing `?at=lat,lon,height,facing` into a validated
+# `surface-camera-pose`.
+task parse-camera-query-state
+  take raw-query, like text
+  like maybe surface-camera-pose
+
+  firm cleaned, raw-query.trim()
+
+  case is-absent(cleaned)
+    back make none
+
+  firm query-parts, split(cleaned, '?')
+
+  firm parameter-string
+    fork
+      case is-above(query-parts.length, 1)
+        query-parts.get(1)
+      miss
+        query-parts.get(0)
+
+  firm hash-stripped, split(parameter-string, '#').get(0)
+  firm pairs, split(hash-stripped, '&')
+
+  flex at-value, ''
+
+  walk pairs
+    take pair
+
+    case starts-with(pair, 'at=')
+      save at-value, strip-prefix(pair, 'at=')
+
+  case is-absent(at-value)
+    back make none
+
+  firm fields, split(at-value, ',')
+
+  case is-different(fields.length, 4)
+    back make none
+
+  firm maybe-latitude, read-number(trim(fields.get(0)))
+  firm maybe-longitude, read-number(trim(fields.get(1)))
+  firm maybe-height, read-number(trim(fields.get(2)))
+  firm maybe-facing, read-number(trim(fields.get(3)))
+
+  sift maybe-latitude
+    case some
+      take value, name latitude
+
+      sift maybe-longitude
+        case some
+          take value, name longitude
+
+          sift maybe-height
+            case some
+              take value, name height
+
+              sift maybe-facing
+                case some
+                  take value, name facing
+
+                  firm valid-range
+                    and
+                      is-minimum(latitude, -90.0)
+                      is-maximum(latitude, 90.0)
+                      is-minimum(longitude, -180.0)
+                      is-maximum(longitude, 180.0)
+                      is-minimum(height, 0.0)
+
+                  case not(valid-range)
+                    back make none
+
+                  back
+                    make some
+                      bind value
+                        make surface-camera-pose
+                          bind latitude-degrees, latitude
+                          bind longitude-degrees, longitude
+                          bind height-meters, height
+                          bind facing-degrees, normalize-facing-degrees(facing)
+                case none
+                  back make none
+            case none
+              back make none
+        case none
+          back make none
+    case none
+      back make none
+
+# Evaluate seamless cross-region roaming preload and datum-preserving
+# kinematic handoff between two neighboring regions.
+task evaluate-region-roaming-handoff
+  take player, like roaming-player-kinematics
+  take current-region, like roaming-region-descriptor
+  take neighbor-region, like roaming-region-descriptor
+  take preload-distance-meters, like float
+  like region-handoff-result
+
+  firm safe-preload
+    fork
+      case is-above(preload-distance-meters, 0.0)
+        preload-distance-meters
+      miss
+        default-region-preload-distance-meters
+
+  firm axis-east
+    subtract neighbor-region.center-east-meters
+      current-region.center-east-meters
+  firm axis-north
+    subtract neighbor-region.center-north-meters
+      current-region.center-north-meters
+  firm axis-length
+    square-root
+      add(multiply(axis-east, axis-east), multiply(axis-north, axis-north))
+
+  case is-maximum(axis-length, 0.001)
+    back
+      make region-handoff-result
+        bind player
+        bind distance-to-border-meters, current-region.half-extent-meters
+        bind should-preload-neighbor, false
+        bind handoff-completed, false
+
+  firm unit-east, divide(axis-east, axis-length)
+  firm unit-north, divide(axis-north, axis-length)
+  firm offset-east
+    subtract(player.east-meters, current-region.center-east-meters)
+  firm offset-north
+    subtract(player.north-meters, current-region.center-north-meters)
+  firm projection
+    add multiply(offset-east, unit-east), multiply(offset-north, unit-north)
+  firm distance-to-border
+    subtract(current-region.half-extent-meters, projection)
+  firm should-preload, is-maximum(distance-to-border, safe-preload)
+
+  # When the player crosses the border (`distance-to-border < 0`), hand
+  # off active ownership and preserve true sea-level altitude across the
+  # neighbor's datum shift without altering velocity or heading.
+  case is-below(distance-to-border, 0.0)
+    firm datum-shift
+      subtract current-region.sea-level-datum-meters
+        neighbor-region.sea-level-datum-meters
+
+    firm transferred-player
+      make roaming-player-kinematics
+        bind east-meters, player.east-meters
+        bind north-meters, player.north-meters
+        bind elevation-meters, add(player.elevation-meters, datum-shift)
+        bind velocity-east-meters-per-second
+          player.velocity-east-meters-per-second
+        bind velocity-north-meters-per-second
+          player.velocity-north-meters-per-second
+        bind heading-degrees, player.heading-degrees
+        bind active-region-identifier, neighbor-region.region-identifier
+
+    back
+      make region-handoff-result
+        bind player, transferred-player
+        bind distance-to-border-meters, distance-to-border
+        bind should-preload-neighbor, true
+        bind handoff-completed, true
+
+  back
+    make region-handoff-result
+      bind player
+      bind distance-to-border-meters, distance-to-border
+      bind should-preload-neighbor, should-preload
+      bind handoff-completed, false
+
+# Format a landmark stream tier into a canonical JSON label.
+task landmark-tier-label
+  take tier, like landmark-stream-tier
+  like text
+
+  sift tier
+    case tier-near-detail
+      back 'near-detail'
+    case tier-far-skyline
+      back 'far-skyline'
+    case tier-unloaded
+      back 'unloaded'
+
+# Quote a string as a valid RFC 8259 JSON string literal for `lace`.
+task quote-stream-json-text
+  take value, like text
+  like text
+
+  back format(from-text(value))
+
+# Emit compact RFC 8259 JSON telemetry for a proximity landmark
+# streaming step via declarative streaming `lace`.
+lace render-landmark-stream-json
+  mark braces, 2
+  take step-result, like proximity-stream-step-result
+
+  '{"near_detail_count":{{step-result.near-detail-count}},'
+  '"far_skyline_count":{{step-result.far-skyline-count}},'
+  '"unloaded_count":{{step-result.unloaded-count}},'
+  '"active_triangle_count":{{step-result.active-triangle-count}},'
+  '"budget_demoted_count":{{step-result.budget-demoted-count}},'
+  '"entries":['
+  walk step-result.entries
+    take entry
+
+    join ','
+    '{"identifier":{{quote-stream-json-text(entry.landmark-identifier)}},'
+    '"tier":{{quote-stream-json-text(landmark-tier-label(entry.current-tier))}}}'
+  ']}'

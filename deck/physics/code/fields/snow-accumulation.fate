@@ -1,0 +1,542 @@
+# Wind-Drifted Snowpack, Sloughing, Melt Metamorphism, and
+# Compaction (`@fate/physics/fields/snow-accumulation`).
+#
+# Models alpine snowpack evolution in pure Fate:
+#   1. Wind-drifted snow deposition (leeward accumulation and windward scour)
+#   2. Slope-threshold avalanching and sloughing conserving snow mass on a 2D grid
+#   3. Solar melt metamorphism (grain radius coarsening and albedo darkening)
+#   4. Footstep compaction increasing bulk snow density while conserving SWE
+mark stable
+
+load @fate/base/float
+  find exponent
+  find square-root
+  find tangent
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/math
+  find clamp-float
+
+firm ice-density, 917.0
+
+firm fresh-snow-density, 110.0
+
+firm water-density, 1000.0
+
+firm snow-melt-latent-heat, 334000.0
+
+# Persistent physical state of a snowpack column.
+form snowpack-column-state
+  link depth-meters, like float
+  link density-kilograms-per-cubic-meter, like float
+  link grain-radius-millimeters, like float
+  link liquid-water-fraction, like float
+  link temperature-kelvin, like float
+
+# Atmospheric and terrain forcing driving snow evolution.
+form snow-forcing
+  link snowfall-meters-per-hour, like float
+  link wind-speed-meters-per-second, like float
+  link wind-slope-alignment, like float
+  link air-temperature-kelvin, like float
+  link solar-irradiance-watts-per-square-meter, like float
+  link slope-radians, like float
+  link critical-slough-radians, like float
+
+# Diagnostics emitted after advancing a snowpack column.
+form snow-step-result
+  link next-state, like snowpack-column-state
+  link effective-deposition-meters, like float
+  link sloughed-depth-meters, like float
+  link melted-water-meters, like float
+  link surface-albedo, like float
+  link water-equivalent-meters, like float
+
+# 2D slope-coupled snowpack grid supporting mass-conserving
+# avalanching.
+form snow-terrain-grid
+  link width, like number
+  link height, like number
+  link cell-size-meters, like float
+  link bed-elevations, like list float
+  link depths, like list float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task copy-float-list, mark private
+  take source, like list float
+  like list float
+
+  flex output, like list float
+    make list
+
+  walk source
+    take value
+
+    output.push(value)
+
+  back output
+
+# Compute snow water equivalent
+# `SWE = depth * density / rho_water` in meters.
+task compute-snow-water-equivalent
+  take state, like snowpack-column-state
+  like float
+
+  firm depth, positive-floor(state.depth-meters, 0.0)
+
+  firm density
+    positive-floor(state.density-kilograms-per-cubic-meter, 50.0)
+
+  back divide(multiply(depth, density), water-density)
+
+# Compute broadband optical snow albedo decreasing with grain
+# radius coarsening.
+task compute-snow-albedo
+  take grain-radius-millimeters, like float
+  take liquid-water-fraction, like float
+  like float
+
+  firm safe-grain
+    clamp-float
+      bind value, grain-radius-millimeters
+      bind minimum-value, 0.05
+      bind maximum-value, 5.0
+
+  firm safe-wet
+    clamp-float
+      bind value, liquid-water-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 0.25
+
+  # Fresh fine grains (~0.1 mm) reflect ~0.88; coarse wet firn
+  # (~2 mm) drops toward ~0.55.
+  firm grain-darkening, multiply(0.16, square-root(safe-grain))
+  firm wet-darkening, multiply(0.28, safe-wet)
+
+  back
+    clamp-float
+      bind value, subtract(subtract(0.92, grain-darkening), wet-darkening)
+      bind minimum-value, 0.42
+      bind maximum-value, 0.92
+
+# Construct a fresh cold dry snowpack column.
+task make-fresh-snowpack-column
+  take initial-depth-meters, like float
+  like snowpack-column-state
+
+  back
+    make snowpack-column-state
+      bind depth-meters, positive-floor(initial-depth-meters, 0.0)
+      bind density-kilograms-per-cubic-meter, fresh-snow-density
+      bind grain-radius-millimeters, 0.12
+      bind liquid-water-fraction, 0.0
+      bind temperature-kelvin, 268.0
+
+# Compact a snowpack column under boot or wheel bearing pressure
+# while strictly conserving snow water equivalent
+# (`depth * density == constant`).
+task apply-footstep-compaction
+  take state, like snowpack-column-state
+  take bearing-pressure-kilopascals, like float
+  like snowpack-column-state
+
+  firm depth, positive-floor(state.depth-meters, 0.0)
+
+  case is-maximum(depth, 0.0001)
+    back state
+
+  firm pressure, positive-floor(bearing-pressure-kilopascals, 0.0)
+
+  firm initial-density
+    clamp-float
+      bind value, state.density-kilograms-per-cubic-meter
+      bind minimum-value, 80.0
+      bind maximum-value, 650.0
+
+  firm swe-mass, multiply(depth, initial-density)
+
+  firm compaction-fraction
+    clamp-float
+      bind value
+        subtract(1.0, exponent(subtract(0.0, divide(pressure, 45.0))))
+      bind minimum-value, 0.0
+      bind maximum-value, 0.85
+
+  firm target-density
+    add initial-density
+      multiply(subtract(580.0, initial-density), compaction-fraction)
+
+  firm next-density
+    clamp-float
+      bind value, target-density
+      bind minimum-value, initial-density
+      bind maximum-value, 650.0
+
+  firm next-depth, divide(swe-mass, next-density)
+
+  back
+    make snowpack-column-state
+      bind depth-meters, next-depth
+      bind density-kilograms-per-cubic-meter, next-density
+      bind grain-radius-millimeters, state.grain-radius-millimeters
+      bind liquid-water-fraction, state.liquid-water-fraction
+      bind temperature-kelvin, state.temperature-kelvin
+
+# Advance a snowpack column through wind-drifted snowfall, slope
+# sloughing, solar melt metamorphism, and grain radius growth.
+task step-snowpack-column
+  take state, like snowpack-column-state
+  take forcing, like snow-forcing
+  take step-seconds, like float
+  like snow-step-result
+
+  firm dt, positive-floor(step-seconds, 0.0)
+  firm dt-hours, divide(dt, 3600.0)
+
+  # Wind-drift catch: positive wind-slope-alignment indicates
+  # sheltered leeward drift, negative alignment indicates
+  # windward ridge scour.
+  firm clamped-alignment
+    clamp-float
+      bind value, forcing.wind-slope-alignment
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+  firm wind-factor
+    clamp-float
+      bind value
+        divide(positive-floor(forcing.wind-speed-meters-per-second, 0.0), 12.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.5
+
+  firm drift-multiplier
+    clamp-float
+      bind value
+        add(1.0, multiply(multiply(0.55, wind-factor), clamped-alignment))
+      bind minimum-value, 0.2
+      bind maximum-value, 2.2
+
+  firm raw-deposition
+    multiply positive-floor(forcing.snowfall-meters-per-hour, 0.0)
+      multiply(dt-hours, drift-multiplier)
+
+  # Blend existing column mass with fresh low-density snow.
+  firm old-depth, positive-floor(state.depth-meters, 0.0)
+
+  firm old-density
+    positive-floor(state.density-kilograms-per-cubic-meter, 80.0)
+
+  firm combined-depth, add(old-depth, raw-deposition)
+
+  flex next-density, old-density
+  flex next-grain, positive-floor(state.grain-radius-millimeters, 0.08)
+
+  case is-above(combined-depth, 0.0001)
+    firm old-mass, multiply(old-depth, old-density)
+    firm new-mass, multiply(raw-deposition, fresh-snow-density)
+    save next-density, divide(add(old-mass, new-mass), combined-depth)
+
+    save next-grain
+      divide
+        add(multiply(old-depth, next-grain), multiply(raw-deposition, 0.12))
+        combined-depth
+
+  # Slope-threshold sloughing/avalanching above critical angle.
+  firm critical-slope
+    positive-floor(forcing.critical-slough-radians, 0.35)
+
+  flex sloughed-depth, 0.0
+
+  case is-above(forcing.slope-radians, critical-slope)
+    firm excess-slope, subtract(forcing.slope-radians, critical-slope)
+
+    firm slough-fraction
+      clamp-float
+        bind value
+          subtract 1.0
+            exponent(subtract(0.0, multiply(multiply(excess-slope, 2.4), dt-hours)))
+        bind minimum-value, 0.0
+        bind maximum-value, 0.92
+
+    save sloughed-depth, multiply(combined-depth, slough-fraction)
+
+  firm after-slough-depth
+    positive-floor(subtract(combined-depth, sloughed-depth), 0.0)
+
+  # Solar and warm-air melt metamorphism.
+  firm albedo
+    compute-snow-albedo
+      bind grain-radius-millimeters, next-grain
+      bind liquid-water-fraction, state.liquid-water-fraction
+
+  firm absorbed-solar
+    multiply
+      positive-floor(forcing.solar-irradiance-watts-per-square-meter, 0.0)
+      subtract(1.0, albedo)
+
+  firm warm-air-excess
+    positive-floor(subtract(forcing.air-temperature-kelvin, 273.15), 0.0)
+
+  firm sensible-melt-flux, multiply(14.0, warm-air-excess)
+
+  firm total-melt-energy
+    multiply(add(absorbed-solar, sensible-melt-flux), dt)
+
+  firm melt-water-potential
+    divide total-melt-energy, multiply(water-density, snow-melt-latent-heat)
+
+  # Only melt when air is warm or solar flux is strong enough to
+  # bring snow toward 273.15 K.
+  flex next-temp, state.temperature-kelvin
+
+  case is-above(forcing.air-temperature-kelvin, next-temp)
+    firm warm-rate
+      clamp-float
+        bind value, multiply(dt-hours, 0.45)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    save next-temp
+      add next-temp
+        multiply(subtract(forcing.air-temperature-kelvin, next-temp), warm-rate)
+
+  case is-above(next-temp, 273.15)
+    save next-temp, 273.15
+
+  flex melted-water, 0.0
+  flex next-depth, after-slough-depth
+  flex next-liquid, state.liquid-water-fraction
+
+  case
+    and
+      is-above(after-slough-depth, 0.0)
+      is-above(add(warm-air-excess, divide(absorbed-solar, 90.0)), 0.1)
+
+    firm column-swe
+      divide(multiply(after-slough-depth, next-density), water-density)
+
+    save melted-water
+      clamp-float
+        bind value, melt-water-potential
+        bind minimum-value, 0.0
+        bind maximum-value, column-swe
+
+    firm melted-depth
+      divide(multiply(melted-water, water-density), next-density)
+
+    save next-depth
+      positive-floor(subtract(after-slough-depth, melted-depth), 0.0)
+
+    save next-liquid
+      clamp-float
+        bind value
+          add(state.liquid-water-fraction, multiply(melted-water, 6.5))
+        bind minimum-value, 0.0
+        bind maximum-value, 0.22
+
+    # Wet solar metamorphism accelerates grain coarsening
+    # (`dr/dt` grows with liquid water).
+    firm grain-growth
+      multiply(add(0.03, multiply(1.4, next-liquid)), dt-hours)
+
+    save next-grain
+      clamp-float
+        bind value, add(next-grain, grain-growth)
+        bind minimum-value, 0.08
+        bind maximum-value, 4.5
+
+    # Melt-freeze settling densifies remaining snowpack.
+    save next-density
+      clamp-float
+        bind value, add(next-density, multiply(28.0, dt-hours))
+        bind minimum-value, 80.0
+        bind maximum-value, 580.0
+
+  firm next-state
+    make snowpack-column-state
+      bind depth-meters, next-depth
+      bind density-kilograms-per-cubic-meter, next-density
+      bind grain-radius-millimeters, next-grain
+      bind liquid-water-fraction, next-liquid
+      bind temperature-kelvin, next-temp
+
+  firm next-albedo
+    compute-snow-albedo
+      bind grain-radius-millimeters, next-grain
+      bind liquid-water-fraction, next-liquid
+
+  back
+    make snow-step-result
+      bind next-state
+      bind effective-deposition-meters, raw-deposition
+      bind sloughed-depth-meters, sloughed-depth
+      bind melted-water-meters, melted-water
+      bind surface-albedo, next-albedo
+      bind water-equivalent-meters, compute-snow-water-equivalent(next-state)
+
+# Perform one conservative 4-neighbor slope-threshold avalanche
+# relaxation step on a 2D snow terrain grid, transferring excess
+# snow strictly downhill.
+task step-snow-avalanche-grid
+  take grid, like snow-terrain-grid
+  take critical-slope-radians, like float
+  take relaxation-rate, like float
+  like snow-terrain-grid
+
+  firm cell-count, multiply(grid.width, grid.height)
+  firm safe-dx, positive-floor(grid.cell-size-meters, 0.05)
+
+  firm clamped-critical-slope
+    clamp-float
+      bind value, critical-slope-radians
+      bind minimum-value, 0.2
+      bind maximum-value, 1.35
+
+  firm critical-drop, multiply(safe-dx, tangent(clamped-critical-slope))
+
+  firm safe-rate
+    clamp-float
+      bind value, relaxation-rate
+      bind minimum-value, 0.05
+      bind maximum-value, 0.45
+
+  flex delta-snow, like list float
+    make list
+
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, cell-count)
+    delta-snow.push(0.0)
+
+    save initial-index, add(initial-index, 1)
+
+  flex cell-y, 0
+
+  walk case, is-below(cell-y, grid.height)
+    flex cell-x, 0
+
+    walk case, is-below(cell-x, grid.width)
+      firm index, add(multiply(cell-y, grid.width), cell-x)
+      firm local-snow, grid.depths.get(index)
+
+      case is-above(local-snow, 0.0001)
+        firm local-surface, add(grid.bed-elevations.get(index), local-snow)
+        flex excess-left, 0.0
+        flex excess-right, 0.0
+        flex excess-up, 0.0
+        flex excess-down, 0.0
+
+        case is-above(cell-x, 0)
+          firm left-index, subtract(index, 1)
+
+          firm drop
+            subtract local-surface
+              add(grid.bed-elevations.get(left-index), grid.depths.get(left-index))
+
+          case is-above(drop, critical-drop)
+            save excess-left, subtract(drop, critical-drop)
+
+        case is-below(add(cell-x, 1), grid.width)
+          firm right-index, add(index, 1)
+
+          firm drop
+            subtract local-surface
+              add(grid.bed-elevations.get(right-index), grid.depths.get(right-index))
+
+          case is-above(drop, critical-drop)
+            save excess-right, subtract(drop, critical-drop)
+
+        case is-above(cell-y, 0)
+          firm up-index, subtract(index, grid.width)
+
+          firm drop
+            subtract local-surface
+              add(grid.bed-elevations.get(up-index), grid.depths.get(up-index))
+
+          case is-above(drop, critical-drop)
+            save excess-up, subtract(drop, critical-drop)
+
+        case is-below(add(cell-y, 1), grid.height)
+          firm down-index, add(index, grid.width)
+
+          firm drop
+            subtract local-surface
+              add(grid.bed-elevations.get(down-index), grid.depths.get(down-index))
+
+          case is-above(drop, critical-drop)
+            save excess-down, subtract(drop, critical-drop)
+
+        firm total-excess
+          add(add(excess-left, excess-right), add(excess-up, excess-down))
+
+        case is-above(total-excess, 0.00001)
+          firm maximum-outflow, multiply(local-snow, 0.5)
+          firm desired-outflow, multiply(total-excess, safe-rate)
+          flex outflow, desired-outflow
+
+          case is-above(outflow, maximum-outflow)
+            save outflow, maximum-outflow
+
+          firm scale, divide(outflow, total-excess)
+
+          delta-snow.set(index, subtract(delta-snow.get(index), outflow))
+
+          case is-above(excess-left, 0.0)
+            firm left-index, subtract(index, 1)
+
+            delta-snow.set left-index
+              add(delta-snow.get(left-index), multiply(excess-left, scale))
+
+          case is-above(excess-right, 0.0)
+            firm right-index, add(index, 1)
+
+            delta-snow.set right-index
+              add(delta-snow.get(right-index), multiply(excess-right, scale))
+
+          case is-above(excess-up, 0.0)
+            firm up-index, subtract(index, grid.width)
+
+            delta-snow.set up-index
+              add(delta-snow.get(up-index), multiply(excess-up, scale))
+
+          case is-above(excess-down, 0.0)
+            firm down-index, add(index, grid.width)
+
+            delta-snow.set down-index
+              add(delta-snow.get(down-index), multiply(excess-down, scale))
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  flex next-depths, copy-float-list(grid.depths)
+  flex apply-index, 0
+
+  walk case, is-below(apply-index, cell-count)
+    firm updated-depth
+      positive-floor
+        add(next-depths.get(apply-index), delta-snow.get(apply-index))
+        0.0
+
+    next-depths.set(apply-index, updated-depth)
+
+    save apply-index, add(apply-index, 1)
+
+  back
+    make snow-terrain-grid
+      bind width, grid.width
+      bind height, grid.height
+      bind cell-size-meters, grid.cell-size-meters
+      bind bed-elevations, copy-float-list(grid.bed-elevations)
+      bind depths, next-depths

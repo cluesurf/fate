@@ -1,0 +1,593 @@
+# End-to-end native velocity tests covering:
+#   1. Zero-Rc unboxing of immutable local lists, stack-unboxed
+#      records, field borrows, slice views, and single-owner moves
+#   2. Zero-vtable `&T` / `&mut T` capability monomorphization
+#      wired into Rust program emission
+#   3. On-demand `FateInlineText` (24-byte <= 23B SSO) and
+#      `FateFxHasher` / `FateInternalMap` / `FateBoundaryMap`
+#      assembly in Rust modules
+#   4. Proof-backed `get_unchecked_mut` (with `debug_assert!`) and
+#      proved-exhaustive `sift` dead-fallback elimination
+#   5. Compact WASM `--stack-first` 64 KiB low-stack layout and
+#      WASM 2.0 `v128` SIMD (`0xfd` prefix) lowering.
+
+load ../support/compiling
+  find compile-choice
+  find compile-text
+  find emit-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/compile/hvm
+  find fragment-gap
+
+load @fate/compiler/compile/node
+  find expression
+  find float-type
+  find function-param
+  find number-type
+  find statement
+  find string-type
+  find type
+
+load @fate/compiler/compile/rust/assemble
+  find rust-module
+  find rust-module-input
+
+load @fate/compiler/compile/rust/emit-effects
+  find verify-zero-vtable-rust-lowering
+
+load @fate/compiler/compile/rust/program
+  find select-rust-map-constructor
+  find select-rust-map-type
+
+load @fate/compiler/compile/wasm
+  find default-wasm-release-options
+  find emit-wasm-release
+  find stack-first-wasm-release-options
+  find wasm-stack-first-bytes
+  find wasm-stack-first-data-offset
+
+load @fate/compiler/parser/diagnostic
+  find zero-span
+
+task has-octet-sequence, mark private
+  take octets, like list number
+  take pattern, like list number
+  like boolean
+
+  case is-equal(pattern.length, 0)
+    back true
+  case is-below(octets.length, pattern.length)
+    back false
+
+  firm limit, add(subtract(octets.length, pattern.length), 1)
+  flex start, 0
+
+  walk case, is-below(start, limit)
+    flex matched, true
+    flex offset, 0
+
+    walk case, is-below(offset, pattern.length)
+      case is-unequal(octets.get(add(start, offset)), pattern.get(offset))
+        save matched, false
+
+        halt
+
+      save offset, add(offset, 1)
+
+    case matched
+      back true
+
+    save start, add(start, 1)
+
+  back false
+
+task make-variable-expression, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name
+      bind span, zero-span()
+
+task make-integer-expression, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value
+      bind span, zero-span()
+
+task make-float-expression, mark private
+  take value, like float
+  like expression
+
+  back
+    make expression.float
+      bind value
+      bind span, zero-span()
+
+task make-string-expression, mark private
+  take value, like text
+  like expression
+
+  back
+    make expression.string
+      bind value
+      bind span, zero-span()
+
+task make-call-expression, mark private
+  take callee-name, like text
+  take arguments, like list expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, make-variable-expression(callee-name)
+      bind args, arguments
+      bind span, zero-span()
+
+# ---- 1. Zero-Rc immutable local list and stack-unboxed records ----
+
+firm immutable-local-list-source
+  text
+    task sum-fixed-scores
+      like number
+
+      firm scores, make list 80, 92, 100
+      firm count, scores.length
+      firm first-score, scores.get(0)
+
+      back add(count, first-score)
+
+    task leaking-scores
+      like list, like number
+
+      firm scores, make list 80, 92
+      back scores
+
+test 'immutable non-escaping local list lowers to plain Vec and slice view with zero Rc<RefCell>'
+  firm outcome
+    compile-text(immutable-local-list-source, make compile-choice)
+
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+
+  # Non-escaping `sum_fixed_scores` uses plain `Vec<i64>` and
+  # `&scores[..]` slice view without `Rc<RefCell>`.
+  want text-contains(rust, 'let scores: Vec<i64> = vec![80, 92, 100];')
+  want text-contains(rust, '(&scores[..])')
+
+  # Negative control: escaping `leaking_scores` still wraps its
+  # returned list in `Rc<RefCell<...>>`.
+  want
+    text-contains rust
+      'std::rc::Rc::new(std::cell::RefCell::new(vec![80, 92]))'
+
+firm stack-record-source
+  text
+    form local-counter
+      mark shared
+      link count, like number
+
+    task increment-local-counter
+      like number
+
+      flex tracker
+        make local-counter
+          bind count, 10
+
+      save tracker.count, 42
+      back tracker.count
+
+    task return-shared-counter
+      like local-counter
+
+      firm leaked
+        make local-counter
+          bind count, 5
+
+      back leaked
+
+test 'non-escaping shared local record unboxes to stack struct with direct borrows while escaping record stays FateShared'
+  firm outcome, compile-text(stack-record-source, make compile-choice)
+
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+
+  # Non-escaping `tracker` unboxes onto the stack and mutates
+  # via `&mut tracker` / reads via `&tracker` with zero
+  # `borrow_mut()`.
+  want
+    text-contains(rust, 'let mut tracker = LocalCounter \{ count: 10 \};')
+  want text-contains(rust, '(&mut tracker).count')
+  want text-contains(rust, '(&tracker).count')
+
+  # Negative control: escaping `leaked` keeps `FateShared::new`.
+  want text-contains(rust, 'FateShared::new(LocalCounter \{ count: 5 \})')
+
+# ---- 2. Zero-vtable capability monomorphization in Rust program pass ----
+
+firm capability-monomorph-source
+  text
+    mask database
+      task read-row
+        take key, like text
+        like text
+
+    task load-user
+      need database
+      take identifier, like text
+      like text
+
+      back identifier
+
+    task handle-request
+      take identifier, like text
+      like text
+
+      back load-user(identifier)
+
+    task feed
+      take capability, like text
+      take provider, like text
+      take body, like task, like text
+      like text
+
+      back body()
+
+    task main
+      like text
+
+      back
+        feed 'database', 'memory-db'
+          task
+            like text
+            back handle-request('user-1')
+
+test 'need/feed capability layers lower to static monomorphized Rust functions with zero dyn or Box<dyn>'
+  firm outcome
+    compile-text(capability-monomorph-source, make compile-choice)
+
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+
+  want text-contains(rust, 'pub struct MemoryDb;')
+  want text-contains(rust, 'pub fn load_user__cap_database_memory_db(')
+  want text-contains(rust, 'database_state: &MemoryDb')
+  want verify-zero-vtable-rust-lowering(rust)
+  want not(text-contains(rust, 'Box<dyn'))
+  want not(text-contains(rust, '&dyn '))
+
+# ---- 3. On-demand FateInlineText + FateFxHasher / FateBoundaryMap assembly ----
+
+test 'Rust module assembly emits FateInlineText and FxHash/SipHash helpers strictly on demand'
+  firm plain-source
+    text
+      task add-two
+        take value, like number
+        like number
+        back add(value, 2)
+
+  firm plain-outcome, compile-text(plain-source, make compile-choice)
+
+  want plain-outcome.ok
+
+  firm plain-rust, emit-text(plain-outcome, 'rust')
+
+  # Dead-code-free default: unreferenced SSO and FxHash helpers
+  # are omitted from ordinary modules.
+  want not(text-contains(plain-rust, 'pub enum FateInlineText'))
+  want not(text-contains(plain-rust, 'pub struct FateFxHasher'))
+  want not(text-contains(plain-rust, 'pub type FateBoundaryMap'))
+
+  # Auto-selection picks FxHash for internal maps and SipHash
+  # for untrusted boundary maps.
+  firm internal-map-type
+    select-rust-map-type
+      bind key-type, 'String'
+      bind value-type, 'i64'
+      bind untrusted-boundary, false
+
+  firm boundary-map-type
+    select-rust-map-type
+      bind key-type, 'String'
+      bind value-type, 'i64'
+      bind untrusted-boundary, true
+
+  want is-equal(internal-map-type, 'FateInternalMap<String, i64>')
+  want is-equal(boundary-map-type, 'FateBoundaryMap<String, i64>')
+  want
+    is-equal(select-rust-map-constructor(false), 'fate_internal_map_new()')
+  want
+    is-equal(select-rust-map-constructor(true), 'fate_boundary_map_new()')
+
+  # Demand-driven assembly emits FateInlineText and FateFxHasher
+  # when referenced in emitted Rust code.
+  flex demanded-body, like list text
+    make list
+
+  demanded-body.push 'pub fn demo() -> (FateInlineText, FateInternalMap<String, i64>, FateBoundaryMap<String, i64>) \{ (FateInlineText::from_str_value("short"), fate_internal_map_new(), fate_boundary_map_new()) \}'
+
+  flex demanded-files, like list text
+    make list
+
+  demanded-files.push('demo.fate')
+
+  firm demanded-input
+    make rust-module-input
+      bind uses, make list
+      bind body, demanded-body
+      bind body-files, demanded-files
+      bind carries, false
+      bind fills, false
+      bind budget-uses, 0
+      bind spawn-uses, 0
+      bind boxed-futures, false
+      bind text-keys, false
+      bind reuse-opened, make list
+      bind reuse-built, make list
+      bind boxed-forms, make list
+      bind payloads, make list
+      bind form-walk, make list
+      bind wake, make list
+      bind parallel-used, false
+      bind parallel-has-data, false
+      bind parallel-turns, make list
+
+  firm assembled, rust-module(demanded-input, make list)
+
+  want text-contains(assembled, 'pub enum FateInlineText')
+  want text-contains(assembled, 'pub struct FateFxHasher')
+  want text-contains(assembled, 'pub type FateInternalMap<K, V>')
+  want text-contains(assembled, 'pub type FateBoundaryMap<K, V>')
+  want text-contains(assembled, 'std::collections::hash_map::RandomState')
+
+# ---- 4. Proof-backed get_unchecked_mut and proved-exhaustive sift ----
+
+firm bounds-and-sift-source
+  text
+    form signal-color
+      case red
+      case amber
+      case green
+
+    task fill-in-bounds
+      take values, like list, like number
+      like number
+
+      flex index, 0
+
+      walk case, is-below(index, values.length)
+        values.set(index, add(index, 1))
+        save index, add(index, 1)
+
+      back values.length
+
+    task write-unproved-index
+      take values, like list, like number
+      take target-index, like number
+      take replacement, like number
+      like number
+
+      values.set(target-index, replacement)
+      back values.length
+
+    task classify-exhaustive
+      take light, like signal-color
+      like number
+
+      sift light
+        case red
+          back 1
+        case amber
+          back 2
+        case green
+          back 3
+        miss
+          back 999
+
+    task classify-partial
+      take light, like signal-color
+      like number
+
+      sift light
+        case red
+          back 1
+        miss
+          back 0
+
+test 'proved loop write emits debug_assert + get_unchecked_mut, unproved write stays guarded, exhaustive sift omits dead fallback'
+  firm outcome, compile-text(bounds-and-sift-source, make compile-choice)
+
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+
+  # Proof-verified loop-guarded write uses debug_assert! +
+  # unsafe get_unchecked_mut.
+  want text-contains(rust, '/* proof-verified: 0 <= idx < len */')
+  want text-contains(rust, 'debug_assert!(__set_index < __slice.len())')
+  want text-contains(rust, 'get_unchecked_mut(__set_index)')
+
+  # Negative control: unproved dynamic write keeps guarded
+  # bounds check (`fate_defect_at`).
+  want text-contains(rust, 'fate_defect_at("a list write at"')
+
+  # Proved-exhaustive enum sift drops unreachable fallback
+  # `999`.
+  want not(text-contains(rust, 'return 999;'))
+
+  # Negative control: partial enum sift retains `_ =>` fallback.
+  want text-contains(rust, '_ => \{')
+
+# ---- 5. Compact WASM --stack-first layout and WASM 2.0 v128 SIMD ----
+
+test 'WASM --stack-first places 64 KiB linear stack below active data segments and trap slot'
+  want is-equal(wasm-stack-first-bytes(), 65536)
+  want is-equal(wasm-stack-first-data-offset(), 66560)
+
+  flex greeting-body, like list statement
+    make list
+
+  greeting-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-string-expression('stack-first-payload')
+      bind span, zero-span()
+
+  flex program, like list statement
+    make list
+
+  program.push
+    make statement.function
+      bind name, 'greeting'
+      bind params, make list
+      bind body, greeting-body
+      bind result
+        make some
+          bind value, string-type()
+      bind generics, make list
+      bind span, zero-span()
+
+  flex gaps, like list fragment-gap
+    make list
+
+  firm artifact
+    emit-wasm-release
+      bind input, program
+      bind options, stack-first-wasm-release-options()
+      bind gaps
+
+  want is-equal(gaps.length, 0)
+  want
+    text-contains artifact.wat
+      '(global $__stack_pointer (mut i32) (i32.const 65536))'
+  want text-contains(artifact.wat, '(data (i32.const 66560)')
+  want is-equal(artifact.trap-table.slot-offset, 65536)
+  want is-equal(artifact.octets.get(0), 0)
+  want is-equal(artifact.octets.get(1), 97)
+  want is-equal(artifact.octets.get(2), 115)
+  want is-equal(artifact.octets.get(3), 109)
+
+test 'WASM 2.0 v128 SIMD lowers load, store, i8x16.eq, i8x16.bitmask, f64x2.add, and f64x2.mul with valid 0xfd opcodes'
+  flex pointer-params, like list function-param
+    make list
+
+  pointer-params.push
+    make function-param
+      bind name, 'left'
+      bind type
+        make some
+          bind value, number-type()
+
+  pointer-params.push
+    make function-param
+      bind name, 'right'
+      bind type
+        make some
+          bind value, number-type()
+
+  flex pair-arguments, like list expression
+    make list
+
+  pair-arguments.push(make-variable-expression('left'))
+  pair-arguments.push(make-variable-expression('right'))
+
+  flex sum-body, like list statement
+    make list
+
+  sum-body.push
+    make statement.let
+      bind name, 'summed'
+      bind init, make-call-expression('simd-f64x2-add', pair-arguments)
+      bind mutable, false
+      bind span, zero-span()
+      bind type, make none
+
+  flex mul-arguments, like list expression
+    make list
+
+  mul-arguments.push(make-variable-expression('summed'))
+  mul-arguments.push(make-variable-expression('right'))
+
+  sum-body.push
+    make statement.let
+      bind name, 'product'
+      bind init, make-call-expression('simd-f64x2-mul', mul-arguments)
+      bind mutable, false
+      bind span, zero-span()
+      bind type, make none
+
+  flex store-arguments, like list expression
+    make list
+
+  store-arguments.push(make-variable-expression('left'))
+  store-arguments.push(make-variable-expression('product'))
+
+  sum-body.push
+    make statement.expression
+      bind expr, make-call-expression('simd-v128-store', store-arguments)
+      bind span, zero-span()
+
+  sum-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make-call-expression('simd-u8x16-equal-mask', pair-arguments)
+      bind span, zero-span()
+
+  flex simd-program, like list statement
+    make list
+
+  simd-program.push
+    make statement.function
+      bind name, 'simd-kernel'
+      bind params, pointer-params
+      bind body, sum-body
+      bind result
+        make some
+          bind value, number-type()
+      bind generics, make list
+      bind span, zero-span()
+
+  flex gaps, like list fragment-gap
+    make list
+
+  firm artifact
+    emit-wasm-release
+      bind input, simd-program
+      bind options, default-wasm-release-options()
+      bind gaps
+
+  want is-equal(gaps.length, 0)
+  want text-contains(artifact.wat, 'v128.load')
+  want text-contains(artifact.wat, 'v128.store')
+  want text-contains(artifact.wat, 'i8x16.eq')
+  want text-contains(artifact.wat, 'i8x16.bitmask')
+  want text-contains(artifact.wat, 'f64x2.add')
+  want text-contains(artifact.wat, 'f64x2.mul')
+
+  # Verify exact binary WASM 2.0 `0xfd` (253) SIMD opcode
+  # encodings appear in the emitted binary module.
+  want has-octet-sequence artifact.octets, make list 253, 0, 0, 0
+  want has-octet-sequence artifact.octets, make list 253, 11, 0, 0
+  want has-octet-sequence artifact.octets, make list 253, 35
+  want has-octet-sequence artifact.octets, make list 253, 100
+  want has-octet-sequence artifact.octets, make list 253, 240, 1
+  want has-octet-sequence artifact.octets, make list 253, 242, 1

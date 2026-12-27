@@ -1,0 +1,788 @@
+# Declarative fail-closed HTTP request guard and abuse filter.
+mark stable
+
+load @fate/base/hash
+  find entries
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/bytes
+  find from-byte-list
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find byte-at-or
+
+load @fate/base/text
+  find contains
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+
+load @fate/base/text-builder
+  find make-text-builder
+  find text-builder
+
+# Enforcement verdict produced by the WAF request inspector.
+form waf-action
+  case allow
+  case challenge
+    link rule-identifier, like text
+    link reason, like text
+  case block
+    link rule-identifier, like text
+    link reason, like text
+    link status-code, like number
+
+# Immutable snapshot of an incoming HTTP request to inspect.
+form waf-request-snapshot
+  link method, like text
+  link path, like text
+  link query-string, like text
+  link client-ip, like text
+  link body-byte-length, like number
+  link headers
+    like hash
+      like text
+      like text
+    fall make hash
+
+# Lazily populated O(1) hash-set index for a `waf-policy`'s IP
+# allowlist, IP denylist, and allowed HTTP methods, invalidated
+# by a content fingerprint whenever policy lists change.
+form waf-policy-index, mark shared
+  link populated, like boolean
+  link fingerprint, like text
+  link allowed-ip-count, like number
+  link denied-ip-count, like number
+  link allowed-method-count, like number
+  link allowed-ip-set
+    like hash
+      like text
+      like boolean
+  link denied-ip-set
+    like hash
+      like text
+      like boolean
+  link allowed-method-set
+    like hash
+      like text
+      like boolean
+
+task empty-waf-policy-index
+  like waf-policy-index
+
+  flex empty-allowed
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex empty-denied
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex empty-methods
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back
+    make waf-policy-index
+      bind populated, false
+      bind fingerprint, ''
+      bind allowed-ip-count, 0
+      bind denied-ip-count, 0
+      bind allowed-method-count, 0
+      bind allowed-ip-set, empty-allowed
+      bind denied-ip-set, empty-denied
+      bind allowed-method-set, empty-methods
+
+# Declarative WAF policy controlling limits, IP lists, and
+# checks.
+form waf-policy
+  link dry-run, like boolean
+    fall false
+  link maximum-url-length, like number
+    fall 2048
+  link maximum-body-bytes, like number
+    fall 1048576
+  link allowed-methods, like list, like text
+    fall make list
+  link denied-ips, like list, like text
+    fall make list
+  link allowed-ips, like list, like text
+    fall make list
+  link block-traversal, like boolean
+    fall true
+  link block-dotfiles, like boolean
+    fall true
+  link block-crlf-headers, like boolean
+    fall true
+  link index, like waf-policy-index
+    fall empty-waf-policy-index()
+
+# Construct the default hardened WAF policy.
+task default-waf-policy
+  like waf-policy
+
+  flex methods, like list, like text
+    make list
+
+  methods.push('GET')
+  methods.push('HEAD')
+  methods.push('POST')
+  methods.push('PUT')
+  methods.push('PATCH')
+  methods.push('DELETE')
+  methods.push('OPTIONS')
+
+  back
+    make waf-policy
+      bind dry-run, false
+      bind maximum-url-length, 2048
+      bind maximum-body-bytes, 1048576
+      bind allowed-methods, methods
+      bind denied-ips, make list
+      bind allowed-ips, make list
+      bind block-traversal, true
+      bind block-dotfiles, true
+      bind block-crlf-headers, true
+
+task build-text-set, mark private
+  take items, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex out
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk items
+    take item
+    out.set(item, true)
+
+  back out
+
+task append-list-fingerprint, mark private
+  take builder, like text-builder
+  take items, like list, like text
+
+  builder.append('{items.length}:')
+
+  walk items
+    take item
+    builder.append('{rune-count(item)}:{item};')
+
+task compute-waf-policy-fingerprint, mark private
+  take policy, like waf-policy
+  like text
+
+  firm builder, make-text-builder()
+
+  builder.append('A|')
+  append-list-fingerprint(builder, policy.allowed-ips)
+  builder.append('|D|')
+  append-list-fingerprint(builder, policy.denied-ips)
+  builder.append('|M|')
+  append-list-fingerprint(builder, policy.allowed-methods)
+
+  back builder.finish()
+
+task ensure-waf-policy-index, mark private
+  take policy, like waf-policy
+  like waf-policy-index
+
+  firm idx, policy.index
+  firm fingerprint, compute-waf-policy-fingerprint(policy)
+
+  case
+    and
+      idx.populated
+      is-equal(idx.fingerprint, fingerprint)
+
+    back idx
+
+  save idx.allowed-ip-set, build-text-set(policy.allowed-ips)
+  save idx.denied-ip-set, build-text-set(policy.denied-ips)
+  save idx.allowed-method-set, build-text-set(policy.allowed-methods)
+  save idx.allowed-ip-count, policy.allowed-ips.length
+  save idx.denied-ip-count, policy.denied-ips.length
+  save idx.allowed-method-count, policy.allowed-methods.length
+  save idx.fingerprint, fingerprint
+  save idx.populated, true
+
+  back idx
+
+task has-crlf-or-null, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    case
+      or
+        is-equal(code, 13)
+        is-equal(code, 10)
+        is-equal(code, 0)
+
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task hex-nibble, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back add(subtract(code, 65), 10)
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back add(subtract(code, 97), 10)
+
+  back -1
+
+task decode-percent-once, mark private
+  take value, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+
+  flex out-bytes, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    fork
+      case
+        and
+          is-equal(code, 37)
+          is-below(add(index, 2), total)
+
+        firm hi, hex-nibble(byte-at-or(raw-bytes, add(index, 1), 0))
+        firm lo, hex-nibble(byte-at-or(raw-bytes, add(index, 2), 0))
+
+        fork
+          case and(is-minimum(hi, 0), is-minimum(lo, 0))
+            out-bytes.push(add(multiply(hi, 16), lo))
+            save index, add(index, 3)
+          miss
+            out-bytes.push(code)
+            save index, add(index, 1)
+      miss
+        out-bytes.push(code)
+        save index, add(index, 1)
+
+  back bytes-to-text(from-byte-list(out-bytes))
+
+task normalize-slashes, mark private
+  take value, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+
+  flex out-bytes, like list, like number
+    make list
+
+  flex index, 0
+  flex previous-was-slash, false
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+    firm normalized-code
+      fork
+        case is-equal(code, 92)
+          47
+        miss
+          code
+
+    fork
+      case is-equal(normalized-code, 47)
+        case not(previous-was-slash)
+          out-bytes.push(47)
+          save previous-was-slash, true
+      miss
+        out-bytes.push(normalized-code)
+        save previous-was-slash, false
+
+    save index, add(index, 1)
+
+  back bytes-to-text(from-byte-list(out-bytes))
+
+task has-dot-dot-segment, mark private
+  take value, like text
+  like boolean
+
+  firm normalized, normalize-slashes(value)
+  firm raw-bytes, bytes-from-text(normalized)
+  firm total, bytes-length(raw-bytes)
+
+  flex seg-start, 0
+  flex index, 0
+
+  walk case, is-maximum(index, total)
+    firm at-end, is-equal(index, total)
+    firm is-sep
+      fork
+        case at-end
+          true
+        miss
+          is-equal(byte-at-or(raw-bytes, index, 0), 47)
+
+    case is-sep
+      firm seg-len, subtract(index, seg-start)
+
+      case is-equal(seg-len, 2)
+        firm c0, byte-at-or(raw-bytes, seg-start, 0)
+        firm c1, byte-at-or(raw-bytes, add(seg-start, 1), 0)
+
+        case and(is-equal(c0, 46), is-equal(c1, 46))
+          back true
+
+      save seg-start, add(index, 1)
+
+    save index, add(index, 1)
+
+  back false
+
+task has-traversal-pattern, mark private
+  take raw-value, like text
+  take reject-double-encoding, like boolean
+  like boolean
+
+  case has-crlf-or-null(raw-value)
+    back true
+
+  firm lowered-raw, to-lower-case(raw-value)
+
+  case
+    or
+      contains(lowered-raw, '../')
+      contains(lowered-raw, '..\\')
+      contains(lowered-raw, '%2e%2e')
+      contains(lowered-raw, '%252e%252e')
+      contains(lowered-raw, '%00')
+      contains(lowered-raw, '%0d')
+      contains(lowered-raw, '%0a')
+      has-dot-dot-segment(lowered-raw)
+
+    back true
+
+  firm pass1, decode-percent-once(raw-value)
+
+  case
+    or
+      has-crlf-or-null(pass1)
+      has-dot-dot-segment(pass1)
+
+    back true
+
+  firm pass2, decode-percent-once(pass1)
+
+  case and(reject-double-encoding, is-unequal(pass2, pass1))
+    back true
+
+  case
+    or
+      has-crlf-or-null(pass2)
+      has-dot-dot-segment(pass2)
+
+    back true
+
+  firm pass3, decode-percent-once(pass2)
+
+  case
+    or
+      has-crlf-or-null(pass3)
+      has-dot-dot-segment(pass3)
+
+    back true
+
+  firm pass4, decode-percent-once(pass3)
+
+  case
+    or
+      has-crlf-or-null(pass4)
+      has-dot-dot-segment(pass4)
+
+    back true
+
+  back false
+
+task is-safe-acme-token, mark private
+  take token, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(token)
+  firm total, bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-token-sym, or(is-equal(code, 45), is-equal(code, 95))
+
+    case not(or(is-digit, is-lower, is-token-sym))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-allowed-well-known-path, mark private
+  take normalized-lower-path, like text
+  like boolean
+
+  case not(starts-with(normalized-lower-path, '/.well-known/'))
+    back false
+
+  firm total-len, rune-count(normalized-lower-path)
+  firm rest, substring(normalized-lower-path, 13, total-len)
+
+  sift rest
+    case 'security.txt'
+      back true
+    case 'openid-configuration'
+      back true
+    case 'oauth-authorization-server'
+      back true
+    case 'jwks.json'
+      back true
+    case 'assetlinks.json'
+      back true
+    case 'apple-app-site-association'
+      back true
+    case 'webauthn'
+      back true
+    case 'change-password'
+      back true
+    case 'robots.txt'
+      back true
+    miss
+      case starts-with(rest, 'acme-challenge/')
+        firm rest-len, rune-count(rest)
+        firm token, substring(rest, 15, rest-len)
+
+        back is-safe-acme-token(token)
+
+      back false
+
+task has-sensitive-dotfile, mark private
+  take raw-path, like text
+  like boolean
+
+  firm decoded, decode-percent-once(raw-path)
+  firm normalized, normalize-slashes(to-lower-case(decoded))
+
+  case starts-with(normalized, '/.well-known/')
+    back not(is-allowed-well-known-path(normalized))
+
+  case
+    or
+      contains(normalized, '/.env')
+      contains(normalized, '/.git')
+      contains(normalized, '/.htaccess')
+      contains(normalized, '/.htpasswd')
+      contains(normalized, '/wp-login.php')
+      contains(normalized, '/wp-admin')
+      contains(normalized, '/phpinfo.php')
+      contains(normalized, '/.')
+
+    back true
+
+  back false
+
+task apply-waf-verdict, mark private
+  take dry-run, like boolean
+  take rule-identifier, like text
+  take reason, like text
+  take status-code, like number
+  like waf-action
+
+  case dry-run
+    back make allow
+
+  back
+    make block
+      bind rule-identifier, rule-identifier
+      bind reason, reason
+      bind status-code, status-code
+
+# Inspect an incoming HTTP request snapshot in linear time and
+# return `allow`, `challenge`, or `block`.
+task inspect-http-request
+  take request, like waf-request-snapshot
+  take policy, like waf-policy
+  like waf-action
+
+  firm idx, ensure-waf-policy-index(policy)
+
+  # Run CRLF header injection and path traversal checks
+  # unconditionally before IP allowlist short-circuiting so
+  # trusted proxy or corporate IPs can never smuggle headers or
+  # traverse paths.
+  case policy.block-crlf-headers
+    firm header-pairs, entries(request.headers)
+
+    walk header-pairs
+      take pair
+
+      case
+        or
+          has-crlf-or-null(pair.first)
+          has-crlf-or-null(pair.second)
+
+        back
+          apply-waf-verdict
+            bind dry-run, policy.dry-run
+            bind rule-identifier, 'crlf-header-injection'
+            bind reason
+              'Header contains forbidden carriage return, newline, or null byte'
+            bind status-code, 400
+
+  case policy.block-traversal
+    case
+      or
+        has-traversal-pattern(request.path, true)
+        has-traversal-pattern(request.query-string, false)
+
+      back
+        apply-waf-verdict
+          bind dry-run, policy.dry-run
+          bind rule-identifier, 'path-traversal'
+          bind reason
+            'Request contains path traversal or null-byte smuggling sequence'
+          bind status-code, 400
+
+  case and(is-above(idx.allowed-ip-count, 0), idx.allowed-ip-set.has(request.client-ip))
+    back make allow
+  case and(is-above(idx.denied-ip-count, 0), idx.denied-ip-set.has(request.client-ip))
+    back
+      apply-waf-verdict
+        bind dry-run, policy.dry-run
+        bind rule-identifier, 'ip-denylist'
+        bind reason, 'Client IP is on the denylist'
+        bind status-code, 403
+
+  case is-above(idx.allowed-method-count, 0)
+    firm normalized-method, to-upper-case(request.method)
+
+    case not(idx.allowed-method-set.has(normalized-method))
+      back
+        apply-waf-verdict
+          bind dry-run, policy.dry-run
+          bind rule-identifier, 'disallowed-method'
+          bind reason, 'HTTP method is not permitted by policy'
+          bind status-code, 405
+
+  firm total-url-length, add(rune-count(request.path), rune-count(request.query-string))
+
+  case is-above(total-url-length, policy.maximum-url-length)
+    back
+      apply-waf-verdict
+        bind dry-run, policy.dry-run
+        bind rule-identifier, 'url-too-long'
+        bind reason, 'Request URL exceeds maximum allowed length'
+        bind status-code, 414
+  case is-above(request.body-byte-length, policy.maximum-body-bytes)
+    back
+      apply-waf-verdict
+        bind dry-run, policy.dry-run
+        bind rule-identifier, 'body-too-large'
+        bind reason, 'Request body exceeds maximum allowed byte length'
+        bind status-code, 413
+
+  case policy.block-dotfiles
+    case has-sensitive-dotfile(request.path)
+      back
+        apply-waf-verdict
+          bind dry-run, policy.dry-run
+          bind rule-identifier, 'sensitive-dotfile'
+          bind reason, 'Request targets a sensitive dotfile or scanner probe path'
+          bind status-code, 403
+
+  back make allow
+
+# ---- Formal Verification Contracts and Theorems ----
+
+# Certified token-bucket rate-limiter bounds: strictly positive
+# bucket capacity, strictly positive refill rate, and remaining
+# tokens strictly confined to `[0, capacity]`.
+form token-bucket-contract
+  link capacity, like number
+  link refill-per-second, like number
+  link remaining-tokens, like number
+  hold is-above capacity, 0
+  hold is-above refill-per-second, 0
+  hold is-minimum remaining-tokens, 0
+  hold is-maximum remaining-tokens, capacity
+
+# Certified WAF request size bounds: strictly positive maximum
+# URL length and strictly positive maximum body byte limit.
+form waf-bounds-contract
+  link maximum-url-length, like number
+  link maximum-body-bytes, like number
+  hold is-above maximum-url-length, 0
+  hold is-above maximum-body-bytes, 0
+
+# Construct a certified `token-bucket-contract` with positive
+# capacity, positive refill rate, and remaining tokens in
+# `[0, capacity]`.
+task make-token-bucket-contract
+  take capacity, like number
+  take refill-per-second, like number
+  take remaining-tokens, like number
+  lead is-above(capacity, 0)
+  lead is-above(refill-per-second, 0)
+  lead is-minimum(remaining-tokens, 0)
+  lead is-maximum(remaining-tokens, capacity)
+  like token-bucket-contract
+
+  back
+    make token-bucket-contract
+      bind capacity, capacity
+      bind refill-per-second, refill-per-second
+      bind remaining-tokens, remaining-tokens
+
+# Consume `cost >= 1` tokens from a bucket holding at least `cost`
+# tokens, proving the remaining balance stays non-negative and
+# strictly decreases.
+task consume-token-bucket
+  take remaining-tokens, like number
+  take cost, like number
+  lead is-minimum(cost, 1)
+  lead is-minimum(remaining-tokens, cost)
+  land is-minimum(back, 0)
+  land is-below(back, remaining-tokens)
+  land is-equal(back, subtract(remaining-tokens, cost))
+  like number
+
+  back subtract(remaining-tokens, cost)
+
+# Refill a token bucket by `added-tokens >= 0` capped at
+# `capacity > 0`, proving the resulting balance remains within
+# `[0, capacity]`.
+task refill-token-bucket
+  take current-tokens, like number
+  take added-tokens, like number
+  take capacity, like number
+  lead is-minimum(current-tokens, 0)
+  lead is-minimum(added-tokens, 0)
+  lead is-above(capacity, 0)
+  lead is-maximum(current-tokens, capacity)
+  land is-minimum(back, 0)
+  land is-maximum(back, capacity)
+  like number
+
+  firm summed, add(current-tokens, added-tokens)
+
+  case is-above(summed, capacity)
+    back capacity
+
+  back summed
+
+# Construct a certified `waf-bounds-contract` with strictly
+# positive URL and body limits.
+task make-waf-bounds-contract
+  take maximum-url-length, like number
+  take maximum-body-bytes, like number
+  lead is-above(maximum-url-length, 0)
+  lead is-above(maximum-body-bytes, 0)
+  like waf-bounds-contract
+
+  back
+    make waf-bounds-contract
+      bind maximum-url-length, maximum-url-length
+      bind maximum-body-bytes, maximum-body-bytes
+
+# Check whether an incoming request's URL length and body byte
+# count are both non-negative and within policy bounds.
+task is-within-waf-request-bounds
+  take url-length, like number
+  take body-bytes, like number
+  take maximum-url-length, like number
+  take maximum-body-bytes, like number
+  like boolean
+
+  back
+    and
+      and
+        is-minimum(url-length, 0)
+        is-maximum(url-length, maximum-url-length)
+      and
+        is-minimum(body-bytes, 0)
+        is-maximum(body-bytes, maximum-body-bytes)
+
+# Theorem: consuming `cost >= 1` tokens when `remaining >= cost`
+# never underflows below zero (`remaining - cost >= 0`).
+rule token-bucket-consume-non-negative
+  take remaining-tokens, like integer
+  take cost, like integer
+  lead is-minimum(cost, 1)
+  lead is-minimum(remaining-tokens, cost)
+  hold is-minimum(subtract(remaining-tokens, cost), 0)
+
+# Theorem: consuming `cost >= 1` tokens strictly decreases the
+# remaining token count (`remaining - cost < remaining`).
+rule token-bucket-consume-strictly-decreases
+  take remaining-tokens, like integer
+  take cost, like integer
+  lead is-minimum(cost, 1)
+  lead is-minimum(remaining-tokens, cost)
+  hold is-below(subtract(remaining-tokens, cost), remaining-tokens)
+
+# Theorem: adding non-negative refill tokens to a non-negative
+# bucket balance preserves non-negativity (`current + added >= 0`).
+rule token-bucket-refill-non-negative
+  take current-tokens, like integer
+  take added-tokens, like integer
+  lead is-minimum(current-tokens, 0)
+  lead is-minimum(added-tokens, 0)
+  hold is-minimum(add(current-tokens, added-tokens), 0)
+
+# Theorem: a bounded token bucket (`0 <= remaining <= capacity`
+# with `capacity > 0`) always has non-negative headroom
+# (`capacity - remaining >= 0`).
+rule token-bucket-headroom-non-negative
+  take capacity, like integer
+  take remaining-tokens, like integer
+  lead is-above(capacity, 0)
+  lead is-maximum(remaining-tokens, capacity)
+  hold is-minimum(subtract(capacity, remaining-tokens), 0)
+
+# Theorem: combined WAF URL length (`path-length + query-length`)
+# is always non-negative for non-negative component lengths.
+rule waf-url-length-non-negative
+  take path-length, like integer
+  take query-length, like integer
+  lead is-minimum(path-length, 0)
+  lead is-minimum(query-length, 0)
+  hold is-minimum(add(path-length, query-length), 0)

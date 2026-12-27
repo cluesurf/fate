@@ -1,0 +1,662 @@
+# Pure-Fate GPU stochastic light-tree importance sampling compute shader
+# (`cs_sample_light_tree`) with bounding-box spatial importance, orientation
+# cone measure, hierarchical traversal, and NEE power-heuristic MIS weight
+# lowered deterministically through `@fate/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find decl-const
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-break
+  find stmt-for-uint
+  find stmt-if
+  find stmt-if-else
+  find stmt-mul-assign
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find tern
+  find ty
+  find ty-gen
+  find un
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task make-vector4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'float4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task make-unsigned4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'uint4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task minimum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'min'
+      bind a, left
+      bind b, right
+
+task clamp-range, mark private
+  take value, like slang-expression
+  take low, like slang-expression
+  take high, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, low
+      bind c, high
+
+task dot-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'dot'
+      bind a, left
+      bind b, right
+
+task compare-of, mark private
+  take operator, like text
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, operator
+      bind left, left
+      bind right, right
+
+# ---- Structs and Bindings ----
+
+task append-light-tree-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+  like list, like slang-declaration
+
+  declarations.push
+    decl-const
+      bind type-name, 'float'
+      bind name, 'LIGHT_TREE_PI'
+      bind init-expr, lit-raw-float('3.14159265359')
+
+  declarations.push
+    decl-const
+      bind type-name, 'uint'
+      bind name, 'LIGHT_TREE_MAX_DEPTH'
+      bind init-expr, lit-uint(24)
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('uint4', 'dispatch_frame_counts'))
+  uniform-fields.push(field-plain('float4', 'scene_center_scale'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'LightTreeUniforms'
+      bind fields, uniform-fields
+
+  # 64-byte WGSL-aligned light-tree node:
+  # bounds_min_energy = (min_x, min_y, min_z, total_energy)
+  # bounds_max_cos_o  = (max_x, max_y, max_z, cos_theta_o)
+  # cone_axis_cos_e   = (axis_x, axis_y, axis_z, cos_theta_e)
+  # children_flags    = (left_child_or_light_id, right_child, is_leaf, emitter_type)
+  flex node-fields, make list
+
+  node-fields.push(field-plain('float4', 'bounds_min_energy'))
+  node-fields.push(field-plain('float4', 'bounds_max_cos_o'))
+  node-fields.push(field-plain('float4', 'cone_axis_cos_e'))
+  node-fields.push(field-plain('uint4', 'children_flags'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'LightTreeNode'
+      bind fields, node-fields
+
+  flex query-fields, make list
+
+  query-fields.push(field-plain('float4', 'shading_pos_roughness'))
+  query-fields.push(field-plain('float4', 'shading_normal_bsdf_pdf'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'LightTreeShadingQuery'
+      bind fields, query-fields
+
+  flex output-fields, make list
+
+  output-fields.push(field-plain('float4', 'sampled_position_pdf'))
+  output-fields.push(field-plain('float4', 'emission_mis_weight'))
+  output-fields.push(field-plain('uint4', 'light_index_depth'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'LightTreeSampleOutput'
+      bind fields, output-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'LightTreeUniforms')
+      bind name, 'u_light_tree'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'LightTreeNode')
+      bind name, 'light_tree_nodes'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'LightTreeShadingQuery')
+      bind name, 'shading_queries'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 3
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'LightTreeSampleOutput')
+      bind name, 'sampled_lights'
+
+  back declarations
+
+# ---- Helpers: Hash, Orientation-Cone Importance, Power MIS ----
+
+task append-light-tree-helpers, mark private
+  take declarations, like list, like slang-declaration
+  like list, like slang-declaration
+
+  flex hash-parameters, make list
+
+  hash-parameters.push(param-plain(ty('uint'), 'seed'))
+
+  flex hash-statements, make list
+
+  hash-statements.push(make-unsigned-variable('state', add-e(mul-e(id('seed'), lit-uint(747796405)), lit-uint(2891336453))))
+  hash-statements.push
+    make-unsigned-variable
+      bind name, 'word'
+      bind expression
+        mul-e
+          grp
+            compare-of
+              bind operator, '^'
+              bind left
+                grp
+                  compare-of
+                    bind operator, '>>'
+                    bind left, id('state')
+                    bind right
+                      grp
+                        add-e
+                          grp
+                            compare-of
+                              bind operator, '>>'
+                              bind left, id('state')
+                              bind right, lit-uint(28)
+                          lit-uint(4)
+              bind right, id('state')
+          lit-uint(277803737)
+  hash-statements.push
+    stmt-ret
+      compare-of
+        bind operator, '^'
+        bind left
+          grp
+            compare-of
+              bind operator, '>>'
+              bind left, id('word')
+              bind right, lit-uint(22)
+        bind right, id('word')
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('uint')
+      bind name, 'pcg_hash_light_tree'
+      bind parameters, hash-parameters
+      bind return-semantic, make none
+      bind body, hash-statements
+
+  # Conty Estevez & Kulla (2018) bounding-box + orientation-cone importance.
+  flex imp-parameters, make list
+
+  imp-parameters.push(param-plain(ty('LightTreeNode'), 'node'))
+  imp-parameters.push(param-plain(ty('float3'), 'shading_pos'))
+  imp-parameters.push(param-plain(ty('float3'), 'shading_normal'))
+
+  flex imp-statements, make list
+
+  imp-statements.push(make-float-variable('energy', maximum-of(mem(mem(id('node'), 'bounds_min_energy'), 'w'), lit-float(0.0))))
+  imp-statements.push(make-vector3-variable('bmin', mem(mem(id('node'), 'bounds_min_energy'), 'xyz')))
+  imp-statements.push(make-vector3-variable('bmax', mem(mem(id('node'), 'bounds_max_cos_o'), 'xyz')))
+  imp-statements.push(make-vector3-variable('center', mul-e(lit-float(0.5), grp(add-e(id('bmin'), id('bmax'))))))
+  imp-statements.push(make-vector3-variable('half_ext', mul-e(lit-float(0.5), grp(sub-e(id('bmax'), id('bmin'))))))
+  imp-statements.push(make-float-variable('bound_radius', maximum-of(call-1('length', id('half_ext')), lit-raw-float('1e-4'))))
+  imp-statements.push(make-vector3-variable('to_center', sub-e(id('center'), id('shading_pos'))))
+  imp-statements.push(make-float-variable('dist', call-1('length', id('to_center'))))
+  imp-statements.push(make-float-variable('clamped_dist', maximum-of(id('dist'), id('bound_radius'))))
+  imp-statements.push(make-vector3-variable('dir_to_light', div-e(id('to_center'), maximum-of(id('dist'), lit-raw-float('1e-5')))))
+  imp-statements.push
+    make-float-variable
+      bind name, 'sin_theta_u'
+      bind expression
+        clamp-range
+          bind value, div-e(id('bound_radius'), id('clamped_dist'))
+          bind low, lit-float(0.0)
+          bind high, lit-float(1.0)
+  imp-statements.push(make-float-variable('theta_u', call-1('asin', id('sin_theta_u'))))
+  imp-statements.push
+    make-float-variable
+      bind name, 'cos_theta_i'
+      bind expression
+        clamp-range
+          bind value, dot-of(id('shading_normal'), id('dir_to_light'))
+          bind low, lit-float(-1.0)
+          bind high, lit-float(1.0)
+  imp-statements.push(make-float-variable('theta_i', call-1('acos', id('cos_theta_i'))))
+  imp-statements.push(make-float-variable('theta_i_prime', maximum-of(sub-e(id('theta_i'), id('theta_u')), lit-float(0.0))))
+  imp-statements.push(make-float-variable('receiver_cos', maximum-of(call-1('cos', id('theta_i_prime')), lit-float(0.0))))
+  imp-statements.push(make-vector3-variable('cone_axis', call-1('normalize', mem(mem(id('node'), 'cone_axis_cos_e'), 'xyz'))))
+  imp-statements.push
+    make-float-variable
+      bind name, 'cos_theta_emit'
+      bind expression
+        clamp-range
+          bind value, dot-of(id('cone_axis'), un('-', id('dir_to_light')))
+          bind low, lit-float(-1.0)
+          bind high, lit-float(1.0)
+  imp-statements.push(make-float-variable('theta_emit', call-1('acos', id('cos_theta_emit'))))
+  imp-statements.push
+    make-float-variable
+      bind name, 'theta_o'
+      bind expression
+        call-1
+          'acos'
+          clamp-range
+            bind value, mem(mem(id('node'), 'bounds_max_cos_o'), 'w')
+            bind low, lit-float(-1.0)
+            bind high, lit-float(1.0)
+  imp-statements.push
+    make-float-variable
+      bind name, 'theta_e'
+      bind expression
+        call-1
+          'acos'
+          clamp-range
+            bind value, mem(mem(id('node'), 'cone_axis_cos_e'), 'w')
+            bind low, lit-float(-1.0)
+            bind high, lit-float(1.0)
+  imp-statements.push(make-float-variable('theta_prime', maximum-of(sub-e(sub-e(id('theta_emit'), id('theta_o')), id('theta_u')), lit-float(0.0))))
+  imp-statements.push
+    make-float-variable
+      bind name, 'emitter_cos'
+      bind expression
+        tern
+          bind condition, compare-of('<', id('theta_prime'), id('theta_e'))
+          bind when-true, maximum-of(call-1('cos', id('theta_prime')), lit-float(0.0))
+          bind when-false, lit-float(0.0)
+  imp-statements.push(make-float-variable('geom_term', div-e(mul-e(id('receiver_cos'), id('emitter_cos')), maximum-of(mul-e(id('clamped_dist'), id('clamped_dist')), lit-raw-float('1e-4')))))
+  imp-statements.push(stmt-ret(mul-e(id('energy'), id('geom_term'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'evaluate_light_node_importance'
+      bind parameters, imp-parameters
+      bind return-semantic, make none
+      bind body, imp-statements
+
+  # Power-heuristic MIS weight (beta = 2).
+  flex mis-parameters, make list
+
+  mis-parameters.push(param-plain(ty('float'), 'pdf_a'))
+  mis-parameters.push(param-plain(ty('float'), 'pdf_b'))
+
+  flex mis-statements, make list
+
+  mis-statements.push(make-float-variable('a2', mul-e(id('pdf_a'), id('pdf_a'))))
+  mis-statements.push(make-float-variable('b2', mul-e(id('pdf_b'), id('pdf_b'))))
+  mis-statements.push(stmt-ret(div-e(id('a2'), maximum-of(add-e(id('a2'), id('b2')), lit-raw-float('1e-12')))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'power_heuristic_mis'
+      bind parameters, mis-parameters
+      bind return-semantic, make none
+      bind body, mis-statements
+
+  back declarations
+
+# ---- Compute Entry Point ----
+
+task append-light-tree-kernel, mark private
+  take declarations, like list, like slang-declaration
+  like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 8
+      bind y, 8
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'tid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return, make list
+
+  bounds-return.push(stmt-ret-void())
+
+  flex leaf-break, make list
+
+  leaf-break.push(stmt-set(id('selected_light'), mem(mem(id('cur_node'), 'children_flags'), 'x')))
+  leaf-break.push(stmt-set(id('selected_center'), mul-e(lit-float(0.5), grp(add-e(mem(mem(id('cur_node'), 'bounds_min_energy'), 'xyz'), mem(mem(id('cur_node'), 'bounds_max_cos_o'), 'xyz'))))))
+  leaf-break.push(stmt-set(id('selected_energy'), mem(mem(id('cur_node'), 'bounds_min_energy'), 'w')))
+  leaf-break.push(stmt-set(id('traversed_depth'), id('depth')))
+  leaf-break.push(stmt-break())
+
+  flex zero-weight-break, make list
+
+  zero-weight-break.push(stmt-set(id('pmf'), lit-float(0.0)))
+  zero-weight-break.push(stmt-break())
+
+  flex choose-left, make list
+
+  choose-left.push(stmt-set(id('node_index'), id('left_idx')))
+  choose-left.push(stmt-mul-assign(id('pmf'), id('prob_left')))
+  choose-left.push(stmt-set(id('xi'), div-e(id('xi'), maximum-of(id('prob_left'), lit-raw-float('1e-6')))))
+
+  flex choose-right, make list
+
+  choose-right.push(stmt-set(id('node_index'), id('right_idx')))
+  choose-right.push(stmt-mul-assign(id('pmf'), sub-e(lit-float(1.0), id('prob_left'))))
+  choose-right.push(stmt-set(id('xi'), div-e(grp(sub-e(id('xi'), id('prob_left'))), maximum-of(sub-e(lit-float(1.0), id('prob_left')), lit-raw-float('1e-6')))))
+
+  flex loop-body, make list
+
+  loop-body.push
+    stmt-var
+      bind type-name, 'LightTreeNode'
+      bind name, 'cur_node'
+      bind init-expr, idx(id('light_tree_nodes'), id('node_index'))
+  loop-body.push(stmt-if(compare-of('!=', mem(mem(id('cur_node'), 'children_flags'), 'z'), lit-uint(0)), leaf-break))
+  loop-body.push(make-unsigned-variable('left_idx', minimum-of(mem(mem(id('cur_node'), 'children_flags'), 'x'), sub-e(id('node_count'), lit-uint(1)))))
+  loop-body.push(make-unsigned-variable('right_idx', minimum-of(mem(mem(id('cur_node'), 'children_flags'), 'y'), sub-e(id('node_count'), lit-uint(1)))))
+  loop-body.push
+    make-float-variable
+      bind name, 'imp_left'
+      bind expression
+        call-3
+          bind callee, 'evaluate_light_node_importance'
+          bind a, idx(id('light_tree_nodes'), id('left_idx'))
+          bind b, id('shading_pos')
+          bind c, id('shading_normal')
+  loop-body.push
+    make-float-variable
+      bind name, 'imp_right'
+      bind expression
+        call-3
+          bind callee, 'evaluate_light_node_importance'
+          bind a, idx(id('light_tree_nodes'), id('right_idx'))
+          bind b, id('shading_pos')
+          bind c, id('shading_normal')
+  loop-body.push(make-float-variable('imp_sum', add-e(id('imp_left'), id('imp_right'))))
+  loop-body.push(stmt-if(compare-of('<=', id('imp_sum'), lit-raw-float('1e-12')), zero-weight-break))
+  loop-body.push
+    make-float-variable
+      bind name, 'prob_left'
+      bind expression
+        clamp-range
+          bind value, div-e(id('imp_left'), id('imp_sum'))
+          bind low, lit-raw-float('1e-4')
+          bind high, lit-raw-float('0.9999')
+  loop-body.push
+    stmt-if-else
+      bind condition, compare-of('<', id('xi'), id('prob_left'))
+      bind then-stmts, choose-left
+      bind else-stmts, choose-right
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('width', mem(mem(id('u_light_tree'), 'dispatch_frame_counts'), 'x')))
+  statements.push(make-unsigned-variable('height', mem(mem(id('u_light_tree'), 'dispatch_frame_counts'), 'y')))
+  statements.push(make-unsigned-variable('frame_index', mem(mem(id('u_light_tree'), 'dispatch_frame_counts'), 'z')))
+  statements.push(make-unsigned-variable('node_count', maximum-of(mem(mem(id('u_light_tree'), 'dispatch_frame_counts'), 'w'), lit-uint(1))))
+  statements.push
+    stmt-if
+      bind condition
+        compare-of
+          bind operator, '||'
+          bind left, compare-of('>=', mem(id('tid'), 'x'), id('width'))
+          bind right, compare-of('>=', mem(id('tid'), 'y'), id('height'))
+      bind then-stmts, bounds-return
+  statements.push(make-unsigned-variable('pixel_index', add-e(mul-e(mem(id('tid'), 'y'), id('width')), mem(id('tid'), 'x'))))
+  statements.push
+    stmt-var
+      bind type-name, 'LightTreeShadingQuery'
+      bind name, 'query'
+      bind init-expr, idx(id('shading_queries'), id('pixel_index'))
+  statements.push(make-vector3-variable('shading_pos', mem(mem(id('query'), 'shading_pos_roughness'), 'xyz')))
+  statements.push(make-vector3-variable('shading_normal', call-1('normalize', mem(mem(id('query'), 'shading_normal_bsdf_pdf'), 'xyz'))))
+  statements.push(make-float-variable('bsdf_pdf', maximum-of(mem(mem(id('query'), 'shading_normal_bsdf_pdf'), 'w'), lit-float(0.0))))
+  statements.push(make-unsigned-variable('rng_hash', call-1('pcg_hash_light_tree', add-e(mul-e(id('pixel_index'), lit-uint(1973)), mul-e(id('frame_index'), lit-uint(9277))))))
+  statements.push(make-float-variable('xi', mul-e(call-1('float', id('rng_hash')), div-e(lit-float(1.0), lit-raw-float('4294967296.0')))))
+  statements.push(make-unsigned-variable('node_index', lit-uint(0)))
+  statements.push(make-unsigned-variable('selected_light', lit-uint(0)))
+  statements.push(make-unsigned-variable('traversed_depth', lit-uint(0)))
+  statements.push(make-float-variable('pmf', lit-float(1.0)))
+  statements.push(make-float-variable('selected_energy', lit-float(0.0)))
+  statements.push(make-vector3-variable('selected_center', make-vector3(lit-float(0.0), lit-float(0.0), lit-float(0.0))))
+  statements.push
+    stmt-for-uint
+      bind counter, 'depth'
+      bind limit-expr, id('LIGHT_TREE_MAX_DEPTH')
+      bind body-stmts, loop-body
+  statements.push(make-vector3-variable('light_delta', sub-e(id('selected_center'), id('shading_pos'))))
+  statements.push(make-float-variable('dist_sq', maximum-of(dot-of(id('light_delta'), id('light_delta')), lit-raw-float('1e-4'))))
+  statements.push(make-float-variable('solid_angle_pdf', mul-e(id('pmf'), div-e(id('dist_sq'), id('LIGHT_TREE_PI')))))
+  statements.push
+    make-float-variable
+      bind name, 'mis_weight'
+      bind expression
+        call-2
+          bind callee, 'power_heuristic_mis'
+          bind a, id('solid_angle_pdf')
+          bind b, id('bsdf_pdf')
+  statements.push
+    stmt-var
+      bind type-name, 'LightTreeSampleOutput'
+      bind name, 'result_sample'
+      bind init-expr, idx(id('sampled_lights'), id('pixel_index'))
+  statements.push
+    stmt-set
+      bind target, mem(id('result_sample'), 'sampled_position_pdf')
+      bind value
+        make-vector4
+          bind first, mem(id('selected_center'), 'x')
+          bind second, mem(id('selected_center'), 'y')
+          bind third, mem(id('selected_center'), 'z')
+          bind fourth, id('solid_angle_pdf')
+  statements.push
+    stmt-set
+      bind target, mem(id('result_sample'), 'emission_mis_weight')
+      bind value
+        make-vector4
+          bind first, id('selected_energy')
+          bind second, id('selected_energy')
+          bind third, id('selected_energy')
+          bind fourth, id('mis_weight')
+  statements.push
+    stmt-set
+      bind target, mem(id('result_sample'), 'light_index_depth')
+      bind value
+        make-unsigned4
+          bind first, id('selected_light')
+          bind second, id('traversed_depth')
+          bind third, id('node_index')
+          bind fourth, lit-uint(1)
+  statements.push(stmt-set(idx(id('sampled_lights'), id('pixel_index')), id('result_sample')))
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_sample_light_tree'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+  back declarations
+
+task build-light-tree-sample-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  save declarations, append-light-tree-structs-and-bindings(declarations)
+  save declarations, append-light-tree-helpers(declarations)
+  save declarations, append-light-tree-kernel(declarations)
+  back make-unit(declarations)

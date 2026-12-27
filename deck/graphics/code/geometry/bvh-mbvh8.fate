@@ -1,0 +1,697 @@
+# Pure-Fate 8-wide Compressed Wide BVH (CWBVH, Ylitie et al.
+# 2017) collapsing a binary SAH BVH2 into 8-child nodes with
+# shared origin, power-of-two per-axis quantization exponents,
+# 8-bit quantized child AABBs, and child-meta bitmasks.
+mark stable
+
+load @fate/base/float
+  find logarithm-2
+  find power
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/math
+  find make-vector-3
+  find vector-3
+
+load @fate/graphics/render/world-bvh
+  find world-bvh-node
+  find world-bvh-result
+
+firm empty-bound-positive, 1000000000000000000000000000000.0
+
+firm empty-bound-negative, -1000000000000000000000000000000.0
+
+firm maximum-wide-children, 8
+
+# One quantized child slot inside an 8-wide CWBVH node.
+# `child-meta` follows Ylitie encoding: `0` = empty, `24 + slot`
+# = internal wide node, or `(unary-count << 5) | local-offset`
+# for a leaf range.
+form cwbvh-child-slot
+  link occupied, like boolean
+  link is-leaf, like boolean
+  link target-index, like number
+  link primitive-count, like number
+  link child-meta, like number
+  link quantized-minimum-x, like number
+  link quantized-minimum-y, like number
+  link quantized-minimum-z, like number
+  link quantized-maximum-x, like number
+  link quantized-maximum-y, like number
+  link quantized-maximum-z, like number
+
+# One 8-wide compressed BVH node with shared origin,
+# power-of-two exponents, internal/leaf 8-bit bitmasks, and 8
+# quantized child slots.
+form cwbvh-wide-node
+  link origin-x, like float
+  link origin-y, like float
+  link origin-z, like float
+  link exponent-x, like number
+  link exponent-y, like number
+  link exponent-z, like number
+  link internal-mask, like number
+  link leaf-mask, like number
+  link child-count, like number
+  link slots, like list cwbvh-child-slot
+
+# Complete 8-wide compressed BVH ready for GPU/SIMD ray
+# traversal.
+form cwbvh-tree
+  link root-node, like number
+  link nodes, like list cwbvh-wide-node
+  link primitive-indices, like list number
+
+# Dequantized world-space axis-aligned bounding box for one
+# child slot.
+form cwbvh-bounds
+  link minimum-x, like float
+  link minimum-y, like float
+  link minimum-z, like float
+  link maximum-x, like float
+  link maximum-y, like float
+  link maximum-z, like float
+
+# Ray-traversal candidate hit list returned by CPU CWBVH
+# traversal.
+form cwbvh-ray-query-result
+  link visited-nodes, like number
+  link tested-slots, like number
+  link hit-leaf-indices, like list number
+  link hit-leaf-counts, like list number
+
+task minimum-wide-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-wide-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-byte-number, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+  case is-above(value, 255)
+    back 255
+
+  back value
+
+task compute-bit-weight, mark private
+  take bit-index, like number
+  like number
+
+  flex weight, 1
+  flex step, 0
+
+  walk case, is-below(step, bit-index)
+    save weight, multiply(weight, 2)
+    save step, add(step, 1)
+
+  back weight
+
+task compute-node-surface-area, mark private
+  take node, like world-bvh-node
+  like float
+
+  firm span-x, maximum-wide-float(subtract(node.max-x, node.min-x), 0.0)
+  firm span-y, maximum-wide-float(subtract(node.max-y, node.min-y), 0.0)
+  firm span-z, maximum-wide-float(subtract(node.max-z, node.min-z), 0.0)
+
+  back
+    multiply 2.0
+      add add(multiply(span-x, span-y), multiply(span-y, span-z))
+        multiply(span-z, span-x)
+
+task round-up-float, mark private
+  take value, like float
+  like float
+
+  firm floored, round-down(value)
+
+  case is-above(value, floored)
+    back add(floored, 1.0)
+
+  back floored
+
+# Compute shared power-of-two quantization exponent `e` so
+# `2^e * 255 >= span`.
+task compute-quantization-exponent, mark private
+  take span, like float
+  like number
+
+  case is-maximum(span, 0.0000000001)
+    back -127
+
+  firm raw-step, divide(span, 255.0)
+  firm exponent-value, to-number(round-up-float(logarithm-2(raw-step)))
+
+  case is-below(exponent-value, -126)
+    back -126
+  case is-above(exponent-value, 127)
+    back 127
+
+  back exponent-value
+
+task compute-exponent-scale, mark private
+  take exponent-value, like number
+  like float
+
+  case is-maximum(exponent-value, -127)
+    back 0.0
+
+  back power(2.0, to-decimal(exponent-value))
+
+task quantize-minimum-bound, mark private
+  take value, like float
+  take origin, like float
+  take scale, like float
+  like number
+
+  case is-maximum(scale, 0.0)
+    back 0
+
+  firm scaled, divide(subtract(value, origin), scale)
+  back clamp-byte-number(to-number(round-down(scaled)))
+
+task quantize-maximum-bound, mark private
+  take value, like float
+  take origin, like float
+  take scale, like float
+  like number
+
+  case is-maximum(scale, 0.0)
+    back 0
+
+  firm scaled, divide(subtract(value, origin), scale)
+  back clamp-byte-number(to-number(round-up-float(scaled)))
+
+task encode-leaf-meta-byte, mark private
+  take primitive-count, like number
+  take slot-index, like number
+  like number
+
+  flex clamped-count, primitive-count
+
+  case is-below(clamped-count, 1)
+    save clamped-count, 1
+
+  case is-above(clamped-count, 3)
+    save clamped-count, 3
+
+  # Ylitie unary encoding in top 3 bits (`1 -> 0b001`,
+  # `2 -> 0b011`, `3+ -> 0b111`) combined with 5-bit slot
+  # offset.
+  flex unary-bits, 1
+
+  case is-same(clamped-count, 2)
+    save unary-bits, 3
+
+  case is-minimum(clamped-count, 3)
+    save unary-bits, 7
+
+  back add(multiply(unary-bits, 32), modulo(slot-index, 32))
+
+task make-empty-child-slot, mark private
+  like cwbvh-child-slot
+
+  back
+    make cwbvh-child-slot
+      bind occupied, false
+      bind is-leaf, false
+      bind target-index, 0
+      bind primitive-count, 0
+      bind child-meta, 0
+      bind quantized-minimum-x, 255
+      bind quantized-minimum-y, 255
+      bind quantized-minimum-z, 255
+      bind quantized-maximum-x, 0
+      bind quantized-maximum-y, 0
+      bind quantized-maximum-z, 0
+
+task make-placeholder-wide-node, mark private
+  like cwbvh-wide-node
+
+  flex slots, like list cwbvh-child-slot
+    make list
+
+  flex slot-index, 0
+
+  walk case, is-below(slot-index, maximum-wide-children)
+    slots.push(make-empty-child-slot())
+
+    save slot-index, add(slot-index, 1)
+
+  back
+    make cwbvh-wide-node
+      bind origin-x, 0.0
+      bind origin-y, 0.0
+      bind origin-z, 0.0
+      bind exponent-x, -127
+      bind exponent-y, -127
+      bind exponent-z, -127
+      bind internal-mask, 0
+      bind leaf-mask, 0
+      bind child-count, 0
+      bind slots
+
+# Collapse a binary SAH BVH2 (`world-bvh-result`) into an 8-wide
+# CWBVH tree with conservative 8-bit quantized child bounds and
+# Ylitie child-meta masks.
+task build-cwbvh-from-bvh2
+  take binary-bvh, like world-bvh-result
+  like cwbvh-tree
+
+  flex wide-nodes, like list cwbvh-wide-node
+    make list
+
+  case is-absent(binary-bvh.nodes)
+    wide-nodes.push(make-placeholder-wide-node())
+
+    back
+      make cwbvh-tree
+        bind root-node, 0
+        bind nodes, wide-nodes
+        bind primitive-indices, binary-bvh.primitive-indices
+
+  wide-nodes.push(make-placeholder-wide-node())
+
+  flex work-wide-index, like list number
+    make list
+
+  flex work-binary-index, like list number
+    make list
+
+  work-wide-index.push(0)
+  work-binary-index.push(binary-bvh.root-node)
+
+  walk case, is-present(work-wide-index)
+    firm wide-index, work-wide-index.pop()
+    firm binary-index, work-binary-index.pop()
+    firm root-binary, binary-bvh.nodes.get(binary-index)
+
+    # Start the 8-wide frontier from the root binary node's
+    # direct children (or the root itself when the whole tree is
+    # a single leaf).
+    flex frontier, like list number
+      make list
+
+    fork
+      case is-above(root-binary.primitive-count, 0)
+        frontier.push(binary-index)
+      miss
+        frontier.push(root-binary.left-first)
+        frontier.push(add(root-binary.left-first, 1))
+
+    # Greedily expand the internal frontier child with the
+    # largest surface area until either 8 children are collected
+    # or only leaves remain.
+    flex expanding, true
+
+    walk case
+      and
+        expanding
+        is-below(frontier.length, maximum-wide-children)
+
+      flex best-slot, -1
+      flex best-area, -1.0
+      flex probe-index, 0
+
+      walk case, is-below(probe-index, frontier.length)
+        firm candidate-binary-index, frontier.get(probe-index)
+        firm candidate-node, binary-bvh.nodes.get(candidate-binary-index)
+
+        case is-same(candidate-node.primitive-count, 0)
+          firm area, compute-node-surface-area(candidate-node)
+
+          case is-above(area, best-area)
+            save best-area, area
+            save best-slot, probe-index
+
+        save probe-index, add(probe-index, 1)
+
+      fork
+        case is-below(best-slot, 0)
+          save expanding, false
+        miss
+          firm expand-binary-index, frontier.get(best-slot)
+          firm expand-node, binary-bvh.nodes.get(expand-binary-index)
+
+          frontier.set(best-slot, expand-node.left-first)
+          frontier.push(add(expand-node.left-first, 1))
+
+    # Compute exact parent AABB over all frontier children.
+    flex parent-min-x, empty-bound-positive
+    flex parent-min-y, empty-bound-positive
+    flex parent-min-z, empty-bound-positive
+    flex parent-max-x, empty-bound-negative
+    flex parent-max-y, empty-bound-negative
+    flex parent-max-z, empty-bound-negative
+    flex bound-index, 0
+
+    walk case, is-below(bound-index, frontier.length)
+      firm child-node, binary-bvh.nodes.get(frontier.get(bound-index))
+      save parent-min-x, minimum-wide-float(parent-min-x, child-node.min-x)
+      save parent-min-y, minimum-wide-float(parent-min-y, child-node.min-y)
+      save parent-min-z, minimum-wide-float(parent-min-z, child-node.min-z)
+      save parent-max-x, maximum-wide-float(parent-max-x, child-node.max-x)
+      save parent-max-y, maximum-wide-float(parent-max-y, child-node.max-y)
+      save parent-max-z, maximum-wide-float(parent-max-z, child-node.max-z)
+      save bound-index, add(bound-index, 1)
+
+    firm exponent-x
+      compute-quantization-exponent(subtract(parent-max-x, parent-min-x))
+
+    firm exponent-y
+      compute-quantization-exponent(subtract(parent-max-y, parent-min-y))
+
+    firm exponent-z
+      compute-quantization-exponent(subtract(parent-max-z, parent-min-z))
+
+    firm scale-x, compute-exponent-scale(exponent-x)
+    firm scale-y, compute-exponent-scale(exponent-y)
+    firm scale-z, compute-exponent-scale(exponent-z)
+
+    flex slots, like list cwbvh-child-slot
+      make list
+
+    flex internal-mask, 0
+    flex leaf-mask, 0
+    flex slot-index, 0
+
+    walk case, is-below(slot-index, maximum-wide-children)
+      fork
+        case is-below(slot-index, frontier.length)
+          firm child-binary-index, frontier.get(slot-index)
+          firm child-node, binary-bvh.nodes.get(child-binary-index)
+          firm bit-weight, compute-bit-weight(slot-index)
+
+          firm q-min-x
+            quantize-minimum-bound
+              bind value, child-node.min-x
+              bind origin, parent-min-x
+              bind scale, scale-x
+
+          firm q-min-y
+            quantize-minimum-bound
+              bind value, child-node.min-y
+              bind origin, parent-min-y
+              bind scale, scale-y
+
+          firm q-min-z
+            quantize-minimum-bound
+              bind value, child-node.min-z
+              bind origin, parent-min-z
+              bind scale, scale-z
+
+          firm q-max-x
+            quantize-maximum-bound
+              bind value, child-node.max-x
+              bind origin, parent-min-x
+              bind scale, scale-x
+
+          firm q-max-y
+            quantize-maximum-bound
+              bind value, child-node.max-y
+              bind origin, parent-min-y
+              bind scale, scale-y
+
+          firm q-max-z
+            quantize-maximum-bound
+              bind value, child-node.max-z
+              bind origin, parent-min-z
+              bind scale, scale-z
+
+          fork
+            case is-above(child-node.primitive-count, 0)
+              save leaf-mask, add(leaf-mask, bit-weight)
+
+              firm meta-byte
+                encode-leaf-meta-byte
+                  bind primitive-count, child-node.primitive-count
+                  bind slot-index
+
+              slots.push
+                make cwbvh-child-slot
+                  bind occupied, true
+                  bind is-leaf, true
+                  bind target-index, child-node.left-first
+                  bind primitive-count, child-node.primitive-count
+                  bind child-meta, meta-byte
+                  bind quantized-minimum-x, q-min-x
+                  bind quantized-minimum-y, q-min-y
+                  bind quantized-minimum-z, q-min-z
+                  bind quantized-maximum-x, q-max-x
+                  bind quantized-maximum-y, q-max-y
+                  bind quantized-maximum-z, q-max-z
+            miss
+              save internal-mask, add(internal-mask, bit-weight)
+              firm child-wide-index, wide-nodes.length
+
+              wide-nodes.push(make-placeholder-wide-node())
+              work-wide-index.push(child-wide-index)
+              work-binary-index.push(child-binary-index)
+
+              slots.push
+                make cwbvh-child-slot
+                  bind occupied, true
+                  bind is-leaf, false
+                  bind target-index, child-wide-index
+                  bind primitive-count, 0
+                  bind child-meta, add(24, slot-index)
+                  bind quantized-minimum-x, q-min-x
+                  bind quantized-minimum-y, q-min-y
+                  bind quantized-minimum-z, q-min-z
+                  bind quantized-maximum-x, q-max-x
+                  bind quantized-maximum-y, q-max-y
+                  bind quantized-maximum-z, q-max-z
+        miss
+          slots.push(make-empty-child-slot())
+
+      save slot-index, add(slot-index, 1)
+
+    wide-nodes.set
+      bind index, wide-index
+      bind value
+        make cwbvh-wide-node
+          bind origin-x, parent-min-x
+          bind origin-y, parent-min-y
+          bind origin-z, parent-min-z
+          bind exponent-x
+          bind exponent-y
+          bind exponent-z
+          bind internal-mask
+          bind leaf-mask
+          bind child-count, frontier.length
+          bind slots
+
+  back
+    make cwbvh-tree
+      bind root-node, 0
+      bind nodes, wide-nodes
+      bind primitive-indices, binary-bvh.primitive-indices
+
+# Dequantize one child slot's 8-bit bounds back into
+# conservative world-space floating-point AABB coordinates.
+task dequantize-cwbvh-child-bounds
+  take wide-node, like cwbvh-wide-node
+  take slot, like cwbvh-child-slot
+  like cwbvh-bounds
+
+  firm scale-x, compute-exponent-scale(wide-node.exponent-x)
+  firm scale-y, compute-exponent-scale(wide-node.exponent-y)
+  firm scale-z, compute-exponent-scale(wide-node.exponent-z)
+
+  back
+    make cwbvh-bounds
+      bind minimum-x
+        add wide-node.origin-x
+          multiply(to-decimal(slot.quantized-minimum-x), scale-x)
+      bind minimum-y
+        add wide-node.origin-y
+          multiply(to-decimal(slot.quantized-minimum-y), scale-y)
+      bind minimum-z
+        add wide-node.origin-z
+          multiply(to-decimal(slot.quantized-minimum-z), scale-z)
+      bind maximum-x
+        add wide-node.origin-x
+          multiply(to-decimal(slot.quantized-maximum-x), scale-x)
+      bind maximum-y
+        add wide-node.origin-y
+          multiply(to-decimal(slot.quantized-maximum-y), scale-y)
+      bind maximum-z
+        add wide-node.origin-z
+          multiply(to-decimal(slot.quantized-maximum-z), scale-z)
+
+task intersect-ray-axis-slab, mark private
+  take origin-component, like float
+  take direction-component, like float
+  take minimum-bound, like float
+  take maximum-bound, like float
+  take current-near, like float
+  take current-far, like float
+  like vector-3
+
+  # Returns `(valid-flag, next-near, next-far)` packed into
+  # `vector-3`.
+  case
+    and
+      is-above(direction-component, -0.00000001)
+      is-below(direction-component, 0.00000001)
+
+    case
+      or
+        is-below(origin-component, minimum-bound)
+        is-above(origin-component, maximum-bound)
+
+      back
+        make-vector-3
+          bind x, 0.0
+          bind y, current-near
+          bind z, current-far
+
+    back
+      make-vector-3
+        bind x, 1.0
+        bind y, current-near
+        bind z, current-far
+
+  firm inverse-direction, divide(1.0, direction-component)
+
+  firm first-t
+    multiply(subtract(minimum-bound, origin-component), inverse-direction)
+
+  firm second-t
+    multiply(subtract(maximum-bound, origin-component), inverse-direction)
+
+  firm slab-near, minimum-wide-float(first-t, second-t)
+  firm slab-far, maximum-wide-float(first-t, second-t)
+  firm next-near, maximum-wide-float(current-near, slab-near)
+  firm next-far, minimum-wide-float(current-far, slab-far)
+
+  case is-below(next-far, next-near)
+    back
+      make-vector-3
+        bind x, 0.0
+        bind y, next-near
+        bind z, next-far
+
+  back
+    make-vector-3
+      bind x, 1.0
+      bind y, next-near
+      bind z, next-far
+
+# Conservative ray-vs-CWBVH traversal collecting all intersected
+# leaf ranges across `[minimum-t, maximum-t]`.
+task traverse-cwbvh-ray
+  take tree, like cwbvh-tree
+  take ray-origin, like vector-3
+  take ray-direction, like vector-3
+  take minimum-t, like float
+  take maximum-t, like float
+  like cwbvh-ray-query-result
+
+  flex hit-leaf-indices, like list number
+    make list
+
+  flex hit-leaf-counts, like list number
+    make list
+
+  case is-absent(tree.nodes)
+    back
+      make cwbvh-ray-query-result
+        bind visited-nodes, 0
+        bind tested-slots, 0
+        bind hit-leaf-indices
+        bind hit-leaf-counts
+
+  flex stack, like list number
+    make list
+
+  stack.push(tree.root-node)
+
+  flex visited-nodes, 0
+  flex tested-slots, 0
+
+  walk case, is-present(stack)
+    firm node-index, stack.pop()
+    firm wide-node, tree.nodes.get node-index
+    save visited-nodes, add(visited-nodes, 1)
+    flex slot-index, 0
+
+    walk case, is-below(slot-index, maximum-wide-children)
+      firm slot, wide-node.slots.get(slot-index)
+
+      case slot.occupied
+        save tested-slots, add(tested-slots, 1)
+
+        firm bounds
+          dequantize-cwbvh-child-bounds
+            bind wide-node
+            bind slot
+
+        firm slab-x
+          intersect-ray-axis-slab
+            bind origin-component, ray-origin.x
+            bind direction-component, ray-direction.x
+            bind minimum-bound, bounds.minimum-x
+            bind maximum-bound, bounds.maximum-x
+            bind current-near, minimum-t
+            bind current-far, maximum-t
+
+        case is-above(slab-x.x, 0.5)
+          firm slab-y
+            intersect-ray-axis-slab
+              bind origin-component, ray-origin.y
+              bind direction-component, ray-direction.y
+              bind minimum-bound, bounds.minimum-y
+              bind maximum-bound, bounds.maximum-y
+              bind current-near, slab-x.y
+              bind current-far, slab-x.z
+
+          case is-above(slab-y.x, 0.5)
+            firm slab-z
+              intersect-ray-axis-slab
+                bind origin-component, ray-origin.z
+                bind direction-component, ray-direction.z
+                bind minimum-bound, bounds.minimum-z
+                bind maximum-bound, bounds.maximum-z
+                bind current-near, slab-y.y
+                bind current-far, slab-y.z
+
+            case is-above(slab-z.x, 0.5)
+              fork
+                case slot.is-leaf
+                  hit-leaf-indices.push(slot.target-index)
+                  hit-leaf-counts.push(slot.primitive-count)
+                miss
+                  stack.push(slot.target-index)
+
+      save slot-index, add(slot-index, 1)
+
+  back
+    make cwbvh-ray-query-result
+      bind visited-nodes
+      bind tested-slots
+      bind hit-leaf-indices
+      bind hit-leaf-counts

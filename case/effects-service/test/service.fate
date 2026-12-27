@@ -1,0 +1,243 @@
+# Deterministic test suite for `case/effects-service`.
+#
+# Swaps the service `host` for `memory-fs`, `fixed-clock`, and
+# `loopback-http` in 3 lines with zero mocks, zero disk writes,
+# zero sockets, and zero ambient wall-clock reads.
+
+load @fate/base/capability/fixed-clock
+  find make-fixed-clock-layer
+
+load @fate/base/capability/loopback-http
+  find make-loopback-http
+  find make-loopback-text-response
+
+load @fate/base/capability/memory-fs
+  find make-memory-fs
+
+load @fate/base/capability/narrow
+  find capability-denied
+  find denied-capabilities
+  find with-fixed-clock-layer
+  find with-loopback-http-layer
+  find with-memory-fs-layer
+
+load @fate/base/effect
+  find effect-http-request
+  find effect-http-response
+  find make-effect-http-request
+
+load @fate/base/text
+  find contains
+
+load @/service
+  find handle-service-request
+
+task accept-webhook-route, mark private
+  take request, like effect-http-request
+  like effect-http-response
+
+  back make-loopback-text-response(202, 'accepted:{request.body}')
+
+task reject-webhook-route, mark private
+  take request, like effect-http-request
+  like effect-http-response
+
+  back make-loopback-text-response(503, 'upstream-down')
+
+test 'swaps host for memory-fs, fixed-clock, and loopback-http in 3 lines'
+  firm storage, make-memory-fs()
+  firm clock, make-fixed-clock-layer(1735084800000, 1000000)
+  firm upstream, make-loopback-http()
+
+  upstream.register-route
+    bind method, 'POST'
+    bind path-pattern, '/webhooks/audit'
+    bind handler, accept-webhook-route
+
+  # 3-line deterministic host swap (zero mocks, zero ambient
+  # I/O).
+  flex host, denied-capabilities()
+  save host, with-memory-fs-layer(host, storage)
+  save host, with-fixed-clock-layer(host, clock)
+  save host, with-loopback-http-layer(host, upstream)
+
+  # 1. Health check reports exact deterministic clock timestamp.
+  firm health-request
+    make-effect-http-request
+      bind method, 'GET'
+      bind path, '/health'
+      bind body, ''
+
+  firm health-reply
+    handle-service-request
+      bind host
+      bind request, health-request
+
+  want is-same(health-reply.status, 200)
+  want is-same(health-reply.body, 'status=ok&timestamp=1735084800000')
+
+  # 2. Store an audit entry and read it back deterministically.
+  firm post-request
+    make-effect-http-request
+      bind method, 'POST'
+      bind path, '/entries'
+      bind body, 'release-042=verified'
+
+  firm post-reply
+    handle-service-request
+      bind host
+      bind request, post-request
+
+  want is-same(post-reply.status, 201)
+  want is-same(post-reply.body, 'release-042@1735084800000')
+  want is-same(storage.write-count, 1)
+
+  # 3. Advance fixed clock by 5000 ms and sync to loopback HTTP.
+  clock.advance(5000)
+
+  firm get-request
+    make-effect-http-request
+      bind method, 'GET'
+      bind path, '/entries/release-042'
+      bind body, ''
+
+  firm get-reply
+    handle-service-request
+      bind host
+      bind request, get-request
+
+  want is-same(get-reply.status, 200)
+  want is-same(get-reply.body, '1735084800000|verified')
+
+  firm sync-request
+    make-effect-http-request
+      bind method, 'POST'
+      bind path, '/sync/release-042'
+      bind body, ''
+
+  firm sync-reply
+    handle-service-request
+      bind host
+      bind request, sync-request
+
+  want is-same(sync-reply.status, 200)
+  want contains(sync-reply.body, 'synced:accepted:key=release-042')
+  want contains(sync-reply.body, 'synced_at=1735084805000')
+  want contains(sync-reply.body, 'record=1735084800000|verified')
+  want is-same(upstream.request-count, 1)
+  want is-same(upstream.exchanges.get(0).path, '/webhooks/audit')
+  want is-same(upstream.exchanges.get(0).status, 202)
+
+test 'rejects path traversal keys and propagates upstream 503 failures cleanly'
+  firm storage, make-memory-fs()
+  firm clock, make-fixed-clock-layer(1000, 0)
+  firm upstream, make-loopback-http()
+
+  upstream.register-route
+    bind method, 'POST'
+    bind path-pattern, '/webhooks/audit'
+    bind handler, reject-webhook-route
+
+  flex host, denied-capabilities()
+  save host, with-memory-fs-layer(host, storage)
+  save host, with-fixed-clock-layer(host, clock)
+  save host, with-loopback-http-layer(host, upstream)
+
+  firm traversal-request
+    make-effect-http-request
+      bind method, 'POST'
+      bind path, '/entries'
+      bind body, '../secret=escape'
+
+  firm traversal-reply
+    handle-service-request
+      bind host
+      bind request, traversal-request
+
+  want is-same(traversal-reply.status, 400)
+  want contains(traversal-reply.body, 'invalid-key')
+  want is-same(storage.write-count, 0)
+
+  firm ok-post-request
+    make-effect-http-request
+      bind method, 'POST'
+      bind path, '/entries'
+      bind body, 'audit-1=ok'
+
+  firm ok-post
+    handle-service-request
+      bind host
+      bind request, ok-post-request
+
+  want is-same(ok-post.status, 201)
+
+  firm failed-sync-request
+    make-effect-http-request
+      bind method, 'POST'
+      bind path, '/sync/audit-1'
+      bind body, ''
+
+  firm failed-sync
+    handle-service-request
+      bind host
+      bind request, failed-sync-request
+
+  want is-same(failed-sync.status, 502)
+  want contains(failed-sync.body, 'upstream-rejected')
+
+test 'snapshot and restore reproduce exact state and ungranted capabilities fail closed'
+  firm storage, make-memory-fs()
+  firm clock, make-fixed-clock-layer(9000, 0)
+  firm upstream, make-loopback-http()
+  flex host, denied-capabilities()
+  save host, with-memory-fs-layer(host, storage)
+  save host, with-fixed-clock-layer(host, clock)
+  save host, with-loopback-http-layer(host, upstream)
+  firm initial-fs, storage.snapshot()
+  firm initial-clock, clock.snapshot()
+
+  firm first-request
+    make-effect-http-request
+      bind method, 'POST'
+      bind path, '/entries'
+      bind body, 'snap=first'
+
+  firm first
+    handle-service-request
+      bind host
+      bind request, first-request
+
+  want is-same(first.status, 201)
+
+  clock.advance(2500)
+  storage.restore(initial-fs)
+  clock.restore(initial-clock)
+
+  firm after-restore-request
+    make-effect-http-request
+      bind method, 'GET'
+      bind path, '/entries/snap'
+      bind body, ''
+
+  firm after-restore
+    handle-service-request
+      bind host
+      bind request, after-restore-request
+
+  want is-same(after-restore.status, 404)
+  want is-same(clock.now-epoch-milliseconds(), 9000)
+
+  # Environment access was never granted to `host`, so touching
+  # it fails closed with `capability-denied`.
+  flex denied-caught, false
+
+  fork
+    mark unsafe
+    host.environment.read-variable 'SECRET_TOKEN'
+
+  halt take
+    take problem
+
+    save denied-caught, is-same(problem.form, 'capability-denied')
+
+  want denied-caught

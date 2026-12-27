@@ -1,0 +1,293 @@
+# Boussinesq Thermal Smoke Plume and Soot Coagulation Solver
+# (`@fate/physics/fields/smoke-buoyancy`).
+#
+# Models campfire and chimney thermal plumes with:
+#   1. Boussinesq buoyant vertical acceleration `g * (T - T_a) / T_a`
+#   2. Morton-Taylor-Turner ambient air entrainment and plume radius growth
+#   3. Smoluchowski second-order soot coagulation and particle radius growth
+#   4. Stefan-Boltzmann radiative cooling and crosswind shear bend-over
+mark stable
+
+load @fate/base/float
+  find exponent
+  find power
+  find square-root
+
+load @fate/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+firm standard-gravity, 9.80665
+
+firm stefan-boltzmann-constant, 0.00000005670374419
+
+firm air-heat-capacity, 1005.0
+
+# Campfire or chimney thermal smoke source configuration.
+form smoke-plume-source
+  link origin, like vector-3
+  link initial-radius-meters, like float
+  link exit-temperature-kelvin, like float
+  link exit-vertical-speed, like float
+  link entrainment-coefficient, like float
+  link soot-emission-density, like float
+  link coagulation-kernel, like float
+
+# Lagrangian buoyant smoke parcel evolving upward and downwind.
+form smoke-parcel-state
+  link position, like vector-3
+  link velocity, like vector-3
+  link temperature-kelvin, like float
+  link radius-meters, like float
+  link soot-number-density, like float
+  link soot-particle-radius-nanometers, like float
+  link optical-extinction, like float
+  link age-seconds, like float
+
+# Step diagnostics emitted alongside updated smoke parcel state.
+form smoke-step-result
+  link next-state, like smoke-parcel-state
+  link buoyancy-acceleration, like float
+  link entrainment-fraction, like float
+  link radiative-cooling-kelvin, like float
+  link plume-lean-angle-radians, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Construct a calibrated wood campfire smoke plume source.
+task make-campfire-smoke-source
+  take origin, like vector-3
+  like smoke-plume-source
+
+  back
+    make smoke-plume-source
+      bind origin
+      bind initial-radius-meters, 0.38
+      bind exit-temperature-kelvin, 760.0
+      bind exit-vertical-speed, 1.35
+      bind entrainment-coefficient, 0.11
+      bind soot-emission-density, 4.5
+      bind coagulation-kernel, 0.065
+
+# Initialize a smoke parcel emerging from a plume source.
+task make-initial-smoke-parcel
+  take source, like smoke-plume-source
+  like smoke-parcel-state
+
+  firm initial-velocity
+    make-vector-3
+      bind x, 0.0
+      bind y, positive-floor(source.exit-vertical-speed, 0.05)
+      bind z, 0.0
+
+  back
+    make smoke-parcel-state
+      bind position, source.origin
+      bind velocity, initial-velocity
+      bind temperature-kelvin
+        positive-floor(source.exit-temperature-kelvin, 260.0)
+      bind radius-meters, positive-floor(source.initial-radius-meters, 0.05)
+      bind soot-number-density
+        positive-floor(source.soot-emission-density, 0.0)
+      bind soot-particle-radius-nanometers, 22.0
+      bind optical-extinction, multiply(source.soot-emission-density, 0.14)
+      bind age-seconds, 0.0
+
+# Advance one buoyant smoke parcel under Boussinesq buoyancy,
+# ambient entrainment, Smoluchowski soot coagulation, radiative
+# cooling, and wind shear.
+task step-smoke-parcel
+  take parcel, like smoke-parcel-state
+  take source, like smoke-plume-source
+  take ambient-temperature-kelvin, like float
+  take crosswind-velocity, like vector-3
+  take step-seconds, like float
+  like smoke-step-result
+
+  firm dt, positive-floor(step-seconds, 0.0)
+  firm safe-ambient, positive-floor(ambient-temperature-kelvin, 180.0)
+  firm safe-radius, positive-floor(parcel.radius-meters, 0.05)
+  firm safe-temp, positive-floor(parcel.temperature-kelvin, safe-ambient)
+
+  # Boussinesq reduced gravity g' = g * (T - T_a) / T_a.
+  firm excess-kelvin, subtract(safe-temp, safe-ambient)
+
+  firm buoyancy
+    multiply(standard-gravity, divide(excess-kelvin, safe-ambient))
+
+  # Morton-Taylor-Turner ambient air entrainment rate
+  # proportional to speed / R.
+  firm relative-x, subtract(crosswind-velocity.x, parcel.velocity.x)
+  firm relative-z, subtract(crosswind-velocity.z, parcel.velocity.z)
+
+  firm slip-speed
+    square-root
+      add
+        add(multiply(relative-x, relative-x), multiply(relative-z, relative-z))
+        multiply(parcel.velocity.y, parcel.velocity.y)
+
+  firm entrainment-rate
+    divide
+      multiply(source.entrainment-coefficient, positive-floor(slip-speed, 0.15))
+      safe-radius
+
+  firm entrainment-fraction
+    clamp-float
+      bind value
+        subtract(1.0, exponent(subtract(0.0, multiply(entrainment-rate, dt))))
+      bind minimum-value, 0.0
+      bind maximum-value, 0.85
+
+  # Plume expands linearly with entrained ambient air.
+  firm next-radius
+    add safe-radius
+      multiply(multiply(1.2, source.entrainment-coefficient), multiply(slip-speed, dt))
+
+  # Horizontal momentum relaxes toward crosswind via entrained
+  # air drag; vertical momentum accelerates via Boussinesq
+  # buoyancy and decays via dilution.
+  firm next-vx
+    add(parcel.velocity.x, multiply(relative-x, entrainment-fraction))
+
+  firm next-vz
+    add(parcel.velocity.z, multiply(relative-z, entrainment-fraction))
+
+  firm diluted-vy
+    multiply parcel.velocity.y
+      subtract(1.0, multiply(0.65, entrainment-fraction))
+
+  firm next-vy, add(diluted-vy, multiply(buoyancy, dt))
+
+  firm next-velocity
+    make-vector-3
+      bind x, next-vx
+      bind y, next-vy
+      bind z, next-vz
+
+  firm next-position, parcel.position.add-vector(next-velocity.scale(dt))
+
+  # Thermal dilution by entrained ambient air plus optically
+  # thin soot radiation.
+  firm diluted-temp
+    add safe-ambient
+      multiply(excess-kelvin, subtract(1.0, entrainment-fraction))
+
+  firm t4, power(diluted-temp, 4.0)
+  firm ta4, power(safe-ambient, 4.0)
+
+  firm emissivity
+    clamp-float
+      bind value
+        subtract 1.0
+          exponent(subtract(0.0, multiply(parcel.optical-extinction, safe-radius)))
+      bind minimum-value, 0.02
+      bind maximum-value, 0.92
+
+  firm surface-to-volume, divide(3.0, safe-radius)
+  firm rad-coeff, multiply(emissivity, stefan-boltzmann-constant)
+  firm rad-flux, multiply(surface-to-volume, subtract(t4, ta4))
+
+  firm radiative-rate
+    divide(multiply(rad-coeff, rad-flux), multiply(1.15, air-heat-capacity))
+
+  firm radiative-cooling
+    clamp-float
+      bind value, multiply(radiative-rate, dt)
+      bind minimum-value, 0.0
+      bind maximum-value
+        positive-floor(subtract(diluted-temp, safe-ambient), 0.0)
+
+  firm next-temperature
+    positive-floor(subtract(diluted-temp, radiative-cooling), safe-ambient)
+
+  # Smoluchowski coagulation: dN/dt = -K * N^2 plus entrainment
+  # dilution.
+  firm diluted-soot
+    multiply parcel.soot-number-density
+      subtract(1.0, multiply(0.55, entrainment-fraction))
+
+  firm coagulation-denominator
+    add 1.0, multiply(multiply(source.coagulation-kernel, diluted-soot), dt)
+
+  firm next-soot-density
+    divide(diluted-soot, positive-floor(coagulation-denominator, 1.0))
+
+  # Mass-conserving aggregate radius grows as (N_before /
+  # N_after)^(1/3).
+  firm coagulation-ratio
+    divide positive-floor(diluted-soot, 0.00001)
+      positive-floor(next-soot-density, 0.00001)
+
+  firm radius-growth
+    power(positive-floor(coagulation-ratio, 1.0), 0.3333333333)
+
+  firm next-soot-radius
+    multiply(parcel.soot-particle-radius-nanometers, radius-growth)
+
+  firm radius-scale, divide(next-soot-radius, 22.0)
+
+  firm next-extinction
+    multiply multiply(next-soot-density, 0.14)
+      multiply(radius-scale, radius-scale)
+
+  firm horizontal-speed
+    square-root(add(multiply(next-vx, next-vx), multiply(next-vz, next-vz)))
+
+  firm lean-ratio
+    divide horizontal-speed
+      positive-floor(add(horizontal-speed, positive-floor(next-vy, 0.01)), 0.01)
+
+  firm next-state
+    make smoke-parcel-state
+      bind position, next-position
+      bind velocity, next-velocity
+      bind temperature-kelvin, next-temperature
+      bind radius-meters, next-radius
+      bind soot-number-density, next-soot-density
+      bind soot-particle-radius-nanometers, next-soot-radius
+      bind optical-extinction, next-extinction
+      bind age-seconds, add(parcel.age-seconds, dt)
+
+  back
+    make smoke-step-result
+      bind next-state
+      bind buoyancy-acceleration, buoyancy
+      bind entrainment-fraction
+      bind radiative-cooling-kelvin, radiative-cooling
+      bind plume-lean-angle-radians, multiply(lean-ratio, 1.5707963268)
+
+# Integrate a smoke parcel for `step-count` fixed timesteps to
+# trace a plume centerline.
+task trace-smoke-plume
+  take source, like smoke-plume-source
+  take ambient-temperature-kelvin, like float
+  take crosswind-velocity, like vector-3
+  take step-seconds, like float
+  take step-count, like number
+  like smoke-parcel-state
+
+  flex current, make-initial-smoke-parcel(source)
+  flex index, 0
+
+  walk case, is-below(index, step-count)
+    firm stepped
+      step-smoke-parcel
+        bind parcel, current
+        bind source
+        bind ambient-temperature-kelvin
+        bind crosswind-velocity
+        bind step-seconds
+
+    save current, stepped.next-state
+    save index, add(index, 1)
+
+  back current

@@ -1,0 +1,981 @@
+# End-to-End Verification for:
+#   1. Four-tier test effect classification (`pure`, `target-pure`,
+#      `sandboxed` with `ambient-capabilities == 0`, and
+#      `host-effectful` never cached).
+#   2. Immutable sharded `.beam` pass verdicts across BOTH Node
+#      and native Rust runs, cross-run disk hit/skip, and immediate
+#      `.revoked` fail-closed tombstones on failure (`revoke-only`).
+#   3. Reverse-closure test selection, split replay planning,
+#      crash-safe `test.roll` timing persistence, and fail-closed
+#      `> 500` affected-test guard (`all-reaching=false` refuses vs
+#      `all-reaching=true` proceeds).
+#   4. On-disk content-addressed dev stdlib artifact caching under
+#      `.base/@fate/code/dev-stdlib/libfate_base_dev-<digest>.{dylib,so,a}`
+#      with deterministic SHA-256 keying and tamper-evident
+#      metadata seal verification.
+#   5. Tier-1 direct native -> Tier-2 (`rustc`) automatic
+#      fail-closed fallback (plus clear diagnostic note) when a
+#      Region-SSA `record-fragment-gap` construct (`closure`,
+#      `view`, `dock`) is encountered across `tiered-execution`,
+#      `emit-machine`, and `boot-running`.
+
+load @fate/base/bytes
+  find from-text, name test-bytes-from-text
+
+load @fate/base/file/blocking
+  find exists, name test-path-exists
+  find write-path, name test-write-path
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name test-path-join
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name test-text-contains
+  find ends-with, name test-ends-with
+  find starts-with, name test-starts-with
+
+load @fate/command/work/boot/boot-running
+  find decide-machine-boot-dispatch
+
+load @fate/command/work/build/emit-machine
+  find compile-term-file-to-machine
+  find default-host-machine-target
+  find machine-emit-outcome
+  find machine-emit-request
+
+load @fate/command/work/testing/command
+  find classify-test-closure-effect-tier
+  find plan-changed-tests-selection
+  find select-changed-tests-with-guard
+
+load @fate/machine/driver/tiered-execution
+  find canonical-abi-for-target
+  find default-dev-stdlib-cache-directory
+  find default-tiered-execution-request
+  find detect-fragment-gap-in-diagnostics
+  find execute-tiered-module
+  find execution-tier
+  find execution-tier-name
+  find make-disk-base-dev-library-cache
+  find resolve-dev-stdlib-library
+  find verify-dev-stdlib-seal
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-calling-convention
+  find tir-fragment-gap
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-terminator
+  find tir-type
+
+load @fate/test/cache/reverse-closure
+  find build-reverse-closure-from-dependencies
+  find change-impact-input
+  find persist-reverse-closure-on-disk
+  find read-reverse-closure-from-disk
+  find test-replay-candidate
+
+load @fate/test/cache/test-roll
+  find append-test-roll-on-disk
+  find read-test-timings-from-disk
+  find test-roll-event
+  find test-timing-event
+  find test-timing-record
+
+load @fate/test/cache/verdict-store
+  find effect-tier-is-cacheable
+  find lookup-disk-backed-pass-verdict
+  find make-persistent-verdict-store
+  find record-and-persist-test-verdict
+  find test-effect-tier
+  find test-effect-tier-name
+  find verdict-cache-key-input
+  find verdict-is-revoked-on-disk
+  find verdict-revocation-relative-path
+  find verdict-shard-relative-path
+
+# ---- Fixture Builders ----
+
+task build-sample-tir-module, mark private
+  take fragment-gaps, like list tir-fragment-gap
+  like tir-module
+
+  flex instructions, like list tir-instruction
+    make list
+
+  instructions.push
+    make tir-instruction
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 20
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, false
+      bind source-label, ''
+
+  instructions.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 22
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, false
+      bind source-label, ''
+
+  instructions.push
+    make tir-instruction
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 1
+          bind right, 2
+      bind proof-proven-safe, false
+      bind source-label, ''
+
+  flex blocks, like list tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 3
+
+  flex functions, like list tir-function
+    make list
+
+  functions.push
+    make tir-function
+      bind name, 'main'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks
+      bind next-value-id, 4
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  back
+    make tir-module
+      bind name, 'dev-native-sample'
+      bind rodata, make list
+      bind globals, make list
+      bind records, make list
+      bind functions
+      bind fragment-gaps
+      bind elided-checks, 0
+
+# ---- 1. Four-Tier Effect Classification ----
+
+test 'classify-test-closure-effect-tier separates pure, target-pure, sandboxed, and host-effectful closures fail-closed'
+  flex pure-paths, like list text
+    make list
+
+  pure-paths.push('/project/test/math.fate')
+  pure-paths.push('/project/deck/base/code/list.fate')
+  pure-paths.push('/project/deck/base/code/math.fate')
+
+  flex pure-texts, like list text
+    make list
+
+  pure-texts.push('test \'adds\'\n  want is-same(add(1, 2), 3)\n')
+  pure-texts.push('form list\n')
+  pure-texts.push('task square\n')
+
+  firm pure-tier
+    classify-test-closure-effect-tier
+      bind test-identifier, 'test/math.fate'
+      bind module-paths, pure-paths
+      bind module-texts, pure-texts
+
+  want is-same(test-effect-tier-name(pure-tier), 'pure')
+  want effect-tier-is-cacheable(pure-tier)
+
+  flex target-paths, like list text
+    make list
+
+  target-paths.push('/project/test/abi.fate')
+  target-paths.push('/project/deck/base/code/simd.fate')
+
+  flex target-texts, like list text
+    make list
+
+  target-texts.push('test \'abi\'\n  want true\n')
+  target-texts.push('form vector\n')
+
+  firm target-tier
+    classify-test-closure-effect-tier
+      bind test-identifier, 'test/abi.fate'
+      bind module-paths, target-paths
+      bind module-texts, target-texts
+
+  want is-same(test-effect-tier-name(target-tier), 'target-pure')
+  want effect-tier-is-cacheable(target-tier)
+
+  flex sandbox-paths, like list text
+    make list
+
+  sandbox-paths.push('/project/test/sim.fate')
+  sandbox-paths.push('/project/deck/test/code/simulate/base.fate')
+  sandbox-paths.push('/project/deck/test/code/clock.fate')
+
+  flex sandbox-texts, like list text
+    make list
+
+  sandbox-texts.push('test \'virtual clock\'\n  want true\n')
+  sandbox-texts.push('form fault-mask\n')
+  sandbox-texts.push('form virtual-clock\n')
+
+  firm sandbox-tier
+    classify-test-closure-effect-tier
+      bind test-identifier, 'test/sim.fate'
+      bind module-paths, sandbox-paths
+      bind module-texts, sandbox-texts
+
+  want is-same(test-effect-tier-name(sandbox-tier), 'sandboxed')
+  want effect-tier-is-cacheable(sandbox-tier)
+
+  # Negative control: virtual sandbox + host filesystem MUST
+  # fail closed to `host-effectful` (ambient capabilities > 0).
+  flex host-paths, like list text
+    make list
+
+  host-paths.push('/project/test/live-fs.fate')
+  host-paths.push('/project/deck/test/code/simulate/base.fate')
+  host-paths.push('/project/deck/base/code/file/blocking.fate')
+
+  flex host-texts, like list text
+    make list
+
+  host-texts.push('test \'reads disk\'\n  want true\n')
+  host-texts.push('form fault-mask\n')
+  host-texts.push('task read\n')
+
+  firm host-tier
+    classify-test-closure-effect-tier
+      bind test-identifier, 'test/live-fs.fate'
+      bind module-paths, host-paths
+      bind module-texts, host-texts
+
+  want is-same(test-effect-tier-name(host-tier), 'host-effectful')
+  want not(effect-tier-is-cacheable(host-tier))
+
+  # Explicit `# no-test-cache` opt-out forces `host-effectful`.
+  flex opt-out-paths, like list text
+    make list
+
+  opt-out-paths.push('/project/test/opt-out.fate')
+
+  flex opt-out-texts, like list text
+    make list
+
+  opt-out-texts.push '# no-test-cache\ntest \'always runs\'\n  want true\n'
+
+  firm opt-out-tier
+    classify-test-closure-effect-tier
+      bind test-identifier, 'test/opt-out.fate'
+      bind module-paths, opt-out-paths
+      bind module-texts, opt-out-texts
+
+  want is-same(test-effect-tier-name(opt-out-tier), 'host-effectful')
+  want not(effect-tier-is-cacheable(opt-out-tier))
+
+# ---- 2. Sharded `.beam` Pass Verdicts & `.revoked` Tombstones ----
+
+test 'verdict-store persists immutable .beam pass shards across Node and Rust runs and writes .revoked tombstones immediately on failure'
+  firm store-root, temp-folder('tiered-verdict-shards-')
+  flex writer-store, make-persistent-verdict-store(store-root)
+
+  flex cone, like list text
+    make list
+
+  cone.push('test/math.fate\tsha256-aaa111')
+  cone.push('code/math.fate\tsha256-bbb222')
+
+  flex node-shims, like list text
+    make list
+
+  node-shims.push('runtime:node:v22')
+
+  flex rust-shims, like list text
+    make list
+
+  rust-shims.push('runtime:rust:1.86')
+
+  firm node-target-pure-key
+    make verdict-cache-key-input
+      bind test-identifier, 'test/math.fate'
+      bind effect-tier, make test-effect-tier.target-pure
+      bind compiler-digest, 'compiler-v4-node'
+      bind target, 'node'
+      bind transitive-cone-digests, cone
+      bind shim-digests, node-shims
+      bind seed-span, 'default'
+      bind timeout-milliseconds, 60000
+
+  firm rust-target-pure-key
+    make verdict-cache-key-input
+      bind test-identifier, 'test/math.fate'
+      bind effect-tier, make test-effect-tier.target-pure
+      bind compiler-digest, 'compiler-v4-rust'
+      bind target, 'rust'
+      bind transitive-cone-digests, cone
+      bind shim-digests, rust-shims
+      bind seed-span, 'default'
+      bind timeout-milliseconds, 60000
+
+  firm host-key
+    make verdict-cache-key-input
+      bind test-identifier, 'test/host-io.fate'
+      bind effect-tier, make test-effect-tier.host-effectful
+      bind compiler-digest, 'compiler-v4-node'
+      bind target, 'node'
+      bind transitive-cone-digests, cone
+      bind shim-digests, node-shims
+      bind seed-span, 'default'
+      bind timeout-milliseconds, 60000
+
+  flex printed-lines, like list text
+    make list
+
+  printed-lines.push('ok-line')
+
+  flex case-lines, like list text
+    make list
+
+  case-lines.push('✓ math holds')
+
+  # Persist Node pass verdict shard.
+  firm node-pass
+    record-and-persist-test-verdict
+      bind store, writer-store
+      bind key-input, node-target-pure-key
+      bind passed, true
+      bind total-count, 3
+      bind passed-count, 3
+      bind proved, false
+      bind printed, printed-lines
+      bind cases, case-lines
+      bind duration-milliseconds, 18
+      bind recorded-epoch-milliseconds, 5000
+
+  save writer-store, node-pass.store
+
+  want is-same(node-pass.action, 'cached-pass')
+  want test-ends-with(node-pass.shard-relative-path, '.beam')
+
+  firm node-shard-path
+    test-path-join
+      bind base, store-root
+      bind name, verdict-shard-relative-path(node-pass.cache-key)
+
+  want test-path-exists(node-shard-path)
+
+  # Persist native Rust pass verdict shard independently.
+  firm rust-pass
+    record-and-persist-test-verdict
+      bind store, writer-store
+      bind key-input, rust-target-pure-key
+      bind passed, true
+      bind total-count, 3
+      bind passed-count, 3
+      bind proved, false
+      bind printed, printed-lines
+      bind cases, case-lines
+      bind duration-milliseconds, 9
+      bind recorded-epoch-milliseconds, 5001
+
+  save writer-store, rust-pass.store
+
+  want is-same(rust-pass.action, 'cached-pass')
+  want is-different(node-pass.cache-key, rust-pass.cache-key)
+
+  firm rust-shard-path
+    test-path-join
+      bind base, store-root
+      bind name, verdict-shard-relative-path(rust-pass.cache-key)
+
+  want test-path-exists(rust-shard-path)
+
+  # Host-effectful test NEVER caches or writes a `.beam` shard.
+  firm host-skip
+    record-and-persist-test-verdict
+      bind store, writer-store
+      bind key-input, host-key
+      bind passed, true
+      bind total-count, 1
+      bind passed-count, 1
+      bind proved, false
+      bind printed, make list
+      bind cases, make list
+      bind duration-milliseconds, 4
+      bind recorded-epoch-milliseconds, 5002
+
+  save writer-store, host-skip.store
+
+  want is-same(host-skip.action, 'skipped-host-effectful')
+
+  firm host-shard-path
+    test-path-join
+      bind base, store-root
+      bind name, verdict-shard-relative-path(host-skip.cache-key)
+
+  want not(test-path-exists(host-shard-path))
+
+  # Fresh process store reloads BOTH Node and Rust pass shards
+  # cleanly from disk (cache hit/skip).
+  firm fresh-reader, make-persistent-verdict-store(store-root)
+
+  firm node-hit
+    lookup-disk-backed-pass-verdict(fresh-reader, node-target-pure-key)
+
+  want node-hit.hit
+  want is-same(node-hit.reason, 'hit')
+
+  sift node-hit.verdict
+    case some
+      take value, name loaded
+
+      want is-same(loaded.total-count, 3)
+      want is-same(loaded.passed-count, 3)
+      want is-same(loaded.cases.length, 1)
+
+    case none
+      want false
+
+  firm rust-hit
+    lookup-disk-backed-pass-verdict(node-hit.store, rust-target-pure-key)
+
+  want rust-hit.hit
+  want is-same(rust-hit.reason, 'hit')
+
+  # Failure writes `.revoked` fail-closed tombstone immediately
+  # and prevents both replay AND re-caching the revoked key.
+  firm revoked-outcome
+    record-and-persist-test-verdict
+      bind store, writer-store
+      bind key-input, node-target-pure-key
+      bind passed, false
+      bind total-count, 3
+      bind passed-count, 2
+      bind proved, false
+      bind printed, make list
+      bind cases, make list
+      bind duration-milliseconds, 25
+      bind recorded-epoch-milliseconds, 5010
+
+  want is-same(revoked-outcome.action, 'revoked-stale-pass')
+  want verdict-is-revoked-on-disk(store-root, node-pass.cache-key)
+
+  firm tombstone-path
+    test-path-join
+      bind base, store-root
+      bind name, verdict-revocation-relative-path(node-pass.cache-key)
+
+  want test-path-exists(tombstone-path)
+
+  firm post-revoke-reader, make-persistent-verdict-store(store-root)
+
+  firm after-revoke
+    lookup-disk-backed-pass-verdict post-revoke-reader, node-target-pure-key
+
+  want not(after-revoke.hit)
+  want is-same(after-revoke.reason, 'revoked')
+
+  # Attempting to re-persist a pass under the revoked key
+  # refuses fail-closed (`revoke-only`).
+  firm repersist-attempt
+    record-and-persist-test-verdict
+      bind store, post-revoke-reader
+      bind key-input, node-target-pure-key
+      bind passed, true
+      bind total-count, 3
+      bind passed-count, 3
+      bind proved, false
+      bind printed, printed-lines
+      bind cases, case-lines
+      bind duration-milliseconds, 11
+      bind recorded-epoch-milliseconds, 5020
+
+  want is-same(repersist-attempt.action, 'refused-revoked-key')
+
+# ---- 3. Reverse-Closure >500 Guard & `test.roll` Persistence ----
+
+test 'reverse-closure enforces >500 affected-test guard (all-reaching=false refuses vs true proceeds) and test.roll persists timings'
+  firm cache-dir, temp-folder('tiered-closure-guard-')
+
+  flex wide-deps, like hash text, list(text)
+    make hash
+
+  flex wide-tests, like list text
+    make list
+
+  flex wide-candidates, like list test-replay-candidate
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 505)
+    firm test-id, 'test/wide-{index}.fate'
+
+    flex dep-list, like list text
+      make list
+
+    dep-list.push('code/shared-prelude.fate')
+    wide-deps.set(test-id, dep-list)
+    wide-tests.push(test-id)
+
+    flex one-cone, like list text
+      make list
+
+    one-cone.push('code/shared-prelude.fate\tdigest-1')
+
+    wide-candidates.push
+      make test-replay-candidate
+        bind test-identifier, test-id
+        bind key-input
+          make verdict-cache-key-input
+            bind test-identifier, test-id
+            bind effect-tier, make test-effect-tier.pure
+            bind compiler-digest, 'compiler-v4'
+            bind target, 'node'
+            bind transitive-cone-digests, one-cone
+            bind shim-digests, make list
+            bind seed-span, 'default'
+            bind timeout-milliseconds, 60000
+
+    save index, add(index, 1)
+
+  firm wide-graph
+    build-reverse-closure-from-dependencies
+      bind dependencies-by-unit, wide-deps
+      bind test-identifiers, wide-tests
+
+  want persist-reverse-closure-on-disk(cache-dir, wide-graph)
+
+  firm reloaded-maybe, read-reverse-closure-from-disk(cache-dir)
+
+  sift reloaded-maybe
+    case some
+      take reloaded-graph
+      want is-same(reloaded-graph.all-tests.length, 505)
+    case none
+      want false
+
+  flex wide-changes, like list change-impact-input
+    make list
+
+  wide-changes.push
+    make change-impact-input
+      bind unit-identifier, 'code/shared-prelude.fate'
+      bind contract-changed, true
+      bind unit-added-or-removed, false
+
+  # `all-reaching = false` refuses fail-closed above 500 tests.
+  firm refused-selection
+    select-changed-tests-with-guard
+      bind graph, wide-graph
+      bind changes, wide-changes
+      bind all-reaching, false
+
+  want not(refused-selection.ok)
+  want refused-selection.requires-all-reaching-flag
+  want is-same(refused-selection.total-affected-count, 505)
+  want is-same(refused-selection.selected-tests.length, 0)
+  want test-text-contains(refused-selection.message, '--all-reaching')
+
+  firm empty-store, make-persistent-verdict-store(cache-dir)
+
+  firm refused-plan
+    plan-changed-tests-selection
+      bind graph, wide-graph
+      bind changes, wide-changes
+      bind all-reaching, false
+      bind store, empty-store
+      bind candidates, wide-candidates
+
+  want not(refused-plan.ok)
+  want refused-plan.requires-all-reaching-flag
+  want is-same(refused-plan.tests-to-execute.length, 0)
+
+  # `all-reaching = true` confirms and proceeds with all 505
+  # tests.
+  firm confirmed-selection
+    select-changed-tests-with-guard
+      bind graph, wide-graph
+      bind changes, wide-changes
+      bind all-reaching, true
+
+  want confirmed-selection.ok
+  want not(confirmed-selection.requires-all-reaching-flag)
+  want is-same(confirmed-selection.selected-tests.length, 505)
+
+  firm confirmed-plan
+    plan-changed-tests-selection
+      bind graph, wide-graph
+      bind changes, wide-changes
+      bind all-reaching, true
+      bind store, empty-store
+      bind candidates, wide-candidates
+
+  want confirmed-plan.ok
+  want not(confirmed-plan.requires-all-reaching-flag)
+  want is-same(confirmed-plan.tests-to-execute.length, 505)
+
+  # Verify crash-safe `test.roll` disk append and blocking read.
+  flex roll-events, like list test-roll-event
+    make list
+
+  roll-events.push
+    make test-timing-event
+      bind timing
+        make test-timing-record
+          bind environment, 'rust'
+          bind relative-path, 'test/wide-0.fate'
+          bind milliseconds, 145
+          bind recorded-epoch-milliseconds, 9000
+          bind writer-identifier, 'suite-test'
+
+  want append-test-roll-on-disk(cache-dir, roll-events, wait true)
+
+  firm timings, read-test-timings-from-disk(cache-dir, 'rust')
+
+  want timings.has('test/wide-0.fate')
+  want is-same(timings.get-or('test/wide-0.fate', 0), 145)
+
+# ---- 4. On-Disk Dev Stdlib Cache & Tamper-Evident Metadata Seal ----
+
+test 'resolve-dev-stdlib-library caches sealed .dylib/.so/.a artifacts under .base/@fate/code/dev-stdlib and rejects tampering'
+  firm project-root, temp-folder('tiered-dev-stdlib-')
+  firm expected-dir, default-dev-stdlib-cache-directory(project-root)
+
+  want test-ends-with(expected-dir, '.base/@fate/code/dev-stdlib')
+
+  firm cold-cache, make-disk-base-dev-library-cache(project-root)
+
+  firm mac-cold
+    resolve-dev-stdlib-library
+      bind cache, cold-cache
+      bind target-name, 'aarch64-darwin'
+      bind stdlib-source-digest, 'stdlib-sha-v1'
+      bind compiler-digest, 'compiler-sha-v1'
+
+  want not(mac-cold.entry.cache-hit)
+  want mac-cold.entry.materialized-on-disk
+  want test-starts-with(mac-cold.entry.file-name, 'libfate_base_dev-')
+  want test-ends-with(mac-cold.entry.file-name, '.dylib')
+  want test-path-exists(mac-cold.entry.cache-relative-path)
+  want test-path-exists(mac-cold.entry.metadata-seal-path)
+  want is-present(mac-cold.entry.metadata-seal-digest)
+
+  firm linux-cold
+    resolve-dev-stdlib-library
+      bind cache, mac-cold.cache
+      bind target-name, 'x86-64-linux'
+      bind stdlib-source-digest, 'stdlib-sha-v1'
+      bind compiler-digest, 'compiler-sha-v1'
+
+  want test-ends-with(linux-cold.entry.file-name, '.so')
+  want test-path-exists(linux-cold.entry.cache-relative-path)
+
+  firm archive-cold
+    resolve-dev-stdlib-library
+      bind cache, linux-cold.cache
+      bind target-name, 'wasm32'
+      bind stdlib-source-digest, 'stdlib-sha-v1'
+      bind compiler-digest, 'compiler-sha-v1'
+
+  want test-ends-with(archive-cold.entry.file-name, '.a')
+  want test-path-exists(archive-cold.entry.cache-relative-path)
+
+  # Fresh process cache gets immediate verified disk HIT.
+  firm fresh-cache, make-disk-base-dev-library-cache(project-root)
+
+  firm mac-warm
+    resolve-dev-stdlib-library
+      bind cache, fresh-cache
+      bind target-name, 'aarch64-darwin'
+      bind stdlib-source-digest, 'stdlib-sha-v1'
+      bind compiler-digest, 'compiler-sha-v1'
+
+  want mac-warm.entry.cache-hit
+  want mac-warm.entry.materialized-on-disk
+  want is-same(mac-warm.cache.hit-count, 1)
+  want is-same(mac-warm.cache.miss-count, 0)
+  want is-same(mac-warm.entry.digest, mac-cold.entry.digest)
+
+  # Tampering with artifact invalidates metadata seal
+  # fail-closed and forces clean re-materialization as a cache
+  # MISS.
+  want
+    test-write-path(mac-cold.entry.cache-relative-path, 'corrupted-bytes')
+
+  firm mac-abi, canonical-abi-for-target('aarch64-darwin')
+
+  firm seal-after-tamper
+    verify-dev-stdlib-seal
+      bind artifact-path, mac-cold.entry.cache-relative-path
+      bind seal-path, mac-cold.entry.metadata-seal-path
+      bind expected-digest, mac-cold.entry.digest
+      bind expected-file-name, mac-cold.entry.file-name
+      bind abi, mac-abi
+      bind stdlib-source-digest, 'stdlib-sha-v1'
+      bind compiler-digest, 'compiler-sha-v1'
+
+  want not(seal-after-tamper)
+
+  firm post-tamper-cache, make-disk-base-dev-library-cache(project-root)
+
+  firm mac-rebuilt
+    resolve-dev-stdlib-library
+      bind cache, post-tamper-cache
+      bind target-name, 'aarch64-darwin'
+      bind stdlib-source-digest, 'stdlib-sha-v1'
+      bind compiler-digest, 'compiler-sha-v1'
+
+  want not(mac-rebuilt.entry.cache-hit)
+  want mac-rebuilt.entry.materialized-on-disk
+  want is-same(mac-rebuilt.cache.miss-count, 1)
+
+# ---- 5. Tier-1 Direct Native -> Tier-2 (`rustc`) Fallback ----
+
+test 'Tier-1 direct native compiles clean Region-SSA modules and falls back fail-closed to Tier-2 rustc on closure/view/dock fragment gaps'
+  firm project-root, temp-folder('tiered-fallback-')
+  firm disk-cache, make-disk-base-dev-library-cache(project-root)
+
+  # Clean Region-SSA module runs on Tier-1 direct native.
+  flex no-gaps, like list tir-fragment-gap
+    make list
+
+  firm clean-module, build-sample-tir-module(no-gaps)
+
+  firm tier-one-request
+    default-tiered-execution-request
+      bind tier, make execution-tier.tier-one-dev-native
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, 'main'
+
+  firm clean-outcome
+    execute-tiered-module
+      bind module, clean-module
+      bind request, tier-one-request
+      bind cache, disk-cache
+
+  want clean-outcome.ok
+  want not(clean-outcome.requires-rustc-fallback)
+  want
+    is-same execution-tier-name(clean-outcome.executed-tier)
+      'tier-one-dev-native'
+
+  # Module with `closure` fragment gap triggers fail-closed
+  # Tier-2 (`rustc`) fallback with a clear diagnostic note.
+  flex closure-gaps, like list tir-fragment-gap
+    make list
+
+  closure-gaps.push
+    make tir-fragment-gap
+      bind function-name, 'make-adder'
+      bind construct, 'closure'
+      bind reason, 'closures require environment capture lowering'
+      bind line, 12
+
+  firm closure-module, build-sample-tir-module(closure-gaps)
+
+  firm closure-outcome
+    execute-tiered-module
+      bind module, closure-module
+      bind request, tier-one-request
+      bind cache, clean-outcome.updated-cache
+
+  want not(closure-outcome.ok)
+  want closure-outcome.requires-rustc-fallback
+  want is-same(closure-outcome.fallback-target, 'rust')
+  want is-same(closure-outcome.fragment-gap-constructs.length, 1)
+  want is-same(closure-outcome.fragment-gap-constructs.get(0), 'closure')
+  want test-text-contains(closure-outcome.fallback-reason, 'closure')
+  want test-text-contains(closure-outcome.fallback-reason, 'rustc')
+
+  # Module with `view` + `dock` fragment gaps triggers
+  # fail-closed Tier-2 (`rustc`) fallback reporting both
+  # constructs.
+  flex view-dock-gaps, like list tir-fragment-gap
+    make list
+
+  view-dock-gaps.push
+    make tir-fragment-gap
+      bind function-name, 'render-card'
+      bind construct, 'view'
+      bind reason
+        'UI view components are outside native machine TIR fragment'
+      bind line, 4
+
+  view-dock-gaps.push
+    make tir-fragment-gap
+      bind function-name, '<module>'
+      bind construct, 'dock'
+      bind reason, 'CLI/HTTP dock declarations lower outside TIR'
+      bind line, 19
+
+  firm view-dock-module, build-sample-tir-module(view-dock-gaps)
+
+  firm view-dock-outcome
+    execute-tiered-module
+      bind module, view-dock-module
+      bind request, tier-one-request
+      bind cache, closure-outcome.updated-cache
+
+  want not(view-dock-outcome.ok)
+  want view-dock-outcome.requires-rustc-fallback
+  want is-same(view-dock-outcome.fragment-gap-constructs.length, 2)
+  want is-same(view-dock-outcome.fragment-gap-constructs.get(0), 'view')
+  want is-same(view-dock-outcome.fragment-gap-constructs.get(1), 'dock')
+  want test-text-contains(view-dock-outcome.fallback-reason, 'view')
+  want test-text-contains(view-dock-outcome.fallback-reason, 'dock')
+
+  # Verify `boot-running.fate` dispatch helper routes
+  # fragment-gap outcomes to Tier-2 `rustc` and keeps genuine
+  # errors fail-closed.
+  flex gap-errors, like list text
+    make list
+
+  gap-errors.push 'fragment gap in render-card (view): UI view components are outside native machine TIR fragment'
+
+  firm gap-check, detect-fragment-gap-in-diagnostics(gap-errors)
+
+  want gap-check.requires-rustc-fallback
+  want is-same(gap-check.constructs.length, 1)
+  want is-same(gap-check.constructs.get(0), 'view')
+
+  firm view-emit-outcome
+    make machine-emit-outcome
+      bind ok, false
+      bind mode, 'machine'
+      bind target-name, default-host-machine-target()
+      bind entry-symbol, ''
+      bind output-path, ''
+      bind binary, test-bytes-from-text('')
+      bind assembly, ''
+      bind code-size, 0
+      bind binary-size, 0
+      bind proof-elided-checks, 0
+      bind audit-passed, false
+      bind errors, gap-errors
+      bind problems, make list
+      bind warnings, make list
+      bind executed-tier, 'tier-one-dev-native'
+      bind requires-rustc-fallback, true
+      bind fallback-reason, gap-check.diagnostic-note
+      bind fragment-gap-constructs, gap-check.constructs
+
+  firm fallback-dispatch, decide-machine-boot-dispatch(view-emit-outcome)
+
+  want is-same(fallback-dispatch.action, 'fallback-tier-two-rustc')
+  want is-same(fallback-dispatch.target-environment, 'rust')
+  want test-text-contains(fallback-dispatch.diagnostic-note, 'view')
+  want is-same(fallback-dispatch.constructs.length, 1)
+
+  # Non-fragment-gap error stays fail-closed without rustc
+  # fallback.
+  flex syntax-errors, like list text
+    make list
+
+  syntax-errors.push('unexpected token in main.fate:1:1')
+
+  firm syntax-emit-outcome
+    make machine-emit-outcome
+      bind ok, false
+      bind mode, 'machine'
+      bind target-name, default-host-machine-target()
+      bind entry-symbol, ''
+      bind output-path, ''
+      bind binary, test-bytes-from-text('')
+      bind assembly, ''
+      bind code-size, 0
+      bind binary-size, 0
+      bind proof-elided-checks, 0
+      bind audit-passed, false
+      bind errors, syntax-errors
+      bind problems, make list
+      bind warnings, make list
+
+  firm fail-dispatch, decide-machine-boot-dispatch(syntax-emit-outcome)
+
+  want is-same(fail-dispatch.action, 'fail-closed')
+
+  # End-to-end `emit-machine` compile of a clean Region-SSA
+  # `.fate` file runs through Tier-1 direct native and seals the
+  # project dev stdlib artifact under
+  # `.base/@fate/code/dev-stdlib/`.
+  firm sample-file, test-path-join(project-root, 'region-ssa.fate')
+
+  want
+    test-write-path sample-file
+      role fate
+        task main
+          like number
+
+          firm left, 19
+          firm right, 23
+
+          back add(left, right)
+
+  firm emit-outcome
+    compile-term-file-to-machine
+      make machine-emit-request
+        bind root, project-root
+        bind file, sample-file
+        bind mode, 'machine'
+        bind target-name, default-host-machine-target()
+        bind entry-name, ''
+        bind output-path, ''
+        bind tier, 0
+        bind hot-patch-slots, false
+        bind tiny-elf, false
+        bind use-cache, false
+        bind cache-namespace, 'build'
+        bind emit-assembly, false
+
+  want emit-outcome.ok
+  want not(emit-outcome.requires-rustc-fallback)
+  want is-same(emit-outcome.executed-tier, 'tier-one-dev-native')
+
+  sift emit-outcome.dev-stdlib-library
+    case some
+      take value, name dev-lib
+
+      want dev-lib.materialized-on-disk
+      want test-path-exists(dev-lib.cache-relative-path)
+      want test-path-exists(dev-lib.metadata-seal-path)
+
+    case none
+      want false
+
+  firm ok-dispatch, decide-machine-boot-dispatch(emit-outcome)
+
+  want is-same(ok-dispatch.action, 'run-tier-one')

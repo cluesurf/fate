@@ -1,0 +1,381 @@
+# Typed HTTP, storage, and clock audit service written in pure
+# Fate 4.0+.
+#
+# Every task declares the narrow effect interfaces it requires
+# (`filesystem-effect`, `clock-effect`, `http-effect`) via
+# `need` and accepts capabilities through an explicit
+# `capability-bundle` host rather than ambient globals. Tests
+# swap the host to `memory-fs`, `fixed-clock`, and
+# `loopback-http` in 3 lines with zero mocks and zero I/O.
+
+load @fate/base/capability/narrow
+  find as-clock-effect
+  find as-filesystem-effect
+  find as-http-effect
+  find narrow-capabilities
+
+load @fate/base/effect
+  find clock-effect
+  find effect-http-request
+  find effect-http-response
+  find filesystem-effect
+  find http-effect
+  find make-effect-http-request
+  find make-effect-http-response
+
+load @fate/base/list
+  find list
+
+load @fate/base/mask
+  find io-error
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find index-of
+  find rune-count
+  find starts-with
+  find substring
+  find trim
+
+# Structured domain error returned by service operations.
+form service-error
+  link status, like number
+  link code, like text
+  link detail, like text
+
+# Persisted audit record stamped by `clock-effect`.
+form audit-record
+  link key, like text
+  link payload, like text
+  link timestamp-milliseconds, like number
+  link storage-path, like text
+
+task make-service-error, mark private
+  take status, like number
+  take code, like text
+  take detail, like text
+  like service-error
+
+  back
+    make service-error
+      bind status
+      bind code
+      bind detail
+
+task valid-entry-key, mark private
+  take key, like text
+  like boolean
+
+  firm cleaned, trim(key)
+
+  case is-absent(cleaned)
+    back false
+
+  case
+    or
+      contains(cleaned, '..')
+      contains(cleaned, '/')
+      contains(cleaned, '\\')
+
+    back false
+
+  back true
+
+task storage-path-for-entry, mark private
+  take key, like text
+  like text
+
+  back 'entries/{key}.log'
+
+# Persist a timestamped audit record using only
+# `filesystem-effect` and `clock-effect`.
+task store-audit-entry
+  suit storage-kind, need filesystem-effect
+  suit clock-kind, need clock-effect
+
+  need file/write
+  need clock
+
+  take storage, like storage-kind
+  take clock, like clock-kind
+  take key, like text
+  take payload, like text
+  like result audit-record, service-error
+
+  firm cleaned-key, trim(key)
+  firm cleaned-payload, trim(payload)
+
+  case not(valid-entry-key(cleaned-key))
+    back
+      make error
+        bind value
+          make-service-error
+            bind status, 400
+            bind code, 'invalid-key'
+            bind detail, 'entry key must be a non-empty single path segment'
+
+  case is-absent(cleaned-payload)
+    back
+      make error
+        bind value
+          make-service-error
+            bind status, 400
+            bind code, 'empty-payload'
+            bind detail, 'entry payload must be non-empty'
+
+  firm stamped-at, clock.now-epoch-milliseconds()
+  firm path, storage-path-for-entry(cleaned-key)
+  firm serialized, '{stamped-at}|{cleaned-payload}'
+
+  sift storage.write-text(path, serialized)
+    case error
+      back
+        make error
+          bind value
+            make-service-error
+              bind status, 500
+              bind code, 'storage-write-failed'
+              bind detail, 'failed to write entry "{cleaned-key}"'
+
+    case okay
+      back
+        make okay
+          bind value
+            make audit-record
+              bind key, cleaned-key
+              bind payload, cleaned-payload
+              bind timestamp-milliseconds, stamped-at
+              bind storage-path, path
+
+# Read a stored audit record using only `filesystem-effect`.
+task load-audit-entry
+  suit storage-kind, need filesystem-effect
+
+  need file/read
+
+  take storage, like storage-kind
+  take key, like text
+  like result text, service-error
+
+  firm cleaned-key, trim(key)
+
+  case not(valid-entry-key(cleaned-key))
+    back
+      make error
+        bind value
+          make-service-error
+            bind status, 400
+            bind code, 'invalid-key'
+            bind detail, 'entry key must be a non-empty single path segment'
+
+  firm path, storage-path-for-entry(cleaned-key)
+
+  sift storage.read-text(path)
+    case error
+      back
+        make error
+          bind value
+            make-service-error
+              bind status, 404
+              bind code, 'entry-not-found'
+              bind detail, 'entry "{cleaned-key}" does not exist'
+
+    case okay
+      take value, name content
+
+      back
+        make okay
+          bind value, content
+
+# Forward a stored audit record to an upstream webhook using
+# `filesystem-effect`, `clock-effect`, and `http-effect`.
+task sync-audit-entry
+  suit storage-kind, need filesystem-effect
+  suit clock-kind, need clock-effect
+  suit http-kind, need http-effect
+
+  need file/read
+  need clock
+  need network
+
+  take storage, like storage-kind
+  take clock, like clock-kind
+  take http, like http-kind
+  take key, like text
+  like result effect-http-response, service-error
+
+  sift load-audit-entry(storage, key)
+    case error
+      take value, name load-err
+
+      back
+        make error
+          bind value, load-err
+
+    case okay
+      take value, name stored-line
+
+      firm synced-at, clock.now-epoch-milliseconds()
+
+      firm outbound
+        make-effect-http-request
+          bind method, 'POST'
+          bind path, '/webhooks/audit'
+          bind body, 'key={key}&synced_at={synced-at}&record={stored-line}'
+
+      firm reply, http.send-request(outbound)
+
+      case
+        or
+          is-below(reply.status, 200)
+          is-minimum(reply.status, 300)
+
+        back
+          make error
+            bind value
+              make-service-error
+                bind status, 502
+                bind code, 'upstream-rejected'
+                bind detail, 'upstream webhook returned status {reply.status}'
+
+      back
+        make okay
+          bind value, reply
+
+task parse-key-value-body, mark private
+  take body, like text
+  like list text
+
+  flex pair, like list text
+    make list
+
+  firm separator, index-of(body, '=')
+
+  case is-below(separator, 1)
+    pair.push('')
+    pair.push('')
+
+    back pair
+
+  firm total, rune-count(body)
+
+  firm key-part
+    substring
+      bind value, body
+      bind start-index, 0
+      bind end-index, separator
+
+  firm value-part
+    substring
+      bind value, body
+      bind start-index, add(separator, 1)
+      bind end-index, total
+
+  pair.push(trim(key-part))
+  pair.push(trim(value-part))
+
+  back pair
+
+# Handle one incoming HTTP service request against an explicit
+# `narrow-capabilities` host (storage + clock + outbound HTTP).
+task handle-service-request
+  take host, like narrow-capabilities
+  take request, like effect-http-request
+  like effect-http-response
+
+  firm storage, as-filesystem-effect(host.file-system)
+  firm clock, as-clock-effect(host.clock)
+  firm http, as-http-effect(host.network)
+
+  case
+    and
+      is-same(request.method, 'GET')
+      is-same(request.path, '/health')
+
+    firm now-ms, clock.now-epoch-milliseconds()
+    back make-effect-http-response(200, 'status=ok&timestamp={now-ms}')
+
+  case
+    and
+      is-same(request.method, 'POST')
+      is-same(request.path, '/entries')
+
+    firm parts, parse-key-value-body(request.body)
+
+    sift
+      store-audit-entry
+        bind storage
+        bind clock
+        bind key, parts.get(0)
+        bind payload, parts.get(1)
+
+      case error
+        take value, name problem
+
+        back
+          make-effect-http-response problem.status
+            '{problem.code}:{problem.detail}'
+
+      case okay
+        take value, name record
+
+        back
+          make-effect-http-response 201
+            '{record.key}@{record.timestamp-milliseconds}'
+
+  case
+    and
+      is-same(request.method, 'GET')
+      starts-with(request.path, '/entries/')
+
+    firm key
+      substring
+        bind value, request.path
+        bind start-index, 9
+        bind end-index, rune-count(request.path)
+
+    sift load-audit-entry(storage, key)
+      case error
+        take value, name problem
+
+        back
+          make-effect-http-response problem.status
+            '{problem.code}:{problem.detail}'
+
+      case okay
+        take value, name content
+        back make-effect-http-response(200, content)
+
+  case
+    and
+      is-same(request.method, 'POST')
+      starts-with(request.path, '/sync/')
+
+    firm key
+      substring
+        bind value, request.path
+        bind start-index, 6
+        bind end-index, rune-count(request.path)
+
+    sift
+      sync-audit-entry
+        bind storage
+        bind clock
+        bind http
+        bind key
+
+      case error
+        take value, name problem
+
+        back
+          make-effect-http-response problem.status
+            '{problem.code}:{problem.detail}'
+
+      case okay
+        take value, name upstream-reply
+        back make-effect-http-response(200, 'synced:{upstream-reply.body}')
+
+  back make-effect-http-response(404, 'not-found')
