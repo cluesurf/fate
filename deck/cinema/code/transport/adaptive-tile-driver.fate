@@ -1,0 +1,285 @@
+# Two-buffer variance-driven adaptive tile sampler for
+# `@fate/cinema/transport`: tracks independent even/odd sample
+# buffers per screen tile, evaluates perceptual relative noise
+# and RMS error, and allocates extra sample budgets to
+# high-variance tiles in O(T) until every tile converges below
+# the target noise threshold.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Adaptive tile sampling budget and convergence criteria.
+form adaptive-driver-configuration
+  link target-perceptual-error, like float
+  link minimum-samples-per-tile, like number
+  link maximum-samples-per-tile, like number
+  link round-sample-budget, like number
+  link luminance-epsilon, like float
+
+# Two-buffer (even/odd split) statistical state for one image
+# tile.
+form adaptive-tile-state
+  link index, like number
+  link total-samples, like number
+  link even-buffer-mean, like float
+  link odd-buffer-mean, like float
+  link sample-variance, like float
+  link perceptual-error, like float
+  link root-mean-square-error, like float
+  link converged, like boolean
+
+# Planned extra sample allocation for one tile during an
+# adaptive pass.
+form tile-sample-allocation
+  link index, like number
+  link additional-samples, like number
+  link priority-score, like float
+
+# Summary of one adaptive tile budgeting round.
+form adaptive-round-plan
+  link active-tile-count, like number
+  link converged-tile-count, like number
+  link total-allocated-samples, like number
+  link maximum-perceptual-error, like float
+  link all-converged, like boolean
+  link allocations, like list tile-sample-allocation
+
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Standard cinema production adaptive driver configuration
+# (`1.5%` target perceptual error, `16..2048` spp).
+task make-cinema-adaptive-configuration
+  like adaptive-driver-configuration
+
+  back
+    make adaptive-driver-configuration
+      bind target-perceptual-error, 0.015
+      bind minimum-samples-per-tile, 16
+      bind maximum-samples-per-tile, 2048
+      bind round-sample-budget, 256
+      bind luminance-epsilon, 0.05
+
+# Evaluate perceptual relative error and RMS standard error for
+# a tile from its independent even and odd sample buffers:
+#   `E_perceptual = |mean_even - mean_odd| / sqrt(0.5 * (mean_even + mean_odd) + eps)`
+#   `E_rms = sqrt(variance / max(total_samples, 1))`
+task evaluate-tile-convergence
+  take configuration, like adaptive-driver-configuration
+  take tile-index, like number
+  take total-samples, like number
+  take even-buffer-mean, like float
+  take odd-buffer-mean, like float
+  take sample-variance, like float
+  like adaptive-tile-state
+
+  firm mean-luminance
+    multiply(0.5, add(even-buffer-mean, odd-buffer-mean))
+
+  firm safe-luminance
+    clamp-float
+      bind value, mean-luminance
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000.0
+
+  firm buffer-gap, absolute(subtract(even-buffer-mean, odd-buffer-mean))
+
+  firm perceptual-denom
+    square-root(add(safe-luminance, configuration.luminance-epsilon))
+
+  firm perceptual-error, divide(buffer-gap, perceptual-denom)
+  flex safe-samples, total-samples
+
+  case is-below(safe-samples, 1)
+    save safe-samples, 1
+
+  firm safe-variance
+    clamp-float
+      bind value, sample-variance
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000000.0
+
+  firm root-mean-square-error
+    square-root(divide(safe-variance, to-decimal(safe-samples)))
+
+  firm met-minimum
+    is-minimum(total-samples, configuration.minimum-samples-per-tile)
+
+  firm hit-ceiling
+    is-minimum(total-samples, configuration.maximum-samples-per-tile)
+
+  firm below-threshold
+    and
+      is-maximum(perceptual-error, configuration.target-perceptual-error)
+      is-maximum(root-mean-square-error, configuration.target-perceptual-error)
+
+  firm converged
+    or
+      hit-ceiling
+      and met-minimum, below-threshold
+
+  back
+    make adaptive-tile-state
+      bind index, tile-index
+      bind total-samples
+      bind even-buffer-mean
+      bind odd-buffer-mean
+      bind sample-variance, safe-variance
+      bind perceptual-error
+      bind root-mean-square-error
+      bind converged
+
+# Allocate the next adaptive round's sample budget strictly
+# proportional to each unconverged tile's squared noise excess
+# (`O(T)` single pass). Converged tiles receive `0` additional
+# samples, and high-variance tiles receive proportionally larger
+# sample counts.
+task plan-adaptive-tile-round
+  take configuration, like adaptive-driver-configuration
+  take tiles, like list adaptive-tile-state
+  like adaptive-round-plan
+
+  firm tile-count, tiles.length
+
+  flex priorities, like list float
+    make list
+
+  flex priority-sum, 0.0
+  flex active-count, 0
+  flex converged-count, 0
+  flex maximum-error, 0.0
+  flex index, 0
+
+  walk case, is-below(index, tile-count)
+    firm tile, tiles.get(index)
+
+    case is-above(tile.perceptual-error, maximum-error)
+      save maximum-error, tile.perceptual-error
+
+    fork
+      case tile.converged
+        priorities.push(0.0)
+
+        save converged-count, add(converged-count, 1)
+      miss
+        # Weight by combined perceptual + RMS error squared
+        # (variance optimal).
+        firm combined-error
+          add(tile.perceptual-error, tile.root-mean-square-error)
+
+        firm score, add(multiply(combined-error, combined-error), 0.000001)
+
+        priorities.push(score)
+
+        save priority-sum, add(priority-sum, score)
+        save active-count, add(active-count, 1)
+
+    save index, add(index, 1)
+
+  flex allocations, like list tile-sample-allocation
+    make list
+
+  flex total-allocated, 0
+  flex allocate-index, 0
+
+  walk case, is-below(allocate-index, tile-count)
+    firm tile, tiles.get(allocate-index)
+    firm score, priorities.get(allocate-index)
+    flex extra-samples, 0
+
+    case
+      and
+        not(tile.converged)
+        is-above(priority-sum, 0.0)
+
+      firm share, divide(score, priority-sum)
+
+      firm raw-samples
+        to-number
+          round(multiply(share, to-decimal(configuration.round-sample-budget)))
+
+      save extra-samples, raw-samples
+
+      case is-below(extra-samples, 1)
+        save extra-samples, 1
+
+      firm remaining-capacity
+        subtract(configuration.maximum-samples-per-tile, tile.total-samples)
+
+      case is-above(extra-samples, remaining-capacity)
+        save extra-samples, remaining-capacity
+
+      case is-below(extra-samples, 0)
+        save extra-samples, 0
+
+    allocations.push
+      make tile-sample-allocation
+        bind index, tile.index
+        bind additional-samples, extra-samples
+        bind priority-score, score
+
+    save total-allocated, add(total-allocated, extra-samples)
+    save allocate-index, add(allocate-index, 1)
+
+  firm all-converged, is-same(active-count, 0)
+
+  back
+    make adaptive-round-plan
+      bind active-tile-count, active-count
+      bind converged-tile-count, converged-count
+      bind total-allocated-samples, total-allocated
+      bind maximum-perceptual-error, maximum-error
+      bind all-converged
+      bind allocations
+
+# Update a tile's two-buffer state after integrating
+# `additional-samples` extra samples (`sigma_error` scales down
+# by `1 / sqrt(N)`).
+task advance-tile-with-samples
+  take configuration, like adaptive-driver-configuration
+  take tile, like adaptive-tile-state
+  take additional-samples, like number
+  like adaptive-tile-state
+
+  case is-maximum(additional-samples, 0)
+    back tile
+
+  firm old-n, to-decimal(tile.total-samples)
+  firm new-total, add(tile.total-samples, additional-samples)
+  firm new-n, to-decimal(new-total)
+  firm scale, square-root(divide(old-n, new-n))
+
+  firm mid
+    multiply(0.5, add(tile.even-buffer-mean, tile.odd-buffer-mean))
+
+  firm half-gap
+    multiply(0.5, subtract(tile.even-buffer-mean, tile.odd-buffer-mean))
+
+  firm shrunk-gap, multiply(half-gap, scale)
+
+  back
+    evaluate-tile-convergence
+      bind configuration
+      bind tile-index, tile.index
+      bind total-samples, new-total
+      bind even-buffer-mean, add(mid, shrunk-gap)
+      bind odd-buffer-mean, subtract(mid, shrunk-gap)
+      bind sample-variance, tile.sample-variance

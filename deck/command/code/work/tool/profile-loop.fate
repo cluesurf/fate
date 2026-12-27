@@ -6,6 +6,8 @@
 # peak RSS).
 
 load @fate/base/bytes
+  find from-text, name profile-loop-bytes-from-text
+  find length, name profile-loop-bytes-length
   find to-text, name profile-loop-bytes-to-text
 
 load @fate/base/clock
@@ -47,10 +49,14 @@ load @fate/base/json
 load @fate/base/list
   find list
 
+load @fate/base/machine
+  find read-platform, name profile-loop-read-platform
+
 load @fate/base/maybe
   find maybe
 
 load @fate/base/path
+  find file-name, name profile-loop-file-name
   find join, name profile-loop-path-join
   find resolve-path, name profile-loop-resolve-path
 
@@ -58,7 +64,13 @@ load @fate/base/process/run-wait
   find run-wait, name profile-loop-run-wait
 
 load @fate/base/text
+  find contains, name profile-loop-text-contains
+  find ends-with, name profile-loop-text-ends-with
+  find rune-code-at, name profile-loop-rune-code-at
+  find rune-count, name profile-loop-rune-count
   find split, name profile-loop-text-split
+  find substring, name profile-loop-substring
+  find to-lower-case, name profile-loop-to-lower-case
   find trim, name profile-loop-text-trim
 
 load @fate/base/text/number
@@ -83,6 +95,7 @@ load @fate/compiler/compile/metrics
   find create-compile-metrics
   find end-phase
   find format-timings
+  find sample-peak-rss
   find start-phase
   find timings-json
   find total-phase-microseconds
@@ -149,6 +162,9 @@ form profile-loop-request
   link snapshot-directory, like text
     fall ''
 
+  link environment, like text
+    fall ''
+
   link json-output, like boolean
     fall false
 
@@ -176,6 +192,12 @@ form profile-snapshot
   link unproved-traps, like number
   link code-size-bytes, like number
 
+  link compiler-peak-rss-bytes, like number
+    fall 0
+
+  link runtime-peak-rss-bytes, like number
+    fall 0
+
 form profile-comparison-result
   link baseline-tag, like text
   link regressed, like boolean
@@ -197,6 +219,15 @@ form profile-paired-against-result
   link checksum-matched, like boolean
   link speedup-ratio, like float
 
+  link schedule, like text
+    fall 'AB/BA'
+
+  link primary-environment, like text
+    fall 'node'
+
+  link compile-once-nanoseconds, like number
+    fall 0
+
 form profile-loop-report
   link file, like text
   link ok, like boolean
@@ -215,6 +246,41 @@ form profile-loop-report
   link comparison, like maybe profile-comparison-result
   link against-result, like maybe profile-paired-against-result
   link diagnostics, like list text
+
+  link compiler-peak-rss-bytes, like number
+    fall 0
+
+  link runtime-peak-rss-bytes, like number
+    fall 0
+
+  link runtime-peak-rss-source, like text
+    fall 'not-measured'
+
+  link assembly-backend, like text
+    fall 'machine'
+
+form timed-command-sample, mark private
+  link elapsed-nanoseconds, like number
+  link stdout-sha256, like text
+  link exit-code, like number
+  link executed, like boolean
+
+form runtime-rss-measurement, mark private
+  link peak-rss-bytes, like number
+  link source, like text
+  link measured, like boolean
+
+form rust-compile-preparation, mark private
+  link ok, like boolean
+  link binary-path, like text
+  link compile-nanoseconds, like number
+  link error-detail, like text
+
+form rust-assembly-result, mark private
+  link ok, like boolean
+  link assembly-text, like text
+  link code-size, like number
+  link error-detail, like text
 
 # ---- Helpers ----
 
@@ -291,6 +357,16 @@ task serialize-profile-snapshot
     bind key, 'code_size_bytes'
     bind field, profile-loop-json-number(snap.code-size-bytes)
 
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'compiler_peak_rss_bytes'
+    bind field, profile-loop-json-number(snap.compiler-peak-rss-bytes)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'runtime_peak_rss_bytes'
+    bind field, profile-loop-json-number(snap.runtime-peak-rss-bytes)
+
   back profile-loop-json-format(obj)
 
 task parse-profile-snapshot
@@ -318,6 +394,12 @@ task parse-profile-snapshot
       bind code-size-bytes
         profile-loop-to-number
           profile-loop-json-field-number(parsed, 'code_size_bytes')
+      bind compiler-peak-rss-bytes
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'compiler_peak_rss_bytes')
+      bind runtime-peak-rss-bytes
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'runtime_peak_rss_bytes')
 
 # Compare `current` profile snapshot against `baseline` using
 # `threshold-percent`. Returns `exit-code: 2` whenever compile
@@ -393,18 +475,17 @@ task split-command-words, mark private
 task run-single-command-timed, mark private
   take command-line, like text
   take directory, like text
-  like list text
-
-  flex pair, like list text
-    make list
+  like timed-command-sample
 
   firm words, split-command-words(command-line)
 
-  case is-equal(words.length, 0)
-    pair.push('0')
-    pair.push('')
-
-    back pair
+  case is-same(words.length, 0)
+    back
+      make timed-command-sample
+        bind elapsed-nanoseconds, 0
+        bind stdout-sha256, ''
+        bind exit-code, 1
+        bind executed, false
 
   firm executable, words.get(0)
 
@@ -437,14 +518,16 @@ task run-single-command-timed, mark private
   firm stdout-text, profile-loop-bytes-to-text(outcome.output)
   firm digest, profile-loop-sha256-text(stdout-text)
 
-  pair.push('{elapsed}')
-  pair.push(digest)
+  back
+    make timed-command-sample
+      bind elapsed-nanoseconds, elapsed
+      bind stdout-sha256, digest
+      bind exit-code, outcome.code
+      bind executed, true
 
-  back pair
-
-# Paired interleaved execution (`primary`, `against`, `primary`,
-# `against`, ...) verifying exact stdout SHA-256 checksum parity
-# on every round.
+# Paired interleaved alternating execution (`AB`, `BA`, `AB`,
+# `BA`, ...): exactly one timed run of each command per round,
+# verifying exact stdout SHA-256 checksum parity on every round.
 task run-paired-against
   take primary-command, like text
   take against-command, like text
@@ -457,69 +540,502 @@ task run-paired-against
   case is-below(total-rounds, 1)
     save total-rounds, 1
 
-  flex primary-total-ns, 0
-  flex against-total-ns, 0
+  flex primary-total-nanoseconds, 0
+  flex against-total-nanoseconds, 0
   flex primary-digest, ''
   flex against-digest, ''
   flex checksum-matched, true
   flex round-index, 0
 
   walk case, is-below(round-index, total-rounds)
-    firm primary-run, run-single-command-timed(primary-command, directory)
-    firm against-run, run-single-command-timed(against-command, directory)
-    firm p-digest, primary-run.get(1)
-    firm a-digest, against-run.get(1)
-    save primary-digest, p-digest
-    save against-digest, a-digest
+    firm run-primary-first, is-same(modulo(round-index, 2), 0)
 
-    case is-unequal(p-digest, a-digest)
-      save checksum-matched, false
+    flex primary-sample
+      make timed-command-sample
+        bind elapsed-nanoseconds, 0
+        bind stdout-sha256, ''
+        bind exit-code, 0
+        bind executed, false
 
-    firm p-words, split-command-words(primary-command)
-    firm a-words, split-command-words(against-command)
+    flex against-sample
+      make timed-command-sample
+        bind elapsed-nanoseconds, 0
+        bind stdout-sha256, ''
+        bind exit-code, 0
+        bind executed, false
+
+    fork
+      case run-primary-first
+        save primary-sample
+          run-single-command-timed(primary-command, directory)
+
+        save against-sample
+          run-single-command-timed(against-command, directory)
+      miss
+        save against-sample
+          run-single-command-timed(against-command, directory)
+
+        save primary-sample
+          run-single-command-timed(primary-command, directory)
+
+    save primary-total-nanoseconds
+      add(primary-total-nanoseconds, primary-sample.elapsed-nanoseconds)
+
+    save against-total-nanoseconds
+      add(against-total-nanoseconds, against-sample.elapsed-nanoseconds)
 
     case
       and
-        is-above(p-words.length, 0)
-        is-above(a-words.length, 0)
+        is-present(primary-digest)
+        is-different(primary-digest, primary-sample.stdout-sha256)
 
-      firm started-p, profile-loop-read-nanoseconds()
-      firm res-p, run-single-command-timed(primary-command, directory)
-      firm ended-p, profile-loop-read-nanoseconds()
+      save checksum-matched, false
 
-      save primary-total-ns
-        add(primary-total-ns, subtract(ended-p, started-p))
+    case
+      and
+        is-present(against-digest)
+        is-different(against-digest, against-sample.stdout-sha256)
 
-      firm started-a, profile-loop-read-nanoseconds()
-      firm res-a, run-single-command-timed(against-command, directory)
-      firm ended-a, profile-loop-read-nanoseconds()
+      save checksum-matched, false
 
-      save against-total-ns
-        add(against-total-ns, subtract(ended-a, started-a))
+    save primary-digest, primary-sample.stdout-sha256
+    save against-digest, against-sample.stdout-sha256
 
-      case is-unequal(res-p.get(1), res-a.get(1))
-        save checksum-matched, false
+    case
+      or
+        not(primary-sample.executed)
+        not(against-sample.executed)
+        is-different(primary-digest, against-digest)
+
+      save checksum-matched, false
 
     save round-index, add(round-index, 1)
 
   flex speedup, 1.0
 
-  case is-above(primary-total-ns, 0)
+  case is-above(primary-total-nanoseconds, 0)
     save speedup
-      divide profile-loop-to-decimal(against-total-ns)
-        profile-loop-to-decimal(primary-total-ns)
+      divide profile-loop-to-decimal(against-total-nanoseconds)
+        profile-loop-to-decimal(primary-total-nanoseconds)
 
   back
     make profile-paired-against-result
       bind primary-command
       bind against-command
       bind rounds, total-rounds
-      bind primary-nanoseconds, primary-total-ns
-      bind against-nanoseconds, against-total-ns
+      bind primary-nanoseconds, primary-total-nanoseconds
+      bind against-nanoseconds, against-total-nanoseconds
       bind primary-stdout-sha256, primary-digest
       bind against-stdout-sha256, against-digest
       bind checksum-matched
       bind speedup-ratio, speedup
+      bind schedule, 'AB/BA'
+      bind primary-environment, 'node'
+      bind compile-once-nanoseconds, 0
+
+task parse-first-unsigned-integer, mark private
+  take raw-line, like text
+  like number
+
+  firm total, profile-loop-rune-count(raw-line)
+
+  flex index, 0
+  flex started, false
+  flex accumulator, 0
+
+  walk case, is-below(index, total)
+    firm code, profile-loop-rune-code-at(raw-line, index)
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+
+    fork
+      case is-digit
+        save started, true
+        save accumulator, add(multiply(accumulator, 10), subtract(code, 48))
+      miss
+        case started
+          back accumulator
+
+    save index, add(index, 1)
+
+  case started
+    back accumulator
+
+  back 0
+
+# Parse OS peak resident set size from `/usr/bin/time -l`
+# (macOS, raw bytes) or `/usr/bin/time -v` (Linux, kibibytes).
+task parse-peak-rss-bytes
+  take time-stderr, like text
+  take platform-name, like text
+  like number
+
+  firm lowered-platform, profile-loop-to-lower-case(platform-name)
+  firm is-linux, is-same(lowered-platform, 'linux')
+
+  walk profile-loop-text-split(time-stderr, '\n')
+    take raw-line
+
+    firm lowered-line, profile-loop-to-lower-case(raw-line)
+
+    case
+      profile-loop-text-contains(lowered-line, 'maximum resident set size')
+
+      firm parsed, parse-first-unsigned-integer(raw-line)
+
+      case is-above(parsed, 0)
+        case is-linux
+          back multiply(parsed, 1024)
+
+        back parsed
+
+  back 0
+
+task measure-runtime-peak-rss, mark private
+  take command-line, like text
+  take directory, like text
+  like runtime-rss-measurement
+
+  firm words, split-command-words(command-line)
+
+  case is-same(words.length, 0)
+    back
+      make runtime-rss-measurement
+        bind peak-rss-bytes, 0
+        bind source, 'not-measured'
+        bind measured, false
+
+  firm platform-name, profile-loop-read-platform()
+  firm lowered-platform, profile-loop-to-lower-case(platform-name)
+
+  firm time-flag
+    fork
+      case is-same(lowered-platform, 'darwin')
+        '-l'
+      miss
+        '-v'
+
+  flex time-arguments, like list text
+    make list
+
+  time-arguments.push(time-flag)
+
+  walk words
+    take word
+
+    time-arguments.push(word)
+
+  fork
+    mark unsafe
+    firm outcome
+      profile-loop-run-wait
+        bind command, '/usr/bin/time'
+        bind argument-list, time-arguments
+        bind input, ''
+        bind directory
+        bind environment, make hash
+
+    firm stderr-text, profile-loop-bytes-to-text(outcome.error)
+    firm rss-bytes, parse-peak-rss-bytes(stderr-text, platform-name)
+
+    case is-above(rss-bytes, 0)
+      back
+        make runtime-rss-measurement
+          bind peak-rss-bytes, rss-bytes
+          bind source, 'runtime:/usr/bin/time'
+          bind measured, true
+
+    back
+      make runtime-rss-measurement
+        bind peak-rss-bytes, 0
+        bind source, 'unavailable'
+        bind measured, false
+
+  halt take
+    take missing
+
+    back
+      make runtime-rss-measurement
+        bind peak-rss-bytes, 0
+        bind source, 'unavailable:{missing.note}'
+        bind measured, false
+
+task source-stem-from-path, mark private
+  take file-path, like text
+  like text
+
+  firm base-name, profile-loop-file-name(file-path)
+  firm total, profile-loop-rune-count(base-name)
+
+  case
+    and
+      profile-loop-text-ends-with(base-name, '.fate')
+      is-above(total, 5)
+
+    back
+      profile-loop-substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total, 5)
+
+  case
+    and
+      profile-loop-text-ends-with(base-name, '.term')
+      is-above(total, 5)
+
+    back
+      profile-loop-substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total, 5)
+
+  case
+    and
+      profile-loop-text-ends-with(base-name, '.tree')
+      is-above(total, 5)
+
+    back
+      profile-loop-substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total, 5)
+
+  back base-name
+
+task profile-work-folder, mark private
+  take root, like text
+  take snapshot-directory, like text
+  take subfolder, like text
+  like text
+
+  flex base-directory, snapshot-directory
+
+  case is-absent(base-directory)
+    save base-directory, profile-loop-path-join(root, '.base/@fate/profile')
+
+  case not(profile-loop-folder-exists(base-directory))
+    profile-loop-make-folder(base-directory)
+
+  firm target-directory, profile-loop-path-join(base-directory, subfolder)
+
+  case not(profile-loop-folder-exists(target-directory))
+    profile-loop-make-folder(target-directory)
+
+  back target-directory
+
+# Compile a `.fate` file to a native Rust binary ONCE before
+# timing so `--against --environment rust` measures execution
+# speed without repeating compilation.
+task prepare-rust-binary, mark private
+  take root, like text
+  take resolved-file, like text
+  take snapshot-directory, like text
+  like rust-compile-preparation
+
+  firm output-directory
+    profile-work-folder
+      bind root
+      bind snapshot-directory
+      bind subfolder, 'rust-build'
+
+  firm stem, source-stem-from-path(resolved-file)
+  firm expected-binary, profile-loop-path-join(output-directory, stem)
+
+  flex build-arguments, like list text
+    make list
+
+  build-arguments.push('build')
+  build-arguments.push('--emit')
+  build-arguments.push('rust')
+  build-arguments.push('--compile')
+  build-arguments.push('--output')
+  build-arguments.push(output-directory)
+  build-arguments.push(resolved-file)
+
+  firm started, profile-loop-read-nanoseconds()
+
+  fork
+    mark unsafe
+    firm outcome
+      profile-loop-run-wait
+        bind command, 'fate'
+        bind argument-list, build-arguments
+        bind input, ''
+        bind directory, root
+        bind environment, make hash
+
+    firm finished, profile-loop-read-nanoseconds()
+    flex elapsed, subtract(finished, started)
+
+    case is-below(elapsed, 0)
+      save elapsed, 0
+
+    case is-different(outcome.code, 0)
+      firm error-text, profile-loop-bytes-to-text(outcome.error)
+
+      back
+        make rust-compile-preparation
+          bind ok, false
+          bind binary-path, ''
+          bind compile-nanoseconds, elapsed
+          bind error-detail
+            'rust compile failed (exit {outcome.code}): {error-text}'
+
+    case profile-loop-path-exists(expected-binary)
+      back
+        make rust-compile-preparation
+          bind ok, true
+          bind binary-path, expected-binary
+          bind compile-nanoseconds, elapsed
+          bind error-detail, ''
+
+    firm windows-binary, '{expected-binary}.exe'
+
+    case profile-loop-path-exists(windows-binary)
+      back
+        make rust-compile-preparation
+          bind ok, true
+          bind binary-path, windows-binary
+          bind compile-nanoseconds, elapsed
+          bind error-detail, ''
+
+    back
+      make rust-compile-preparation
+        bind ok, false
+        bind binary-path, ''
+        bind compile-nanoseconds, elapsed
+        bind error-detail
+          'rust compile succeeded but binary was not found at {expected-binary}'
+
+  halt take
+    take missing
+
+    back
+      make rust-compile-preparation
+        bind ok, false
+        bind binary-path, ''
+        bind compile-nanoseconds, 0
+        bind error-detail, 'cannot invoke fate: {missing.note}'
+
+# Emit real Rust disassembly (`rustc --emit=asm`) for a `.fate`
+# module alongside `@fate/machine` assembly support.
+task emit-rust-assembly, mark private
+  take root, like text
+  take resolved-file, like text
+  take snapshot-directory, like text
+  like rust-assembly-result
+
+  firm output-directory
+    profile-work-folder
+      bind root
+      bind snapshot-directory
+      bind subfolder, 'rust-assembly'
+
+  firm stem, source-stem-from-path(resolved-file)
+
+  firm emitted-rust-file
+    profile-loop-path-join(output-directory, '{stem}.rs')
+
+  firm emitted-assembly-file
+    profile-loop-path-join(output-directory, '{stem}.s')
+
+  flex emit-arguments, like list text
+    make list
+
+  emit-arguments.push('build')
+  emit-arguments.push('--emit')
+  emit-arguments.push('rust')
+  emit-arguments.push('--output')
+  emit-arguments.push(emitted-rust-file)
+  emit-arguments.push(resolved-file)
+
+  fork
+    mark unsafe
+    firm emit-outcome
+      profile-loop-run-wait
+        bind command, 'fate'
+        bind argument-list, emit-arguments
+        bind input, ''
+        bind directory, root
+        bind environment, make hash
+
+    case is-different(emit-outcome.code, 0)
+      firm error-text, profile-loop-bytes-to-text(emit-outcome.error)
+
+      back
+        make rust-assembly-result
+          bind ok, false
+          bind assembly-text, ''
+          bind code-size, 0
+          bind error-detail, 'rust source emission failed: {error-text}'
+
+    case not(profile-loop-path-exists(emitted-rust-file))
+      back
+        make rust-assembly-result
+          bind ok, false
+          bind assembly-text, ''
+          bind code-size, 0
+          bind error-detail
+            'emitted rust source not found at {emitted-rust-file}'
+
+    flex rustc-arguments, like list text
+      make list
+
+    rustc-arguments.push('--emit=asm')
+    rustc-arguments.push('-O')
+    rustc-arguments.push('-A')
+    rustc-arguments.push('warnings')
+    rustc-arguments.push('-o')
+    rustc-arguments.push(emitted-assembly-file)
+    rustc-arguments.push(emitted-rust-file)
+
+    firm assembly-outcome
+      profile-loop-run-wait
+        bind command, 'rustc'
+        bind argument-list, rustc-arguments
+        bind input, ''
+        bind directory, root
+        bind environment, make hash
+
+    case is-different(assembly-outcome.code, 0)
+      firm rustc-error, profile-loop-bytes-to-text(assembly-outcome.error)
+
+      back
+        make rust-assembly-result
+          bind ok, false
+          bind assembly-text, ''
+          bind code-size, 0
+          bind error-detail, 'rustc --emit=asm failed: {rustc-error}'
+
+    case not(profile-loop-path-exists(emitted-assembly-file))
+      back
+        make rust-assembly-result
+          bind ok, false
+          bind assembly-text, ''
+          bind code-size, 0
+          bind error-detail
+            'rustc assembly file not found at {emitted-assembly-file}'
+
+    firm assembly-text, profile-loop-read-file(emitted-assembly-file)
+
+    firm assembly-bytes
+      profile-loop-bytes-length(profile-loop-bytes-from-text(assembly-text))
+
+    back
+      make rust-assembly-result
+        bind ok, true
+        bind assembly-text
+        bind code-size, assembly-bytes
+        bind error-detail, ''
+
+  halt take
+    take missing
+
+    back
+      make rust-assembly-result
+        bind ok, false
+        bind assembly-text, ''
+        bind code-size, 0
+        bind error-detail, 'cannot invoke rust toolchain: {missing.note}'
 
 task summarize-elision-facts, mark private
   take facts, like elision-facts
@@ -676,29 +1192,115 @@ task run-profile-loop
   firm line-hotspots, collect-line-hotspots(milled-program)
 
   # Phase 6: assembly emission (--assembly)
+  firm normalized-environment
+    profile-loop-to-lower-case(profile-loop-text-trim(request.environment))
+
+  firm use-rust-environment, is-same(normalized-environment, 'rust')
+
   flex assembly-code-size, 0
   flex assembly-text, ''
+  flex assembly-backend, 'machine'
 
   case request.assembly
-    firm asm-token, start-phase(maybe-metrics, 'emit-assembly')
+    fork
+      case use-rust-environment
+        save assembly-backend, 'rust'
+        firm assembly-token, start-phase(maybe-metrics, 'rust-emit-assembly')
 
-    firm emit-outcome
-      compile-term-file-to-machine
-        make machine-emit-request
-          bind root, request.root
-          bind file, resolved
-          bind mode, 'asm'
-          bind emit-assembly, true
-          bind use-cache, false
+        firm rust-assembly
+          emit-rust-assembly
+            bind root, request.root
+            bind resolved-file, resolved
+            bind snapshot-directory, request.snapshot-directory
 
-    firm asm-us, end-phase(maybe-metrics, asm-token)
-    save assembly-code-size, emit-outcome.code-size
-    save assembly-text, emit-outcome.assembly
+        firm _assembly-microseconds, end-phase(maybe-metrics, assembly-token)
 
-    walk emit-outcome.errors
-      take err-text
+        fork
+          case rust-assembly.ok
+            save assembly-code-size, rust-assembly.code-size
+            save assembly-text, rust-assembly.assembly-text
+          miss
+            diagnostics.push('assembly (rust): {rust-assembly.error-detail}')
+      miss
+        firm asm-token, start-phase(maybe-metrics, 'emit-assembly')
 
-      diagnostics.push('assembly: {err-text}')
+        firm emit-outcome
+          compile-term-file-to-machine
+            make machine-emit-request
+              bind root, request.root
+              bind file, resolved
+              bind mode, 'asm'
+              bind emit-assembly, true
+              bind use-cache, false
+
+        firm asm-us, end-phase(maybe-metrics, asm-token)
+        save assembly-code-size, emit-outcome.code-size
+        save assembly-text, emit-outcome.assembly
+
+        walk emit-outcome.errors
+          take err-text
+
+          diagnostics.push('assembly: {err-text}')
+
+  # Phase 7: pre-compile Rust binary once when targeting Rust
+  # for runtime peak RSS (`--heap-live`) or paired `--against`.
+  flex exit-code, 0
+  flex primary-execute-command, 'fate run {resolved}'
+  flex primary-environment-label, 'node'
+  flex rust-compile-nanoseconds, 0
+  flex rust-ready, true
+
+  case
+    and
+      use-rust-environment
+      or
+        is-present(request.against-command)
+        request.heap-live
+
+    save primary-environment-label, 'rust'
+
+    firm rust-preparation-token
+      start-phase(maybe-metrics, 'rust-compile-once')
+
+    firm rust-preparation
+      prepare-rust-binary
+        bind root, request.root
+        bind resolved-file, resolved
+        bind snapshot-directory, request.snapshot-directory
+
+    firm _rust-preparation-microseconds
+      end-phase(maybe-metrics, rust-preparation-token)
+
+    save rust-compile-nanoseconds, rust-preparation.compile-nanoseconds
+
+    fork
+      case rust-preparation.ok
+        save primary-execute-command, rust-preparation.binary-path
+      miss
+        save rust-ready, false
+
+        diagnostics.push(rust-preparation.error-detail)
+
+        save exit-code, 1
+
+  # Phase 8: real process peak RSS for `--self-profile` and
+  # `--heap-live` (clearly distinguished from static source
+  # counts).
+  firm _sampled-compiler-rss, sample-peak-rss(maybe-metrics)
+  firm compiler-peak-rss-bytes, metrics.peak-rss-bytes
+
+  flex runtime-peak-rss-bytes, 0
+  flex runtime-peak-rss-source, 'not-measured'
+
+  case and(request.heap-live, rust-ready)
+    firm rss-token, start-phase(maybe-metrics, 'runtime-rss-probe')
+
+    firm runtime-rss
+      measure-runtime-peak-rss(primary-execute-command, request.root)
+
+    firm _rss-microseconds, end-phase(maybe-metrics, rss-token)
+    save runtime-peak-rss-bytes, runtime-rss.peak-rss-bytes
+    save runtime-peak-rss-source, runtime-rss.source
 
   firm total-us, total-phase-microseconds(metrics)
   firm self-text, format-timings(metrics, 12)
@@ -716,6 +1318,8 @@ task run-profile-loop
       bind live-heap-sites, memory-report.rc-refcell-sites.length
       bind unproved-traps, proof-summary.total-unproved-traps
       bind code-size-bytes, assembly-code-size
+      bind compiler-peak-rss-bytes
+      bind runtime-peak-rss-bytes
 
   case is-present(request.save-tag)
     flex snap-dir, request.snapshot-directory
@@ -737,8 +1341,6 @@ task run-profile-loop
       serialize-profile-snapshot(current-snapshot)
 
   # Compare against saved snapshot (--compare <tag>)
-  flex exit-code, 0
-
   flex comparison-maybe, like maybe profile-comparison-result
     make none
 
@@ -773,13 +1375,32 @@ task run-profile-loop
   flex against-maybe, like maybe profile-paired-against-result
     make none
 
-  case is-present(request.against-command)
-    firm paired
+  case
+    and
+      is-present(request.against-command)
+      rust-ready
+
+    firm raw-paired
       run-paired-against
-        bind primary-command, 'fate run {resolved}'
+        bind primary-command, primary-execute-command
         bind against-command, request.against-command
         bind directory, request.root
         bind rounds, request.paired-rounds
+
+    firm paired
+      make profile-paired-against-result
+        bind primary-command, raw-paired.primary-command
+        bind against-command, raw-paired.against-command
+        bind rounds, raw-paired.rounds
+        bind primary-nanoseconds, raw-paired.primary-nanoseconds
+        bind against-nanoseconds, raw-paired.against-nanoseconds
+        bind primary-stdout-sha256, raw-paired.primary-stdout-sha256
+        bind against-stdout-sha256, raw-paired.against-stdout-sha256
+        bind checksum-matched, raw-paired.checksum-matched
+        bind speedup-ratio, raw-paired.speedup-ratio
+        bind schedule, raw-paired.schedule
+        bind primary-environment, primary-environment-label
+        bind compile-once-nanoseconds, rust-compile-nanoseconds
 
     save against-maybe, make some, paired
 
@@ -810,6 +1431,10 @@ task run-profile-loop
       bind comparison, comparison-maybe
       bind against-result, against-maybe
       bind diagnostics
+      bind compiler-peak-rss-bytes
+      bind runtime-peak-rss-bytes
+      bind runtime-peak-rss-source
+      bind assembly-backend
 
 # ---- Declarative `lace` formatter & JSON serializer ----
 
@@ -819,16 +1444,20 @@ lace profile-loop-text-lace
   take report, like profile-loop-report
   take show-lines, like boolean
   take show-allocations, like boolean
+  take show-heap-live, like boolean
   take show-prove, like boolean
   take show-assembly, like boolean
   take show-self-profile, like boolean
 
   'Profile Report: {report.file}'
   line
-  'Status: ok={report.ok} | exit_code={report.exit-code} | compile_us={report.compile-microseconds}'
+  'Status: ok={report.ok} | exit_code={report.exit-code} | compile_us={report.compile-microseconds} | compiler_peak_rss_bytes={report.compiler-peak-rss-bytes}'
   line
   case show-allocations
-    'Allocations: alloc_zero_proven={report.alloc-zero-proven} | heap_sites={report.heap-sites} | live_heap_sites={report.live-heap-sites}'
+    'Static Allocations: alloc_zero_proven={report.alloc-zero-proven} | heap_sites={report.heap-sites} | rc_refcell_sites={report.live-heap-sites}'
+    line
+  case show-heap-live
+    'Runtime Memory: peak_rss_bytes={report.runtime-peak-rss-bytes} ({report.runtime-peak-rss-source}) | compiler_peak_rss_bytes={report.compiler-peak-rss-bytes}'
     line
   case show-prove
     'Proof Traps: unproved_total={report.proof-summary.total-unproved-traps} (arith={report.proof-summary.unproved-arithmetic}, index={report.proof-summary.unproved-index}, div={report.proof-summary.unproved-divisor}) | elided=(arith={report.proof-summary.elided-arithmetic}, index={report.proof-summary.elided-index}, div={report.proof-summary.elided-divisor})'
@@ -858,7 +1487,7 @@ lace profile-loop-text-lace
         line
   case show-assembly
     line
-    'Assembly: code_size={report.assembly-code-size} bytes'
+    'Assembly ({report.assembly-backend}): code_size={report.assembly-code-size} bytes'
     line
 
     case is-present(report.assembly-text)
@@ -884,7 +1513,7 @@ lace profile-loop-text-lace
     case some
       take paired
 
-      'Against ({paired.against-command}): checksum_matched={paired.checksum-matched} | primary_sha256={paired.primary-stdout-sha256} | against_sha256={paired.against-stdout-sha256}'
+      'Against ({paired.against-command}) [{paired.schedule}, environment={paired.primary-environment}, rounds={paired.rounds}]: primary_nanoseconds={paired.primary-nanoseconds} | against_nanoseconds={paired.against-nanoseconds} | speedup={profile-loop-to-fixed(paired.speedup-ratio, 2)}x | checksum_matched={paired.checksum-matched} | primary_sha256={paired.primary-stdout-sha256} | against_sha256={paired.against-stdout-sha256}'
       line
 
     case none
@@ -900,6 +1529,7 @@ task format-profile-loop-text
       bind report, report
       bind show-lines, request.lines
       bind show-allocations, or(request.allocations, request.heap-live)
+      bind show-heap-live, request.heap-live
       bind show-prove, request.prove
       bind show-assembly, request.assembly
       bind show-self-profile, request.self-profile
@@ -934,6 +1564,21 @@ task profile-loop-report-to-json
 
   profile-loop-json-set
     bind value, root
+    bind key, 'compiler_peak_rss_bytes'
+    bind field, profile-loop-json-number(report.compiler-peak-rss-bytes)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'runtime_peak_rss_bytes'
+    bind field, profile-loop-json-number(report.runtime-peak-rss-bytes)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'runtime_peak_rss_source'
+    bind field, profile-loop-json-text(report.runtime-peak-rss-source)
+
+  profile-loop-json-set
+    bind value, root
     bind key, 'alloc_zero_proven'
     bind field, profile-loop-json-boolean(report.alloc-zero-proven)
 
@@ -955,8 +1600,82 @@ task profile-loop-report-to-json
 
   profile-loop-json-set
     bind value, root
+    bind key, 'assembly_backend'
+    bind field, profile-loop-json-text(report.assembly-backend)
+
+  profile-loop-json-set
+    bind value, root
     bind key, 'assembly_code_size'
     bind field, profile-loop-json-number(report.assembly-code-size)
+
+  sift report.against-result
+    case some
+      take paired
+
+      firm against-object, profile-loop-json-object()
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'primary_command'
+        bind field, profile-loop-json-text(paired.primary-command)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'against_command'
+        bind field, profile-loop-json-text(paired.against-command)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'schedule'
+        bind field, profile-loop-json-text(paired.schedule)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'primary_environment'
+        bind field, profile-loop-json-text(paired.primary-environment)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'rounds'
+        bind field, profile-loop-json-number(paired.rounds)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'compile_once_nanoseconds'
+        bind field, profile-loop-json-number(paired.compile-once-nanoseconds)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'primary_nanoseconds'
+        bind field, profile-loop-json-number(paired.primary-nanoseconds)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'against_nanoseconds'
+        bind field, profile-loop-json-number(paired.against-nanoseconds)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'checksum_matched'
+        bind field, profile-loop-json-boolean(paired.checksum-matched)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'primary_stdout_sha256'
+        bind field, profile-loop-json-text(paired.primary-stdout-sha256)
+
+      profile-loop-json-set
+        bind value, against-object
+        bind key, 'against_stdout_sha256'
+        bind field, profile-loop-json-text(paired.against-stdout-sha256)
+
+      profile-loop-json-set
+        bind value, root
+        bind key, 'against'
+        bind field, against-object
+
+    case none
+      firm _no-against, 0
 
   sift report.comparison
     case some

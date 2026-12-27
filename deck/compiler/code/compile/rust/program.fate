@@ -42,6 +42,7 @@ load @fate/base/text
   find starts-with
   find rune-at
   find index-of
+  find substring
 
 load @fate/base/text/unicode
   find to-runes
@@ -250,6 +251,28 @@ load ./assemble
   find rust-module
   find rust-module-input
   find payload-entry
+
+load ./emit-effects
+  find emit-rust-capability-call
+  find emit-rust-capability-layer-block
+  find emit-rust-capability-state-struct
+  find emit-rust-monomorphized-task
+  find rust-capability-call-site
+  find rust-capability-layer-block
+  find rust-capability-mode
+  find rust-capability-parameter
+  find rust-monomorphized-capability-task
+  find verify-zero-vtable-rust-lowering
+
+load ./emit-sso
+  find rust-map-constructor-for-boundary
+  find rust-map-type-for-boundary
+
+load @fate/compiler/check/effects/layers
+  find capability-layer-spec
+  find capability-monomorph-plan
+  find plan-capability-monomorphization
+  find program-declares-capability-layers
 
 load ./c-abi
   find c-abi-bundle
@@ -4941,6 +4964,24 @@ task emit-rust-pass
   case program-has-recursive-form(program)
     form-walk.push(emit-intrusive-drop-queue-rust())
 
+  # Wire zero-vtable `&T` / `&mut T` capability monomorphization
+  # whenever the program declares capability layers (`mask` /
+  # `need` / `feed`), emitting zero `Box<dyn ...>` and zero
+  # vtables.
+  case program-declares-capability-layers(program)
+    firm capability-code
+      emit-rust-capability-monomorph-section
+        bind program
+        bind file, entry-file
+        bind explicit-layers, make list
+        bind forms-by-name
+        bind context
+        bind raising-tasks, facts.raising
+        bind borrow-params, facts.borrow-params
+
+    case is-present(capability-code)
+      form-walk.push(capability-code)
+
   flex input
     make rust-module-input
       bind uses, uses
@@ -4968,6 +5009,297 @@ task emit-rust-pass
       bind parallel-turns, marked-parallel-turns
 
   back rust-module(input, program)
+
+# Auto-select `FateBoundaryMap<K, V>` (randomized SipHash) at
+# untrusted external boundaries versus `FateInternalMap<K, V>`
+# (`FateFxHasher`) for internal non-boundary maps.
+task select-rust-map-type
+  take key-type, like text
+  take value-type, like text
+  take untrusted-boundary, like boolean
+  like text
+
+  back
+    rust-map-type-for-boundary
+      bind key-type
+      bind value-type
+      bind untrusted-boundary
+
+task select-rust-map-constructor
+  take untrusted-boundary, like boolean
+  like text
+
+  back rust-map-constructor-for-boundary(untrusted-boundary)
+
+task strip-specialization-suffix, mark private
+  take task-name, like text
+  take specialized-name, like text
+  like text
+
+  firm prefix, '{task-name}__'
+
+  case starts-with(specialized-name, prefix)
+    back
+      substring
+        bind value, specialized-name
+        bind start-index, prefix.length
+        bind end-index, specialized-name.length
+
+  back ''
+
+task rust-param-is-borrowed, mark private
+  take borrow-params
+    like hash
+      like text
+      like list, like number
+  take task-name, like text
+  take index, like number
+  like boolean
+
+  case not(borrow-params.has(task-name))
+    back false
+
+  walk borrow-params.get(task-name)
+    take borrowed-index
+
+    case is-equal(borrowed-index, index)
+      back true
+
+  back false
+
+# Lower a verified `capability-monomorph-plan` into static Rust
+# functions taking direct `&State` / `&mut State` parameters
+# with zero `Box<dyn ...>` and zero vtable dispatch.
+task emit-rust-capability-monomorph-section
+  # roam-reason: calls plan-capability-monomorphization over finite program AST
+  mark roam
+  take program, like list, like statement
+  take file, like text
+  take explicit-layers, like list, like capability-layer-spec
+  take forms-by-name
+    like hash
+      like text
+      like statement
+  take context, like rust-type-context
+  take raising-tasks
+    like hash
+      like text
+      like boolean
+  take borrow-params
+    like hash
+      like text
+      like list, like number
+  like text
+
+  firm explicit-entries, like list, like text
+    make list
+
+  firm plan
+    plan-capability-monomorphization
+      bind program
+      bind file
+      bind explicit-layers
+      bind explicit-entries
+
+  # Fail closed: never emit unverified monomorphized capability
+  # specializations when the planner reports diagnostics.
+  case is-above(plan.diagnostics.length, 0)
+    back ''
+
+  flex tasks-by-name
+    like hash
+      like text
+      like statement
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name task-name
+        take stub, name is-stub
+
+        case not(is-stub)
+          tasks-by-name.set(task-name, one)
+
+      miss firm idle, 0
+
+  flex emitted-structs
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex parts, like list, like text
+    make list
+
+  walk plan.entries
+    take entry
+
+    case is-equal(entry.slots.length, 0)
+      turn next
+
+    case not(tasks-by-name.has(entry.task-name))
+      turn next
+
+    flex capability-params, like list, like rust-capability-parameter
+      make list
+
+    walk entry.slots
+      take slot
+
+      firm provider-type, pascal(slot.provider-layer)
+
+      case
+        and
+          not(forms-by-name.has(slot.provider-layer))
+          not(emitted-structs.has(provider-type))
+
+        emitted-structs.set(provider-type, true)
+        parts.push(emit-rust-capability-state-struct(provider-type))
+
+      firm borrow-mode
+        fork
+          case and(slot.is-shareable, not(slot.is-scoped))
+            make rust-capability-mode.immutable-borrow
+          miss
+            make rust-capability-mode.mutable-borrow
+
+      capability-params.push
+        make rust-capability-parameter
+          bind parameter-name, '{slot.capability}-state'
+          bind state-type, provider-type
+          bind mode, borrow-mode
+
+    flex value-params, like list, like text
+      make list
+
+    flex value-args, like list, like text
+      make list
+
+    flex return-type, ''
+
+    sift tasks-by-name.get(entry.task-name)
+      case function
+        take params, name fn-params
+        take result, name fn-result
+
+        walk fn-params
+          take param
+          take param-index
+
+          firm rust-param-name, snake(param.name)
+          firm base-param-type, rust-type(param.type, context)
+          flex resolved-param-type, base-param-type
+
+          case
+            rust-param-is-borrowed
+              bind borrow-params
+              bind task-name, entry.task-name
+              bind index, param-index
+
+            fork
+              case is-equal(base-param-type, 'String')
+                save resolved-param-type, '&str'
+              miss
+                save resolved-param-type, '&{base-param-type}'
+
+          value-params.push('{rust-param-name}: {resolved-param-type}')
+          value-args.push(rust-param-name)
+
+        save return-type, rust-type(fn-result, context)
+
+      miss firm idle-task, 0
+
+    case is-equal(return-type, '()')
+      save return-type, ''
+
+    firm base-return-type, return-type
+
+    case raising-tasks.has(entry.task-name)
+      fork
+        case is-present(base-return-type)
+          save return-type, 'std::result::Result<{base-return-type}, FateException>'
+        miss
+          save return-type, 'std::result::Result<(), FateException>'
+
+    flex body-lines, like list, like text
+      make list
+
+    walk capability-params
+      take cap-param
+
+      body-lines.push('let _ = &{snake(cap-param.parameter-name)};')
+
+    firm delegate-args, join-texts(value-args, ', ')
+    body-lines.push('{snake(entry.task-name)}({delegate-args})')
+
+    firm suffix
+      strip-specialization-suffix(entry.task-name, entry.specialized-name)
+
+    firm rendered-task
+      emit-rust-monomorphized-task
+        make rust-monomorphized-capability-task
+          bind function-name, entry.task-name
+          bind specialized-suffix, suffix
+          bind value-parameters, value-params
+          bind capability-parameters, capability-params
+          bind return-type
+          bind body-lines
+          bind is-public, true
+
+    parts.push(rendered-task)
+
+    # Emit a zero-cost scoped handler launcher when the task
+    # takes a single capability slot and zero value parameters.
+    case and(is-equal(capability-params.length, 1), is-equal(value-params.length, 0))
+      firm only-cap, capability-params.get(0)
+
+      firm static-call
+        emit-rust-capability-call
+          make rust-capability-call-site
+            bind callee-name, entry.task-name
+            bind specialized-suffix, suffix
+            bind value-arguments, make list
+            bind capability-arguments, capability-params
+
+      firm scoped-block
+        emit-rust-capability-layer-block
+          make rust-capability-layer-block
+            bind state-binding-name, only-cap.parameter-name
+            bind state-initializer, '{only-cap.state-type}::default()'
+            bind mutable-state, is-equal(only-cap.mode, make rust-capability-mode.mutable-borrow)
+            bind call-expression, static-call
+
+      flex launcher-body, like list, like text
+        make list
+
+      launcher-body.push(scoped-block)
+
+      firm launcher-fn
+        emit-rust-monomorphized-task
+          make rust-monomorphized-capability-task
+            bind function-name, '{entry.task-name}-with-layer'
+            bind specialized-suffix, suffix
+            bind value-parameters, make list
+            bind capability-parameters, make list
+            bind return-type
+            bind body-lines, launcher-body
+            bind is-public, true
+
+      parts.push(launcher-fn)
+
+  case is-equal(parts.length, 0)
+    back ''
+
+  firm joined, join-texts(parts, '\n\n')
+
+  # Defensive zero-vtable invariant check before returning.
+  case not(verify-zero-vtable-rust-lowering(joined))
+    back ''
+
+  back joined
 
 # enqueue every named form appearing anywhere inside `given`
 # (used to collect map key types and transitive field types for

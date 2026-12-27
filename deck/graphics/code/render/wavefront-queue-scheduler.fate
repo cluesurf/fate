@@ -1,0 +1,343 @@
+# Pure-Fate PBRT v4 wavefront GPU path-tracer queue compaction
+# and dispatch scheduler for `@fate/graphics`. Cleanly separates
+# camera, intersection, material evaluation (diffuse, glossy,
+# dielectric), next-event-estimation shadow, and volumetric
+# medium queues with exact work conservation across bounce
+# depths.
+mark stable
+
+load @fate/base/float
+  find is-finite
+
+load @fate/base/list
+  find list
+
+# Wavefront material queue classes.
+firm wavefront-material-escaped, 0
+
+firm wavefront-material-diffuse, 1
+
+firm wavefront-material-glossy, 2
+
+firm wavefront-material-dielectric, 3
+
+firm wavefront-material-volume, 4
+
+# One active wavefront path lane in flight.
+form wavefront-ray-work
+  link pixel-index, like number
+  link path-depth, like number
+  link material-class, like number
+  link throughput-luminance, like float
+  link needs-shadow-ray, like boolean
+  link in-medium, like boolean
+  link active, like boolean
+
+# Exact lane counts partitioned across every wavefront GPU queue
+# for a single bounce depth.
+form wavefront-queue-counts
+  link camera-count, like number
+  link intersect-count, like number
+  link material-diffuse-count, like number
+  link material-glossy-count, like number
+  link material-dielectric-count, like number
+  link shadow-count, like number
+  link volume-count, like number
+  link escaped-count, like number
+  link terminated-count, like number
+
+# Dispatch schedule for one wavefront bounce depth.
+form wavefront-depth-schedule
+  link depth, like number
+  link counts, like wavefront-queue-counts
+  link intersect-workgroups, like number
+  link material-workgroups, like number
+  link shadow-workgroups, like number
+  link volume-workgroups, like number
+  link compacted-active-count, like number
+
+# Complete multi-depth wavefront path-tracer frame schedule.
+form wavefront-frame-schedule
+  link width, like number
+  link height, like number
+  link maximum-depth, like number
+  link workgroup-size, like number
+  link total-camera-rays, like number
+  link total-shadow-rays, like number
+  link total-volume-rays, like number
+  link depths, like list wavefront-depth-schedule
+
+task ceil-divide-workgroups, mark private
+  take work-count, like number
+  take workgroup-size, like number
+  like number
+
+  case is-maximum(work-count, 0)
+    back 0
+
+  flex safe-size, workgroup-size
+
+  case is-maximum(safe-size, 0)
+    save safe-size, 64
+
+  back divide(add(work-count, subtract(safe-size, 1)), safe-size)
+
+task sanitize-threshold, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+# Stream-compact active wavefront path lanes whose throughput
+# remains at or above `throughput-threshold`, preserving
+# deterministic pixel ordering with zero empty holes.
+task compact-active-lanes
+  take work-items, like list wavefront-ray-work
+  take throughput-threshold, like float
+  like list wavefront-ray-work
+
+  firm safe-threshold, sanitize-threshold(throughput-threshold)
+
+  flex compacted, like list wavefront-ray-work
+    make list
+
+  firm item-count, work-items.length
+  flex item-index, 0
+
+  walk case, is-below(item-index, item-count)
+    firm lane, work-items.get(item-index)
+
+    firm survives
+      and
+        lane.active
+        is-finite(lane.throughput-luminance)
+        is-minimum(lane.throughput-luminance, safe-threshold)
+
+    case survives
+      compacted.push(lane)
+
+    save item-index, add(item-index, 1)
+
+  back compacted
+
+# Classify one bounce depth's wavefront work lanes into disjoint
+# intersect, diffuse, glossy, dielectric, volume, shadow,
+# escaped, and terminated queues, computing exact GPU compute
+# workgroup dispatch counts.
+task schedule-wavefront-depth
+  take depth, like number
+  take work-items, like list wavefront-ray-work
+  take workgroup-size, like number
+  take throughput-threshold, like float
+  like wavefront-depth-schedule
+
+  firm safe-threshold, sanitize-threshold(throughput-threshold)
+  flex safe-depth, depth
+
+  case is-below(safe-depth, 0)
+    save safe-depth, 0
+
+  flex safe-workgroup, workgroup-size
+
+  case is-maximum(safe-workgroup, 0)
+    save safe-workgroup, 64
+
+  flex camera-count, 0
+  flex intersect-count, 0
+  flex material-diffuse-count, 0
+  flex material-glossy-count, 0
+  flex material-dielectric-count, 0
+  flex shadow-count, 0
+  flex volume-count, 0
+  flex escaped-count, 0
+  flex terminated-count, 0
+  flex compacted-active-count, 0
+  firm item-count, work-items.length
+  flex item-index, 0
+
+  walk case, is-below(item-index, item-count)
+    firm lane, work-items.get(item-index)
+
+    firm is-alive
+      and
+        lane.active
+        is-finite(lane.throughput-luminance)
+        is-minimum(lane.throughput-luminance, safe-threshold)
+
+    fork
+      case not(is-alive)
+        save terminated-count, add(terminated-count, 1)
+      miss
+        save intersect-count, add(intersect-count, 1)
+
+        case is-same(safe-depth, 0)
+          save camera-count, add(camera-count, 1)
+
+        case lane.needs-shadow-ray
+          save shadow-count, add(shadow-count, 1)
+
+        fork
+          case or(lane.in-medium, is-same(lane.material-class, wavefront-material-volume))
+            save volume-count, add(volume-count, 1)
+            save compacted-active-count, add(compacted-active-count, 1)
+          case is-same(lane.material-class, wavefront-material-escaped)
+            save escaped-count, add(escaped-count, 1)
+          case is-same(lane.material-class, wavefront-material-glossy)
+            save material-glossy-count, add(material-glossy-count, 1)
+            save compacted-active-count, add(compacted-active-count, 1)
+          case is-same(lane.material-class, wavefront-material-dielectric)
+            save material-dielectric-count, add(material-dielectric-count, 1)
+            save compacted-active-count, add(compacted-active-count, 1)
+          miss
+            save material-diffuse-count, add(material-diffuse-count, 1)
+            save compacted-active-count, add(compacted-active-count, 1)
+
+    save item-index, add(item-index, 1)
+
+  firm counts
+    make wavefront-queue-counts
+      bind camera-count
+      bind intersect-count
+      bind material-diffuse-count
+      bind material-glossy-count
+      bind material-dielectric-count
+      bind shadow-count
+      bind volume-count
+      bind escaped-count
+      bind terminated-count
+
+  firm total-material-lanes
+    add
+      add(material-diffuse-count, material-glossy-count)
+      material-dielectric-count
+
+  firm intersect-workgroups
+    ceil-divide-workgroups(intersect-count, safe-workgroup)
+
+  firm material-workgroups
+    ceil-divide-workgroups(total-material-lanes, safe-workgroup)
+
+  firm shadow-workgroups
+    ceil-divide-workgroups(shadow-count, safe-workgroup)
+
+  firm volume-workgroups
+    ceil-divide-workgroups(volume-count, safe-workgroup)
+
+  back
+    make wavefront-depth-schedule
+      bind depth, safe-depth
+      bind counts
+      bind intersect-workgroups
+      bind material-workgroups
+      bind shadow-workgroups
+      bind volume-workgroups
+      bind compacted-active-count
+
+# Build a multi-bounce wavefront frame schedule by stepping
+# stream compaction and deterministic throughput attenuation
+# across `0 .. maximum-depth`.
+task build-wavefront-frame-schedule
+  take width, like number
+  take height, like number
+  take maximum-depth, like number
+  take workgroup-size, like number
+  take initial-work, like list wavefront-ray-work
+  take throughput-threshold, like float
+  like wavefront-frame-schedule
+
+  flex safe-width, width
+
+  case is-below(safe-width, 0)
+    save safe-width, 0
+
+  flex safe-height, height
+
+  case is-below(safe-height, 0)
+    save safe-height, 0
+
+  flex safe-max-depth, maximum-depth
+
+  case is-below(safe-max-depth, 1)
+    save safe-max-depth, 1
+
+  flex safe-workgroup, workgroup-size
+
+  case is-maximum(safe-workgroup, 0)
+    save safe-workgroup, 64
+
+  flex current-work, like list wavefront-ray-work
+    make list
+
+  firm initial-count, initial-work.length
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, initial-count)
+    current-work.push(initial-work.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  flex depths, like list wavefront-depth-schedule
+    make list
+
+  flex total-camera-rays, 0
+  flex total-shadow-rays, 0
+  flex total-volume-rays, 0
+  flex depth-index, 0
+
+  walk case, is-below(depth-index, safe-max-depth)
+    firm scheduled
+      schedule-wavefront-depth
+        bind depth, depth-index
+        bind work-items, current-work
+        bind workgroup-size, safe-workgroup
+        bind throughput-threshold
+
+    depths.push(scheduled)
+
+    save total-camera-rays
+      add(total-camera-rays, scheduled.counts.camera-count)
+
+    save total-shadow-rays
+      add(total-shadow-rays, scheduled.counts.shadow-count)
+
+    save total-volume-rays
+      add(total-volume-rays, scheduled.counts.volume-count)
+
+    # Compact surviving non-escaped lanes and attenuate
+    # throughput deterministically for the next bounce depth.
+    firm compacted, compact-active-lanes(current-work, throughput-threshold)
+
+    flex next-work, like list wavefront-ray-work
+      make list
+
+    walk compacted
+      take lane
+
+      case is-different(lane.material-class, wavefront-material-escaped)
+        firm next-throughput, multiply(lane.throughput-luminance, 0.55)
+
+        next-work.push
+          make wavefront-ray-work
+            bind pixel-index, lane.pixel-index
+            bind path-depth, add(depth-index, 1)
+            bind material-class, lane.material-class
+            bind throughput-luminance, next-throughput
+            bind needs-shadow-ray, lane.needs-shadow-ray
+            bind in-medium, lane.in-medium
+            bind active, true
+
+    save current-work, next-work
+    save depth-index, add(depth-index, 1)
+
+  back
+    make wavefront-frame-schedule
+      bind width, safe-width
+      bind height, safe-height
+      bind maximum-depth, safe-max-depth
+      bind workgroup-size, safe-workgroup
+      bind total-camera-rays
+      bind total-shadow-rays
+      bind total-volume-rays
+      bind depths

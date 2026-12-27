@@ -1,0 +1,1696 @@
+# Production transactional email wire protocols:
+#
+# - RFC 5321 SMTP command session generator, dot-stuffing, and
+#   numeric reply parser (`EHLO`, `STARTTLS`, `AUTH PLAIN`,
+#   `MAIL FROM`, `RCPT TO`, `DATA`, `QUIT`)
+# - RFC 2045 / 2046 MIME multipart builder (`multipart/alternative`
+#   for text+HTML and `multipart/mixed` for Base64-encoded
+#   attachments with 76-column RFC 2045 line folding and CRLF
+#   header-injection protection)
+# - Real Resend and AWS SES v2 HTTP JSON API request builders and
+#   HTTP transport adapters
+mark unstable
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find to-base64
+  find to-hex
+
+load @fate/base/cryptography/random
+  find fill-bytes
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/text/number
+  find parse-integer
+
+load @fate/base/json
+  find format, name format-json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text, name json-from-text
+
+load @fate/base/network/http
+  find request
+
+load @fate/base/network/address
+  find endpoint
+  find make-endpoint
+
+load @fate/base/network/tcp
+  find connect
+  find connection
+
+load @fate/base/network/tls
+  find default-tls-options
+  find tls-options
+
+load @fate/base/exception
+  find defect
+
+load @fate/network/http/native/security
+  find is-private-or-local-host
+
+load ./mail
+  find is-valid-mail-address
+  find mail-adapter
+  find mail-delivery-status
+  find mail-envelope
+  find sanitize-mail-header
+
+# File attachment embedded inside a MIME `multipart/mixed` email.
+form email-attachment
+  link filename, like text
+  link content-type, like text
+  link content-bytes, like bytes
+
+# Rich outbound email supporting multiple recipients, plain-text
+# and HTML alternatives, custom headers, and binary attachments.
+form mime-email-message
+  link message-identifier, like text
+  link from-address, like text
+  link to-addresses, like list, like text
+  link reply-to-address, like maybe, like text
+    fall make none
+  link subject, like text
+  link text-body, like maybe, like text
+    fall make none
+  link html-body, like maybe, like text
+    fall make none
+  link attachments, like list, like email-attachment
+    fall make list
+  link custom-headers
+    like hash
+      like text
+      like text
+    fall make hash
+
+# Parsed RFC 5321 numeric SMTP server reply (e.g. `250-PIPELINING`
+# or `250 OK`).
+form smtp-reply
+  link status-code, like number
+  link is-multiline, like boolean
+  link text, like text
+
+# SMTP client connection, TLS, and authentication configuration.
+form smtp-configuration
+  link host, like text
+  link port, like number
+    fall 587
+  link client-domain, like text
+    fall text 'localhost'
+  link username, like maybe, like text
+    fall make none
+  link password, like maybe, like text
+    fall make none
+  link require-starttls, like boolean
+    fall true
+  link use-implicit-tls, like boolean
+    fall false
+  link allow-private-hosts, like boolean
+    fall false
+  link tls-options, like tls-options
+    fall default-tls-options()
+  link timeout-milliseconds, like number
+    fall 15000
+
+# Prepared HTTP API request for external transactional email
+# providers (Resend, AWS SES v2).
+form email-http-request
+  link provider-name, like text
+  link method, like text
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link body-json, like text
+
+# Fold a Base64 string to 76-character CRLF-delimited lines per
+# RFC 2045 section 6.8.
+task fold-base64-lines
+  take encoded, like text
+  like text
+
+  firm total, rune-count(encoded)
+  case is-maximum(total, 76)
+    back encoded
+
+  flex lines, like list, like text
+    make list
+  flex offset, 0
+
+  walk case, is-below(offset, total)
+    flex end, add(offset, 76)
+    case is-above(end, total)
+      save end, total
+    lines.push(substring(encoded, offset, end))
+    save offset, end
+
+  back lines.join('\r\n')
+
+# Generate a 128-bit cryptographically random hex MIME boundary seed.
+task generate-mime-boundary-seed
+  like text
+
+  back to-hex(fill-bytes(16))
+
+# True when `value` contains any ASCII control byte (`< 32` or `127`).
+task has-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm raw, from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+
+    case or(is-below(b, 32), is-equal(b, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Validate an RFC 2046 MIME boundary seed (1..60 safe chars, zero
+# quotes, control bytes, or whitespace).
+task assert-valid-boundary-seed, mark private
+  take seed, like text
+  like void
+
+  firm raw, from-text(seed)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 60))
+    halt defect
+      bind thing, 'boundary-seed'
+      bind expected, '1..60 character RFC 2046 MIME boundary seed'
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+    firm ok
+      or
+        and(is-minimum(b, 65), is-maximum(b, 90))
+        and(is-minimum(b, 97), is-maximum(b, 122))
+        and(is-minimum(b, 48), is-maximum(b, 57))
+        is-equal(b, 45)
+        is-equal(b, 46)
+        is-equal(b, 95)
+
+    case not(ok)
+      halt defect
+        bind thing, 'boundary-seed'
+        bind expected, 'MIME boundary seed containing only [A-Za-z0-9._-]'
+
+    save index, add(index, 1)
+
+# Validate an RFC 5321 envelope or header email address, halting
+# fail-closed on CR/LF/NUL/angle-bracket/whitespace injection.
+task assert-valid-envelope-address, mark private
+  take field-name, like text
+  take raw-address, like text
+  like text
+
+  case has-control-character(raw-address)
+    halt defect
+      bind thing, field-name
+      bind expected, 'RFC 5321 email address without CR, LF, NUL, or control bytes'
+
+  firm trimmed, trim(raw-address)
+
+  case not(is-valid-mail-address(trimmed))
+    halt defect
+      bind thing, field-name
+      bind expected, 'valid RFC 5321 email address'
+
+  back trimmed
+
+# Validate an RFC 5322 header field name (`ftext`: printable ASCII
+# 33..126 excluding `:`, length 1..128).
+task assert-valid-header-name, mark private
+  take raw-name, like text
+  like text
+
+  case has-control-character(raw-name)
+    halt defect
+      bind thing, 'custom-headers'
+      bind expected, 'RFC 5322 header name without control bytes'
+
+  firm trimmed, trim(raw-name)
+  firm raw, from-text(trimmed)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 128))
+    halt defect
+      bind thing, 'custom-headers'
+      bind expected, 'non-empty RFC 5322 header name (1..128 bytes)'
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+
+    case or(is-below(b, 33), is-above(b, 126), is-equal(b, 58))
+      halt defect
+        bind thing, 'custom-headers'
+        bind expected, 'valid RFC 5322 header field name without ":" or whitespace'
+
+    save index, add(index, 1)
+
+  back trimmed
+
+# Validate an RFC 5322 header field value, rejecting CR, LF, NUL,
+# and all control characters fail-closed.
+task assert-valid-header-value, mark private
+  take field-name, like text
+  take value, like text
+  like text
+
+  case has-control-character(value)
+    halt defect
+      bind thing, field-name
+      bind expected, 'RFC 5322 header value without CR, LF, NUL, or control bytes'
+
+  back value
+
+# Validate an RFC 5321 `EHLO` client domain name.
+task assert-valid-smtp-domain, mark private
+  take raw-domain, like text
+  like text
+
+  case has-control-character(raw-domain)
+    halt defect
+      bind thing, 'client-domain'
+      bind expected, 'SMTP client domain without control characters'
+
+  firm trimmed, trim(raw-domain)
+
+  case
+    or
+      is-absent(trimmed)
+      is-above(rune-count(trimmed), 253)
+      starts-with(trimmed, '.')
+      ends-with(trimmed, '.')
+      contains(trimmed, '..')
+
+    halt defect
+      bind thing, 'client-domain'
+      bind expected, 'valid SMTP client domain'
+
+  firm raw, from-text(trimmed)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+    firm ok
+      or
+        and(is-minimum(b, 65), is-maximum(b, 90))
+        and(is-minimum(b, 97), is-maximum(b, 122))
+        and(is-minimum(b, 48), is-maximum(b, 57))
+        is-equal(b, 45)
+        is-equal(b, 46)
+
+    case not(ok)
+      halt defect
+        bind thing, 'client-domain'
+        bind expected, 'RFC 5321 hostname characters only'
+
+    save index, add(index, 1)
+
+  back trimmed
+
+# True when `region` matches strict AWS region syntax
+# `^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$`.
+task is-valid-aws-region
+  take region, like text
+  like boolean
+
+  case has-control-character(region)
+    back false
+
+  firm trimmed, trim(region)
+  firm raw, from-text(trimmed)
+  firm total, bytes-length(raw)
+
+  case or(is-below(total, 2), is-above(total, 64))
+    back false
+
+  case or(starts-with(trimmed, '-'), ends-with(trimmed, '-'))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+    firm ok
+      or
+        and(is-minimum(b, 97), is-maximum(b, 122))
+        and(is-minimum(b, 48), is-maximum(b, 57))
+        is-equal(b, 45)
+
+    case not(ok)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an email provider HTTP API endpoint URL: requires
+# `https://`, rejects control bytes, whitespace, backslashes,
+# userinfo (`@`), and SSRF hosts, and enforces provider host
+# allowlists for `resend` and `aws-ses-v2`.
+task validate-email-provider-url
+  take provider-name, like text
+  take raw-url, like text
+  like result
+    like text
+    like text
+
+  case has-control-character(raw-url)
+    back make error, bind value, 'email endpoint URL must not contain control characters'
+
+  firm trimmed, trim(raw-url)
+
+  case
+    or
+      is-absent(trimmed)
+      contains(trimmed, ' ')
+      contains(trimmed, '\\')
+
+    back make error, bind value, 'email endpoint URL is empty or malformed'
+
+  firm lowered, to-lower-case(trimmed)
+
+  case not(starts-with(lowered, 'https://'))
+    back make error, bind value, 'email endpoint URL must use https:// scheme'
+
+  firm after-scheme, substring(trimmed, 8, rune-count(trimmed))
+  firm slash-at, index-of(after-scheme, '/')
+  firm query-at, index-of(after-scheme, '?')
+  firm hash-at, index-of(after-scheme, '#')
+  flex authority-end, rune-count(after-scheme)
+
+  case and(is-minimum(slash-at, 0), is-below(slash-at, authority-end))
+    save authority-end, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, authority-end))
+    save authority-end, query-at
+  case and(is-minimum(hash-at, 0), is-below(hash-at, authority-end))
+    save authority-end, hash-at
+
+  firm authority, to-lower-case(substring(after-scheme, 0, authority-end))
+
+  case or(is-absent(authority), contains(authority, '@'))
+    back make error, bind value, 'email endpoint URL has missing authority or forbidden userinfo'
+
+  flex host, authority
+  firm colon-at, index-of(authority, ':')
+
+  case is-minimum(colon-at, 0)
+    case starts-with(authority, '[')
+      back make error, bind value, 'email endpoint URL must use a trusted DNS host'
+
+    save host, substring(authority, 0, colon-at)
+
+  case is-private-or-local-host(host)
+    back make error, bind value, 'email endpoint URL blocked by SSRF guard: {host}'
+
+  case is-equal(provider-name, 'resend')
+    case and(is-unequal(host, 'api.resend.com'), not(ends-with(host, '.resend.com')))
+      back make error, bind value, 'Resend endpoint host outside allowlist: {host}'
+
+  case is-equal(provider-name, 'aws-ses-v2')
+    case
+      or
+        not(starts-with(host, 'email.'))
+        not(ends-with(host, '.amazonaws.com'))
+
+      back make error, bind value, 'AWS SES endpoint host outside allowlist: {host}'
+
+    firm middle-end, subtract(rune-count(host), 14)
+
+    case is-maximum(middle-end, 6)
+      back make error, bind value, 'AWS SES endpoint missing region label'
+
+    firm extracted-region, substring(host, 6, middle-end)
+
+    case not(is-valid-aws-region(extracted-region))
+      back make error, bind value, 'AWS SES endpoint has invalid region: {extracted-region}'
+
+  back make okay, bind value, trimmed
+
+# Escape quotes and strip CR/LF/control bytes from an attachment
+# filename so Content-Disposition parameters can never break out.
+task sanitize-mime-filename, mark private
+  take filename, like text
+  like text
+
+  firm cleaned, sanitize-mail-header(trim(filename))
+  firm no-backslash, replace-all(cleaned, '\\', '_')
+  back replace-all(no-backslash, '"', '_')
+
+# Build a full RFC 5322 + RFC 2045/2046 MIME message with
+# `multipart/alternative` (when both text and HTML are present)
+# and `multipart/mixed` (when attachments are present).
+# Generates a fresh 128-bit cryptographically random MIME boundary
+# whenever `boundary-seed` is omitted or empty.
+task build-mime-message
+  take message, like mime-email-message
+  take boundary-seed, like text
+    fall text ''
+  like text
+
+  case is-equal(message.to-addresses.length, 0)
+    halt defect
+      bind thing, 'mime-email-message'
+      bind expected, 'at least one recipient'
+
+  firm safe-from, assert-valid-envelope-address('from-address', message.from-address)
+  firm safe-message-id, assert-valid-header-value('message-identifier', trim(message.message-identifier))
+
+  case or(is-absent(safe-message-id), contains(safe-message-id, '<'), contains(safe-message-id, '>'), contains(safe-message-id, ' '))
+    halt defect
+      bind thing, 'message-identifier'
+      bind expected, 'valid RFC 5322 message-identifier without angle brackets or spaces'
+
+  flex clean-recipients, like list, like text
+    make list
+
+  walk message.to-addresses
+    take addr
+    clean-recipients.push(assert-valid-envelope-address('to-addresses', addr))
+
+  firm effective-seed
+    fork
+      case is-absent(trim(boundary-seed))
+        generate-mime-boundary-seed()
+      miss
+        trim(boundary-seed)
+
+  assert-valid-boundary-seed(effective-seed)
+
+  flex lines, like list, like text
+    make list
+
+  firm to-header, clean-recipients.join(', ')
+  lines.push('From: {safe-from}')
+  lines.push('To: {to-header}')
+
+  sift message.reply-to-address
+    case some
+      take reply-to
+      firm safe-reply-to, assert-valid-envelope-address('reply-to-address', reply-to)
+      lines.push('Reply-To: {safe-reply-to}')
+    case none
+      code 0
+
+  lines.push('Subject: {sanitize-mail-header(message.subject)}')
+  lines.push('Message-ID: <{safe-message-id}>')
+  lines.push('MIME-Version: 1.0')
+
+  walk keys(message.custom-headers)
+    take header-name
+    firm safe-name, assert-valid-header-name(header-name)
+    firm safe-val, assert-valid-header-value(safe-name, message.custom-headers.get(header-name))
+    lines.push('{safe-name}: {safe-val}')
+
+  firm has-text, message.text-body.is-some()
+  firm has-html, message.html-body.is-some()
+  firm has-attachments, is-above(message.attachments.length, 0)
+  firm mixed-boundary, 'mixed-{effective-seed}'
+  firm alt-boundary, 'alt-{effective-seed}'
+
+  # Build the content section (single part or multipart/alternative).
+  flex body-lines, like list, like text
+    make list
+
+  fork
+    case and(has-text, has-html)
+      body-lines.push('Content-Type: multipart/alternative; boundary="{alt-boundary}"')
+      body-lines.push('')
+      sift message.text-body
+        case some
+          take plain-text
+          body-lines.push('--{alt-boundary}')
+          body-lines.push('Content-Type: text/plain; charset=utf-8')
+          body-lines.push('Content-Transfer-Encoding: 8bit')
+          body-lines.push('')
+          body-lines.push(plain-text)
+        case none
+          code 0
+      sift message.html-body
+        case some
+          take html-text
+          body-lines.push('--{alt-boundary}')
+          body-lines.push('Content-Type: text/html; charset=utf-8')
+          body-lines.push('Content-Transfer-Encoding: 8bit')
+          body-lines.push('')
+          body-lines.push(html-text)
+        case none
+          code 0
+      body-lines.push('--{alt-boundary}--')
+    miss
+      fork
+        case has-html
+          sift message.html-body
+            case some
+              take html-text
+              body-lines.push('Content-Type: text/html; charset=utf-8')
+              body-lines.push('Content-Transfer-Encoding: 8bit')
+              body-lines.push('')
+              body-lines.push(html-text)
+            case none
+              code 0
+        miss
+          flex plain-value, ''
+          sift message.text-body
+            case some
+              take plain-text
+              save plain-value, plain-text
+            case none
+              code 0
+          body-lines.push('Content-Type: text/plain; charset=utf-8')
+          body-lines.push('Content-Transfer-Encoding: 8bit')
+          body-lines.push('')
+          body-lines.push(plain-value)
+
+  fork
+    case has-attachments
+      lines.push('Content-Type: multipart/mixed; boundary="{mixed-boundary}"')
+      lines.push('')
+      lines.push('--{mixed-boundary}')
+
+      walk body-lines
+        take line
+        lines.push(line)
+
+      walk message.attachments
+        take attachment
+        firm safe-name, sanitize-mime-filename(attachment.filename)
+        firm safe-type, assert-valid-header-value('attachment.content-type', trim(attachment.content-type))
+        firm encoded-data, fold-base64-lines(to-base64(attachment.content-bytes))
+        lines.push('--{mixed-boundary}')
+        lines.push('Content-Type: {safe-type}; name="{safe-name}"')
+        lines.push('Content-Disposition: attachment; filename="{safe-name}"')
+        lines.push('Content-Transfer-Encoding: base64')
+        lines.push('')
+        lines.push(encoded-data)
+
+      lines.push('--{mixed-boundary}--')
+    miss
+      walk body-lines
+        take line
+        lines.push(line)
+
+  back lines.join('\r\n')
+
+# Apply RFC 5321 section 4.5.2 transparency dot-stuffing to a
+# MIME payload for SMTP `DATA` transmission, terminating with
+# `\r\n.\r\n`.
+task smtp-dot-stuff
+  take raw-mime, like text
+  like text
+
+  firm normalized, replace-all(replace-all(raw-mime, '\r\n', '\n'), '\r', '\n')
+  firm raw-lines, split(normalized, '\n')
+  flex stuffed, like list, like text
+    make list
+
+  walk raw-lines
+    take line
+    fork
+      case starts-with(line, '.')
+        stuffed.push('.{line}')
+      miss
+        stuffed.push(line)
+
+  firm joined, stuffed.join('\r\n')
+  back '{joined}\r\n.\r\n'
+
+# Parse an RFC 5321 SMTP reply line (e.g. `250 OK` or `250-SIZE 35882577`).
+task parse-smtp-reply
+  take line, like text
+  like result
+    like smtp-reply
+    like text
+
+  firm trimmed, trim(line)
+
+  case is-below(rune-count(trimmed), 3)
+    back make error, bind value, 'smtp-reply-too-short'
+
+  firm code-text, substring(trimmed, 0, 3)
+  flex code-value, 0
+  flex code-ok, false
+
+  fork
+    mark unsafe
+    save code-value, parse-integer(code-text, 10)
+    save code-ok, true
+
+  halt take
+    take problem
+    read problem
+
+  case or(not(code-ok), is-below(code-value, 100), is-above(code-value, 599))
+    back make error, bind value, 'invalid-smtp-status-code'
+
+  flex multiline, false
+  flex body-text, ''
+
+  case is-above(rune-count(trimmed), 3)
+    firm sep, substring(trimmed, 3, 4)
+    fork
+      case is-equal(sep, '-')
+        save multiline, true
+        save body-text, substring(trimmed, 4)
+      miss
+        fork
+          case is-equal(sep, ' ')
+            save body-text, substring(trimmed, 4)
+          miss
+            back make error, bind value, 'invalid-smtp-separator'
+
+  back
+    make okay
+      bind value
+        make smtp-reply
+          bind status-code, code-value
+          bind is-multiline, multiline
+          bind text, body-text
+
+# Build the exact sequence of RFC 5321 SMTP wire commands
+# (`EHLO`, optional `STARTTLS`, optional `AUTH PLAIN`, `MAIL FROM`,
+# `RCPT TO`, `DATA`, dot-stuffed MIME payload, `QUIT`).
+# Enforces strict RFC 5321 address/domain validation, rejects NUL
+# or CR/LF in SASL credentials, and generates a 128-bit random
+# MIME boundary whenever `boundary-seed` is omitted or empty.
+task build-smtp-session-commands
+  take configuration, like smtp-configuration
+  take message, like mime-email-message
+  take boundary-seed, like text
+    fall text ''
+  like list, like text
+
+  case
+    or
+      is-below(configuration.port, 1)
+      is-above(configuration.port, 65535)
+      has-control-character(configuration.host)
+
+    halt defect
+      bind thing, 'smtp-configuration'
+      bind expected, 'valid SMTP host without control bytes and port in 1..65535'
+
+  firm safe-domain, assert-valid-smtp-domain(configuration.client-domain)
+  firm safe-from, assert-valid-envelope-address('from-address', message.from-address)
+
+  case is-equal(message.to-addresses.length, 0)
+    halt defect
+      bind thing, 'to-addresses'
+      bind expected, 'at least one valid RFC 5321 recipient'
+
+  flex safe-recipients, like list, like text
+    make list
+
+  walk message.to-addresses
+    take recipient
+    safe-recipients.push(assert-valid-envelope-address('to-addresses', recipient))
+
+  flex commands, like list, like text
+    make list
+
+  commands.push('EHLO {safe-domain}\r\n')
+
+  case configuration.require-starttls
+    commands.push('STARTTLS\r\n')
+    commands.push('EHLO {safe-domain}\r\n')
+
+  sift configuration.username
+    case some
+      take user
+      sift configuration.password
+        case some
+          take pass
+          case or(has-control-character(user), has-control-character(pass))
+            halt defect
+              bind thing, 'smtp-credentials'
+              bind expected, 'SMTP AUTH PLAIN username and password without NUL or CR/LF'
+
+          firm auth-raw, '\0{user}\0{pass}'
+          firm auth-b64, to-base64(from-text(auth-raw))
+          commands.push('AUTH PLAIN {auth-b64}\r\n')
+        case none
+          code 0
+    case none
+      code 0
+
+  commands.push('MAIL FROM:<{safe-from}>\r\n')
+
+  walk safe-recipients
+    take recipient
+    commands.push('RCPT TO:<{recipient}>\r\n')
+
+  firm effective-seed
+    fork
+      case is-absent(trim(boundary-seed))
+        generate-mime-boundary-seed()
+      miss
+        trim(boundary-seed)
+
+  commands.push('DATA\r\n')
+  commands.push(smtp-dot-stuff(build-mime-message(message, effective-seed)))
+  commands.push('QUIT\r\n')
+
+  back commands
+
+# Build an HTTP JSON request targeting the Resend Emails API
+# (`POST https://api.resend.com/emails`). Enforces HTTPS, SSRF
+# blocking, and the Resend host allowlist.
+task build-resend-request
+  take api-key, like text
+  take message, like mime-email-message
+  take endpoint-url, like text
+    fall text 'https://api.resend.com/emails'
+  like email-http-request
+
+  case or(is-equal(trim(api-key), ''), has-control-character(api-key))
+    halt defect
+      bind thing, 'api-key'
+      bind expected, 'non-empty Resend API key without control characters'
+
+  firm checked-endpoint, validate-email-provider-url('resend', endpoint-url)
+  firm safe-endpoint
+    sift checked-endpoint
+      case okay
+        take value
+        value
+      case error
+        take reason
+        halt defect
+          bind thing, 'endpoint-url'
+          bind expected, reason
+
+  firm safe-from, assert-valid-envelope-address('from-address', message.from-address)
+
+  case is-equal(message.to-addresses.length, 0)
+    halt defect
+      bind thing, 'to-addresses'
+      bind expected, 'at least one valid recipient'
+
+  flex payload, make-object()
+  save payload, set-field(payload, 'from', json-from-text(safe-from))
+
+  flex to-arr, make-array()
+  walk message.to-addresses
+    take recipient
+    firm safe-recipient, assert-valid-envelope-address('to-addresses', recipient)
+    save to-arr, push-item(to-arr, json-from-text(safe-recipient))
+  save payload, set-field(payload, 'to', to-arr)
+  save payload, set-field(payload, 'subject', json-from-text(sanitize-mail-header(message.subject)))
+
+  sift message.reply-to-address
+    case some
+      take reply-to
+      firm safe-reply-to, assert-valid-envelope-address('reply-to-address', reply-to)
+      save payload, set-field(payload, 'reply_to', json-from-text(safe-reply-to))
+    case none
+      code 0
+
+  sift message.text-body
+    case some
+      take text-val
+      save payload, set-field(payload, 'text', json-from-text(text-val))
+    case none
+      code 0
+
+  sift message.html-body
+    case some
+      take html-val
+      save payload, set-field(payload, 'html', json-from-text(html-val))
+    case none
+      code 0
+
+  case is-above(message.attachments.length, 0)
+    flex att-arr, make-array()
+    walk message.attachments
+      take attachment
+      flex att-obj, make-object()
+      save att-obj, set-field(att-obj, 'filename', json-from-text(sanitize-mime-filename(attachment.filename)))
+      save att-obj, set-field(att-obj, 'content', json-from-text(to-base64(attachment.content-bytes)))
+      save att-arr, push-item(att-arr, att-obj)
+    save payload, set-field(payload, 'attachments', att-arr)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('authorization', 'Bearer {trim(api-key)}')
+  headers.set('content-type', 'application/json')
+
+  back
+    make email-http-request
+      bind provider-name, 'resend'
+      bind method, 'POST'
+      bind url, safe-endpoint
+      bind headers, headers
+      bind body-json, format-json(payload)
+
+# Build an HTTP JSON request targeting the AWS SES v2 SendEmail
+# API (`POST https://email.<region>.amazonaws.com/v2/email/outbound-emails`).
+# Strictly validates `region` against `^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$`.
+task build-ses-request
+  take region, like text
+  take message, like mime-email-message
+  like email-http-request
+
+  firm clean-region, trim(region)
+
+  case not(is-valid-aws-region(clean-region))
+    halt defect
+      bind thing, 'region'
+      bind expected, 'valid AWS SES region matching ^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$'
+
+  firm safe-from, assert-valid-envelope-address('from-address', message.from-address)
+
+  case is-equal(message.to-addresses.length, 0)
+    halt defect
+      bind thing, 'to-addresses'
+      bind expected, 'at least one valid recipient'
+
+  flex dest, make-object()
+  flex to-arr, make-array()
+  walk message.to-addresses
+    take recipient
+    firm safe-recipient, assert-valid-envelope-address('to-addresses', recipient)
+    save to-arr, push-item(to-arr, json-from-text(safe-recipient))
+  save dest, set-field(dest, 'ToAddresses', to-arr)
+
+  flex subj-obj, make-object()
+  save subj-obj, set-field(subj-obj, 'Data', json-from-text(sanitize-mail-header(message.subject)))
+  save subj-obj, set-field(subj-obj, 'Charset', json-from-text('UTF-8'))
+
+  flex body-obj, make-object()
+  sift message.text-body
+    case some
+      take plain-val
+      flex text-part, make-object()
+      save text-part, set-field(text-part, 'Data', json-from-text(plain-val))
+      save text-part, set-field(text-part, 'Charset', json-from-text('UTF-8'))
+      save body-obj, set-field(body-obj, 'Text', text-part)
+    case none
+      code 0
+
+  sift message.html-body
+    case some
+      take html-val
+      flex html-part, make-object()
+      save html-part, set-field(html-part, 'Data', json-from-text(html-val))
+      save html-part, set-field(html-part, 'Charset', json-from-text('UTF-8'))
+      save body-obj, set-field(body-obj, 'Html', html-part)
+    case none
+      code 0
+
+  flex simple-obj, make-object()
+  save simple-obj, set-field(simple-obj, 'Subject', subj-obj)
+  save simple-obj, set-field(simple-obj, 'Body', body-obj)
+
+  flex content-obj, make-object()
+  save content-obj, set-field(content-obj, 'Simple', simple-obj)
+
+  flex payload, make-object()
+  save payload, set-field(payload, 'FromEmailAddress', json-from-text(safe-from))
+  save payload, set-field(payload, 'Destination', dest)
+  save payload, set-field(payload, 'Content', content-obj)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/json')
+
+  firm target-url, 'https://email.{clean-region}.amazonaws.com/v2/email/outbound-emails'
+  firm checked-url, validate-email-provider-url('aws-ses-v2', target-url)
+  firm safe-url
+    sift checked-url
+      case okay
+        take value
+        value
+      case error
+        take reason
+        halt defect
+          bind thing, 'region'
+          bind expected, reason
+
+  back
+    make email-http-request
+      bind provider-name, 'aws-ses-v2'
+      bind method, 'POST'
+      bind url, safe-url
+      bind headers, headers
+      bind body-json, format-json(payload)
+
+# Send a prepared `email-http-request` over `@fate/base/network/http`
+# after enforcing HTTPS, SSRF blocking, provider host allowlist,
+# and header safety checks.
+task dispatch-email-http-request, mark async
+  take http-request, like email-http-request
+  take timeout-milliseconds, like number
+    fall 15000
+  like mail-delivery-status
+
+  firm checked-url, validate-email-provider-url(http-request.provider-name, http-request.url)
+  firm safe-url
+    sift checked-url
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make mail-failed, bind reason, reason
+
+  walk keys(http-request.headers)
+    take header-name
+    firm header-value, http-request.headers.get(header-name)
+
+    case or(has-control-character(header-name), has-control-character(header-value))
+      back make mail-failed, bind reason, 'email HTTP header contains forbidden control characters'
+
+  flex status-code, 0
+  flex body-text, ''
+  flex error-note, ''
+
+  fork
+    mark unsafe
+    firm response
+      request http-request.method
+        safe-url
+        http-request.body-json
+        http-request.headers
+        timeout-milliseconds
+        wait true
+    save status-code, response.status
+    save body-text, response.body
+
+  halt take
+    take problem
+    save error-note, problem.note
+
+  case is-present(error-note)
+    back make mail-failed, bind reason, error-note
+
+  case and(is-minimum(status-code, 200), is-below(status-code, 300))
+    back
+      make mail-delivered
+        bind provider-message-identifier, '{http-request.provider-name}:{status-code}'
+
+  back make mail-failed, bind reason, 'http-{status-code}:{body-text}'
+
+# Convert a legacy `mail-envelope` into a rich `mime-email-message`.
+task envelope-to-mime-message
+  take envelope, like mail-envelope
+  like mime-email-message
+
+  flex recipients, like list, like text
+    make list
+  recipients.push(envelope.to-address)
+
+  flex empty-attachments, like list, like email-attachment
+    make list
+
+  back
+    make mime-email-message
+      bind message-identifier, envelope.message-identifier
+      bind from-address, envelope.from-address
+      bind to-addresses, recipients
+      bind reply-to-address, envelope.reply-to-address
+      bind subject, envelope.subject
+      bind text-body, make some, bind value, envelope.text-body
+      bind html-body, make some, bind value, envelope.html-body
+      bind attachments, empty-attachments
+      bind custom-headers, envelope.headers
+
+# ---- Raw SMTP-over-TCP + STARTTLS Client Transport ----
+
+# Aggregated RFC 5321 multi-line SMTP server response (final status
+# code plus all collected response lines).
+form smtp-response-block
+  link status-code, like number
+  link lines, like list, like text
+  link final-text, like text
+
+# Validate an `smtp-configuration` target host and port and return a
+# typed `@fate/base/network/address` `endpoint`. Blocks control bytes,
+# out-of-range ports, and private/local SSRF hosts unless
+# `allow-private-hosts` is explicitly set.
+task validate-smtp-target-endpoint
+  take configuration, like smtp-configuration
+  like result
+    like endpoint
+    like text
+
+  case has-control-character(configuration.host)
+    back
+      make error
+        bind value, 'SMTP host must not contain control characters'
+
+  firm trimmed-host, trim(configuration.host)
+
+  case
+    or
+      is-absent(trimmed-host)
+      contains(trimmed-host, ' ')
+      contains(trimmed-host, '/')
+      contains(trimmed-host, '@')
+
+    back
+      make error
+        bind value, 'SMTP host is empty or contains illegal characters'
+
+  case or(is-below(configuration.port, 1), is-above(configuration.port, 65535))
+    back
+      make error
+        bind value, 'SMTP port must be between 1 and 65535'
+
+  case and(not(configuration.allow-private-hosts), is-private-or-local-host(to-lower-case(trimmed-host)))
+    back
+      make error
+        bind value, 'SMTP host blocked by SSRF guard: {trimmed-host}'
+
+  back
+    make okay
+      bind value, make-endpoint(trimmed-host, configuration.port)
+
+# Parse an accumulated RFC 5321 SMTP server response block (which may
+# contain multiple `NNN-...` continuation lines followed by a final
+# `NNN ...` line). Returns `okay(some(block))` when complete,
+# `okay(none)` when more bytes are needed, or `error(reason)` on a
+# malformed response.
+task parse-smtp-response-block
+  take buffer, like text
+  like result
+    like maybe, like smtp-response-block
+    like text
+
+  firm normalized
+    replace-all
+      bind value, buffer
+      bind search, '\r\n'
+      bind replacement, '\n'
+  firm raw-lines, split(normalized, '\n')
+
+  case is-below(raw-lines.length, 2)
+    firm incomplete, like maybe, like smtp-response-block
+      make none
+    back
+      make okay
+        bind value, incomplete
+
+  flex collected, like list, like text
+    make list
+  flex expected-code, 0
+  flex line-index, 0
+  firm complete-count, subtract(raw-lines.length, 1)
+
+  walk case, is-below(line-index, complete-count)
+    firm line, raw-lines.get(line-index)
+
+    case is-present(trim(line))
+      sift parse-smtp-reply(line)
+        case error
+          take reason
+          back
+            make error
+              bind value, reason
+        case okay
+          take parsed
+          fork
+            case is-equal(expected-code, 0)
+              save expected-code, parsed.status-code
+            miss
+              case is-unequal(parsed.status-code, expected-code)
+                back
+                  make error
+                    bind value, 'inconsistent multiline SMTP status code'
+
+          collected.push(parsed.text)
+
+          case not(parsed.is-multiline)
+            firm built
+              make smtp-response-block
+                bind status-code, parsed.status-code
+                bind lines, collected
+                bind final-text, parsed.text
+            firm found
+              make some
+                bind value, built
+            back
+              make okay
+                bind value, found
+
+    save line-index, add(line-index, 1)
+
+  firm still-incomplete, like maybe, like smtp-response-block
+    make none
+  back
+    make okay
+      bind value, still-incomplete
+
+# Return `true` when an `EHLO` response block advertises the named
+# ESMTP extension token (such as `STARTTLS` or `AUTH`).
+task smtp-response-supports-extension
+  take response, like smtp-response-block
+  take extension-name, like text
+  like boolean
+
+  firm target, to-lower-case(trim(extension-name))
+
+  walk response.lines
+    take capability-line
+    firm lowered, to-lower-case(trim(capability-line))
+
+    case or(is-equal(lowered, target), starts-with(lowered, '{target} '))
+      back true
+
+  back false
+
+# Read one complete RFC 5321 response block from a live TCP `connection`.
+task read-smtp-connection-response, mark private
+  mark async
+  take stream, like connection
+  like result
+    like smtp-response-block
+    like text
+
+  flex chunks, like list, like text
+    make list
+  flex reads-remaining, 128
+
+  walk case, is-above(reads-remaining, 0)
+    firm joined, chunks.join('')
+    firm parsed, parse-smtp-response-block(joined)
+
+    sift parsed
+      case error
+        take reason
+        back
+          make error
+            bind value, reason
+      case okay
+        take maybe-block
+        sift maybe-block
+          case some
+            take block
+            back
+              make okay
+                bind value, block
+          case none
+            firm chunk, stream.read(wait true)
+
+            case is-absent(chunk)
+              back
+                make error
+                  bind value, 'SMTP server closed connection before completing response'
+
+            chunks.push(chunk)
+
+    save reads-remaining, subtract(reads-remaining, 1)
+
+  back
+    make error
+      bind value, 'SMTP response exceeded chunk limit'
+
+# Write one SMTP command line and assert the server responds with an
+# accepted status code (`expected-minimum .. expected-maximum`).
+task send-smtp-command, mark private
+  mark async
+  take stream, like connection
+  take command, like text
+  take expected-minimum, like number
+  take expected-maximum, like number
+  like result
+    like smtp-response-block
+    like text
+
+  stream.write(command, wait true)
+  firm response, read-smtp-connection-response(stream, wait true)
+
+  sift response
+    case error
+      take reason
+      back
+        make error
+          bind value, reason
+    case okay
+      take block
+      case or(is-below(block.status-code, expected-minimum), is-above(block.status-code, expected-maximum))
+        back
+          make error
+            bind value, 'SMTP rejected command with {block.status-code}: {block.final-text}'
+
+      back
+        make okay
+          bind value, block
+
+# Send `message` over raw SMTP TCP/TLS (`@fate/base/network/tcp`)
+# with optional STARTTLS upgrade hook.
+#
+# Transport security rules (fail-closed):
+# - Implicit TLS (`port == 465` or `use-implicit-tls == true`) opens
+#   an encrypted TLS socket immediately via `tcp.connect(..., secure: true)`.
+# - Explicit STARTTLS (`require-starttls == true` on plaintext port 587)
+#   sends `EHLO`, verifies server advertises `STARTTLS`, sends `STARTTLS`,
+#   verifies `220`, invokes `upgrade-to-tls` to wrap the socket in TLS,
+#   and re-issues `EHLO` before ever transmitting `AUTH PLAIN` or mail data.
+#   If `upgrade-to-tls` is `none`, it fails closed without transmitting
+#   credentials or message content in plaintext.
+task send-smtp-email-with-starttls, mark async
+  take configuration, like smtp-configuration
+  take message, like mime-email-message
+  take upgrade-to-tls
+    like maybe
+      like task
+        mark async
+        take plain-stream, like connection
+        take target-endpoint, like endpoint
+        take options, like tls-options
+        like result
+          like connection
+          like text
+    fall make none
+  take boundary-seed, like text
+    fall text ''
+  like mail-delivery-status
+
+  sift validate-smtp-target-endpoint(configuration)
+    case error
+      take reason
+      back
+        make mail-failed
+          bind reason, reason
+    case okay
+      take target-endpoint
+
+      flex safe-domain, ''
+      flex safe-from, ''
+      flex safe-recipients, like list, like text
+        make list
+      flex mime-payload, ''
+      flex auth-command, ''
+      flex validation-error, ''
+
+      fork
+        mark unsafe
+        save safe-domain, assert-valid-smtp-domain(configuration.client-domain)
+        save safe-from, assert-valid-envelope-address('from-address', message.from-address)
+
+        case is-equal(message.to-addresses.length, 0)
+          halt defect
+            bind thing, 'to-addresses'
+            bind expected, 'at least one valid RFC 5321 recipient'
+
+        walk message.to-addresses
+          take recipient
+          safe-recipients.push(assert-valid-envelope-address('to-addresses', recipient))
+
+        sift configuration.username
+          case some
+            take user
+            sift configuration.password
+              case some
+                take pass
+                case or(has-control-character(user), has-control-character(pass))
+                  halt defect
+                    bind thing, 'smtp-credentials'
+                    bind expected, 'SMTP AUTH PLAIN username and password without NUL or CR/LF'
+
+                firm auth-raw, '\0{user}\0{pass}'
+                firm auth-b64, to-base64(from-text(auth-raw))
+                save auth-command, 'AUTH PLAIN {auth-b64}\r\n'
+              case none
+                code 0
+          case none
+            code 0
+
+        save mime-payload, smtp-dot-stuff(build-mime-message(message, boundary-seed))
+
+      halt take
+        take problem
+        save validation-error, problem.note
+
+      case is-present(validation-error)
+        back
+          make mail-failed
+            bind reason, validation-error
+
+      firm implicit-tls, or(configuration.use-implicit-tls, is-equal(target-endpoint.port, 465))
+
+      # Fail closed BEFORE opening a plaintext socket if STARTTLS is
+      # required and no TLS upgrade hook is available.
+      case and(configuration.require-starttls, not(implicit-tls))
+        sift upgrade-to-tls
+          case none
+            back
+              make mail-failed
+                bind reason, 'smtp-starttls-upgrade-unavailable: use implicit TLS (port 465 / use-implicit-tls=true) or supply a STARTTLS upgrade hook'
+          case some
+            take ignored-upgrader
+            read ignored-upgrader
+
+      flex delivery-status
+        make mail-failed
+          bind reason, 'smtp-session-incomplete'
+
+      fork
+        mark unsafe
+        flex active-stream
+          connect
+            bind host, target-endpoint.host
+            bind port, target-endpoint.port
+            bind secure, implicit-tls
+            wait true
+        flex aborted, false
+
+        # 1. Server 220 greeting
+        sift read-smtp-connection-response(active-stream, wait true)
+          case error
+            take reason
+            save delivery-status
+              make mail-failed
+                bind reason, reason
+            save aborted, true
+          case okay
+            take greeting
+            case is-unequal(greeting.status-code, 220)
+              save delivery-status
+                make mail-failed
+                  bind reason, 'SMTP greeting expected 220, got {greeting.status-code}: {greeting.final-text}'
+              save aborted, true
+
+        # 2. Initial EHLO
+        flex ehlo-block
+          make smtp-response-block
+            bind status-code, 0
+            bind lines, make list
+            bind final-text, ''
+
+        case not(aborted)
+          firm ehlo-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, 'EHLO {safe-domain}\r\n'
+              bind expected-minimum, 250
+              bind expected-maximum, 250
+              wait true
+
+          sift ehlo-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take block
+              save ehlo-block, block
+
+        # 3. Optional STARTTLS negotiation & TLS upgrade
+        case and(not(aborted), configuration.require-starttls, not(implicit-tls))
+          case not(smtp-response-supports-extension(ehlo-block, 'STARTTLS'))
+            save delivery-status
+              make mail-failed
+                bind reason, 'SMTP server does not advertise STARTTLS'
+            save aborted, true
+
+          case not(aborted)
+            firm starttls-result
+              send-smtp-command
+                bind stream, active-stream
+                bind command, 'STARTTLS\r\n'
+                bind expected-minimum, 220
+                bind expected-maximum, 220
+                wait true
+
+            sift starttls-result
+              case error
+                take reason
+                save delivery-status
+                  make mail-failed
+                    bind reason, reason
+                save aborted, true
+              case okay
+                take starttls-ok
+                read starttls-ok
+
+                sift upgrade-to-tls
+                  case none
+                    save delivery-status
+                      make mail-failed
+                        bind reason, 'smtp-starttls-upgrade-unavailable'
+                    save aborted, true
+                  case some
+                    take upgrader
+                    firm upgraded
+                      call upgrader
+                        bind plain-stream, active-stream
+                        bind target-endpoint, target-endpoint
+                        bind options, configuration.tls-options
+                        wait true
+
+                    sift upgraded
+                      case error
+                        take reason
+                        save delivery-status
+                          make mail-failed
+                            bind reason, 'SMTP STARTTLS handshake failed: {reason}'
+                        save aborted, true
+                      case okay
+                        take secure-stream
+                        save active-stream, secure-stream
+                        firm post-tls-ehlo
+                          send-smtp-command
+                            bind stream, active-stream
+                            bind command, 'EHLO {safe-domain}\r\n'
+                            bind expected-minimum, 250
+                            bind expected-maximum, 250
+                            wait true
+
+                        sift post-tls-ehlo
+                          case error
+                            take reason
+                            save delivery-status
+                              make mail-failed
+                                bind reason, reason
+                            save aborted, true
+                          case okay
+                            take block
+                            save ehlo-block, block
+
+        # 4. Optional AUTH PLAIN (only ever sent after TLS when required)
+        case and(not(aborted), is-present(auth-command))
+          firm auth-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, auth-command
+              bind expected-minimum, 235
+              bind expected-maximum, 235
+              wait true
+
+          sift auth-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take auth-ok
+              read auth-ok
+
+        # 5. MAIL FROM
+        case not(aborted)
+          firm from-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, 'MAIL FROM:<{safe-from}>\r\n'
+              bind expected-minimum, 250
+              bind expected-maximum, 250
+              wait true
+
+          sift from-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take from-ok
+              read from-ok
+
+        # 6. RCPT TO (one per recipient)
+        case not(aborted)
+          walk safe-recipients
+            take recipient
+            case not(aborted)
+              firm rcpt-result
+                send-smtp-command
+                  bind stream, active-stream
+                  bind command, 'RCPT TO:<{recipient}>\r\n'
+                  bind expected-minimum, 250
+                  bind expected-maximum, 251
+                  wait true
+
+              sift rcpt-result
+                case error
+                  take reason
+                  save delivery-status
+                    make mail-failed
+                      bind reason, reason
+                  save aborted, true
+                case okay
+                  take rcpt-ok
+                  read rcpt-ok
+
+        # 7. DATA + dot-stuffed MIME payload
+        case not(aborted)
+          firm data-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, 'DATA\r\n'
+              bind expected-minimum, 354
+              bind expected-maximum, 354
+              wait true
+
+          sift data-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take data-ok
+              read data-ok
+
+        case not(aborted)
+          firm body-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, mime-payload
+              bind expected-minimum, 250
+              bind expected-maximum, 250
+              wait true
+
+          sift body-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take accepted
+              save delivery-status
+                make mail-delivered
+                  bind provider-message-identifier, 'smtp:{target-endpoint.host}:{accepted.status-code}:{message.message-identifier}'
+
+        # 8. Best-effort QUIT + socket close
+        fork
+          mark unsafe
+          active-stream.write('QUIT\r\n', wait true)
+
+        halt take
+          take quit-problem
+          read quit-problem
+
+        active-stream.close(wait true)
+
+      halt take
+        take problem
+        save delivery-status
+          make mail-failed
+            bind reason, problem.note
+
+      back delivery-status
+
+# Send `message` over raw SMTP TCP or implicit TLS (`port 465` /
+# `use-implicit-tls == true`) using `@fate/base/network/tcp`. Fails
+# closed when `require-starttls` is true on a plaintext port without
+# an explicit STARTTLS upgrader.
+task send-smtp-email, mark async
+  take configuration, like smtp-configuration
+  take message, like mime-email-message
+  take boundary-seed, like text
+    fall text ''
+  like mail-delivery-status
+
+  firm no-upgrader
+    like maybe
+      like task
+        mark async
+        take plain-stream, like connection
+        take target-endpoint, like endpoint
+        take options, like tls-options
+        like result
+          like connection
+          like text
+    make none
+
+  back
+    send-smtp-email-with-starttls
+      bind configuration, configuration
+      bind message, message
+      bind upgrade-to-tls, no-upgrader
+      bind boundary-seed, boundary-seed
+      wait true
+
+# Deliver a `mail-envelope` directly over raw SMTP TCP/TLS using
+# `configuration`.
+task deliver-envelope-over-smtp, mark async
+  take configuration, like smtp-configuration
+  take envelope, like mail-envelope
+  like mail-delivery-status
+
+  firm message, envelope-to-mime-message(envelope)
+  back
+    send-smtp-email
+      bind configuration, configuration
+      bind message, message
+      bind boundary-seed, ''
+      wait true

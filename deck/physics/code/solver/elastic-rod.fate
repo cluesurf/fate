@@ -1,0 +1,411 @@
+# Discrete Cosserat Elastic Rod Solver
+# (`@fate/physics/solver/elastic-rod`).
+#
+# Models pine shoots, hanging lichen/moss, slender twigs, and ropes
+# with coupled bend/twist elasticity and hard inextensibility:
+#   1. Symplectic external force integration (gravity + aerodynamic drag)
+#   2. Iterative PBD/XPBD segment inextensibility projection (`|p_{i+1} - p_i| = L_i`)
+#   3. Discrete curvature bending restoration toward natural rod stiffness
+#   4. Segmental twist-angle elastic coupling and viscous damping
+mark stable
+
+load @fate/base/float
+  find absolute
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+firm rod-gravity, 9.80665
+
+# Single discrete node along a Cosserat elastic rod.
+form cosserat-rod-node
+  link position, like vector-3
+  link velocity, like vector-3
+  link inverse-mass, like float
+  link twist-angle-radians, like float
+  link twist-velocity-radians-per-second, like float
+
+# Complete discrete Cosserat elastic rod configuration and state.
+form cosserat-rod-state
+  link nodes, like list cosserat-rod-node
+  link rest-lengths, like list float
+  link bend-stiffness, like float
+  link twist-stiffness, like float
+  link damping, like float
+  link root-tangent, like vector-3
+
+# Diagnostics emitted after advancing one Cosserat rod step.
+form cosserat-step-result
+  link next-state, like cosserat-rod-state
+  link maximum-stretch-error, like float
+  link tip-displacement-meters, like float
+  link bending-energy, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Construct a straight anchored discrete Cosserat rod of `segment-count` segments.
+task make-cosserat-rod
+  take origin, like vector-3
+  take direction, like vector-3
+  take total-length-meters, like float
+  take segment-count, like number
+  take bend-stiffness, like float
+  take twist-stiffness, like float
+  like cosserat-rod-state
+
+  flex safe-segments, segment-count
+
+  case is-below(safe-segments, 2)
+    save safe-segments, 2
+
+  firm unit-direction, direction.normalize()
+  firm safe-length, positive-floor(total-length-meters, 0.05)
+  firm segment-length, divide(safe-length, to-decimal(safe-segments))
+  firm node-count, add(safe-segments, 1)
+
+  flex nodes, like list cosserat-rod-node
+    make list
+
+  flex rest-lengths, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, node-count)
+    firm offset
+      unit-direction.scale(multiply(to-decimal(index), segment-length))
+
+    firm node-position, origin.add-vector(offset)
+    flex inv-mass, 1.0
+
+    case is-same(index, 0)
+      save inv-mass, 0.0
+
+    nodes.push
+      make cosserat-rod-node
+        bind position, node-position
+        bind velocity
+          make-vector-3
+            bind x, 0.0
+            bind y, 0.0
+            bind z, 0.0
+        bind inverse-mass, inv-mass
+        bind twist-angle-radians, 0.0
+        bind twist-velocity-radians-per-second, 0.0
+
+    case is-below(index, safe-segments)
+      rest-lengths.push(segment-length)
+
+    save index, add(index, 1)
+
+  back
+    make cosserat-rod-state
+      bind nodes
+      bind rest-lengths
+      bind bend-stiffness
+        clamp-float
+          bind value, bend-stiffness
+          bind minimum-value, 0.0
+          bind maximum-value, 0.95
+      bind twist-stiffness
+        clamp-float
+          bind value, twist-stiffness
+          bind minimum-value, 0.0
+          bind maximum-value, 0.95
+      bind damping, 0.92
+      bind root-tangent, unit-direction
+
+# Measure the worst-case relative segment stretch error
+# `max(|L - L0| / L0)`.
+task measure-rod-maximum-stretch-error
+  take rod, like cosserat-rod-state
+  like float
+
+  flex worst, 0.0
+  flex index, 0
+
+  walk case, is-below(index, rod.rest-lengths.length)
+    firm p0, rod.nodes.get(index).position
+    firm p1, rod.nodes.get(add(index, 1)).position
+    firm actual-length, p1.subtract-vector(p0).length()
+    firm rest-length, positive-floor(rod.rest-lengths.get(index), 0.0001)
+
+    firm relative-error
+      divide(absolute(subtract(actual-length, rest-length)), rest-length)
+
+    save worst, maximum-float(worst, relative-error)
+    save index, add(index, 1)
+
+  back worst
+
+# Compute total discrete bending strain energy across interior
+# node triplets.
+task compute-rod-bending-energy
+  take rod, like cosserat-rod-state
+  like float
+
+  flex energy, 0.0
+  flex index, 1
+  firm last-interior, subtract(rod.nodes.length, 1)
+
+  walk case, is-below(index, last-interior)
+    firm previous-point, rod.nodes.get(subtract(index, 1)).position
+    firm current-point, rod.nodes.get(index).position
+    firm next-point, rod.nodes.get(add(index, 1)).position
+    firm t0, current-point.subtract-vector(previous-point).normalize()
+    firm t1, next-point.subtract-vector(current-point).normalize()
+
+    firm alignment
+      clamp-float
+        bind value, t0.dot(t1)
+        bind minimum-value, -1.0
+        bind maximum-value, 1.0
+
+    firm bend-deviation, subtract(1.0, alignment)
+    save energy, add(energy, multiply(rod.bend-stiffness, bend-deviation))
+    save index, add(index, 1)
+
+  back energy
+
+# Advance one discrete Cosserat elastic rod step with inextensibility,
+# bending stiffness, and twist coupling under wind and gravity.
+task step-cosserat-rod
+  take rod, like cosserat-rod-state
+  take wind-acceleration, like vector-3
+  take tip-torque, like float
+  take step-seconds, like float
+  take constraint-iterations, like number
+  like cosserat-step-result
+
+  firm dt, positive-floor(step-seconds, 0.0001)
+  firm node-count, rod.nodes.length
+  firm seg-count, rod.rest-lengths.length
+
+  flex predicted-positions, like list vector-3
+    make list
+
+  flex previous-positions, like list vector-3
+    make list
+
+  flex next-twist, like list float
+    make list
+
+  flex next-twist-vel, like list float
+    make list
+
+  flex i, 0
+
+  # Stage 1: symplectic position and twist prediction.
+  walk case, is-below(i, node-count)
+    firm node, rod.nodes.get(i)
+    previous-positions.push(node.position)
+
+    fork
+      case is-above(node.inverse-mass, 0.0)
+        firm acc-x, wind-acceleration.x
+        firm acc-y, subtract(wind-acceleration.y, rod-gravity)
+        firm acc-z, wind-acceleration.z
+
+        firm vx
+          multiply(add(node.velocity.x, multiply(acc-x, dt)), rod.damping)
+        firm vy
+          multiply(add(node.velocity.y, multiply(acc-y, dt)), rod.damping)
+        firm vz
+          multiply(add(node.velocity.z, multiply(acc-z, dt)), rod.damping)
+
+        predicted-positions.push
+          make-vector-3
+            bind x, add(node.position.x, multiply(vx, dt))
+            bind y, add(node.position.y, multiply(vy, dt))
+            bind z, add(node.position.z, multiply(vz, dt))
+      miss
+        predicted-positions.push(node.position)
+
+    next-twist.push(node.twist-angle-radians)
+    next-twist-vel.push(node.twist-velocity-radians-per-second)
+    save i, add(i, 1)
+
+  # Stage 2: iterative Cosserat bend restoration + hard inextensibility constraints.
+  flex safe-iters, constraint-iterations
+
+  case is-below(safe-iters, 1)
+    save safe-iters, 1
+
+  flex iter, 0
+
+  walk case, is-below(iter, safe-iters)
+    # 2a. Bending constraint along consecutive segments + root clamp
+    # tangent.
+    case is-above(rod.bend-stiffness, 0.0001)
+      firm root-p0, predicted-positions.get(0)
+      firm root-length, rod.rest-lengths.get(0)
+
+      firm root-target
+        root-p0.add-vector(rod.root-tangent.scale(root-length))
+
+      firm first-point, predicted-positions.get(1)
+      firm root-blend, multiply(rod.bend-stiffness, 0.35)
+      predicted-positions.set(1, first-point.lerp(root-target, root-blend))
+
+      flex bend-index, 1
+      firm last-mid, subtract(node-count, 1)
+
+      walk case, is-below(bend-index, last-mid)
+        firm previous-point, predicted-positions.get(subtract(bend-index, 1))
+        firm current-point, predicted-positions.get(bend-index)
+        firm next-index, add(bend-index, 1)
+        firm next-point, predicted-positions.get(next-index)
+
+        firm previous-direction
+          current-point.subtract-vector(previous-point).normalize()
+
+        firm next-length, rod.rest-lengths.get(bend-index)
+
+        firm straight-target
+          current-point.add-vector(previous-direction.scale(next-length))
+
+        firm bend-blend, multiply(rod.bend-stiffness, 0.25)
+
+        case is-above(rod.nodes.get(next-index).inverse-mass, 0.0)
+          predicted-positions.set next-index
+            next-point.lerp(straight-target, bend-blend)
+
+        save bend-index, add(bend-index, 1)
+
+    # 2b. Forward-backward inextensibility projection
+    # (Gauss-Seidel distance solve).
+    flex segment-index, 0
+
+    walk case, is-below(segment-index, seg-count)
+      firm index-a, segment-index
+      firm index-b, add(segment-index, 1)
+      firm pa, predicted-positions.get(index-a)
+      firm pb, predicted-positions.get(index-b)
+      firm wa, rod.nodes.get(index-a).inverse-mass
+      firm wb, rod.nodes.get(index-b).inverse-mass
+      firm w-sum, add(wa, wb)
+
+      case is-above(w-sum, 0.0)
+        firm diff, pb.subtract-vector(pa)
+        firm dist, positive-floor(diff.length(), 0.000001)
+        firm rest-length, rod.rest-lengths.get(segment-index)
+        firm correction, divide(subtract(dist, rest-length), dist)
+        firm correction-vector, diff.scale(correction)
+
+        case is-above(wa, 0.0)
+          predicted-positions.set index-a
+            pa.add-vector(correction-vector.scale(divide(wa, w-sum)))
+
+        case is-above(wb, 0.0)
+          predicted-positions.set index-b
+            pb.subtract-vector(correction-vector.scale(divide(wb, w-sum)))
+
+      save segment-index, add(segment-index, 1)
+
+    save iter, add(iter, 1)
+
+  # Stage 3: torsional twist coupling along the rod spine.
+  flex twist-index, 1
+
+  walk case, is-below(twist-index, node-count)
+    firm previous-angle, next-twist.get(subtract(twist-index, 1))
+    firm current-angle, next-twist.get(twist-index)
+    flex right-angle, current-angle
+
+    case is-below(add(twist-index, 1), node-count)
+      save right-angle, next-twist.get(add(twist-index, 1))
+
+    flex external-twist, 0.0
+
+    case is-same(add(twist-index, 1), node-count)
+      save external-twist, tip-torque
+
+    firm twist-laplacian
+      subtract(add(previous-angle, right-angle), multiply(2.0, current-angle))
+
+    firm twist-acc
+      add multiply(multiply(rod.twist-stiffness, 24.0), twist-laplacian)
+        external-twist
+
+    firm updated-tv
+      multiply add(next-twist-vel.get(twist-index), multiply(twist-acc, dt))
+        rod.damping
+
+    firm updated-ta, add(current-angle, multiply(updated-tv, dt))
+
+    next-twist-vel.set(twist-index, updated-tv)
+    next-twist.set(twist-index, updated-ta)
+    save twist-index, add(twist-index, 1)
+
+  # Stage 4: derive velocities from projected positions.
+  flex updated-nodes, like list cosserat-rod-node
+    make list
+
+  firm inv-dt, divide(1.0, dt)
+  flex k, 0
+
+  walk case, is-below(k, node-count)
+    firm old-node, rod.nodes.get(k)
+    firm old-p, previous-positions.get(k)
+    firm new-p, predicted-positions.get(k)
+    firm new-vel, new-p.subtract-vector(old-p).scale(inv-dt)
+
+    updated-nodes.push
+      make cosserat-rod-node
+        bind position, new-p
+        bind velocity, new-vel
+        bind inverse-mass, old-node.inverse-mass
+        bind twist-angle-radians, next-twist.get(k)
+        bind twist-velocity-radians-per-second, next-twist-vel.get(k)
+
+    save k, add(k, 1)
+
+  firm next-rod
+    make cosserat-rod-state
+      bind nodes, updated-nodes
+      bind rest-lengths, rod.rest-lengths
+      bind bend-stiffness, rod.bend-stiffness
+      bind twist-stiffness, rod.twist-stiffness
+      bind damping, rod.damping
+      bind root-tangent, rod.root-tangent
+
+  firm last-index, subtract(node-count, 1)
+
+  firm rest-tip
+    rod.nodes.get(0).position.add-vector
+      rod.root-tangent.scale
+        multiply(to-decimal(seg-count), rod.rest-lengths.get(0))
+
+  firm tip-position, updated-nodes.get(last-index).position
+  firm tip-displacement, tip-position.subtract-vector(rest-tip).length()
+
+  back
+    make cosserat-step-result
+      bind next-state, next-rod
+      bind maximum-stretch-error, measure-rod-maximum-stretch-error(next-rod)
+      bind tip-displacement-meters, tip-displacement
+      bind bending-energy, compute-rod-bending-energy(next-rod)

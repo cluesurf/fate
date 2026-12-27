@@ -1,0 +1,409 @@
+# Pure-Fate GPU sparse virtual texture (SVT) feedback compute shader
+# (`cs_virtual_texture_feedback`) computing screen-space mip levels,
+# packing virtual page residency IDs, and reducing per-tile residency
+# requests lowered through `@fate/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find call-5
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-if
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find ty
+  find ty-gen
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float2'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'uint4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task minimum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'min'
+      bind a, left
+      bind b, right
+
+task clamp-range, mark private
+  take value, like slang-expression
+  take low, like slang-expression
+  take high, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, low
+      bind c, high
+
+task compare-of, mark private
+  take operator, like text
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, operator
+      bind left, left
+      bind right, right
+
+# ---- Structs and Bindings ----
+
+task append-vt-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+  like list, like slang-declaration
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('uint4', 'viewport_tile_stride'))
+  uniform-fields.push(field-plain('uint4', 'virtual_pages_max_mip'))
+  uniform-fields.push(field-plain('float4', 'virtual_texels_mip_bias'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'VirtualTextureUniforms'
+      bind fields, uniform-fields
+
+  # Per-pixel UV and screen-space partial derivatives (ddx, ddy) + material layer.
+  flex uv-fields, make list
+
+  uv-fields.push(field-plain('float4', 'uv_ddx'))
+  uv-fields.push(field-plain('float4', 'ddy_layer_valid'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'SurfaceUvDerivative'
+      bind fields, uv-fields
+
+  # Packed residency request: (page_x, page_y, mip_level, packed_key)
+  flex req-fields, make list
+
+  req-fields.push(field-plain('uint4', 'page_xy_mip_key'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'VirtualPageRequest'
+      bind fields, req-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'VirtualTextureUniforms')
+      bind name, 'u_vt'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'SurfaceUvDerivative')
+      bind name, 'uv_derivatives'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'VirtualPageRequest')
+      bind name, 'feedback_requests'
+
+  back declarations
+
+# ---- Helpers: Anisotropic Mip Computation & 32-bit Page Key Packing ----
+
+task append-vt-helpers, mark private
+  take declarations, like list, like slang-declaration
+  like list, like slang-declaration
+
+  flex mip-parameters, make list
+
+  mip-parameters.push(param-plain(ty('float2'), 'ddx_uv'))
+  mip-parameters.push(param-plain(ty('float2'), 'ddy_uv'))
+  mip-parameters.push(param-plain(ty('float'), 'virtual_texel_dim'))
+  mip-parameters.push(param-plain(ty('float'), 'mip_bias'))
+  mip-parameters.push(param-plain(ty('uint'), 'max_mip'))
+
+  flex mip-statements, make list
+
+  mip-statements.push(make-vector2-variable('dx_t', mul-e(id('ddx_uv'), id('virtual_texel_dim'))))
+  mip-statements.push(make-vector2-variable('dy_t', mul-e(id('ddy_uv'), id('virtual_texel_dim'))))
+  mip-statements.push(make-float-variable('rho_sq', maximum-of(call-2('dot', id('dx_t'), id('dx_t')), call-2('dot', id('dy_t'), id('dy_t')))))
+  mip-statements.push(make-float-variable('raw_mip', add-e(mul-e(lit-float(0.5), call-1('log2', maximum-of(id('rho_sq'), lit-float(1.0)))), id('mip_bias'))))
+  mip-statements.push(make-float-variable('clamped_mip', clamp-range(call-1('floor', id('raw_mip')), lit-float(0.0), call-1('float', id('max_mip')))))
+  mip-statements.push(stmt-ret(call-1('uint', id('clamped_mip'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('uint')
+      bind name, 'compute_virtual_mip_level'
+      bind parameters, mip-parameters
+      bind return-semantic, make none
+      bind body, mip-statements
+
+  # Packs (page_x: 10b, page_y: 10b, mip: 4b, layer: 8b) into a 32-bit page key.
+  flex pack-parameters, make list
+
+  pack-parameters.push(param-plain(ty('uint'), 'page_x'))
+  pack-parameters.push(param-plain(ty('uint'), 'page_y'))
+  pack-parameters.push(param-plain(ty('uint'), 'mip_level'))
+  pack-parameters.push(param-plain(ty('uint'), 'layer_id'))
+
+  flex pack-statements, make list
+
+  pack-statements.push(make-unsigned-variable('px', compare-of('&', id('page_x'), lit-uint(1023))))
+  pack-statements.push(make-unsigned-variable('py', compare-of('&', id('page_y'), lit-uint(1023))))
+  pack-statements.push(make-unsigned-variable('ml', compare-of('&', id('mip_level'), lit-uint(15))))
+  pack-statements.push(make-unsigned-variable('lid', compare-of('&', id('layer_id'), lit-uint(255))))
+  pack-statements.push
+    stmt-ret
+      compare-of
+        bind operator, '|'
+        bind left
+          compare-of
+            bind operator, '|'
+            bind left, id('px')
+            bind right, grp(compare-of('<<', id('py'), lit-uint(10)))
+        bind right
+          compare-of
+            bind operator, '|'
+            bind left, grp(compare-of('<<', id('ml'), lit-uint(20)))
+            bind right, grp(compare-of('<<', id('lid'), lit-uint(24)))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('uint')
+      bind name, 'pack_virtual_page_key'
+      bind parameters, pack-parameters
+      bind return-semantic, make none
+      bind body, pack-statements
+
+  back declarations
+
+# ---- Compute Entry Point ----
+
+task append-vt-kernel, mark private
+  take declarations, like list, like slang-declaration
+  like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 8
+      bind y, 8
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'tid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return, make list
+
+  bounds-return.push(stmt-ret-void())
+
+  flex invalid-write, make list
+
+  invalid-write.push(stmt-set(mem(id('req'), 'page_xy_mip_key'), make-unsigned4(lit-uint(0), lit-uint(0), lit-uint(0), lit-uint(0))))
+  invalid-write.push(stmt-set(idx(id('feedback_requests'), id('out_index')), id('req')))
+  invalid-write.push(stmt-ret-void())
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('fb_w', mem(mem(id('u_vt'), 'viewport_tile_stride'), 'x')))
+  statements.push(make-unsigned-variable('fb_h', mem(mem(id('u_vt'), 'viewport_tile_stride'), 'y')))
+  statements.push(make-unsigned-variable('tile_stride', maximum-of(mem(mem(id('u_vt'), 'viewport_tile_stride'), 'z'), lit-uint(1))))
+  statements.push(make-unsigned-variable('full_w', maximum-of(mem(mem(id('u_vt'), 'viewport_tile_stride'), 'w'), lit-uint(1))))
+  statements.push
+    stmt-if
+      bind condition
+        compare-of
+          bind operator, '||'
+          bind left, compare-of('>=', mem(id('tid'), 'x'), id('fb_w'))
+          bind right, compare-of('>=', mem(id('tid'), 'y'), id('fb_h'))
+      bind then-stmts, bounds-return
+  statements.push(make-unsigned-variable('out_index', add-e(mul-e(mem(id('tid'), 'y'), id('fb_w')), mem(id('tid'), 'x'))))
+  statements.push(make-unsigned-variable('src_x', mul-e(mem(id('tid'), 'x'), id('tile_stride'))))
+  statements.push(make-unsigned-variable('src_y', mul-e(mem(id('tid'), 'y'), id('tile_stride'))))
+  statements.push(make-unsigned-variable('src_index', add-e(mul-e(id('src_y'), id('full_w')), id('src_x'))))
+  statements.push
+    stmt-var
+      bind type-name, 'SurfaceUvDerivative'
+      bind name, 'deriv'
+      bind init-expr, idx(id('uv_derivatives'), id('src_index'))
+  statements.push
+    stmt-var
+      bind type-name, 'VirtualPageRequest'
+      bind name, 'req'
+      bind init-expr, idx(id('feedback_requests'), id('out_index'))
+  statements.push(stmt-if(compare-of('<=', mem(mem(id('deriv'), 'ddy_layer_valid'), 'w'), lit-float(0.5)), invalid-write))
+  statements.push(make-vector2-variable('uv', call-1('frac', mem(mem(id('deriv'), 'uv_ddx'), 'xy'))))
+  statements.push(make-vector2-variable('ddx_uv', mem(mem(id('deriv'), 'uv_ddx'), 'zw')))
+  statements.push(make-vector2-variable('ddy_uv', mem(mem(id('deriv'), 'ddy_layer_valid'), 'xy')))
+  statements.push(make-unsigned-variable('layer_id', call-1('uint', maximum-of(mem(mem(id('deriv'), 'ddy_layer_valid'), 'z'), lit-float(0.0)))))
+  statements.push(make-unsigned-variable('max_mip', mem(mem(id('u_vt'), 'virtual_pages_max_mip'), 'z')))
+  statements.push
+    make-unsigned-variable
+      bind name, 'mip_level'
+      bind expression
+        call-5
+          bind callee, 'compute_virtual_mip_level'
+          bind a, id('ddx_uv')
+          bind b, id('ddy_uv')
+          bind c, mem(mem(id('u_vt'), 'virtual_texels_mip_bias'), 'x')
+          bind d, mem(mem(id('u_vt'), 'virtual_texels_mip_bias'), 'y')
+          bind e, id('max_mip')
+  statements.push(make-unsigned-variable('pages_x_mip', maximum-of(compare-of('>>', mem(mem(id('u_vt'), 'virtual_pages_max_mip'), 'x'), id('mip_level')), lit-uint(1))))
+  statements.push(make-unsigned-variable('pages_y_mip', maximum-of(compare-of('>>', mem(mem(id('u_vt'), 'virtual_pages_max_mip'), 'y'), id('mip_level')), lit-uint(1))))
+  statements.push(make-unsigned-variable('page_x', minimum-of(call-1('uint', mul-e(mem(id('uv'), 'x'), call-1('float', id('pages_x_mip')))), sub-e(id('pages_x_mip'), lit-uint(1)))))
+  statements.push(make-unsigned-variable('page_y', minimum-of(call-1('uint', mul-e(mem(id('uv'), 'y'), call-1('float', id('pages_y_mip')))), sub-e(id('pages_y_mip'), lit-uint(1)))))
+  statements.push
+    make-unsigned-variable
+      bind name, 'packed_key'
+      bind expression
+        call-4
+          bind callee, 'pack_virtual_page_key'
+          bind a, id('page_x')
+          bind b, id('page_y')
+          bind c, id('mip_level')
+          bind d, id('layer_id')
+  statements.push
+    stmt-set
+      bind target, mem(id('req'), 'page_xy_mip_key')
+      bind value
+        make-unsigned4
+          bind first, id('page_x')
+          bind second, id('page_y')
+          bind third, id('mip_level')
+          bind fourth, id('packed_key')
+  statements.push(stmt-set(idx(id('feedback_requests'), id('out_index')), id('req')))
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_virtual_texture_feedback'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+  back declarations
+
+task build-virtual-texture-feedback-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  save declarations, append-vt-structs-and-bindings(declarations)
+  save declarations, append-vt-helpers(declarations)
+  save declarations, append-vt-kernel(declarations)
+  back make-unit(declarations)

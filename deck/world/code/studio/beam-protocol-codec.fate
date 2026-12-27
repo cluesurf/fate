@@ -1,0 +1,280 @@
+# Complete `.beam` multiplexed binary IPC and multiplayer wire
+# frame codec for `@fate/world/studio`: declarative
+# `lace, mark bytes` framing (magic header, channel identifier,
+# sequence number, payload length, payload bytes, IEEE 802.3
+# CRC32 checksum) and strict fail-closed decoder with corruption
+# detection.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find from-byte-list
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @fate/base/list
+  find list
+
+# Logical `.beam` multiplexed wire frame prior to serialization
+# or after decoding.
+form beam-wire-frame
+  link protocol-version, like number
+  link channel-identifier, like number
+  link sequence-number, like number
+  link payload, like bytes
+
+# Failure classification returned when decoding a malformed or
+# corrupted `.beam` frame.
+form beam-decode-failure
+  case failure-truncated-frame
+  case failure-invalid-magic
+  case failure-unsupported-version
+  case failure-length-mismatch
+  case failure-checksum-mismatch
+
+# Tagged result returned by `decode-beam-wire-frame`.
+form beam-decode-outcome
+  case beam-decode-valid
+    link frame, like beam-wire-frame
+    link verified-checksum, like number
+  case beam-decode-invalid
+    link reason, like beam-decode-failure
+
+# Compute the standard IEEE 802.3 CRC32 checksum (polynomial
+# 0xEDB88320) over a list of unsigned byte values in `[0, 255]`,
+# returned as an unsigned 32-bit integer in `[0, 4294967295]`.
+task compute-crc32-octets
+  take octets, like list number
+  like number
+
+  flex register, 4294967295
+  flex index, 0
+
+  walk case, is-below(index, octets.length)
+    firm octet, bitwise-and(octets.get(index), 255)
+    save register, bitwise-exclusive-or(register, octet)
+    flex bit-index, 0
+
+    walk case, is-below(bit-index, 8)
+      firm low-bit, bitwise-and(register, 1)
+      firm shifted, unsigned-shift-right(register, 1)
+
+      fork
+        case is-same(low-bit, 1)
+          save register, bitwise-exclusive-or(shifted, 3988292384)
+        miss
+          save register, shifted
+
+      save bit-index, add(bit-index, 1)
+
+    save index, add(index, 1)
+
+  back bitwise-and(bitwise-exclusive-or(register, 4294967295), 4294967295)
+
+# Declarative `lace, mark bytes` header + payload bytes used to
+# compute CRC32 over the authenticated wire prefix
+# (`magic + version + channel + sequence + length + payload`).
+lace beam-authenticated-prefix-bytes, mark bytes
+  take protocol-version, like number
+  take channel-identifier, like number
+  take sequence-number, like number
+  take payload-length, like number
+  take payload, like bytes
+
+  bytes 0x42, 0x45, 0x41, 0x4d
+  u16-le protocol-version
+  u16-le channel-identifier
+  u32-le sequence-number
+  u32-le payload-length
+  bytes payload
+
+# Declarative `lace, mark bytes` complete `.beam` wire frame
+# emitter: 4-byte magic (`BEAM`) + u16 version + u16 channel +
+# u32 sequence + u32 length + payload bytes + trailing u32 IEEE
+# CRC32 checksum.
+lace beam-wire-frame-bytes, mark bytes
+  take protocol-version, like number
+  take channel-identifier, like number
+  take sequence-number, like number
+  take payload-length, like number
+  take payload, like bytes
+  take checksum-crc32, like number
+
+  bytes 0x42, 0x45, 0x41, 0x4d
+  u16-le protocol-version
+  u16-le channel-identifier
+  u32-le sequence-number
+  u32-le payload-length
+  bytes payload
+  u32-le checksum-crc32
+
+# Encode a `beam-wire-frame` into raw wire bytes with
+# authenticated CRC32 trailer.
+task encode-beam-wire-frame
+  take frame, like beam-wire-frame
+  like bytes
+
+  firm payload-length, bytes-length(frame.payload)
+
+  firm prefix-bytes
+    lace beam-authenticated-prefix-bytes
+      bind protocol-version, frame.protocol-version
+      bind channel-identifier, frame.channel-identifier
+      bind sequence-number, frame.sequence-number
+      bind payload-length
+      bind payload, frame.payload
+
+  firm checksum, compute-crc32-octets(to-byte-list(prefix-bytes))
+
+  back
+    lace beam-wire-frame-bytes
+      bind protocol-version, frame.protocol-version
+      bind channel-identifier, frame.channel-identifier
+      bind sequence-number, frame.sequence-number
+      bind payload-length
+      bind payload, frame.payload
+      bind checksum-crc32, checksum
+
+task read-u16-little-endian, mark private
+  take octets, like list number
+  take offset, like number
+  like number
+
+  firm byte-0, bitwise-and(octets.get(offset), 255)
+  firm byte-1, bitwise-and(octets.get(add(offset, 1)), 255)
+
+  back bitwise-or(byte-0, shift-left(byte-1, 8))
+
+task read-u32-little-endian, mark private
+  take octets, like list number
+  take offset, like number
+  like number
+
+  firm byte-0, bitwise-and(octets.get(offset), 255)
+  firm byte-1, bitwise-and(octets.get(add(offset, 1)), 255)
+  firm byte-2, bitwise-and(octets.get(add(offset, 2)), 255)
+  firm byte-3, bitwise-and(octets.get(add(offset, 3)), 255)
+  firm low-half, bitwise-or(byte-0, shift-left(byte-1, 8))
+
+  firm high-half
+    bitwise-or(shift-left(byte-2, 16), shift-left(byte-3, 24))
+
+  back bitwise-or(low-half, high-half)
+
+# Decode and authenticate a `.beam` wire frame from raw bytes,
+# rejecting truncated buffers, bad magic headers, unsupported
+# versions, length mismatches, and corrupted CRC32 checksums.
+task decode-beam-wire-frame
+  take raw-bytes, like bytes
+  like beam-decode-outcome
+
+  firm total-length, bytes-length(raw-bytes)
+
+  # Minimum valid frame is 16-byte header + 4-byte CRC32 trailer
+  # = 20 bytes.
+  case is-below(total-length, 20)
+    back
+      make beam-decode-invalid
+        bind reason, make failure-truncated-frame
+
+  firm octets, to-byte-list(raw-bytes)
+
+  firm magic-valid
+    and
+      is-same(octets.get(0), 66)
+      is-same(octets.get(1), 69)
+      is-same(octets.get(2), 65)
+      is-same(octets.get(3), 77)
+
+  case not(magic-valid)
+    back
+      make beam-decode-invalid
+        bind reason, make failure-invalid-magic
+
+  firm protocol-version, read-u16-little-endian(octets, 4)
+
+  case
+    or
+      is-below(protocol-version, 1)
+      is-above(protocol-version, 1)
+
+    back
+      make beam-decode-invalid
+        bind reason, make failure-unsupported-version
+
+  firm channel-identifier, read-u16-little-endian(octets, 6)
+  firm sequence-number, read-u32-little-endian(octets, 8)
+  firm payload-length, read-u32-little-endian(octets, 12)
+  firm expected-total, add(20, payload-length)
+
+  case is-different(total-length, expected-total)
+    back
+      make beam-decode-invalid
+        bind reason, make failure-length-mismatch
+
+  firm checksum-offset, add(16, payload-length)
+  firm stored-checksum, read-u32-little-endian(octets, checksum-offset)
+
+  firm prefix-bytes
+    bytes-slice
+      bind value, raw-bytes
+      bind start, 0
+      bind end, checksum-offset
+
+  firm computed-checksum, compute-crc32-octets(to-byte-list(prefix-bytes))
+
+  case is-different(stored-checksum, computed-checksum)
+    back
+      make beam-decode-invalid
+        bind reason, make failure-checksum-mismatch
+
+  firm payload-bytes
+    bytes-slice
+      bind value, raw-bytes
+      bind start, 16
+      bind end, checksum-offset
+
+  back
+    make beam-decode-valid
+      bind frame
+        make beam-wire-frame
+          bind protocol-version
+          bind channel-identifier
+          bind sequence-number
+          bind payload, payload-bytes
+      bind verified-checksum, computed-checksum
+
+# Produce a single-bit-flipped copy of `raw-bytes` at
+# `byte-index` to test fail-closed CRC32 corruption detection.
+task flip-wire-byte
+  take raw-bytes, like bytes
+  take byte-index, like number
+  like bytes
+
+  firm octets, to-byte-list(raw-bytes)
+
+  flex mutated, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, octets.length)
+    firm current, octets.get(index)
+
+    fork
+      case is-same(index, byte-index)
+        mutated.push(bitwise-exclusive-or(current, 1))
+      miss
+        mutated.push(current)
+
+    save index, add(index, 1)
+
+  back from-byte-list(mutated)

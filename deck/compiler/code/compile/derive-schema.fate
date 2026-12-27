@@ -1,0 +1,1716 @@
+# Post-typecheck typed-schema `@derive` hooks with upfront
+# `outputs:` declarations and built-in derivers for `equal`,
+# `order`, `hash`, `json`, `sql-row`, and single-definition
+# `dock` (router, typed client, and zero-socket loopback
+# driver).
+#
+# Every deriver declares its exact generated symbol templates
+# upfront via `outputs:` so incremental name resolution knows
+# every derived symbol before running expansion, and any
+# undeclared emitted symbol is refused fail-closed.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all
+  find starts-with
+  find substring
+  find trim
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load ./node
+  find binary-op
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find statement
+  find statement-branch
+  find statement-span
+  find template-part
+  find type
+  find variant-field
+
+# ---- Public typed-schema and upfront `outputs:` forms ----
+
+# Post-typecheck typed field metadata extracted from a `form`
+# link or variant field, including defaults and refinements.
+form derive-field-schema
+  link name, like text
+  link field-type, like type
+  link type-label, like text
+  link optional, like boolean
+  link has-default, like boolean
+  link default-text, like text
+  link refinements, like list text
+  link masked, like boolean
+  link mutable, like boolean
+
+# Post-typecheck typed variant metadata extracted from a sum
+# `form`.
+form derive-variant-schema
+  link name, like text
+  link text-label, like text
+  link fields, like list derive-field-schema
+
+# Complete typed `form` schema handed to `@derive` hooks.
+form derive-form-schema
+  link name, like text
+  link file, like text
+  link span, like span
+  link type-params, like list text
+  link fields, like list derive-field-schema
+  link variants, like list derive-variant-schema
+  link invariants, like list text
+  link shared, like boolean
+  link sole, like boolean
+  link requested-derives, like list text
+
+# One upfront declared generated-symbol template (e.g.
+# `{form}-equal` of kind `task`).
+form derive-output-template
+  link pattern, like text
+  link kind, like text
+
+# Descriptor for one `@derive` hook with its upfront `outputs:`
+# contract so incremental resolution knows generated symbol
+# names before running expansion.
+form derive-hook-descriptor
+  link name, like text
+  link outputs, like list derive-output-template
+
+# Audit result checking that every emitted declaration matches
+# the hook's upfront `outputs:` declaration fail-closed.
+form derive-output-verification
+  link ok, like boolean
+  link declared-outputs, like list text
+  link emitted-symbols, like list text
+  link undeclared-symbols, like list text
+  link missing-symbols, like list text
+  link errors, like list text
+
+# Full outcome of expanding one `@derive` hook on one `form`.
+form derive-expansion-result
+  link ok, like boolean
+  link form-name, like text
+  link hook-name, like text
+  link declared-outputs, like list text
+  link emitted-symbols, like list text
+  link statements, like list statement
+  link errors, like list text
+
+# Aggregate schema-derivation output appended by `derive-marks`.
+form derived-schema-program
+  link generated, like list statement
+  link expansions, like list derive-expansion-result
+  link errors, like list text
+
+# ---- Internal formatting and AST builder helpers ----
+
+task derive-offset-span, mark private
+  take base-span, like span
+  take column-shift, like number
+  like span
+
+  firm next-start
+    make position
+      bind line, base-span.start.line
+      bind column, add(base-span.start.column, column-shift)
+
+  firm next-end
+    make position
+      bind line, base-span.end.line
+      bind column, add(base-span.end.column, column-shift)
+
+  back
+    make span
+      bind start, next-start
+      bind end, next-end
+      bind file, base-span.file
+
+task derive-statement-file, mark private
+  take item, like statement
+  like text
+
+  sift statement-span(item).file
+    case some
+      take file-name
+      back file-name
+    case none
+      back ''
+
+task format-derive-type, mark private
+  take given, like type
+  take depth, like number
+  like text
+
+  case is-above(depth, 16)
+    back '...'
+
+  sift given
+    case number
+      take width, name width-name
+
+      case is-present(width-name)
+        back width-name
+
+      back 'number'
+
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case string
+      back 'text'
+    case unit
+      back 'void'
+    case unknown
+      back 'unknown'
+    case error
+      back 'error'
+    case dynamic
+      back 'dynamic'
+    case bytes
+      back 'bytes'
+    case array
+      take element
+      back 'list<{format-derive-type(element, add(depth, 1))}>'
+
+    case map
+      take key
+      take value
+
+      firm key-label, format-derive-type(key, add(depth, 1))
+      firm value-label, format-derive-type(value, add(depth, 1))
+
+      back 'hash<{key-label}, {value-label}>'
+
+    case named
+      take name
+      take args
+
+      case is-same(args.length, 0)
+        back name
+
+      flex parts, like list text
+        make list
+
+      walk args
+        take item
+
+        parts.push(format-derive-type(item, add(depth, 1)))
+
+      back '{name}<{parts.join(', ')}>'
+
+    case function
+      take result
+      back 'task(...) -> {format-derive-type(result, add(depth, 1))}'
+    case variable
+      take id
+      back 't{id}'
+
+task summarize-derive-expression, mark private
+  take given, like expression
+  like text
+
+  sift given
+    case integer
+      take value
+      back '{value}'
+    case float
+      take value
+      back '{value}'
+
+    case boolean
+      take value
+
+      fork
+        case value
+          back 'true'
+        miss back 'false'
+
+    case string
+      take value
+      back '\'{value}\''
+    case variable
+      take name
+      back name
+
+    case binary
+      take left
+      take right
+
+      firm left-text, summarize-derive-expression(left)
+      firm right-text, summarize-derive-expression(right)
+
+      back '({left-text} op {right-text})'
+
+    case call
+      take callee
+      back '{summarize-derive-expression(callee)}(...)'
+    miss back '<expr>'
+
+task is-builtin-derive-name
+  take hook-name, like text
+  like boolean
+
+  sift hook-name
+    case 'equal'
+    case 'order'
+    case 'hash'
+    case 'json'
+    case 'sql-row'
+    case 'dock'
+      back true
+    miss back false
+
+task normalize-derive-rule-tag, mark private
+  take raw-tag, like text
+  like text
+
+  firm trimmed, trim(raw-tag)
+
+  case starts-with(trimmed, 'derive:')
+    back trim(substring(trimmed, 7))
+  case starts-with(trimmed, '@derive:')
+    back trim(substring(trimmed, 8))
+  case is-builtin-derive-name(trimmed)
+    back trimmed
+
+  back ''
+
+task push-unique-text, mark private
+  take items, like list text
+  take entry, like text
+
+  case is-absent(entry)
+    back
+
+  walk items
+    take existing
+
+    case is-same(existing, entry)
+      back
+
+  items.push(entry)
+
+task build-field-schema, mark private
+  take field, like form-field
+  like derive-field-schema
+
+  flex has-default, false
+  flex default-text, ''
+
+  sift field.fallback
+    case some
+      take fallback-expr
+
+      save has-default, true
+      save default-text, summarize-derive-expression(fallback-expr)
+
+    case none
+      void
+
+  flex refinements, like list text
+    make list
+
+  case is-present(field.width)
+    refinements.push('width:{field.width}')
+
+  case field.identity
+    refinements.push('identity')
+
+  back
+    make derive-field-schema
+      bind name, field.name
+      bind field-type, field.type
+      bind type-label, format-derive-type(field.type, 0)
+      bind optional, field.optional
+      bind has-default
+      bind default-text
+      bind refinements
+      bind masked, field.masked
+      bind mutable, field.mutable
+
+task build-variant-field-schema, mark private
+  take field, like variant-field
+  like derive-field-schema
+
+  flex refinements, like list text
+    make list
+
+  case is-present(field.width)
+    refinements.push('width:{field.width}')
+
+  case field.identity
+    refinements.push('identity')
+
+  back
+    make derive-field-schema
+      bind name, field.name
+      bind field-type, field.type
+      bind type-label, format-derive-type(field.type, 0)
+      bind optional, field.optional
+      bind has-default, false
+      bind default-text, ''
+      bind refinements
+      bind masked, field.masked
+      bind mutable, false
+
+# Extract a post-typecheck typed `derive-form-schema` from a
+# `statement.record-type`, capturing fields, variants, defaults,
+# refinements, invariants, and requested `@derive` hook names.
+task extract-form-schema
+  take item, like statement
+  like maybe derive-form-schema
+
+  sift item
+    case record-type
+      take name
+      take params
+      take fields
+      take variants
+      take shared
+      take sole
+      take span
+      take rule-sets
+      take invariants
+
+      flex schema-fields, like list derive-field-schema
+        make list
+
+      walk fields
+        take field
+
+        schema-fields.push(build-field-schema(field))
+
+      flex schema-variants, like list derive-variant-schema
+        make list
+
+      walk variants
+        take variant
+
+        flex variant-fields, like list derive-field-schema
+          make list
+
+        walk variant.fields
+          take variant-field-item
+
+          variant-fields.push(build-variant-field-schema(variant-field-item))
+
+        flex label-text, variant.name
+
+        sift variant.text
+          case some
+            take explicit
+            save label-text, explicit
+          case none
+            void
+
+        schema-variants.push
+          make derive-variant-schema
+            bind name, variant.name
+            bind text-label, label-text
+            bind fields, variant-fields
+
+      flex invariant-texts, like list text
+        make list
+
+      walk invariants
+        take invariant-expression
+
+        invariant-texts.push(summarize-derive-expression(invariant-expression))
+
+      flex requested, like list text
+        make list
+
+      walk rule-sets
+        take raw-tag
+
+        firm normalized, normalize-derive-rule-tag(raw-tag)
+
+        push-unique-text(requested, normalized)
+
+      back
+        make some
+          make derive-form-schema
+            bind name
+            bind file, derive-statement-file(item)
+            bind span
+            bind type-params, params
+            bind fields, schema-fields
+            bind variants, schema-variants
+            bind invariants, invariant-texts
+            bind shared
+            bind sole
+            bind requested-derives, requested
+
+    miss back make none
+
+# ---- Upfront `outputs:` hook registry and contract audit ----
+
+task make-output-template, mark private
+  take pattern, like text
+  take kind, like text
+  like derive-output-template
+
+  back
+    make derive-output-template
+      bind pattern
+      bind kind
+
+task make-hook-descriptor, mark private
+  take name, like text
+  take patterns, like list text
+  like derive-hook-descriptor
+
+  flex outputs, like list derive-output-template
+    make list
+
+  walk patterns
+    take pattern
+
+    outputs.push(make-output-template(pattern, 'task'))
+
+  back
+    make derive-hook-descriptor
+      bind name
+      bind outputs
+
+# All six built-in typed-schema `@derive` hooks with upfront
+# `outputs:` declarations.
+task builtin-derive-hooks
+  like list derive-hook-descriptor
+
+  flex hooks, like list derive-hook-descriptor
+    make list
+
+  flex equal-outputs, like list text
+    make list
+
+  equal-outputs.push('\{form\}-equal')
+  hooks.push(make-hook-descriptor('equal', equal-outputs))
+
+  flex order-outputs, like list text
+    make list
+
+  order-outputs.push('\{form\}-compare')
+  hooks.push(make-hook-descriptor('order', order-outputs))
+
+  flex hash-outputs, like list text
+    make list
+
+  hash-outputs.push('\{form\}-hash')
+  hooks.push(make-hook-descriptor('hash', hash-outputs))
+
+  flex json-outputs, like list text
+    make list
+
+  json-outputs.push('\{form\}-to-json')
+  json-outputs.push('\{form\}-from-json')
+  hooks.push(make-hook-descriptor('json', json-outputs))
+
+  flex sql-outputs, like list text
+    make list
+
+  sql-outputs.push('\{form\}-sql-columns')
+  sql-outputs.push('\{form\}-to-sql-params')
+  sql-outputs.push('\{form\}-from-sql-row')
+  hooks.push(make-hook-descriptor('sql-row', sql-outputs))
+
+  flex dock-outputs, like list text
+    make list
+
+  dock-outputs.push('\{form\}-dock-router')
+  dock-outputs.push('\{form\}-dock-client')
+  dock-outputs.push('\{form\}-dock-loopback')
+  hooks.push(make-hook-descriptor('dock', dock-outputs))
+
+  back hooks
+
+# Look up one built-in `@derive` hook descriptor by name.
+task find-derive-hook
+  take hook-name, like text
+  like maybe derive-hook-descriptor
+
+  walk builtin-derive-hooks()
+    take hook
+
+    case is-same(hook.name, hook-name)
+      back make some, hook
+
+  back make none
+
+# Predict every symbol name a `@derive` hook will emit BEFORE
+# executing the hook, enabling incremental name resolution.
+task predict-derive-outputs
+  take form-name, like text
+  take hook, like derive-hook-descriptor
+  like list text
+
+  flex predicted, like list text
+    make list
+
+  walk hook.outputs
+    take entry
+
+    firm concrete
+      replace-all
+        bind value, entry.pattern
+        bind search, '\{form\}'
+        bind replacement, form-name
+
+    predicted.push(concrete)
+
+  back predicted
+
+task declared-symbol-of-statement, mark private
+  take item, like statement
+  like text
+
+  sift item
+    case function
+      take name
+      back name
+    case record-type
+      take name
+      back name
+    case mask
+      take name
+      back name
+    case let
+      take name
+      back name
+    miss back ''
+
+# Fail-closed verifier enforcing that every symbol emitted by a
+# `@derive` hook matches its upfront `outputs:` declaration and
+# that zero undeclared symbols are smuggled into scope.
+task verify-emitted-derive-outputs
+  take declared-outputs, like list text
+  take emitted-statements, like list statement
+  like derive-output-verification
+
+  flex declared-set, like hash text, boolean
+    make hash
+
+  walk declared-outputs
+    take name
+
+    declared-set.set(name, true)
+
+  flex emitted-symbols, like list text
+    make list
+
+  flex emitted-set, like hash text, boolean
+    make hash
+
+  flex undeclared-symbols, like list text
+    make list
+
+  flex errors, like list text
+    make list
+
+  walk emitted-statements
+    take item
+
+    firm symbol-name, declared-symbol-of-statement(item)
+
+    case is-present(symbol-name)
+      emitted-symbols.push(symbol-name)
+      emitted-set.set(symbol-name, true)
+
+      case not(declared-set.has(symbol-name))
+        undeclared-symbols.push(symbol-name)
+        errors.push 'derive-undeclared-output: symbol "{symbol-name}" was not declared in upfront outputs:'
+
+  flex missing-symbols, like list text
+    make list
+
+  walk declared-outputs
+    take expected
+
+    case not(emitted-set.has(expected))
+      missing-symbols.push(expected)
+      errors.push 'derive-missing-output: declared output symbol "{expected}" was not emitted'
+
+  firm verified
+    and
+      is-same(undeclared-symbols.length, 0)
+      is-same(missing-symbols.length, 0)
+      is-same(errors.length, 0)
+
+  back
+    make derive-output-verification
+      bind ok, verified
+      bind declared-outputs
+      bind emitted-symbols
+      bind undeclared-symbols
+      bind missing-symbols
+      bind errors
+
+# ---- Built-in AST builders for the 6 schema derivers ----
+
+task schema-form-type, mark private
+  take schema, like derive-form-schema
+  like type
+
+  flex type-args, like list type
+    make list
+
+  walk schema.type-params
+    take param-name
+
+    type-args.push
+      make type.named
+        bind name, param-name
+        bind args, make list
+
+  back
+    make type.named
+      bind name, schema.name
+      bind args, type-args
+
+task schema-generic-params, mark private
+  take schema, like derive-form-schema
+  like list generic-param
+
+  flex out, like list generic-param
+    make list
+
+  walk schema.type-params
+    take param-name
+
+    out.push
+      make generic-param
+        bind name, param-name
+
+  back out
+
+task make-chunk-part, mark private
+  take chunk-text, like text
+  like template-part
+
+  back
+    make template-part.chunk
+      bind value, chunk-text
+
+task make-value-part, mark private
+  take value-expression, like expression
+  like template-part
+
+  back
+    make template-part.value
+      bind value, value-expression
+
+task default-expression-for-type, mark private
+  take given, like type
+  take at, like span
+  like expression
+
+  sift given
+    case number
+      back
+        make expression.integer
+          bind value, 0
+          bind span, at
+
+    case float
+      back
+        make expression.float
+          bind value, 0.0
+          bind span, at
+
+    case boolean
+      back
+        make expression.boolean
+          bind value, false
+          bind span, at
+
+    case string
+      back
+        make expression.string
+          bind value, ''
+          bind span, at
+
+    case array
+      back
+        make expression.array
+          bind items, make list
+          bind span, at
+
+    miss
+      back
+        make expression.string
+          bind value, ''
+          bind span, at
+
+task build-equal-statements, mark private
+  take schema, like derive-form-schema
+  like list statement
+
+  firm at, derive-offset-span(schema.span, 41000)
+  firm target-type, schema-form-type(schema)
+
+  flex params, like list function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'left'
+      bind type, make some, target-type
+
+  params.push
+    make function-param
+      bind name, 'right'
+      bind type, make some, target-type
+
+  firm left-var
+    make expression.variable
+      bind name, 'left'
+      bind span, at
+
+  firm right-var
+    make expression.variable
+      bind name, 'right'
+      bind span, at
+
+  flex result-expr
+    make expression.boolean
+      bind value, true
+      bind span, at
+
+  fork
+    case is-above(schema.fields.length, 0)
+      flex index, 0
+
+      walk schema.fields
+        take field
+
+        firm left-member
+          make expression.member
+            bind target, left-var
+            bind name, field.name
+            bind span, at
+
+        firm right-member
+          make expression.member
+            bind target, right-var
+            bind name, field.name
+            bind span, at
+
+        firm field-eq
+          make expression.binary
+            bind op, make binary-op.equal
+            bind left, left-member
+            bind right, right-member
+            bind span, at
+
+        fork
+          case is-same(index, 0)
+            save result-expr, field-eq
+          miss
+            save result-expr
+              make expression.binary
+                bind op, make binary-op.both
+                bind left, result-expr
+                bind right, field-eq
+                bind span, at
+
+        save index, add(index, 1)
+    miss
+      save result-expr
+        make expression.binary
+          bind op, make binary-op.equal
+          bind left, left-var
+          bind right, right-var
+          bind span, at
+
+  flex body, like list statement
+    make list
+
+  body.push
+    make statement.return
+      bind value, make some, result-expr
+      bind span, at
+
+  flex out, like list statement
+    make list
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-equal'
+      bind params
+      bind body
+      bind result, make some, make type.boolean
+      bind generics, schema-generic-params(schema)
+      bind span, at
+
+  back out
+
+task build-order-statements, mark private
+  take schema, like derive-form-schema
+  like list statement
+
+  firm at, derive-offset-span(schema.span, 42000)
+  firm target-type, schema-form-type(schema)
+
+  flex params, like list function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'left'
+      bind type, make some, target-type
+
+  params.push
+    make function-param
+      bind name, 'right'
+      bind type, make some, target-type
+
+  firm left-var
+    make expression.variable
+      bind name, 'left'
+      bind span, at
+
+  firm right-var
+    make expression.variable
+      bind name, 'right'
+      bind span, at
+
+  flex body, like list statement
+    make list
+
+  walk schema.fields
+    take field
+
+    firm left-member
+      make expression.member
+        bind target, left-var
+        bind name, field.name
+        bind span, at
+
+    firm right-member
+      make expression.member
+        bind target, right-var
+        bind name, field.name
+        bind span, at
+
+    firm less-cond
+      make expression.binary
+        bind op, make binary-op.below
+        bind left, left-member
+        bind right, right-member
+        bind span, at
+
+    firm greater-cond
+      make expression.binary
+        bind op, make binary-op.above
+        bind left, left-member
+        bind right, right-member
+        bind span, at
+
+    flex ret-less, like list statement
+      make list
+
+    ret-less.push
+      make statement.return
+        bind value
+          make some
+            make expression.integer
+              bind value, -1
+              bind span, at
+        bind span, at
+
+    flex ret-greater, like list statement
+      make list
+
+    ret-greater.push
+      make statement.return
+        bind value
+          make some
+            make expression.integer
+              bind value, 1
+              bind span, at
+        bind span, at
+
+    flex branches, like list statement-branch
+      make list
+
+    branches.push
+      make statement-branch
+        bind cond, less-cond
+        bind body, ret-less
+
+    branches.push
+      make statement-branch
+        bind cond, greater-cond
+        bind body, ret-greater
+
+    body.push
+      make statement.if
+        bind branches
+        bind otherwise, make none
+        bind span, at
+
+  body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, at
+      bind span, at
+
+  flex out, like list statement
+    make list
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-compare'
+      bind params
+      bind body
+      bind result, make some, make type.number
+      bind generics, schema-generic-params(schema)
+      bind span, at
+
+  back out
+
+task build-hash-statements, mark private
+  take schema, like derive-form-schema
+  like list statement
+
+  firm at, derive-offset-span(schema.span, 43000)
+  firm target-type, schema-form-type(schema)
+
+  flex params, like list function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'value'
+      bind type, make some, target-type
+
+  flex hash-expr
+    make expression.integer
+      bind value, 2166136261
+      bind span, at
+
+  firm value-var
+    make expression.variable
+      bind name, 'value'
+      bind span, at
+
+  flex field-index, 1
+
+  walk schema.fields
+    take field
+
+    firm current-field-type, field.field-type
+
+    sift current-field-type
+      case number
+        firm member-expr
+          make expression.member
+            bind target, value-var
+            bind name, field.name
+            bind span, at
+
+        firm mixed
+          make expression.binary
+            bind op, make binary-op.times
+            bind left, hash-expr
+            bind right
+              make expression.integer
+                bind value, 31
+                bind span, at
+            bind span, at
+
+        save hash-expr
+          make expression.binary
+            bind op, make binary-op.plus
+            bind left, mixed
+            bind right, member-expr
+            bind span, at
+
+      miss
+        save hash-expr
+          make expression.binary
+            bind op, make binary-op.plus
+            bind left
+              make expression.binary
+                bind op, make binary-op.times
+                bind left, hash-expr
+                bind right
+                  make expression.integer
+                    bind value, 31
+                    bind span, at
+                bind span, at
+            bind right
+              make expression.integer
+                bind value, field-index
+                bind span, at
+            bind span, at
+
+    save field-index, add(field-index, 1)
+
+  flex body, like list statement
+    make list
+
+  body.push
+    make statement.return
+      bind value, make some, hash-expr
+      bind span, at
+
+  flex out, like list statement
+    make list
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-hash'
+      bind params
+      bind body
+      bind result, make some, make type.number
+      bind generics, schema-generic-params(schema)
+      bind span, at
+
+  back out
+
+task build-record-skeleton, mark private
+  take schema, like derive-form-schema
+  take at, like span
+  like expression
+
+  flex field-values, like list field-value
+    make list
+
+  walk schema.fields
+    take field
+
+    field-values.push
+      make field-value
+        bind name, field.name
+        bind value, default-expression-for-type(field.field-type, at)
+
+  back
+    make expression.record
+      bind name, schema.name
+      bind fields, field-values
+      bind span, at
+
+task build-json-statements, mark private
+  take schema, like derive-form-schema
+  like list statement
+
+  firm at, derive-offset-span(schema.span, 44000)
+  firm target-type, schema-form-type(schema)
+
+  # 1. `<form>-to-json(value: <form>) -> text`
+  flex to-params, like list function-param
+    make list
+
+  to-params.push
+    make function-param
+      bind name, 'value'
+      bind type, make some, target-type
+
+  firm value-var
+    make expression.variable
+      bind name, 'value'
+      bind span, at
+
+  flex parts, like list template-part
+    make list
+
+  parts.push(make-chunk-part('\{'))
+
+  flex field-index, 0
+
+  walk schema.fields
+    take field
+
+    case field.masked
+      turn next
+
+    flex prefix, ''
+
+    case is-above(field-index, 0)
+      save prefix, ','
+
+    parts.push(make-chunk-part('{prefix}"{field.name}":'))
+
+    firm current-field-type, field.field-type
+
+    sift current-field-type
+      case string
+        parts.push(make-chunk-part('"'))
+
+        parts.push
+          make-value-part
+            make expression.member
+              bind target, value-var
+              bind name, field.name
+              bind span, at
+
+        parts.push(make-chunk-part('"'))
+
+      miss
+        parts.push
+          make-value-part
+            make expression.member
+              bind target, value-var
+              bind name, field.name
+              bind span, at
+
+    save field-index, add(field-index, 1)
+
+  parts.push(make-chunk-part('\}'))
+
+  flex to-body, like list statement
+    make list
+
+  to-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.template
+            bind parts
+            bind span, at
+      bind span, at
+
+  # 2. `<form>-from-json(source: text) -> <form>`
+  flex from-params, like list function-param
+    make list
+
+  from-params.push
+    make function-param
+      bind name, 'source'
+      bind type, make some, make type.string
+
+  flex from-body, like list statement
+    make list
+
+  from-body.push
+    make statement.return
+      bind value, make some, build-record-skeleton(schema, at)
+      bind span, at
+
+  flex out, like list statement
+    make list
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-to-json'
+      bind params, to-params
+      bind body, to-body
+      bind result, make some, make type.string
+      bind generics, schema-generic-params(schema)
+      bind span, at
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-from-json'
+      bind params, from-params
+      bind body, from-body
+      bind result, make some, target-type
+      bind generics, schema-generic-params(schema)
+      bind span, derive-offset-span(at, 1)
+
+  back out
+
+task build-sql-row-statements, mark private
+  take schema, like derive-form-schema
+  like list statement
+
+  firm at, derive-offset-span(schema.span, 45000)
+  firm target-type, schema-form-type(schema)
+
+  firm text-list-type
+    make type.array
+      bind element, make type.string
+
+  # 1. `<form>-sql-columns() -> list text`
+  flex column-items, like list expression
+    make list
+
+  walk schema.fields
+    take field
+
+    firm column-name
+      replace-all
+        bind value, field.name
+        bind search, '-'
+        bind replacement, '_'
+
+    column-items.push
+      make expression.string
+        bind value, column-name
+        bind span, at
+
+  flex cols-body, like list statement
+    make list
+
+  cols-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.array
+            bind items, column-items
+            bind span, at
+      bind span, at
+
+  # 2. `<form>-to-sql-params(value: <form>) -> list text`
+  flex params-input, like list function-param
+    make list
+
+  params-input.push
+    make function-param
+      bind name, 'value'
+      bind type, make some, target-type
+
+  firm value-var
+    make expression.variable
+      bind name, 'value'
+      bind span, at
+
+  flex sql-param-items, like list expression
+    make list
+
+  walk schema.fields
+    take field
+
+    flex cell-parts, like list template-part
+      make list
+
+    cell-parts.push
+      make template-part.value
+        bind value
+          make expression.member
+            bind target, value-var
+            bind name, field.name
+            bind span, at
+
+    sql-param-items.push
+      make expression.template
+        bind parts, cell-parts
+        bind span, at
+
+  flex to-params-body, like list statement
+    make list
+
+  to-params-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.array
+            bind items, sql-param-items
+            bind span, at
+      bind span, at
+
+  # 3. `<form>-from-sql-row(values: list text) -> <form>`
+  flex from-params, like list function-param
+    make list
+
+  from-params.push
+    make function-param
+      bind name, 'values'
+      bind type, make some, text-list-type
+
+  flex from-body, like list statement
+    make list
+
+  from-body.push
+    make statement.return
+      bind value, make some, build-record-skeleton(schema, at)
+      bind span, at
+
+  flex out, like list statement
+    make list
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-sql-columns'
+      bind params, make list
+      bind body, cols-body
+      bind result, make some, text-list-type
+      bind generics, make list
+      bind span, at
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-to-sql-params'
+      bind params, params-input
+      bind body, to-params-body
+      bind result, make some, text-list-type
+      bind generics, schema-generic-params(schema)
+      bind span, derive-offset-span(at, 1)
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-from-sql-row'
+      bind params, from-params
+      bind body, from-body
+      bind result, make some, target-type
+      bind generics, schema-generic-params(schema)
+      bind span, derive-offset-span(at, 2)
+
+  back out
+
+# Build the single-definition `dock` suite: HTTP/RPC router,
+# typed client request builder, and zero-socket in-process
+# loopback driver.
+task build-dock-statements, mark private
+  take schema, like derive-form-schema
+  like list statement
+
+  firm at, derive-offset-span(schema.span, 46000)
+  firm route-path, '/{schema.name}'
+  firm router-name, '{schema.name}-dock-router'
+
+  # 1. `<form>-dock-router(method: text, path: text, body: text) -> text`
+  flex router-params, like list function-param
+    make list
+
+  router-params.push
+    make function-param
+      bind name, 'method'
+      bind type, make some, make type.string
+
+  router-params.push
+    make function-param
+      bind name, 'path'
+      bind type, make some, make type.string
+
+  router-params.push
+    make function-param
+      bind name, 'body'
+      bind type, make some, make type.string
+
+  firm path-var
+    make expression.variable
+      bind name, 'path'
+      bind span, at
+
+  firm method-var
+    make expression.variable
+      bind name, 'method'
+      bind span, at
+
+  firm body-var
+    make expression.variable
+      bind name, 'body'
+      bind span, at
+
+  flex route-parts, like list template-part
+    make list
+
+  route-parts.push(make-chunk-part('200 '))
+  route-parts.push(make-value-part(method-var))
+  route-parts.push(make-chunk-part(' {route-path} '))
+  route-parts.push(make-value-part(body-var))
+
+  flex matched-body, like list statement
+    make list
+
+  matched-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.template
+            bind parts, route-parts
+            bind span, at
+      bind span, at
+
+  flex route-branches, like list statement-branch
+    make list
+
+  route-branches.push
+    make statement-branch
+      bind cond
+        make expression.binary
+          bind op, make binary-op.equal
+          bind left, path-var
+          bind right
+            make expression.string
+              bind value, route-path
+              bind span, at
+          bind span, at
+      bind body, matched-body
+
+  flex router-body, like list statement
+    make list
+
+  router-body.push
+    make statement.if
+      bind branches, route-branches
+      bind otherwise, make none
+      bind span, at
+
+  router-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.string
+            bind value, '404 not-found'
+            bind span, at
+      bind span, at
+
+  # 2. `<form>-dock-client(operation: text, payload: text) -> text`
+  flex client-params, like list function-param
+    make list
+
+  client-params.push
+    make function-param
+      bind name, 'operation'
+      bind type, make some, make type.string
+
+  client-params.push
+    make function-param
+      bind name, 'payload'
+      bind type, make some, make type.string
+
+  flex client-parts, like list template-part
+    make list
+
+  client-parts.push
+    make template-part.value
+      bind value
+        make expression.variable
+          bind name, 'operation'
+          bind span, at
+
+  client-parts.push(make-chunk-part(' {route-path} '))
+
+  client-parts.push
+    make template-part.value
+      bind value
+        make expression.variable
+          bind name, 'payload'
+          bind span, at
+
+  flex client-body, like list statement
+    make list
+
+  client-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.template
+            bind parts, client-parts
+            bind span, at
+      bind span, at
+
+  # 3. `<form>-dock-loopback(method: text, path: text, body: text) -> text`
+  flex loopback-args, like list expression
+    make list
+
+  loopback-args.push(method-var)
+  loopback-args.push(path-var)
+  loopback-args.push(body-var)
+
+  flex loopback-body, like list statement
+    make list
+
+  loopback-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.call
+            bind callee
+              make expression.variable
+                bind name, router-name
+                bind span, at
+            bind args, loopback-args
+            bind span, at
+      bind span, at
+
+  flex out, like list statement
+    make list
+
+  out.push
+    make statement.function
+      bind name, router-name
+      bind params, router-params
+      bind body, router-body
+      bind result, make some, make type.string
+      bind generics, make list
+      bind span, at
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-dock-client'
+      bind params, client-params
+      bind body, client-body
+      bind result, make some, make type.string
+      bind generics, make list
+      bind span, derive-offset-span(at, 1)
+
+  out.push
+    make statement.function
+      bind name, '{schema.name}-dock-loopback'
+      bind params, router-params
+      bind body, loopback-body
+      bind result, make some, make type.string
+      bind generics, make list
+      bind span, derive-offset-span(at, 2)
+
+  back out
+
+# Execute one built-in `@derive` hook on `schema`, checking its
+# emitted declarations strictly against its upfront `outputs:`
+# contract (failing closed on any undeclared or missing symbol).
+task run-derive-hook-checked
+  take schema, like derive-form-schema
+  take hook-name, like text
+  like derive-expansion-result
+
+  sift find-derive-hook(hook-name)
+    case some
+      take hook
+
+      firm declared-outputs, predict-derive-outputs(schema.name, hook)
+
+      flex raw-statements, like list statement
+        make list
+
+      sift hook.name
+        case 'equal'
+          save raw-statements, build-equal-statements(schema)
+        case 'order'
+          save raw-statements, build-order-statements(schema)
+        case 'hash'
+          save raw-statements, build-hash-statements(schema)
+        case 'json'
+          save raw-statements, build-json-statements(schema)
+        case 'sql-row'
+          save raw-statements, build-sql-row-statements(schema)
+        case 'dock'
+          save raw-statements, build-dock-statements(schema)
+        miss void
+
+      firm audit
+        verify-emitted-derive-outputs
+          bind declared-outputs
+          bind emitted-statements, raw-statements
+
+      case not(audit.ok)
+        back
+          make derive-expansion-result
+            bind ok, false
+            bind form-name, schema.name
+            bind hook-name
+            bind declared-outputs
+            bind emitted-symbols, audit.emitted-symbols
+            bind statements, make list
+            bind errors, audit.errors
+
+      back
+        make derive-expansion-result
+          bind ok, true
+          bind form-name, schema.name
+          bind hook-name
+          bind declared-outputs
+          bind emitted-symbols, audit.emitted-symbols
+          bind statements, raw-statements
+          bind errors, make list
+
+    case none
+      flex errors, like list text
+        make list
+
+      errors.push 'derive-unknown-hook: unknown @derive hook "{hook-name}" on form "{schema.name}"'
+
+      back
+        make derive-expansion-result
+          bind ok, false
+          bind form-name, schema.name
+          bind hook-name
+          bind declared-outputs, make list
+          bind emitted-symbols, make list
+          bind statements, make list
+          bind errors
+
+# Run post-typecheck typed-schema `@derive` hooks across
+# `program` (respecting `only-files` for separate compilation
+# and skipping symbols already declared in `existing`).
+task run-schema-derives
+  take program, like list statement
+  take only-files, like hash text, boolean
+  take existing, like hash text, boolean
+  like derived-schema-program
+
+  firm filter-files, is-above(only-files.keys().length, 0)
+
+  flex generated, like list statement
+    make list
+
+  flex expansions, like list derive-expansion-result
+    make list
+
+  flex all-errors, like list text
+    make list
+
+  walk program
+    take item
+
+    sift extract-form-schema(item)
+      case some
+        take schema
+
+        case is-same(schema.requested-derives.length, 0)
+          turn next
+
+        case
+          and
+            filter-files
+            not(only-files.has(schema.file))
+
+          turn next
+
+        walk schema.requested-derives
+          take hook-name
+
+          firm expanded, run-derive-hook-checked(schema, hook-name)
+
+          expansions.push(expanded)
+
+          fork
+            case expanded.ok
+              walk expanded.statements
+                take derived-statement
+
+                firm symbol-name, declared-symbol-of-statement(derived-statement)
+
+                case
+                  and
+                    is-present(symbol-name)
+                    not(existing.has(symbol-name))
+
+                  existing.set(symbol-name, true)
+                  generated.push(derived-statement)
+            miss
+              walk expanded.errors
+                take error-text
+
+                all-errors.push(error-text)
+
+      case none
+        void
+
+  back
+    make derived-schema-program
+      bind generated
+      bind expansions
+      bind errors, all-errors

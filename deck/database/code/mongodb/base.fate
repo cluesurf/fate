@@ -1,0 +1,909 @@
+# MongoDB connection URL builder, typed filter/update algebra
+# with JSON formatting and document evaluation, index
+# specifications, and deterministic in-memory document database.
+#
+# Transport capability: query-builder and in-memory evaluator only
+# (no native MongoDB wire socket driver in `@fate/database`).
+mark stable
+
+load @fate/database/mask
+  find database-engine-profile
+  find database-error
+  find engine-transport-capability
+  find make-unsupported-database-error
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name byte-length
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find join
+  find list
+
+load @fate/base/text
+  find replace-all
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+# Connection parameters for a MongoDB server or Atlas SRV
+# cluster.
+form mongodb-connection
+  link host, like text
+    fall '127.0.0.1'
+  link port, like number
+    fall 27017
+  link database, like text
+  link username, like text
+    fall ''
+  link password, like text
+    fall ''
+  link use-srv, like boolean
+    fall false
+
+firm mongo-max-filter-depth, 64
+
+# Uppercase hex nibble character for percent-encoding.
+task hex-nibble, mark private
+  take value, like number
+  like text
+
+  sift value
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'A'
+    case 11
+      back 'B'
+    case 12
+      back 'C'
+    case 13
+      back 'D'
+    case 14
+      back 'E'
+    miss back 'F'
+
+# RFC 3986 percent-encode a MongoDB URI component (username,
+# password, or database name), preserving unreserved ASCII bytes
+# `[A-Za-z0-9._~-]` verbatim.
+task percent-encode-mongo-uri-part, mark private
+  take input, like text
+  like text
+
+  firm raw, from-text(input)
+  firm total, byte-length(raw)
+  firm builder, make-text-builder()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+    firm unreserved
+      or
+        and is-minimum(octet, 65), is-maximum(octet, 90)
+        and is-minimum(octet, 97), is-maximum(octet, 122)
+        and is-minimum(octet, 48), is-maximum(octet, 57)
+        is-equal(octet, 45)
+        is-equal(octet, 46)
+        is-equal(octet, 95)
+        is-equal(octet, 126)
+
+    fork
+      case unreserved
+        builder.append(rune-to-text(octet))
+      miss
+        firm high, divide(octet, 16)
+        firm low, modulo(octet, 16)
+        builder.append('%{hex-nibble(high)}{hex-nibble(low)}')
+
+    save index, add(index, 1)
+
+  back builder.finish()
+
+# Validate a MongoDB URI host string against control chars and
+# URI delimiter injection (`@`, `/`, `?`, `#`, `\`).
+task assert-valid-mongo-host, mark private
+  take host, like text
+
+  firm total, rune-count(host)
+
+  case is-equal(total, 0)
+    halt defect
+      bind thing, 'mongodb-host'
+      bind expected, 'non-empty MongoDB host'
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(host, index)
+    firm forbidden
+      or
+        is-maximum(code, 32)
+        is-equal(code, 127)
+        is-equal(code, 64)
+        is-equal(code, 47)
+        is-equal(code, 63)
+        is-equal(code, 35)
+        is-equal(code, 92)
+
+    case forbidden
+      halt defect
+        bind thing, 'mongodb-host'
+        bind expected, 'URI-safe MongoDB host without delimiters or control bytes'
+
+    save index, add(index, 1)
+
+# Return whether `field` is safe as a MongoDB document field
+# path: non-empty, free of NUL/control bytes, and never starting
+# with `$` (including any dotted path segment like `a.$gt`).
+task is-safe-mongo-field
+  take field, like text
+  like boolean
+
+  firm total, rune-count(field)
+
+  case or(is-equal(total, 0), is-above(total, 512))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(field, index)
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back false
+
+    save index, add(index, 1)
+
+  firm segments, split(field, '.')
+
+  walk segments
+    take segment
+
+    case or(is-absent(segment), starts-with(segment, '$'))
+      back false
+
+  back true
+
+# Halt with `defect` when `field` contains a MongoDB `$` operator
+# prefix or control/NUL character.
+task assert-safe-mongo-field, mark private
+  take field, like text
+
+  case not(is-safe-mongo-field(field))
+    halt defect
+      bind thing, 'mongo-field'
+      bind expected, 'MongoDB field name without leading $, empty dot segment, or control bytes'
+
+# Format a `mongodb-connection` as a `mongodb://` or
+# `mongodb+srv://` connection URL. SRV URLs omit the port per
+# the MongoDB URI spec. Credentials and database name are
+# percent-encoded per RFC 3986.
+task build-mongodb-url
+  take connection, like mongodb-connection
+  like text
+
+  assert-valid-mongo-host(connection.host)
+
+  flex scheme, 'mongodb://'
+  flex authority, '{connection.host}:{connection.port}'
+
+  case connection.use-srv
+    save scheme, 'mongodb+srv://'
+    save authority, connection.host
+
+  firm encoded-user, percent-encode-mongo-uri-part(connection.username)
+  firm encoded-pass, percent-encode-mongo-uri-part(connection.password)
+  firm encoded-db, percent-encode-mongo-uri-part(connection.database)
+  flex credentials, ''
+
+  fork
+    case
+      and
+        is-present(connection.username)
+        is-present(connection.password)
+
+      save credentials, '{encoded-user}:{encoded-pass}@'
+    case is-present(connection.username)
+      save credentials, '{encoded-user}@'
+
+  back '{scheme}{credentials}{authority}/{encoded-db}'
+
+# Declarative MongoDB document filter AST.
+form mongo-filter
+  case match-all
+  case equals
+    link field, like text
+    link value, like text
+  case not-equals
+    link field, like text
+    link value, like text
+  case in-values
+    link field, like text
+    link values, like list, like text
+  case exists
+    link field, like text
+    link present, like boolean
+  case and-filters
+    link filters, like list, like mongo-filter
+  case or-filters
+    link filters, like list, like mongo-filter
+
+# Declarative MongoDB document update operation.
+form mongo-update
+  case set-field
+    link field, like text
+    link value, like text
+  case unset-field
+    link field, like text
+
+# Helper constructor for a `mongo-update` `set-field` operation.
+task mongo-set-field
+  take field, like text
+  take value, like text
+  like mongo-update
+
+  assert-safe-mongo-field(field)
+
+  back
+    make set-field
+      bind field, field
+      bind value, value
+
+# Helper constructor for a `mongo-update` `unset-field`
+# operation.
+task mongo-unset-field
+  take field, like text
+  like mongo-update
+
+  assert-safe-mongo-field(field)
+
+  back make unset-field, bind field, field
+
+# Index specification for a MongoDB collection.
+form mongo-index-spec
+  link name, like text
+  link fields, like list, like text
+  link unique, like boolean
+    fall false
+
+# Escape a text value for safe embedding inside a JSON string
+# literal, escaping backslashes, quotes, and all ASCII control
+# characters (`0x00..0x1F`).
+task escape-json-text, mark private
+  take input, like text
+  like text
+
+  firm builder, make-text-builder()
+  builder.append('"')
+  firm total, rune-count(input)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(input, index)
+
+    sift code
+      case 92
+        builder.append('\\\\')
+      case 34
+        builder.append('\\"')
+      case 10
+        builder.append('\\n')
+      case 13
+        builder.append('\\r')
+      case 9
+        builder.append('\\t')
+      case 8
+        builder.append('\\b')
+      case 12
+        builder.append('\\f')
+      miss
+        fork
+          case is-below(code, 32)
+            firm high, divide(code, 16)
+            firm low, modulo(code, 16)
+            builder.append('\\u00{hex-nibble(high)}{hex-nibble(low)}')
+          miss
+            builder.append(rune-to-text(code))
+
+    save index, add(index, 1)
+
+  builder.append('"')
+  back builder.finish()
+
+# Format a `mongo-filter` recursively with a strict depth bound,
+# rejecting `$`-prefixed or control-byte field names.
+task format-mongo-filter-json-bounded, mark private
+  take filter, like mongo-filter
+  take depth, like number
+  like text
+
+  case is-above(depth, mongo-max-filter-depth)
+    halt defect
+      bind thing, 'mongo-filter'
+      bind expected, 'MongoDB filter nesting depth within limit'
+
+  firm open, '\{'
+  firm close, '\}'
+
+  sift filter
+    case match-all
+      back '{open}{close}'
+
+    case equals
+      take field
+      take value
+      assert-safe-mongo-field(field)
+      firm key-json, escape-json-text(field)
+      firm value-json, escape-json-text(value)
+
+      back '{open}{key-json}: {value-json}{close}'
+
+    case not-equals
+      take field
+      take value
+      assert-safe-mongo-field(field)
+      firm key-json, escape-json-text(field)
+      firm value-json, escape-json-text(value)
+      firm inner, '{open}"$ne": {value-json}{close}'
+
+      back '{open}{key-json}: {inner}{close}'
+
+    case in-values
+      take field
+      take values
+      assert-safe-mongo-field(field)
+      firm key-json, escape-json-text(field)
+      flex parts, like list, like text
+        make list
+
+      walk values
+        take item
+        parts.push(escape-json-text(item))
+
+      firm list-json, join(parts, ', ')
+      firm inner, '{open}"$in": [{list-json}]{close}'
+
+      back '{open}{key-json}: {inner}{close}'
+
+    case exists
+      take field
+      take present
+      assert-safe-mongo-field(field)
+      firm key-json, escape-json-text(field)
+      flex flag-json, 'false'
+
+      case present
+        save flag-json, 'true'
+
+      firm inner, '{open}"$exists": {flag-json}{close}'
+      back '{open}{key-json}: {inner}{close}'
+
+    case and-filters
+      take filters
+      flex parts, like list, like text
+        make list
+
+      walk filters
+        take child
+        parts.push(format-mongo-filter-json-bounded(child, add(depth, 1)))
+
+      firm joined, join(parts, ', ')
+      back '{open}"$and": [{joined}]{close}'
+
+    case or-filters
+      take filters
+      flex parts, like list, like text
+        make list
+
+      walk filters
+        take child
+        parts.push(format-mongo-filter-json-bounded(child, add(depth, 1)))
+
+      firm joined, join(parts, ', ')
+      back '{open}"$or": [{joined}]{close}'
+
+# Format a `mongo-filter` as a canonical MongoDB extended JSON
+# filter document, rejecting `$`-prefixed operator keys and NUL bytes.
+task format-mongo-filter-json
+  take filter, like mongo-filter
+  like text
+
+  back format-mongo-filter-json-bounded(filter, 0)
+
+# Evaluate whether `document` satisfies `filter` within a strict
+# nesting depth cap, failing closed on unsafe `$`-prefixed fields.
+task matches-document-bounded, mark private
+  take document
+    like hash
+      like text
+      like text
+  take filter, like mongo-filter
+  take depth, like number
+  like boolean
+
+  case is-above(depth, mongo-max-filter-depth)
+    back false
+
+  sift filter
+    case match-all
+      back true
+
+    case equals
+      take field
+      take value
+
+      case or(not(is-safe-mongo-field(field)), not(document.has(field)))
+        back false
+
+      back is-equal(document.get(field), value)
+
+    case not-equals
+      take field
+      take value
+
+      case not(is-safe-mongo-field(field))
+        back false
+
+      case not(document.has(field))
+        back true
+
+      back is-unequal(document.get(field), value)
+
+    case in-values
+      take field
+      take values
+
+      case or(not(is-safe-mongo-field(field)), not(document.has(field)))
+        back false
+
+      firm actual, document.get(field)
+
+      walk values
+        take candidate
+
+        case is-equal(actual, candidate)
+          back true
+
+      back false
+
+    case exists
+      take field
+      take present
+
+      case not(is-safe-mongo-field(field))
+        back false
+
+      back is-equal(document.has(field), present)
+
+    case and-filters
+      take filters
+
+      walk filters
+        take child
+
+        case not(matches-document-bounded(document, child, add(depth, 1)))
+          back false
+
+      back true
+
+    case or-filters
+      take filters
+
+      walk filters
+        take child
+
+        case matches-document-bounded(document, child, add(depth, 1))
+          back true
+
+      back false
+
+# Evaluate whether `document` satisfies `filter`.
+task matches-document
+  take document
+    like hash
+      like text
+      like text
+  take filter, like mongo-filter
+  like boolean
+
+  back matches-document-bounded(document, filter, 0)
+
+# Produce a shallow copy of a string-keyed document hash.
+task clone-document, mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex copy
+    like hash
+      like text
+      like text
+    make hash
+  firm field-names, source.keys()
+
+  walk field-names
+    take field-name
+    copy.set(field-name, source.get(field-name))
+
+  back copy
+
+# Check whether two documents share identical values on every
+# field listed in `fields` (ignoring documents missing any
+# indexed field).
+task conflicts-on-unique-index, mark private
+  take existing
+    like hash
+      like text
+      like text
+  take candidate
+    like hash
+      like text
+      like text
+  take fields, like list, like text
+  like boolean
+
+  case is-equal(fields.length, 0)
+    back false
+
+  walk fields
+    take field-name
+
+    case
+      or
+        not(existing.has(field-name))
+        not(candidate.has(field-name))
+
+      back false
+    case is-unequal(existing.get(field-name), candidate.get(field-name))
+      back false
+
+  back true
+
+# Deterministic in-memory MongoDB database supporting
+# collections, unique and non-unique indexes, and document CRUD
+# operations.
+form mongodb-database, mark shared
+  link collections
+    like hash
+      like text
+      like list
+        like hash
+          like text
+          like text
+  link indexes
+    like hash
+      like text
+      like hash
+        like text
+        like mongo-index-spec
+
+  # Create a collection if it does not already exist. Returns
+  # `true` when the collection was newly created.
+  task create-collection
+    take self
+    take name, like text
+    like boolean
+
+    case self.collections.has(name)
+      back false
+
+    flex empty-documents
+      like list
+        like hash
+          like text
+          like text
+      make list
+    flex empty-indexes
+      like hash
+        like text
+        like mongo-index-spec
+      make hash
+
+    self.collections.set(name, empty-documents)
+    self.indexes.set(name, empty-indexes)
+
+    back true
+
+  # Drop a collection and all of its indexes. Returns `true`
+  # when the collection existed.
+  task drop-collection
+    take self
+    take name, like text
+    like boolean
+
+    case not(self.collections.has(name))
+      back false
+
+    self.collections.delete(name)
+    self.indexes.delete(name)
+
+    back true
+
+  # Return `true` when collection `name` exists.
+  task has-collection
+    take self
+    take name, like text
+    like boolean
+
+    back self.collections.has(name)
+
+  # Register an index specification on `collection`, creating
+  # the collection if needed.
+  task create-index
+    take self
+    take collection, like text
+    take spec, like mongo-index-spec
+    like boolean
+
+    walk spec.fields
+      take field-name
+
+      case not(is-safe-mongo-field(field-name))
+        back false
+
+    self.create-collection(collection)
+
+    firm collection-indexes, self.indexes.get(collection)
+    firm existed, collection-indexes.has(spec.name)
+
+    collection-indexes.set(spec.name, spec)
+    back not(existed)
+
+  # Remove an index by `index-name` from `collection`.
+  task drop-index
+    take self
+    take collection, like text
+    take index-name, like text
+    like boolean
+
+    case not(self.indexes.has(collection))
+      back false
+
+    firm collection-indexes, self.indexes.get(collection)
+
+    case not(collection-indexes.has(index-name))
+      back false
+
+    collection-indexes.delete(index-name)
+    back true
+
+  # Return `true` when `index-name` exists on `collection`.
+  task has-index
+    take self
+    take collection, like text
+    take index-name, like text
+    like boolean
+
+    case not(self.indexes.has(collection))
+      back false
+
+    firm collection-indexes, self.indexes.get(collection)
+    back collection-indexes.has(index-name)
+
+  # Insert a copy of `document` into `collection`, creating the
+  # collection if absent. Enforces unique indexes and returns
+  # `false` on a duplicate key violation.
+  task insert-document
+    take self
+    take collection, like text
+    take document
+      like hash
+        like text
+        like text
+    like boolean
+
+    firm doc-keys, document.keys()
+
+    walk doc-keys
+      take key
+
+      case not(is-safe-mongo-field(key))
+        back false
+
+    self.create-collection(collection)
+
+    firm documents, self.collections.get(collection)
+    firm collection-indexes, self.indexes.get(collection)
+    firm index-names, collection-indexes.keys()
+
+    walk index-names
+      take index-name
+      firm spec, collection-indexes.get(index-name)
+      case spec.unique
+        walk documents
+          take existing
+          firm has-conflict
+            conflicts-on-unique-index
+              bind existing, existing
+              bind candidate, document
+              bind fields, spec.fields
+
+          case has-conflict
+            back false
+
+    documents.push(clone-document(document))
+    back true
+
+  # Find all documents in `collection` matching `filter`,
+  # returned as shallow copies in insertion order.
+  task find-documents
+    take self
+    take collection, like text
+    take filter, like mongo-filter
+    like list
+      like hash
+        like text
+        like text
+
+    flex matched
+      like list
+        like hash
+          like text
+          like text
+      make list
+
+    case not(self.collections.has(collection))
+      back matched
+
+    firm documents, self.collections.get(collection)
+
+    walk documents
+      take document
+
+      case matches-document(document, filter)
+        matched.push(clone-document(document))
+
+    back matched
+
+  # Apply `updates` to every document in `collection` matching
+  # `filter`. Returns the number of matched documents updated.
+  task update-documents
+    take self
+    take collection, like text
+    take filter, like mongo-filter
+    take updates, like list, like mongo-update
+    like number
+
+    case not(self.collections.has(collection))
+      back 0
+
+    firm documents, self.collections.get(collection)
+    flex updated-count, 0
+
+    walk documents
+      take document
+
+      case matches-document(document, filter)
+        walk updates
+          take update
+
+          sift update
+            case set-field
+              take field
+              take value
+              assert-safe-mongo-field(field)
+              document.set(field, value)
+            case unset-field
+              take field
+              assert-safe-mongo-field(field)
+              document.delete(field)
+
+        save updated-count, add(updated-count, 1)
+
+    back updated-count
+
+  # Delete every document in `collection` matching `filter`.
+  # Returns the number of deleted documents.
+  task delete-documents
+    take self
+    take collection, like text
+    take filter, like mongo-filter
+    like number
+
+    case not(self.collections.has(collection))
+      back 0
+
+    firm documents, self.collections.get(collection)
+
+    flex remaining
+      like list
+        like hash
+          like text
+          like text
+      make list
+    flex deleted-count, 0
+
+    walk documents
+      take document
+
+      fork
+        case matches-document(document, filter)
+          save deleted-count, add(deleted-count, 1)
+        miss
+          remaining.push(document)
+
+    self.collections.set(collection, remaining)
+    back deleted-count
+
+# Construct a fresh deterministic in-memory `mongodb-database`.
+task make-mongodb-database
+  like mongodb-database
+
+  flex collections
+    like hash
+      like text
+      like list
+        like hash
+          like text
+          like text
+    make hash
+  flex indexes
+    like hash
+      like text
+      like hash
+        like text
+        like mongo-index-spec
+    make hash
+
+  back
+    make mongodb-database
+      bind collections, collections
+      bind indexes, indexes
+
+# Advertise that `@fate/database/mongodb` provides query/update
+# builders and an in-memory evaluator rather than a live wire socket.
+task mongodb-engine-profile
+  like database-engine-profile
+
+  back
+    make database-engine-profile
+      bind engine-name, 'mongodb'
+      bind capability, make engine-transport-capability.transport-query-builder-only
+      bind summary, 'MongoDB URL builder, filter/update algebra, and in-memory evaluator only; no native MongoDB wire socket driver'
+
+# Typed `database-error.unsupported` returned when a caller requests
+# a live MongoDB wire connection from this query-builder module.
+task mongodb-socket-unsupported-error
+  like database-error
+
+  back
+    make-unsupported-database-error
+      bind engine-name, 'mongodb'
+      bind reason, 'query-builder and in-memory evaluator only; no native MongoDB wire socket driver is configured'

@@ -14,6 +14,9 @@ load @fate/base/bytes
   find from-text, name daemon-state-bytes-from-text
   find length, name daemon-state-bytes-length
 
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name daemon-state-sha256-text
+
 load @fate/base/environment
   find has-variable, name daemon-state-has-variable
   find remove-variable, name daemon-state-remove-variable
@@ -21,7 +24,9 @@ load @fate/base/environment
   find variable, name daemon-state-variable
 
 load @fate/base/file/blocking
+  find entry-kind, name daemon-state-entry-kind
   find exists, name daemon-state-file-exists
+  find list, name daemon-state-list-directory
   find read, name daemon-state-read-file
 
 load @fate/base/hash
@@ -50,11 +55,16 @@ load @fate/base/path
   find resolve-path, name daemon-state-resolve-path
 
 load @fate/base/text
+  find contains, name daemon-state-contains
   find ends-with, name daemon-state-ends-with
   find rune-count, name daemon-state-rune-count
   find split, name daemon-state-split
   find starts-with, name daemon-state-starts-with
   find substring, name daemon-state-substring
+  find to-lower-case, name daemon-state-to-lower-case
+
+load @fate/compiler/check/holding
+  find owed
 
 load @fate/compiler/compile/cache/base-store
   find make-sealed-base-store-pin
@@ -66,6 +76,7 @@ load @fate/compiler/compile/cache/base-store
   find sealed-base-store-state
 
 load @fate/compiler/compile/cache/negative-deps
+  find candidate-bucket
   find clear-definition-negative-lookups
   find make-absent-presence
   find make-candidate-bucket
@@ -102,6 +113,12 @@ load @fate/compiler/compile/loading-parses
 
 load @fate/compiler/compile/memory-sources
   find memory-source
+
+load @fate/compiler/compile/minting
+  find mill, name daemon-state-mill
+
+load @fate/compiler/compile/node
+  find statement
 
 load @fate/compiler/compile/program/entry
   find compile-request
@@ -154,6 +171,10 @@ load @fate/command/work/need/running-install
 load @fate/command/work/output/agent-report
   find diagnostic-code-text
 
+load @fate/command/work/preprocess/test-rewriting
+  find no-rewrite-options
+  find preprocess-tests
+
 # Three-step resident memory eviction ladder applied by the
 # daemon.
 form daemon-eviction-tier, mark text
@@ -181,6 +202,25 @@ form daemon-diagnostic-item
   link message, like text
   link hint, like text
 
+# One published negative-dependency candidate bucket paired with
+# its semantic digest.
+form published-negative-bucket
+  link bucket, like candidate-bucket
+  link digest, like text
+
+# Result of publishing all four negative-dependency bucket
+# namespaces for a module (`public-export`, `implementation`,
+# `method`, `mask-member`).
+form negative-bucket-publish-result
+  link published-buckets, like list candidate-bucket
+  link woken-definitions, like list text
+
+  link trivia-only-edit, like boolean
+    fall false
+
+  link interface-changed, like boolean
+    fall false
+
 # One module tracked inside the resident compiler daemon.
 form daemon-resident-module
   link module-key, like text
@@ -206,6 +246,9 @@ form daemon-resident-module
     fall make list
 
   link raw-diagnostics, like list diagnostic
+    fall make list
+
+  link published-buckets, like list candidate-bucket
     fall make list
 
 # Deterministic audit report produced by each eviction pass.
@@ -306,6 +349,46 @@ form daemon-invalidation-answer
   link invalidated-callers, like list text
   link revision, like number
 
+# Warm incremental project build summary returned by the `build`
+# verb over UDS, HTTP, and JSON-RPC.
+form daemon-build-summary
+  link ok, like boolean
+  link compiled, like number
+  link failed, like number
+  link files, like number
+  link built, like number
+  link reused, like number
+  link written, like number
+  link errors, like number
+  link warnings, like number
+  link diagnostics, like list daemon-diagnostic-item
+  link raw-diagnostics, like list diagnostic
+  link open, like list text
+  link obligations, like owed
+  link roll-ok, like boolean
+  link roll-exceptions, like number
+  link roll-tasks, like number
+  link roll-routes, like number
+  link roll-tells, like number
+  link revision, like number
+
+# Warm workspace test check summary returned by the `test` verb
+# over UDS, HTTP, and JSON-RPC.
+form daemon-test-summary
+  link ok, like boolean
+  link filter, like text
+  link case-filter, like text
+  link environment, like text
+  link files-checked, like number
+  link discovered-tests, like number
+  link passed-files, like number
+  link failed-files, like number
+  link test-files, like list text
+  link test-names, like list text
+  link diagnostics, like list daemon-diagnostic-item
+  link raw-diagnostics, like list diagnostic
+  link revision, like number
+
 # Resident compiler daemon state held in memory across requests.
 form resident-daemon-state, mark shared
   link project-root, like text
@@ -335,6 +418,14 @@ form resident-daemon-state, mark shared
   link diagnostics-by-file, like hash text, list(daemon-diagnostic-item)
   link raw-diagnostics-by-file, like hash text, list(diagnostic)
   link watching, like boolean
+
+  link build-handler
+    like maybe
+      like task
+        take separate, like boolean
+        take platform, like text
+        like daemon-build-summary
+    fall make none
 
 # Default 3-step memory thresholds (256 MiB / 512 MiB / 768 MiB,
 # 8 revisions).
@@ -739,6 +830,7 @@ task run-soft-evict-bodies, mark private
             bind checked-valid, entry.checked-valid
             bind diagnostics, entry.diagnostics
             bind raw-diagnostics, entry.raw-diagnostics
+            bind published-buckets, entry.published-buckets
 
         state.modules.set(module-key, trimmed)
 
@@ -1163,6 +1255,7 @@ task mark-resident-module-invalid, mark private
         bind checked-valid, false
         bind diagnostics, current.diagnostics
         bind raw-diagnostics, current.raw-diagnostics
+        bind published-buckets, current.published-buckets
 
     state.modules.set(module-key, invalidated)
 
@@ -1234,17 +1327,249 @@ task module-exports-public-symbol, mark private
 
   back false
 
-task publish-module-negative-buckets, mark private
+task push-published-negative-bucket, mark private
+  take target, like list published-negative-bucket
+  take seen, like hash text, boolean
+  take bucket, like candidate-bucket
+  take digest, like text
+
+  case not(seen.has(bucket.bucket-hash))
+    seen.set(bucket.bucket-hash, true)
+
+    target.push
+      make published-negative-bucket
+        bind bucket
+        bind digest
+
+# Extract all four negative-dependency candidate bucket
+# namespaces (`public-export`, `implementation`, `method`,
+# `mask-member`) from a module's semantic Merkle summary and
+# milled AST declarations.
+task daemon-extract-module-negative-buckets
+  take module-key, like text
+  take merkle, like semantic-module-merkle
+  take statements, like list statement
+  like list published-negative-bucket
+
+  flex extracted, like list published-negative-bucket
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  # 1. `public-export` buckets for every public top-level
+  #    definition in the module.
+  walk merkle.ordered-definition-ids
+    take definition-id
+
+    case merkle.definitions.has(definition-id)
+      firm facets, merkle.definitions.get(definition-id)
+
+      case not(facets.is-private)
+        firm export-bucket
+          make-candidate-bucket
+            bind kind, make negative-bucket-kind.public-export
+            bind scope-key, module-key
+            bind member-name, facets.name
+
+        push-published-negative-bucket
+          bind target, extracted
+          bind seen
+          bind bucket, export-bucket
+          bind digest, facets.signature-facet
+
+  # 2-4. `implementation`, `method`, and `mask-member` buckets
+  #      from milled AST statements.
+  walk statements
+    take one
+
+    sift one
+      case instance
+        take mask, name mask-name
+        take target, name target-name
+        take methods, name implementation-methods
+
+        firm sorted-methods
+          resident-unique-sorted-texts(implementation-methods)
+
+        firm implementation-digest
+          daemon-state-sha256-text 'implementation-v1|{module-key}|{target-name}|{mask-name}|{sorted-methods.join(',')}'
+
+        firm implementation-bucket
+          make-candidate-bucket
+            bind kind, make negative-bucket-kind.implementation
+            bind scope-key, target-name
+            bind member-name, mask-name
+
+        push-published-negative-bucket
+          bind target, extracted
+          bind seen
+          bind bucket, implementation-bucket
+          bind digest, implementation-digest
+
+        walk sorted-methods
+          take method-name
+
+          firm implementation-method-bucket
+            make-candidate-bucket
+              bind kind, make negative-bucket-kind.method
+              bind scope-key, target-name
+              bind member-name, method-name
+
+          firm implementation-method-digest
+            daemon-state-sha256-text 'implementation-method-v1|{module-key}|{target-name}|{mask-name}|{method-name}'
+
+          push-published-negative-bucket
+            bind target, extracted
+            bind seen
+            bind bucket, implementation-method-bucket
+            bind digest, implementation-method-digest
+
+      case function
+        take name, name task-name
+        take method, name method-owner
+        take params, name task-params
+        take private, name is-private
+        take async, name is-async
+
+        case not(is-private)
+          sift method-owner
+            case some
+              take owner
+
+              firm method-bucket
+                make-candidate-bucket
+                  bind kind, make negative-bucket-kind.method
+                  bind scope-key, owner.form
+                  bind member-name, owner.name
+
+              firm method-digest
+                daemon-state-sha256-text 'method-v1|{module-key}|{owner.form}|{owner.name}|{task-name}|{task-params.length}|{is-async}'
+
+              push-published-negative-bucket
+                bind target, extracted
+                bind seen
+                bind bucket, method-bucket
+                bind digest, method-digest
+
+            case none
+              firm not-a-method, 0
+
+      case mask
+        take name, name mask-name
+        take methods, name mask-methods
+        take tasks, name mask-tasks
+        take fields, name mask-fields
+
+        walk mask-methods
+          take method-name
+
+          firm member-bucket
+            make-candidate-bucket
+              bind kind, make negative-bucket-kind.mask-member
+              bind scope-key, mask-name
+              bind member-name, method-name
+
+          firm member-digest
+            daemon-state-sha256-text 'mask-method-v1|{module-key}|{mask-name}|{method-name}'
+
+          push-published-negative-bucket
+            bind target, extracted
+            bind seen
+            bind bucket, member-bucket
+            bind digest, member-digest
+
+        walk mask-tasks
+          take task-item
+
+          firm task-bucket
+            make-candidate-bucket
+              bind kind, make negative-bucket-kind.mask-member
+              bind scope-key, mask-name
+              bind member-name, task-item.name
+
+          firm task-digest
+            daemon-state-sha256-text 'mask-task-v1|{module-key}|{mask-name}|{task-item.name}|{task-item.default}|{task-item.async}'
+
+          push-published-negative-bucket
+            bind target, extracted
+            bind seen
+            bind bucket, task-bucket
+            bind digest, task-digest
+
+        walk mask-fields
+          take field-item
+
+          firm field-bucket
+            make-candidate-bucket
+              bind kind, make negative-bucket-kind.mask-member
+              bind scope-key, mask-name
+              bind member-name, field-item.name
+
+          firm field-digest
+            daemon-state-sha256-text 'mask-field-v1|{module-key}|{mask-name}|{field-item.name}|{field-item.optional}|{field-item.mutable}'
+
+          push-published-negative-bucket
+            bind target, extracted
+            bind seen
+            bind bucket, field-bucket
+            bind digest, field-digest
+
+      miss firm ignored-statement, 0
+
+  back extracted
+
+# Publish all four negative-dependency bucket namespaces
+# (`public-export`, `implementation`, `method`, `mask-member`)
+# for `module-key`, publishing `absent` for removed or
+# privatized entries and returning the exact woken definition
+# keys.
+task daemon-publish-module-negative-buckets
   take state, like resident-daemon-state
   take module-key, like text
-  take had-previous, like boolean
+  take previous-buckets, like list candidate-bucket
   take previous-merkle, like maybe semantic-module-merkle
   take next-merkle, like semantic-module-merkle
-  like list text
+  take statements, like list statement
+  like negative-bucket-publish-result
 
   flex woken, like list text
     make list
 
+  firm next-entries
+    daemon-extract-module-negative-buckets
+      bind module-key
+      bind merkle, next-merkle
+      bind statements
+
+  flex next-hashes, like hash text, boolean
+    make hash
+
+  flex published-buckets, like list candidate-bucket
+    make list
+
+  walk next-entries
+    take entry
+
+    next-hashes.set(entry.bucket.bucket-hash, true)
+    published-buckets.push(entry.bucket)
+
+  # Publish `absent` for any previously published bucket that
+  # was removed from this module (covers all 4 bucket kinds).
+  walk previous-buckets
+    take prior-bucket
+
+    case not(next-hashes.has(prior-bucket.bucket-hash))
+      firm removed-invalidation
+        cache-publish-bucket-absent(state.merkle-cache, prior-bucket)
+
+      walk removed-invalidation.woken-definitions
+        take caller-id
+
+        woken.push(caller-id)
+
+  # Also publish `absent` for any prior public export removed or
+  # turned private even when `previous-buckets` was empty.
   sift previous-merkle
     case some
       take prior
@@ -1257,57 +1582,69 @@ task publish-module-negative-buckets, mark private
             firm old-facets, prior.definitions.get(old-id)
 
             case not(old-facets.is-private)
-              firm removed-bucket
+              firm removed-export
                 make-candidate-bucket
                   bind kind, make negative-bucket-kind.public-export
                   bind scope-key, module-key
                   bind member-name, old-facets.name
 
-              firm invalidation
-                cache-publish-bucket-absent(state.merkle-cache, removed-bucket)
+              case not(next-hashes.has(removed-export.bucket-hash))
+                firm export-invalidation
+                  cache-publish-bucket-absent(state.merkle-cache, removed-export)
 
-              walk invalidation.woken-definitions
-                take caller-id
+                walk export-invalidation.woken-definitions
+                  take caller-id
 
-                woken.push(caller-id)
+                  woken.push(caller-id)
 
     case none
-      firm no-prior, had-previous
+      firm no-prior-merkle, 0
 
+  # Publish `absent` for any private definitions in
+  # `next-merkle` that are not exported.
   walk next-merkle.ordered-definition-ids
     take next-id
 
     case next-merkle.definitions.has(next-id)
       firm next-facets, next-merkle.definitions.get(next-id)
 
-      firm bucket
-        make-candidate-bucket
-          bind kind, make negative-bucket-kind.public-export
-          bind scope-key, module-key
-          bind member-name, next-facets.name
+      case next-facets.is-private
+        firm private-bucket
+          make-candidate-bucket
+            bind kind, make negative-bucket-kind.public-export
+            bind scope-key, module-key
+            bind member-name, next-facets.name
 
-      fork
-        case next-facets.is-private
-          firm invalidation
-            cache-publish-bucket-absent(state.merkle-cache, bucket)
+        case not(next-hashes.has(private-bucket.bucket-hash))
+          firm private-invalidation
+            cache-publish-bucket-absent(state.merkle-cache, private-bucket)
 
-          walk invalidation.woken-definitions
-            take caller-id
-
-            woken.push(caller-id)
-        miss
-          firm invalidation
-            cache-publish-bucket-present
-              bind cache, state.merkle-cache
-              bind bucket
-              bind digest, next-facets.signature-facet
-
-          walk invalidation.woken-definitions
+          walk private-invalidation.woken-definitions
             take caller-id
 
             woken.push(caller-id)
 
-  back resident-unique-sorted-texts(woken)
+  # Publish `present(digest)` for every active bucket across all
+  # 4 namespaces (`public-export`, `implementation`, `method`,
+  # `mask-member`).
+  walk next-entries
+    take entry
+
+    firm present-invalidation
+      cache-publish-bucket-present
+        bind cache, state.merkle-cache
+        bind bucket, entry.bucket
+        bind digest, entry.digest
+
+    walk present-invalidation.woken-definitions
+      take caller-id
+
+      woken.push(caller-id)
+
+  back
+    make negative-bucket-publish-result
+      bind published-buckets
+      bind woken-definitions, resident-unique-sorted-texts(woken)
 
 task build-resident-overlays, mark private
   take state, like resident-daemon-state
@@ -1620,6 +1957,9 @@ task daemon-register-module
   flex previous-raw-diagnostics, like list diagnostic
     make list
 
+  flex previous-published-buckets, like list candidate-bucket
+    make list
+
   case state.merkle-cache.modules.has(module-key)
     save previous-merkle
       make some, state.merkle-cache.modules.get(module-key)
@@ -1631,6 +1971,7 @@ task daemon-register-module
     save previous-checked-ok, prior-entry.checked-ok
     save previous-diagnostics, prior-entry.diagnostics
     save previous-raw-diagnostics, prior-entry.raw-diagnostics
+    save previous-published-buckets, prior-entry.published-buckets
 
   firm report
     update-semantic-merkle-module
@@ -1645,6 +1986,7 @@ task daemon-register-module
   flex source-hash, ''
   flex module-merkle-root, ''
   flex next-dependencies, previous-dependencies
+  flex next-published-buckets, previous-published-buckets
 
   flex negative-wakeups, like list text
     make list
@@ -1656,19 +1998,6 @@ task daemon-register-module
     save module-merkle-root, merkle.module-merkle-root
 
     case not(report.trivia-only-edit)
-      save negative-wakeups
-        publish-module-negative-buckets
-          bind state
-          bind module-key
-          bind had-previous, had-previous-module
-          bind previous-merkle
-          bind next-merkle, merkle
-
-      firm import-definition-id, '{module-key}::module::imports'
-
-      clear-definition-negative-lookups state.merkle-cache.negative-index
-        import-definition-id
-
       firm parsed
         parse-remembered
           bind memo, state.parse-cache
@@ -1676,6 +2005,33 @@ task daemon-register-module
             make daemon-state-module-source
               bind file, module-key
               bind text, raw-source
+
+      firm no-role, like maybe text
+        make none
+
+      firm milled
+        daemon-state-mill
+          bind tree, parsed.tree
+          bind file, module-key
+          bind role, no-role
+          bind lean, true
+          bind recover, true
+
+      firm published-outcome
+        daemon-publish-module-negative-buckets
+          bind state
+          bind module-key
+          bind previous-buckets, previous-published-buckets
+          bind previous-merkle
+          bind next-merkle, merkle
+          bind statements, milled.program
+
+      save negative-wakeups, published-outcome.woken-definitions
+      save next-published-buckets, published-outcome.published-buckets
+      firm import-definition-id, '{module-key}::module::imports'
+
+      clear-definition-negative-lookups state.merkle-cache.negative-index
+        import-definition-id
 
       firm scanned, scan-imports(parsed.tree)
 
@@ -1799,6 +2155,7 @@ task daemon-register-module
         bind checked-valid, previous-checked-valid
         bind diagnostics, previous-diagnostics
         bind raw-diagnostics, previous-raw-diagnostics
+        bind published-buckets, next-published-buckets
 
     state.modules.set(module-key, pre-entry)
 
@@ -1843,6 +2200,7 @@ task daemon-register-module
         bind checked-valid, true
         bind diagnostics, checked-items
         bind raw-diagnostics, checked-raw
+        bind published-buckets, next-published-buckets
 
     state.modules.set(module-key, final-entry)
 
@@ -1904,6 +2262,7 @@ task daemon-record-checked-diagnostics
         bind checked-valid, true
         bind diagnostics, items
         bind raw-diagnostics
+        bind published-buckets, current.published-buckets
 
     state.modules.set(module-key, updated)
 
@@ -2476,8 +2835,22 @@ task daemon-invalidate-module
   flex reverse-modules, like list text
     make list
 
+  flex removed-bucket-wakeups, like list text
+    make list
+
   case existed
     firm prior, state.modules.get(module-key)
+
+    walk prior.published-buckets
+      take prior-bucket
+
+      firm bucket-invalidation
+        cache-publish-bucket-absent(state.merkle-cache, prior-bucket)
+
+      walk bucket-invalidation.woken-definitions
+        take woken-id
+
+        removed-bucket-wakeups.push(woken-id)
 
     flex no-deps, like list text
       make list
@@ -2506,6 +2879,11 @@ task daemon-invalidate-module
 
     combined.push(caller)
 
+  walk removed-bucket-wakeups
+    take woken-caller
+
+    combined.push(woken-caller)
+
   walk reverse-modules
     take dep-module
 
@@ -2519,6 +2897,648 @@ task daemon-invalidate-module
       bind removed, existed
       bind invalidated-callers, resident-unique-sorted-texts(combined)
       bind revision, state.revision
+
+# ---- Synchronized resident build & test operations ----
+
+# Attach a full warm project build handler (wired by
+# `daemon.fate`'s `build-graph` + `compile-project` engine) so
+# UDS `build`, HTTP `POST /build`, and JSON-RPC `daemon/build`
+# execute against one shared warm graph.
+task daemon-set-build-handler
+  take state, like resident-daemon-state
+  take handler
+    like task
+      take separate, like boolean
+      take platform, like text
+      like daemon-build-summary
+
+  save state.build-handler, make some, handler
+
+task scan-resident-source-folder
+  mark private
+  # roam-reason: bounded recursive directory walk capped at
+  # depth <= 5
+  mark roam
+  take folder, like text
+  take depth, like number
+  take filter, like text
+  take collected, like list text
+  take limit, like number
+
+  case
+    or
+      is-absent(folder)
+      is-above(depth, 5)
+      is-minimum(collected.length, limit)
+      not(daemon-state-file-exists(folder))
+
+    back
+
+  fork
+    mark unsafe
+    walk daemon-state-list-directory(folder)
+      take entry
+
+      case is-minimum(collected.length, limit)
+        halt
+
+      firm name, entry.name
+
+      case
+        or
+          is-same(name, '.git')
+          is-same(name, '.base')
+          is-same(name, 'host')
+          is-same(name, 'tmp')
+          is-same(name, 'target')
+          is-same(name, 'node_modules')
+
+        turn next
+
+      firm full-path, daemon-state-path-join(folder, name)
+
+      sift entry.kind
+        case directory
+          scan-resident-source-folder
+            bind folder, full-path
+            bind depth, add(depth, 1)
+            bind filter
+            bind collected
+            bind limit
+
+        case file
+          firm is-fate-file
+            or
+              daemon-state-ends-with(name, '.fate')
+              daemon-state-ends-with(name, '.term')
+              daemon-state-ends-with(name, '.tree')
+
+          firm matches-filter
+            or
+              is-absent(filter)
+              daemon-state-contains(full-path, filter)
+
+          case and(is-fate-file, matches-filter)
+            collected.push(full-path)
+
+        miss firm ignored-entry, 0
+
+  halt take
+    take ignored-problem
+
+    firm dropped, ignored-problem
+
+# Run a warm incremental project build against the resident
+# daemon. Delegates to `state.build-handler` (the live
+# `build-graph` engine installed by `daemon.fate`) when present,
+# or warm-checks discovered project/resident modules directly
+# when running in lightweight standalone mode.
+task daemon-build-project-state
+  take state, like resident-daemon-state
+  take separate, like boolean
+    fall true
+  take platform, like text
+    fall 'node'
+  like daemon-build-summary
+
+  flex effective-platform, platform
+
+  case is-absent(effective-platform)
+    save effective-platform, 'node'
+
+  sift state.build-handler
+    case some
+      take handler
+      back handler(separate, effective-platform)
+    case none
+      firm fallback-standalone, 0
+
+  firm root, state.project-root
+
+  firm zero-owed
+    make owed
+      bind total, 0
+      bind proven, 0
+
+  flex empty-open, like list text
+    make list
+
+  flex targets, like list text
+    make list
+
+  fork
+    case
+      and
+        is-present(root)
+        daemon-state-file-exists(root)
+
+      firm code-folder, daemon-state-path-join(root, 'code')
+
+      fork
+        case daemon-state-file-exists(code-folder)
+          scan-resident-source-folder
+            bind folder, code-folder
+            bind depth, 0
+            bind filter, ''
+            bind collected, targets
+            bind limit, 256
+        miss
+          scan-resident-source-folder
+            bind folder, root
+            bind depth, 0
+            bind filter, ''
+            bind collected, targets
+            bind limit, 256
+    miss
+      walk state.modules.keys()
+        take module-key
+
+        targets.push(module-key)
+
+  firm ordered-targets, resident-unique-sorted-texts(targets)
+
+  case is-same(ordered-targets.length, 0)
+    flex empty-items, like list daemon-diagnostic-item
+      make list
+
+    flex empty-raw, like list diagnostic
+      make list
+
+    back
+      make daemon-build-summary
+        bind ok
+          and
+            is-present(root)
+            daemon-state-file-exists(root)
+        bind compiled, 0
+        bind failed, 0
+        bind files, 0
+        bind built, 0
+        bind reused, 0
+        bind written, 0
+        bind errors, 0
+        bind warnings, 0
+        bind diagnostics, empty-items
+        bind raw-diagnostics, empty-raw
+        bind open, empty-open
+        bind obligations, zero-owed
+        bind roll-ok, false
+        bind roll-exceptions, 0
+        bind roll-tasks, 0
+        bind roll-routes, 0
+        bind roll-tells, 0
+        bind revision, state.revision
+
+  flex compiled-count, 0
+  flex failed-count, 0
+  flex built-count, 0
+  flex reused-count, 0
+  flex error-count, 0
+  flex warning-count, 0
+
+  flex all-items, like list daemon-diagnostic-item
+    make list
+
+  flex all-raw, like list diagnostic
+    make list
+
+  walk ordered-targets
+    take target-file
+
+    flex override-source, like maybe text
+      make none
+
+    case
+      and
+        not(daemon-state-file-exists(target-file))
+        state.modules.has(target-file)
+
+      firm resident-entry, state.modules.get(target-file)
+
+      case
+        and
+          not(resident-entry.body-evicted)
+          is-present(resident-entry.raw-source)
+
+        save override-source, make some, resident-entry.raw-source
+
+    firm checked
+      daemon-check-file-on-disk
+        bind state
+        bind file-path, target-file
+        bind override-source
+        bind include-reverse-dependents, false
+        bind maximum-errors, 50
+        bind show-all, false
+        bind fail-fast, false
+        bind group-by, 'location'
+
+    fork
+      case checked.ok
+        save compiled-count, add(compiled-count, 1)
+
+        fork
+          case checked.cache-hit
+            save reused-count, add(reused-count, 1)
+          miss
+            save built-count, add(built-count, 1)
+      miss
+        save failed-count, add(failed-count, 1)
+
+    walk checked.diagnostics
+      take item
+
+      all-items.push(item)
+
+      fork
+        case is-same(item.severity, 'error')
+          save error-count, add(error-count, 1)
+        miss
+          save warning-count, add(warning-count, 1)
+
+    walk checked.raw-diagnostics
+      take raw-item
+
+      all-raw.push(raw-item)
+
+  back
+    make daemon-build-summary
+      bind ok, is-same(failed-count, 0)
+      bind compiled, compiled-count
+      bind failed, failed-count
+      bind files, ordered-targets.length
+      bind built, built-count
+      bind reused, reused-count
+      bind written, 0
+      bind errors, error-count
+      bind warnings, warning-count
+      bind diagnostics, all-items
+      bind raw-diagnostics, all-raw
+      bind open, empty-open
+      bind obligations, zero-owed
+      bind roll-ok, false
+      bind roll-exceptions, 0
+      bind roll-tasks, 0
+      bind roll-routes, 0
+      bind roll-tells, 0
+      bind revision, state.revision
+
+task daemon-test-case-matches, mark private
+  take case-filter, like text
+  take task-name, like text
+  take label, like text
+  like boolean
+
+  case is-absent(case-filter)
+    back true
+
+  firm needle, daemon-state-to-lower-case(case-filter)
+
+  back
+    or
+      daemon-state-contains(daemon-state-to-lower-case(task-name), needle)
+      daemon-state-contains(daemon-state-to-lower-case(label), needle)
+
+# Discover and warm-check workspace or explicit test files
+# through the resident daemon's incremental compiler state,
+# returning structured test discovery counts and diagnostics.
+task daemon-run-tests-state
+  take state, like resident-daemon-state
+  take files, like list text
+    fall make list
+  take filter, like text
+    fall ''
+  take case-filter, like text
+    fall ''
+  take environment, like text
+    fall 'node'
+  like daemon-test-summary
+
+  flex effective-environment, environment
+
+  case is-absent(effective-environment)
+    save effective-environment, 'node'
+
+  flex candidate-files, like list text
+    make list
+
+  fork
+    case is-above(files.length, 0)
+      walk files
+        take raw-file
+
+        fork
+          case state.modules.has(raw-file)
+            candidate-files.push(raw-file)
+          miss
+            candidate-files.push(resolve-resident-file-path(state, raw-file))
+    miss
+      firm test-root, daemon-state-path-join(state.project-root, 'test')
+
+      fork
+        case daemon-state-file-exists(test-root)
+          scan-resident-source-folder
+            bind folder, test-root
+            bind depth, 0
+            bind filter
+            bind collected, candidate-files
+            bind limit, 256
+        miss
+          walk state.modules.keys()
+            take module-key
+
+            firm matches-filter
+              or
+                is-absent(filter)
+                daemon-state-contains(module-key, filter)
+
+            case matches-filter
+              candidate-files.push(module-key)
+
+  firm ordered-candidates, resident-unique-sorted-texts(candidate-files)
+
+  flex checked-files, like list text
+    make list
+
+  flex discovered-names, like list text
+    make list
+
+  flex all-items, like list daemon-diagnostic-item
+    make list
+
+  flex all-raw, like list diagnostic
+    make list
+
+  flex passed-files, 0
+  flex failed-files, 0
+  flex overall-ok, true
+
+  walk ordered-candidates
+    take candidate
+
+    flex source-text, ''
+    flex has-source, false
+
+    flex override-source, like maybe text
+      make none
+
+    fork
+      case daemon-state-file-exists(candidate)
+        fork
+          mark unsafe
+          save source-text, daemon-state-read-file(candidate)
+          save has-source, true
+
+        halt take
+          take ignored-read
+
+          save has-source, false
+      case state.modules.has(candidate)
+        firm resident-module, state.modules.get(candidate)
+
+        case
+          and
+            not(resident-module.body-evicted)
+            is-present(resident-module.raw-source)
+
+          save source-text, resident-module.raw-source
+          save has-source, true
+          save override-source, make some, resident-module.raw-source
+
+    case not(has-source)
+      save overall-ok, false
+      save failed-files, add(failed-files, 1)
+
+      checked-files.push(candidate)
+
+      all-items.push
+        make daemon-diagnostic-item
+          bind file, candidate
+          bind line, 1
+          bind column, 1
+          bind code, 'not-found'
+          bind severity, 'error'
+          bind message, 'test file not found: {candidate}'
+          bind hint, ''
+
+      turn next
+
+    flex matched-in-file, like list text
+      make list
+
+    fork
+      mark unsafe
+      firm rewritten, preprocess-tests(source-text, no-rewrite-options())
+
+      firm sorted-test-keys
+        daemon-state-sort(rewritten.labels.keys(), daemon-state-compare-texts)
+
+      walk sorted-test-keys
+        take test-key
+
+        firm test-label, rewritten.labels.get(test-key)
+
+        case
+          daemon-test-case-matches
+            bind case-filter
+            bind task-name, test-key
+            bind label, test-label
+
+          flex display-name, test-label
+
+          case is-absent(display-name)
+            save display-name, test-key
+
+          matched-in-file.push(display-name)
+
+    halt take
+      take ignored-discover
+
+      firm dropped, ignored-discover
+
+    case
+      and
+        is-present(case-filter)
+        is-same(matched-in-file.length, 0)
+        is-same(files.length, 0)
+
+      turn next
+
+    walk matched-in-file
+      take test-label
+
+      discovered-names.push('{candidate}::{test-label}')
+
+    firm checked
+      daemon-check-file-on-disk
+        bind state
+        bind file-path, candidate
+        bind override-source
+        bind include-reverse-dependents, false
+        bind maximum-errors, 50
+        bind show-all, false
+        bind fail-fast, false
+        bind group-by, 'location'
+
+    checked-files.push(candidate)
+
+    fork
+      case checked.ok
+        save passed-files, add(passed-files, 1)
+      miss
+        save overall-ok, false
+        save failed-files, add(failed-files, 1)
+
+    walk checked.diagnostics
+      take item
+
+      all-items.push(item)
+
+    walk checked.raw-diagnostics
+      take raw-item
+
+      all-raw.push(raw-item)
+
+  back
+    make daemon-test-summary
+      bind ok, overall-ok
+      bind filter
+      bind case-filter
+      bind environment, effective-environment
+      bind files-checked, checked-files.length
+      bind discovered-tests, discovered-names.length
+      bind passed-files
+      bind failed-files
+      bind test-files, checked-files
+      bind test-names, discovered-names
+      bind diagnostics, all-items
+      bind raw-diagnostics, all-raw
+      bind revision, state.revision
+
+# Synchronize an externally parsed/milled module update (for
+# example from `daemon.fate`'s HTTP/JSON-RPC layer) into
+# `resident-daemon-state` so UDS, HTTP, and JSON-RPC share one
+# single synchronized source of truth across semantic Merkle
+# facets, all 4 negative-dependency bucket kinds, and reverse
+# dependents.
+task daemon-sync-module-source
+  take state, like resident-daemon-state
+  take module-key, like text
+  take raw-source, like text
+  take dependencies, like list text
+  take statements, like list statement
+  like negative-bucket-publish-result
+
+  save state.revision, add(state.revision, 1)
+
+  clear-resident-resolver-reads(state)
+
+  flex previous-merkle, like maybe semantic-module-merkle
+    make none
+
+  flex previous-dependencies, like list text
+    make list
+
+  flex previous-buckets, like list candidate-bucket
+    make list
+
+  flex previous-checked-ok, true
+  flex previous-checked-valid, false
+
+  flex previous-diagnostics, like list daemon-diagnostic-item
+    make list
+
+  flex previous-raw-diagnostics, like list diagnostic
+    make list
+
+  case state.merkle-cache.modules.has(module-key)
+    save previous-merkle
+      make some, state.merkle-cache.modules.get(module-key)
+
+  case state.modules.has(module-key)
+    firm prior, state.modules.get(module-key)
+    save previous-dependencies, prior.dependencies
+    save previous-buckets, prior.published-buckets
+    save previous-checked-ok, prior.checked-ok
+    save previous-checked-valid, prior.checked-valid
+    save previous-diagnostics, prior.diagnostics
+    save previous-raw-diagnostics, prior.raw-diagnostics
+
+  firm report
+    update-semantic-merkle-module
+      bind cache, state.merkle-cache
+      bind module-key
+      bind raw-source
+
+  update-resident-reverse-dependents
+    bind state
+    bind module-key
+    bind previous-dependencies
+    bind next-dependencies, dependencies
+
+  flex published-buckets, previous-buckets
+
+  flex woken-definitions, like list text
+    make list
+
+  case state.merkle-cache.modules.has(module-key)
+    firm merkle, state.merkle-cache.modules.get(module-key)
+
+    case not(report.trivia-only-edit)
+      firm publish-outcome
+        daemon-publish-module-negative-buckets
+          bind state
+          bind module-key
+          bind previous-buckets
+          bind previous-merkle
+          bind next-merkle, merkle
+          bind statements
+
+      save published-buckets, publish-outcome.published-buckets
+      save woken-definitions, publish-outcome.woken-definitions
+
+    firm source-bytes
+      daemon-state-bytes-length(daemon-state-bytes-from-text(raw-source))
+
+    firm facet-count, merkle.ordered-definition-ids.length
+    firm estimated-facet-bytes, add(128, multiply(facet-count, 256))
+    firm estimated-body-bytes, add(source-bytes, multiply(facet-count, 512))
+
+    firm synced-entry
+      make daemon-resident-module
+        bind module-key
+        bind raw-source
+        bind source-bytes
+        bind body-bytes, estimated-body-bytes
+        bind facet-bytes, estimated-facet-bytes
+        bind body-evicted, false
+        bind last-revision, state.revision
+        bind is-sealed-base, false
+        bind merkle
+        bind dependencies
+        bind checked-ok, previous-checked-ok
+        bind checked-valid, and(report.trivia-only-edit, previous-checked-valid)
+        bind diagnostics, previous-diagnostics
+        bind raw-diagnostics, previous-raw-diagnostics
+        bind published-buckets
+
+    state.modules.set(module-key, synced-entry)
+
+  recalculate-resident-bytes(state)
+
+  firm interface-changed
+    or
+      is-above(report.interface-changed-definitions.length, 0)
+      is-above(report.removed-definitions.length, 0)
+      is-above(report.added-definitions.length, 0)
+      is-above(woken-definitions.length, 0)
+
+  back
+    make negative-bucket-publish-result
+      bind published-buckets
+      bind woken-definitions
+      bind trivia-only-edit, report.trivia-only-edit
+      bind interface-changed
 
 # Read a live `daemon-status-snapshot` of the resident daemon.
 task daemon-status

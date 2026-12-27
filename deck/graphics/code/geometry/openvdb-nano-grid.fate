@@ -1,0 +1,779 @@
+# Pure-Fate sparse 3-level (`5-4-3` branching: 32^3 upper, 16^3
+# lower, 8^3 leaf) NanoVDB-compatible volumetric grid builder,
+# active-tile bitmask management, 3D Amanatides-Woo DDA
+# raymarcher, and declarative `lace, mark
+# bytes` binary serializer.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-byte-list
+  find length, name bytes-length
+  find to-byte-list
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/math
+  find clamp-float
+  find vector-3
+
+firm nanovdb-format-version, 32
+
+firm nanovdb-leaf-dimension, 8
+
+firm nanovdb-leaf-voxel-count, 512
+
+firm nanovdb-lower-branch-bits, 4
+
+firm nanovdb-upper-branch-bits, 5
+
+# One active 8x8x8 leaf brick storing quantized densities and 16
+# x 32-bit active-voxel bitmask words (`16 * 32 = 512` voxels).
+form nanovdb-leaf-node
+  link origin-x, like number
+  link origin-y, like number
+  link origin-z, like number
+  link upper-tile-key, like number
+  link lower-tile-key, like number
+  link active-voxel-count, like number
+  link active-mask-words, like list number
+  link densities, like list float
+
+# Sparse 3-level (`5-4-3`) NanoVDB-compatible volumetric grid
+# with O(1) bucket-hashed leaf brick lookup.
+form nanovdb-sparse-grid
+  link grid-name, like text
+  link voxel-size, like float
+  link minimum-index-x, like number
+  link minimum-index-y, like number
+  link minimum-index-z, like number
+  link maximum-index-x, like number
+  link maximum-index-y, like number
+  link maximum-index-z, like number
+  link active-voxel-count, like number
+  link leaves, like list nanovdb-leaf-node
+  link bucket-count, like number
+  link bucket-heads, like list number
+  link leaf-next, like list number
+
+# Result of 3D DDA volumetric raymarching through a NanoVDB
+# sparse grid.
+form nanovdb-raymarch-result
+  link hit-active-voxel, like boolean
+  link first-hit-t, like float
+  link optical-depth, like float
+  link transmittance, like float
+  link steps-taken, like number
+  link active-samples, like number
+
+# Decoded binary NanoVDB header envelope for round-trip
+# verification.
+form nanovdb-binary-header
+  link magic-valid, like boolean
+  link version, like number
+  link leaf-count, like number
+  link active-voxel-count, like number
+  link voxel-size-millimeters, like number
+  link total-bytes, like number
+
+form nanovdb-wire-envelope, mark private
+  link version, like number
+  link leaf-count, like number
+  link active-voxel-count, like number
+  link voxel-size-millimeters, like number
+  link minimum-x-encoded, like number
+  link minimum-y-encoded, like number
+  link minimum-z-encoded, like number
+  link maximum-x-encoded, like number
+  link maximum-y-encoded, like number
+  link maximum-z-encoded, like number
+
+task floor-divide-integer, mark private
+  take value, like number
+  take divisor, like number
+  like number
+
+  firm ratio, divide(to-decimal(value), to-decimal(divisor))
+  back to-number(round-down(ratio))
+
+task hash-leaf-origin, mark private
+  take origin-x, like number
+  take origin-y, like number
+  take origin-z, like number
+  take bucket-count, like number
+  like number
+
+  firm shifted-x, modulo(add(origin-x, 1048576), 2097152)
+  firm shifted-y, modulo(add(origin-y, 1048576), 2097152)
+  firm shifted-z, modulo(add(origin-z, 1048576), 2097152)
+
+  firm mixed
+    add add(multiply(shifted-x, 73856093), multiply(shifted-y, 19349663))
+      multiply(shifted-z, 83492791)
+
+  back modulo(mixed, bucket-count)
+
+task compute-bit-power-2, mark private
+  take bit-index, like number
+  like number
+
+  flex power-value, 1
+  flex step, 0
+
+  walk case, is-below(step, bit-index)
+    save power-value, multiply(power-value, 2)
+    save step, add(step, 1)
+
+  back power-value
+
+task is-mask-bit-set, mark private
+  take word, like number
+  take bit-index, like number
+  like boolean
+
+  firm bit-weight, compute-bit-power-2(bit-index)
+  firm shifted, divide(word, bit-weight)
+
+  back is-same(modulo(shifted, 2), 1)
+
+task make-empty-leaf-node, mark private
+  take origin-x, like number
+  take origin-y, like number
+  take origin-z, like number
+  like nanovdb-leaf-node
+
+  # 5-4-3 hierarchy tile coordinates: leaf = 8 (2^3), lower =
+  # 128 (2^7), upper = 4096 (2^12).
+  firm lower-x, floor-divide-integer(origin-x, 128)
+  firm lower-y, floor-divide-integer(origin-y, 128)
+  firm lower-z, floor-divide-integer(origin-z, 128)
+  firm upper-x, floor-divide-integer(origin-x, 4096)
+  firm upper-y, floor-divide-integer(origin-y, 4096)
+  firm upper-z, floor-divide-integer(origin-z, 4096)
+
+  firm lower-tile-key
+    add
+      add(multiply(add(lower-x, 512), 1048576), multiply(add(lower-y, 512), 1024))
+      add(lower-z, 512)
+
+  firm upper-tile-key
+    add
+      add(multiply(add(upper-x, 512), 1048576), multiply(add(upper-y, 512), 1024))
+      add(upper-z, 512)
+
+  flex mask-words, like list number
+    make list
+
+  flex word-index, 0
+
+  walk case, is-below(word-index, 16)
+    mask-words.push(0)
+
+    save word-index, add(word-index, 1)
+
+  flex densities, like list float
+    make list
+
+  flex voxel-index, 0
+
+  walk case, is-below(voxel-index, nanovdb-leaf-voxel-count)
+    densities.push(0.0)
+
+    save voxel-index, add(voxel-index, 1)
+
+  back
+    make nanovdb-leaf-node
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind upper-tile-key
+      bind lower-tile-key
+      bind active-voxel-count, 0
+      bind active-mask-words, mask-words
+      bind densities
+
+# Create an empty NanoVDB sparse volumetric grid with
+# `voxel-size` in meters.
+task create-nanovdb-sparse-grid
+  take grid-name, like text
+  take voxel-size, like float
+  take initial-bucket-count, like number
+  like nanovdb-sparse-grid
+
+  flex safe-buckets, initial-bucket-count
+
+  case is-below(safe-buckets, 16)
+    save safe-buckets, 16
+
+  flex bucket-heads, like list number
+    make list
+
+  flex init-index, 0
+
+  walk case, is-below(init-index, safe-buckets)
+    bucket-heads.push(-1)
+
+    save init-index, add(init-index, 1)
+
+  back
+    make nanovdb-sparse-grid
+      bind grid-name
+      bind voxel-size
+      bind minimum-index-x, 1000000
+      bind minimum-index-y, 1000000
+      bind minimum-index-z, 1000000
+      bind maximum-index-x, -1000000
+      bind maximum-index-y, -1000000
+      bind maximum-index-z, -1000000
+      bind active-voxel-count, 0
+      bind leaves, make list
+      bind bucket-count, safe-buckets
+      bind bucket-heads
+      bind leaf-next, make list
+
+task find-leaf-index, mark private
+  take grid, like nanovdb-sparse-grid
+  take leaf-origin-x, like number
+  take leaf-origin-y, like number
+  take leaf-origin-z, like number
+  like number
+
+  firm bucket
+    hash-leaf-origin
+      bind origin-x, leaf-origin-x
+      bind origin-y, leaf-origin-y
+      bind origin-z, leaf-origin-z
+      bind bucket-count, grid.bucket-count
+
+  flex cursor, grid.bucket-heads.get(bucket)
+
+  walk case, is-minimum(cursor, 0)
+    firm leaf, grid.leaves.get(cursor)
+
+    case
+      and
+        is-same(leaf.origin-x, leaf-origin-x)
+        is-same(leaf.origin-y, leaf-origin-y)
+        is-same(leaf.origin-z, leaf-origin-z)
+
+      back cursor
+
+    save cursor, grid.leaf-next.get(cursor)
+
+  back -1
+
+# Set an active voxel density at integer index
+# `(voxel-x, voxel-y, voxel-z)`, allocating its `8x8x8` leaf
+# brick on demand and updating active bitmasks.
+task set-nanovdb-voxel
+  take grid, like nanovdb-sparse-grid
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  take density, like float
+  like nanovdb-sparse-grid
+
+  firm leaf-origin-x, multiply(floor-divide-integer(voxel-x, 8), 8)
+  firm leaf-origin-y, multiply(floor-divide-integer(voxel-y, 8), 8)
+  firm leaf-origin-z, multiply(floor-divide-integer(voxel-z, 8), 8)
+  firm local-x, subtract(voxel-x, leaf-origin-x)
+  firm local-y, subtract(voxel-y, leaf-origin-y)
+  firm local-z, subtract(voxel-z, leaf-origin-z)
+
+  firm linear-local
+    add(add(multiply(local-z, 64), multiply(local-y, 8)), local-x)
+
+  flex leaf-index
+    find-leaf-index
+      bind grid
+      bind leaf-origin-x
+      bind leaf-origin-y
+      bind leaf-origin-z
+
+  case is-below(leaf-index, 0)
+    save leaf-index, grid.leaves.length
+
+    firm bucket
+      hash-leaf-origin
+        bind origin-x, leaf-origin-x
+        bind origin-y, leaf-origin-y
+        bind origin-z, leaf-origin-z
+        bind bucket-count, grid.bucket-count
+
+    firm previous-head, grid.bucket-heads.get(bucket)
+
+    grid.leaves.push
+      make-empty-leaf-node
+        bind origin-x, leaf-origin-x
+        bind origin-y, leaf-origin-y
+        bind origin-z, leaf-origin-z
+
+    grid.leaf-next.push(previous-head)
+    grid.bucket-heads.set(bucket, leaf-index)
+
+  firm leaf, grid.leaves.get(leaf-index)
+  firm word-index, divide(linear-local, 32)
+  firm bit-index, modulo(linear-local, 32)
+  firm current-word, leaf.active-mask-words.get(word-index)
+  firm already-active, is-mask-bit-set(current-word, bit-index)
+
+  leaf.densities.set(linear-local, density)
+
+  flex next-leaf-active, leaf.active-voxel-count
+  flex next-grid-active, grid.active-voxel-count
+
+  case not(already-active)
+    firm bit-weight, compute-bit-power-2(bit-index)
+
+    leaf.active-mask-words.set(word-index, add(current-word, bit-weight))
+
+    save next-leaf-active, add(next-leaf-active, 1)
+    save next-grid-active, add(next-grid-active, 1)
+
+  grid.leaves.set
+    bind index, leaf-index
+    bind value
+      make nanovdb-leaf-node
+        bind origin-x, leaf.origin-x
+        bind origin-y, leaf.origin-y
+        bind origin-z, leaf.origin-z
+        bind upper-tile-key, leaf.upper-tile-key
+        bind lower-tile-key, leaf.lower-tile-key
+        bind active-voxel-count, next-leaf-active
+        bind active-mask-words, leaf.active-mask-words
+        bind densities, leaf.densities
+
+  flex next-min-x, grid.minimum-index-x
+  flex next-min-y, grid.minimum-index-y
+  flex next-min-z, grid.minimum-index-z
+  flex next-max-x, grid.maximum-index-x
+  flex next-max-y, grid.maximum-index-y
+  flex next-max-z, grid.maximum-index-z
+
+  case is-below(voxel-x, next-min-x)
+    save next-min-x, voxel-x
+
+  case is-below(voxel-y, next-min-y)
+    save next-min-y, voxel-y
+
+  case is-below(voxel-z, next-min-z)
+    save next-min-z, voxel-z
+
+  case is-above(voxel-x, next-max-x)
+    save next-max-x, voxel-x
+
+  case is-above(voxel-y, next-max-y)
+    save next-max-y, voxel-y
+
+  case is-above(voxel-z, next-max-z)
+    save next-max-z, voxel-z
+
+  back
+    make nanovdb-sparse-grid
+      bind grid-name, grid.grid-name
+      bind voxel-size, grid.voxel-size
+      bind minimum-index-x, next-min-x
+      bind minimum-index-y, next-min-y
+      bind minimum-index-z, next-min-z
+      bind maximum-index-x, next-max-x
+      bind maximum-index-y, next-max-y
+      bind maximum-index-z, next-max-z
+      bind active-voxel-count, next-grid-active
+      bind leaves, grid.leaves
+      bind bucket-count, grid.bucket-count
+      bind bucket-heads, grid.bucket-heads
+      bind leaf-next, grid.leaf-next
+
+# Query density at integer voxel coordinate
+# `(voxel-x, voxel-y, voxel-z)` in O(1).
+task sample-nanovdb-voxel
+  take grid, like nanovdb-sparse-grid
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  like float
+
+  firm leaf-origin-x, multiply(floor-divide-integer(voxel-x, 8), 8)
+  firm leaf-origin-y, multiply(floor-divide-integer(voxel-y, 8), 8)
+  firm leaf-origin-z, multiply(floor-divide-integer(voxel-z, 8), 8)
+
+  firm leaf-index
+    find-leaf-index
+      bind grid
+      bind leaf-origin-x
+      bind leaf-origin-y
+      bind leaf-origin-z
+
+  case is-below(leaf-index, 0)
+    back 0.0
+
+  firm leaf, grid.leaves.get(leaf-index)
+  firm local-x, subtract(voxel-x, leaf-origin-x)
+  firm local-y, subtract(voxel-y, leaf-origin-y)
+  firm local-z, subtract(voxel-z, leaf-origin-z)
+
+  firm linear-local
+    add(add(multiply(local-z, 64), multiply(local-y, 8)), local-x)
+
+  back leaf.densities.get(linear-local)
+
+# Fast 3D Amanatides-Woo DDA raymarcher across active NanoVDB
+# voxels, accumulating optical depth and Beer-Lambert
+# transmittance.
+task raymarch-nanovdb-dda
+  take grid, like nanovdb-sparse-grid
+  take ray-origin, like vector-3
+  take ray-direction, like vector-3
+  take maximum-distance, like float
+  take maximum-steps, like number
+  like nanovdb-raymarch-result
+
+  firm unit-direction, ray-direction.normalize()
+
+  case
+    or
+      is-same(grid.active-voxel-count, 0)
+      is-maximum(grid.voxel-size, 0.0)
+
+    back
+      make nanovdb-raymarch-result
+        bind hit-active-voxel, false
+        bind first-hit-t, maximum-distance
+        bind optical-depth, 0.0
+        bind transmittance, 1.0
+        bind steps-taken, 0
+        bind active-samples, 0
+
+  firm inv-voxel, divide(1.0, grid.voxel-size)
+  firm start-gx, multiply(ray-origin.x, inv-voxel)
+  firm start-gy, multiply(ray-origin.y, inv-voxel)
+  firm start-gz, multiply(ray-origin.z, inv-voxel)
+
+  flex cell-x, to-number(round-down(start-gx))
+  flex cell-y, to-number(round-down(start-gy))
+  flex cell-z, to-number(round-down(start-gz))
+  flex step-x, 1
+  flex t-delta-x, 1000000000.0
+  flex t-max-x, 1000000000.0
+
+  case is-above(absolute(unit-direction.x), 0.0000001)
+    save t-delta-x, divide(grid.voxel-size, absolute(unit-direction.x))
+
+    fork
+      case is-below(unit-direction.x, 0.0)
+        save step-x, -1
+
+        save t-max-x
+          multiply(subtract(start-gx, to-decimal(cell-x)), t-delta-x)
+      miss
+        save t-max-x
+          multiply(subtract(to-decimal(add(cell-x, 1)), start-gx), t-delta-x)
+
+  flex step-y, 1
+  flex t-delta-y, 1000000000.0
+  flex t-max-y, 1000000000.0
+
+  case is-above(absolute(unit-direction.y), 0.0000001)
+    save t-delta-y, divide(grid.voxel-size, absolute(unit-direction.y))
+
+    fork
+      case is-below(unit-direction.y, 0.0)
+        save step-y, -1
+
+        save t-max-y
+          multiply(subtract(start-gy, to-decimal(cell-y)), t-delta-y)
+      miss
+        save t-max-y
+          multiply(subtract(to-decimal(add(cell-y, 1)), start-gy), t-delta-y)
+
+  flex step-z, 1
+  flex t-delta-z, 1000000000.0
+  flex t-max-z, 1000000000.0
+
+  case is-above(absolute(unit-direction.z), 0.0000001)
+    save t-delta-z, divide(grid.voxel-size, absolute(unit-direction.z))
+
+    fork
+      case is-below(unit-direction.z, 0.0)
+        save step-z, -1
+
+        save t-max-z
+          multiply(subtract(start-gz, to-decimal(cell-z)), t-delta-z)
+      miss
+        save t-max-z
+          multiply(subtract(to-decimal(add(cell-z, 1)), start-gz), t-delta-z)
+
+  flex current-t, 0.0
+  flex optical-depth, 0.0
+  flex hit-active-voxel, false
+  flex first-hit-t, maximum-distance
+  flex steps-taken, 0
+  flex active-samples, 0
+
+  walk case
+    and
+      is-below(steps-taken, maximum-steps)
+      is-below(current-t, maximum-distance)
+
+    flex next-t, t-max-x
+    flex advance-axis, 0
+
+    case is-below(t-max-y, next-t)
+      save next-t, t-max-y
+      save advance-axis, 1
+
+    case is-below(t-max-z, next-t)
+      save next-t, t-max-z
+      save advance-axis, 2
+
+    flex clamped-next-t, next-t
+
+    case is-above(clamped-next-t, maximum-distance)
+      save clamped-next-t, maximum-distance
+
+    firm segment-length, subtract(clamped-next-t, current-t)
+
+    firm density
+      sample-nanovdb-voxel
+        bind grid
+        bind voxel-x, cell-x
+        bind voxel-y, cell-y
+        bind voxel-z, cell-z
+
+    case is-above(density, 0.0)
+      case not(hit-active-voxel)
+        save hit-active-voxel, true
+        save first-hit-t, current-t
+
+      save optical-depth
+        add(optical-depth, multiply(density, segment-length))
+
+      save active-samples, add(active-samples, 1)
+
+    save current-t, clamped-next-t
+    save steps-taken, add(steps-taken, 1)
+
+    fork
+      case is-same(advance-axis, 0)
+        save cell-x, add(cell-x, step-x)
+        save t-max-x, add(t-max-x, t-delta-x)
+      case is-same(advance-axis, 1)
+        save cell-y, add(cell-y, step-y)
+        save t-max-y, add(t-max-y, t-delta-y)
+      miss
+        save cell-z, add(cell-z, step-z)
+        save t-max-z, add(t-max-z, t-delta-z)
+
+  firm transmittance, exponent(subtract(0.0, optical-depth))
+
+  back
+    make nanovdb-raymarch-result
+      bind hit-active-voxel
+      bind first-hit-t
+      bind optical-depth
+      bind transmittance
+      bind steps-taken
+      bind active-samples
+
+# ---- Declarative `lace, mark bytes` NanoVDB Binary Serializer ----
+
+lace nanovdb-grid-header-bytes, mark bytes
+  take envelope, like nanovdb-wire-envelope
+
+  # Bytes 0..7: Canonical ASCII magic `'NanoVDB0'`
+  # (`0x4e 61 6e 6f 56 44 42 30`).
+  u8 78
+  u8 97
+  u8 110
+  u8 111
+  u8 86
+  u8 68
+  u8 66
+  u8 48
+
+  # Bytes 8..11: NanoVDB format version
+  u32-le envelope.version
+
+  # Bytes 12..15: Active leaf count
+  u32-le envelope.leaf-count
+
+  # Bytes 16..19: Active voxel count
+  u32-le envelope.active-voxel-count
+
+  # Bytes 20..23: Voxel size in micrometers
+  # (`voxel-size * 1000000`)
+  u32-le envelope.voxel-size-millimeters
+
+  # Bytes 24..47: Biased active index bounding box
+  # (`6 x u32-le`)
+  u32-le envelope.minimum-x-encoded
+  u32-le envelope.minimum-y-encoded
+  u32-le envelope.minimum-z-encoded
+  u32-le envelope.maximum-x-encoded
+  u32-le envelope.maximum-y-encoded
+  u32-le envelope.maximum-z-encoded
+
+lace nanovdb-leaf-header-bytes, mark bytes
+  take leaf, like nanovdb-leaf-node
+
+  # Biased leaf origin (`+1048576`) + active voxel count.
+  u32-le add(leaf.origin-x, 1048576)
+  u32-le add(leaf.origin-y, 1048576)
+  u32-le add(leaf.origin-z, 1048576)
+  u32-le leaf.active-voxel-count
+
+lace nanovdb-u32-word-bytes, mark bytes
+  take word, like number
+
+  u32-le word
+
+task append-bytes-to-octets, mark private
+  take target, like list number
+  take chunk, like bytes
+  like number
+
+  firm octets, to-byte-list(chunk)
+  flex index, 0
+
+  walk case, is-below(index, octets.length)
+    target.push(octets.get(index))
+
+    save index, add(index, 1)
+
+  back target.length
+
+# Serialize a sparse NanoVDB grid into a binary byte stream
+# using declarative `lace, mark bytes`.
+task serialize-nanovdb-binary
+  take grid, like nanovdb-sparse-grid
+  like bytes
+
+  firm voxel-micrometers
+    to-number(round-down(add(multiply(grid.voxel-size, 1000000.0), 0.5)))
+
+  firm envelope
+    make nanovdb-wire-envelope
+      bind version, nanovdb-format-version
+      bind leaf-count, grid.leaves.length
+      bind active-voxel-count, grid.active-voxel-count
+      bind voxel-size-millimeters, voxel-micrometers
+      bind minimum-x-encoded, add(grid.minimum-index-x, 1048576)
+      bind minimum-y-encoded, add(grid.minimum-index-y, 1048576)
+      bind minimum-z-encoded, add(grid.minimum-index-z, 1048576)
+      bind maximum-x-encoded, add(grid.maximum-index-x, 1048576)
+      bind maximum-y-encoded, add(grid.maximum-index-y, 1048576)
+      bind maximum-z-encoded, add(grid.maximum-index-z, 1048576)
+
+  flex output, like list number
+    make list
+
+  firm header-chunk
+    lace
+      nanovdb-grid-header-bytes(envelope)
+
+  append-bytes-to-octets(output, header-chunk)
+
+  flex leaf-index, 0
+
+  walk case, is-below(leaf-index, grid.leaves.length)
+    firm leaf, grid.leaves.get(leaf-index)
+
+    firm leaf-header
+      lace
+        nanovdb-leaf-header-bytes(leaf)
+
+    append-bytes-to-octets(output, leaf-header)
+
+    flex word-index, 0
+
+    walk case, is-below(word-index, leaf.active-mask-words.length)
+      firm word-chunk
+        lace
+          nanovdb-u32-word-bytes(leaf.active-mask-words.get(word-index))
+
+      append-bytes-to-octets(output, word-chunk)
+
+      save word-index, add(word-index, 1)
+
+    flex density-index, 0
+
+    walk case, is-below(density-index, leaf.densities.length)
+      firm quantized
+        to-number
+          round-down
+            multiply
+              clamp-float
+                bind value, leaf.densities.get(density-index)
+                bind minimum-value, 0.0
+                bind maximum-value, 1.0
+              255.0
+
+      output.push(quantized)
+
+      save density-index, add(density-index, 1)
+
+    save leaf-index, add(leaf-index, 1)
+
+  back from-byte-list(output)
+
+task read-nanovdb-u32-le, mark private
+  take octets, like list number
+  take offset, like number
+  like number
+
+  firm b0, octets.get(offset)
+  firm b1, octets.get(add(offset, 1))
+  firm b2, octets.get(add(offset, 2))
+  firm b3, octets.get(add(offset, 3))
+
+  back
+    add add(b0, multiply(b1, 256))
+      add(multiply(b2, 65536), multiply(b3, 16777216))
+
+# Parse and verify the `'NanoVDB0'` binary header emitted by
+# `serialize-nanovdb-binary`.
+task inspect-nanovdb-binary-header
+  take raw-bytes, like bytes
+  like nanovdb-binary-header
+
+  firm total-bytes, bytes-length(raw-bytes)
+
+  case is-below(total-bytes, 48)
+    back
+      make nanovdb-binary-header
+        bind magic-valid, false
+        bind version, 0
+        bind leaf-count, 0
+        bind active-voxel-count, 0
+        bind voxel-size-millimeters, 0
+        bind total-bytes
+
+  firm octets, to-byte-list(raw-bytes)
+
+  firm magic-valid
+    and
+      is-same(octets.get(0), 78)
+      is-same(octets.get(1), 97)
+      is-same(octets.get(2), 110)
+      is-same(octets.get(3), 111)
+      is-same(octets.get(4), 86)
+      is-same(octets.get(5), 68)
+      is-same(octets.get(6), 66)
+      is-same(octets.get(7), 48)
+
+  back
+    make nanovdb-binary-header
+      bind magic-valid
+      bind version, read-nanovdb-u32-le(octets, 8)
+      bind leaf-count, read-nanovdb-u32-le(octets, 12)
+      bind active-voxel-count, read-nanovdb-u32-le(octets, 16)
+      bind voxel-size-millimeters, read-nanovdb-u32-le(octets, 20)
+      bind total-bytes

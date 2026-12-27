@@ -1,0 +1,940 @@
+# OpenTofu `.tf.json` compiler, `.tf.json` disk writer, safe CLI
+# argument builder, live `tofu` subprocess wrappers, and
+# `tofu show -json` plan diff analyzer.
+#
+# Safety invariant: `build-tofu-arguments` and every `execute-tofu-*`
+# wrapper never emit `-auto-approve`, `-y`, or `--yes`. Human review
+# is always required before applying or destroying infrastructure.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/file
+  find write-options
+  find write-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-text
+  find format
+  find from-boolean
+  find from-text
+  find get-field
+  find is-array
+  find is-null
+  find is-object
+  find make-array
+  find make-object
+  find parse
+  find push-item
+  find set-field
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run
+  find run, name run-subprocess
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find lower
+  find split
+  find starts-with
+  find trim
+
+load @fate/data/base
+  find data
+  find data-entry
+
+load @fate/data/json
+  find from-dynamic
+  find to-dynamic
+
+load ./stack
+  find infra-backend
+  find infra-output
+  find infra-provider
+  find infra-resource
+  find infra-stack
+  find infra-variable
+
+# Parse a JSON fragment string safely via `try-parse-json`, falling
+# back to an empty JSON object when the input is blank, malformed,
+# or not a JSON object.
+task parse-json-object-or-empty, mark private
+  take source, like text
+  like data
+
+  firm trimmed, trim(source)
+
+  case is-absent(trimmed)
+    back
+      make data.hash
+        bind list, make list
+
+  sift try-parse-json(trimmed)
+    case okay
+      fork
+        case value.is-hash()
+          back value
+        miss
+          back
+            make data.hash
+              bind list, make list
+    case error
+      back
+        make data.hash
+          bind list, make list
+
+# Build the `terraform.backend` JSON object for an
+# `infra-backend`.
+task build-backend-json, mark private
+  take backend, like infra-backend
+  like data
+
+  flex wrapper-entries, like list, like data-entry
+    make list
+
+  sift backend
+    case local-backend
+      flex local-entries, like list, like data-entry
+        make list
+
+      local-entries.push
+        make data-entry
+          bind name, 'path'
+          bind base
+            make data.text
+              bind value, path
+
+      wrapper-entries.push
+        make data-entry
+          bind name, 'local'
+          bind base
+            make data.hash
+              bind list, local-entries
+
+    case s3-backend
+      flex s3-entries, like list, like data-entry
+        make list
+
+      s3-entries.push
+        make data-entry
+          bind name, 'bucket'
+          bind base
+            make data.text
+              bind value, bucket
+
+      s3-entries.push
+        make data-entry
+          bind name, 'key'
+          bind base
+            make data.text
+              bind value, key
+
+      s3-entries.push
+        make data-entry
+          bind name, 'region'
+          bind base
+            make data.text
+              bind value, region
+
+      case is-unequal(trim(endpoint), '')
+        s3-entries.push
+          make data-entry
+            bind name, 'endpoint'
+            bind base
+              make data.text
+                bind value, endpoint
+
+      wrapper-entries.push
+        make data-entry
+          bind name, 's3'
+          bind base
+            make data.hash
+              bind list, s3-entries
+
+  back
+    make data.hash
+      bind list, wrapper-entries
+
+# Compile an `infra-stack` into deterministic OpenTofu
+# `.tf.json`.
+task compile-tofu-json
+  take stack, like infra-stack
+  like text
+
+  firm document, make-object()
+  firm terraform-block, make-object()
+
+  set-field(terraform-block, 'required_version', from-text(stack.required-tofu-version))
+  set-field
+    bind value, terraform-block
+    bind key, 'backend'
+    bind field, to-dynamic(build-backend-json(stack.backend), true)
+
+  case is-above(stack.providers.length, 0)
+    firm required-providers, make-object()
+    firm provider-configurations, make-object()
+
+    walk stack.providers
+      take provider
+      firm requirement, make-object()
+
+      set-field(requirement, 'source', from-text(provider.source))
+      set-field(requirement, 'version', from-text(provider.version-constraint))
+      set-field(required-providers, provider.name, requirement)
+
+      firm settings, to-dynamic(parse-json-object-or-empty(provider.settings-json), true)
+
+      set-field(provider-configurations, provider.name, settings)
+
+    set-field(terraform-block, 'required_providers', required-providers)
+    set-field(document, 'provider', provider-configurations)
+
+  set-field(document, 'terraform', terraform-block)
+
+  case is-above(stack.variables.length, 0)
+    firm variable-block, make-object()
+
+    walk stack.variables
+      take variable
+      firm entry, make-object()
+
+      set-field(entry, 'type', from-text(variable.value-type))
+
+      case is-unequal(trim(variable.description), '')
+        set-field(entry, 'description', from-text(variable.description))
+
+      case variable.sensitive
+        set-field(entry, 'sensitive', from-boolean(true))
+
+      sift variable.default-json
+        case some
+          sift try-parse-json(value)
+            case okay
+              set-field
+                bind value, entry
+                bind key, 'default'
+                bind field, to-dynamic(value, true)
+            case error
+              void
+        case none
+          void
+
+      set-field(variable-block, variable.name, entry)
+
+    set-field(document, 'variable', variable-block)
+
+  case is-above(stack.resources.length, 0)
+    firm resource-block, make-object()
+
+    walk stack.resources
+      take resource
+      firm existing-bucket, get-field(resource-block, resource.resource-type)
+      firm type-bucket
+        fork
+          case is-object(existing-bucket)
+            existing-bucket
+          miss
+            make-object()
+      firm body, to-dynamic(parse-json-object-or-empty(resource.attributes-json), true)
+
+      case is-above(resource.depends-on.length, 0)
+        firm dependency-array, make-array()
+
+        walk resource.depends-on
+          take dependency
+          push-item(dependency-array, from-text(dependency))
+
+        set-field(body, 'depends_on', dependency-array)
+
+      case resource.prevent-destroy
+        firm lifecycle, make-object()
+
+        set-field(lifecycle, 'prevent_destroy', from-boolean(true))
+        set-field(body, 'lifecycle', lifecycle)
+
+      set-field(type-bucket, resource.name, body)
+      set-field(resource-block, resource.resource-type, type-bucket)
+
+    set-field(document, 'resource', resource-block)
+
+  case is-above(stack.outputs.length, 0)
+    firm output-block, make-object()
+
+    walk stack.outputs
+      take output
+      firm entry, make-object()
+
+      set-field(entry, 'value', from-text(output.value-expression))
+
+      case is-unequal(trim(output.description), '')
+        set-field(entry, 'description', from-text(output.description))
+
+      case output.sensitive
+        set-field(entry, 'sensitive', from-boolean(true))
+
+      set-field(output-block, output.name, entry)
+
+    set-field(document, 'output', output-block)
+
+  back format(document)
+
+# OpenTofu CLI command action variants.
+form tofu-action
+  case tofu-init
+  case tofu-validate
+  case tofu-plan
+    link out-file, like text
+  case tofu-show-plan-json
+    link plan-file, like text
+  case tofu-apply
+    link plan-file, like text
+  case tofu-destroy
+  case tofu-output-json
+
+# True when `value` contains any ASCII control character (`< 32` or `127`).
+task has-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `raw-path` contains any `..` traversal path segment.
+task has-parent-traversal, mark private
+  take raw-path, like text
+  like boolean
+
+  firm segments, split(raw-path, '/')
+  flex index, 0
+
+  walk case, is-below(index, segments.length)
+    case is-equal(get(segments, index), '..')
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Validate an OpenTofu CLI path or plan argument, rejecting
+# leading `-` option injection (including `-auto-approve`, `-y`,
+# `--yes`), NUL/CR/LF/control bytes, backslashes, and `..`
+# traversal segments.
+task validate-tofu-path-argument
+  take label, like text
+  take raw-value, like text
+  take allow-absolute, like boolean
+  like result
+    like text
+    like text
+
+  firm trimmed, trim(raw-value)
+
+  case is-absent(trimmed)
+    back make okay, bind value, ''
+
+  case has-control-character(raw-value)
+    back make error, bind value, '{label} must not contain NUL, newline, or control characters'
+
+  case contains(trimmed, '\\')
+    back make error, bind value, '{label} must not contain backslash separators'
+
+  case starts-with(trimmed, '-')
+    back make error, bind value, '{label} must not start with "-" (option injection rejected)'
+
+  case has-parent-traversal(trimmed)
+    back make error, bind value, '{label} must not contain ".." path traversal segments'
+
+  case and(not(allow-absolute), starts-with(trimmed, '/'))
+    back make error, bind value, '{label} must be a relative path inside the working directory'
+
+  back make okay, bind value, trimmed
+
+# Assert the safety invariant that no assembled OpenTofu CLI
+# argument ever contains `-auto-approve`, `--auto-approve`, `-y`,
+# `--yes`, or control characters.
+task assert-no-auto-approve-argv
+  take arguments, like list, like text
+  like void
+
+  walk arguments
+    take argument
+
+    case has-control-character(argument)
+      halt defect
+        bind thing, 'tofu-arguments'
+        bind expected, 'OpenTofu CLI argument without control characters'
+
+    firm lowered, lower(trim(argument))
+
+    case
+      or
+        is-equal(lowered, '-auto-approve')
+        is-equal(lowered, '--auto-approve')
+        starts-with(lowered, '-auto-approve=')
+        starts-with(lowered, '--auto-approve=')
+        is-equal(lowered, '-y')
+        is-equal(lowered, '--yes')
+
+      halt defect
+        bind thing, 'tofu-arguments'
+        bind expected, 'human-reviewed OpenTofu arguments without auto-approve flags'
+
+# Build a safe OpenTofu CLI argument array for `action` in
+# `working-directory`, returning a typed `error` on leading `-`,
+# NUL/newline, or `..` traversal in any path argument.
+task build-tofu-arguments-safe
+  take action, like tofu-action
+  take working-directory, like text
+  like result
+    like list, like text
+    like text
+
+  firm checked-dir, validate-tofu-path-argument('working-directory', working-directory, true)
+  firm safe-dir
+    sift checked-dir
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
+
+  flex arguments, like list, like text
+    make list
+
+  case is-present(safe-dir)
+    arguments.push('-chdir={safe-dir}')
+
+  sift action
+    case tofu-init
+      arguments.push('init')
+      arguments.push('-input=false')
+    case tofu-validate
+      arguments.push('validate')
+      arguments.push('-json')
+
+    case tofu-plan
+      firm checked-out, validate-tofu-path-argument('out-file', out-file, false)
+      firm safe-out
+        sift checked-out
+          case okay
+            take value
+            value
+          case error
+            take reason
+            back make error, bind value, reason
+
+      arguments.push('plan')
+      arguments.push('-input=false')
+
+      case is-present(safe-out)
+        arguments.push('-out={safe-out}')
+
+    case tofu-show-plan-json
+      firm checked-plan, validate-tofu-path-argument('plan-file', plan-file, false)
+      firm safe-plan
+        sift checked-plan
+          case okay
+            take value
+            value
+          case error
+            take reason
+            back make error, bind value, reason
+
+      case is-absent(safe-plan)
+        back make error, bind value, 'plan-file must not be empty for tofu show -json'
+
+      arguments.push('show')
+      arguments.push('-json')
+      arguments.push(safe-plan)
+
+    case tofu-apply
+      firm checked-plan, validate-tofu-path-argument('plan-file', plan-file, false)
+      firm safe-plan
+        sift checked-plan
+          case okay
+            take value
+            value
+          case error
+            take reason
+            back make error, bind value, reason
+
+      arguments.push('apply')
+
+      case is-present(safe-plan)
+        arguments.push(safe-plan)
+
+    case tofu-destroy
+      arguments.push('destroy')
+    case tofu-output-json
+      arguments.push('output')
+      arguments.push('-json')
+
+  assert-no-auto-approve-argv(arguments)
+  back make okay, bind value, arguments
+
+# Build a safe OpenTofu CLI argument array for `action` in
+# `working-directory`. Halts with `defect` on option injection,
+# traversal, or any auto-approve flag.
+task build-tofu-arguments
+  take action, like tofu-action
+  take working-directory, like text
+  like list, like text
+
+  sift build-tofu-arguments-safe(action, working-directory)
+    case okay
+      take arguments
+      back arguments
+    case error
+      take reason
+      halt defect
+        bind thing, 'tofu-arguments'
+        bind expected, reason
+
+# Classification of a single resource change in an OpenTofu
+# plan.
+form plan-change-kind
+  case no-op
+  case create
+  case update
+  case replace
+  case destroy
+
+# Single parsed resource change entry from `tofu show -json`.
+form resource-plan-change
+  link address, like text
+  link resource-type, like text
+  link kind, like plan-change-kind
+
+# Aggregated diff summary parsed from `tofu show -json`.
+form infra-plan-summary
+  link create-count, like number
+  link update-count, like number
+  link replace-count, like number
+  link destroy-count, like number
+  link no-op-count, like number
+  link has-destructive-changes, like boolean
+  link changes, like list, like resource-plan-change
+
+# Classify an OpenTofu `change.actions` JSON string array into a
+# `plan-change-kind`.
+task classify-plan-actions, mark private
+  take actions, like data
+  like plan-change-kind
+
+  flex has-create, false
+  flex has-update, false
+  flex has-delete, false
+
+  sift actions.items()
+    case some
+      take elements
+
+      walk elements
+        take element
+
+        sift element.as-text()
+          case some
+            take action-name
+
+            sift action-name
+              case 'create'
+                save has-create, true
+              case 'update'
+                save has-update, true
+              case 'delete'
+                save has-delete, true
+              miss void
+          case none
+            void
+    case none
+      void
+
+  case and(has-delete, has-create)
+    back make plan-change-kind.replace
+  case has-delete
+    back make plan-change-kind.destroy
+  case has-create
+    back make plan-change-kind.create
+  case has-update
+    back make plan-change-kind.update
+
+  back make plan-change-kind.no-op
+
+# Safely parse JSON text, converting any `json-mismatch` halt into
+# a typed `error` result.
+task try-parse-json, mark private
+  take source, like text
+  like result
+    like data
+    like text
+
+  fork
+    mark unsafe
+    firm value, from-dynamic(parse(source), true)
+    back
+      make okay
+        bind value, value
+
+  halt take
+    take problem
+    back
+      make error
+        bind value, 'malformed plan JSON'
+
+# Read a text field from a typed `data` object, defaulting to empty text.
+task read-plan-text-field, mark private
+  take object, like data
+  take field-name, like text
+  like text
+
+  sift object.get(field-name)
+    case some
+      take field-value
+      back field-value.as-text().unwrap-or('')
+    case none
+      back ''
+
+# Parse `tofu show -json` output into a typed
+# `infra-plan-summary`.
+task parse-tofu-plan-json
+  take plan-json, like text
+  like result
+    like infra-plan-summary
+    like text
+
+  firm trimmed, trim(plan-json)
+
+  case is-absent(trimmed)
+    back
+      make error
+        bind value, 'plan JSON input is empty'
+
+  firm parsed-result, try-parse-json(trimmed)
+  firm parsed
+    sift parsed-result
+      case okay
+        value
+      case error
+        back
+          make error
+            bind value, value
+
+  case not(parsed.is-hash())
+    back
+      make error
+        bind value, 'plan JSON root must be an object'
+
+  flex create-count, 0
+  flex update-count, 0
+  flex replace-count, 0
+  flex destroy-count, 0
+  flex no-op-count, 0
+  flex has-destructive-changes, false
+  flex changes, like list, like resource-plan-change
+    make list
+
+  firm resource-changes-maybe, parsed.get('resource_changes')
+  flex resource-changes, like data
+    make data.blank
+
+  sift resource-changes-maybe
+    case some
+      take found
+      save resource-changes, found
+    case none
+      void
+
+  case resource-changes.is-blank()
+    firm empty-summary
+      make infra-plan-summary
+        bind create-count, create-count
+        bind update-count, update-count
+        bind replace-count, replace-count
+        bind destroy-count, destroy-count
+        bind no-op-count, no-op-count
+        bind has-destructive-changes, has-destructive-changes
+        bind changes, changes
+
+    back
+      make okay
+        bind value, empty-summary
+
+  case not(resource-changes.is-array())
+    back
+      make error
+        bind value, 'resource_changes must be an array'
+
+  sift resource-changes.items()
+    case some
+      take entries
+
+      walk entries
+        take entry
+        firm address, read-plan-text-field(entry, 'address')
+        firm resource-type, read-plan-text-field(entry, 'type')
+        flex kind, make plan-change-kind.no-op
+
+        sift entry.get('change')
+          case some
+            take change-object
+            sift change-object.get('actions')
+              case some
+                take actions
+                case actions.is-array()
+                  save kind, classify-plan-actions(actions)
+              case none
+                void
+          case none
+            void
+
+        sift kind
+          case create
+            save create-count, add(create-count, 1)
+          case update
+            save update-count, add(update-count, 1)
+          case replace
+            save replace-count, add(replace-count, 1)
+            save has-destructive-changes, true
+          case destroy
+            save destroy-count, add(destroy-count, 1)
+            save has-destructive-changes, true
+          case no-op
+            save no-op-count, add(no-op-count, 1)
+
+        firm change-entry
+          make resource-plan-change
+            bind address, address
+            bind resource-type, resource-type
+            bind kind, kind
+
+        changes.push(change-entry)
+    case none
+      void
+
+  firm summary
+    make infra-plan-summary
+      bind create-count, create-count
+      bind update-count, update-count
+      bind replace-count, replace-count
+      bind destroy-count, destroy-count
+      bind no-op-count, no-op-count
+      bind has-destructive-changes, has-destructive-changes
+      bind changes, changes
+
+  back
+    make okay
+      bind value, summary
+
+# Captured result of running an OpenTofu CLI subprocess.
+form tofu-command-result
+  link succeeded, like boolean
+  link exit-code, like number
+  link stdout, like text
+  link stderr, like text
+  link arguments, like list, like text
+
+# Compile `stack` into deterministic `.tf.json` and write it
+# atomically to `<output-directory>/<file-name>`.
+task write-stack-to-disk, mark async
+  take stack, like infra-stack
+  take output-directory, like text
+  take file-name, like text, fall 'main.tf.json'
+  like result
+    like text
+    like text
+
+  firm checked-dir, validate-tofu-path-argument('output-directory', output-directory, true)
+
+  sift checked-dir
+    case error
+      take reason
+      back make error, bind value, reason
+    case okay
+      take ignored
+      read ignored
+
+  firm checked-file, validate-tofu-path-argument('file-name', file-name, false)
+  firm safe-file-name
+    sift checked-file
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
+
+  case
+    or
+      is-absent(safe-file-name)
+      contains(safe-file-name, '/')
+      contains(safe-file-name, '\\')
+
+    back make error, bind value, 'file-name must be a single non-empty filename without directory separators'
+
+  firm compiled, compile-tofu-json(stack)
+  firm output-path, path-join(output-directory, safe-file-name)
+  firm options
+    make write-options
+      bind create-directories, true
+      bind atomic, true
+  firm write-outcome, write-text(output-path, compiled, options, wait true)
+
+  sift write-outcome
+    case okay
+      back make okay, bind value, output-path
+    case error
+      back make error, bind value, 'failed to write stack file: {output-path}'
+
+# Execute one OpenTofu CLI action using `build-tofu-arguments-safe`.
+# Never passes `-auto-approve`, `-y`, or `--yes`.
+task execute-tofu-action, mark async
+  mark private
+  take action, like tofu-action
+  take working-directory, like text
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  firm clean-binary, trim(binary-path)
+
+  case
+    or
+      is-absent(clean-binary)
+      has-control-character(binary-path)
+      starts-with(clean-binary, '-')
+
+    back make error, bind value, 'invalid OpenTofu binary path'
+
+  firm args-outcome, build-tofu-arguments-safe(action, working-directory)
+  firm arguments
+    sift args-outcome
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
+
+  flex empty-environment
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+    assert-no-auto-approve-argv(arguments)
+
+    firm process-result
+      run-subprocess
+        bind command, clean-binary
+        bind argument-list, arguments
+        bind directory, ''
+        bind environment, empty-environment
+        bind limit, timeout-milliseconds
+        bind group, false
+        wait true
+    firm command-result
+      make tofu-command-result
+        bind succeeded, is-equal(process-result.code, 0)
+        bind exit-code, process-result.code
+        bind stdout, process-result.output
+        bind stderr, process-result.error
+        bind arguments, arguments
+
+    back make okay, bind value, command-result
+
+  halt take
+    take problem
+    back make error, bind value, problem.note
+
+# Run `tofu -chdir=<working-directory> validate -json`.
+task execute-tofu-validate, mark async
+  take working-directory, like text
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  back
+    execute-tofu-action
+      bind action, make tofu-action.tofu-validate
+      bind working-directory, working-directory
+      bind binary-path, binary-path
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
+
+# Run `tofu -chdir=<working-directory> plan -input=false [-out=<out-file>]`.
+task execute-tofu-plan, mark async
+  take working-directory, like text
+  take out-file, like text, fall ''
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  back
+    execute-tofu-action
+      bind action, make tofu-action.tofu-plan, bind out-file, out-file
+      bind working-directory, working-directory
+      bind binary-path, binary-path
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
+
+# Run `tofu -chdir=<working-directory> apply [<plan-file>]`.
+# Never passes `-auto-approve`, `-y`, or `--yes`.
+task execute-tofu-apply, mark async
+  take working-directory, like text
+  take plan-file, like text, fall ''
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  back
+    execute-tofu-action
+      bind action, make tofu-action.tofu-apply, bind plan-file, plan-file
+      bind working-directory, working-directory
+      bind binary-path, binary-path
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true

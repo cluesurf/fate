@@ -72,15 +72,7 @@ load @fate/base/file/blocking
   find read, name read-path
   find list, name list-folder
   find entry-kind
-  find write-path
-  find rename-path
   find resolve-real
-
-load @fate/base/file/create
-  find make-folder
-
-load @fate/base/file/remove
-  find remove-all
 
 load @fate/base/cryptography/digest
   find digest-sha256-text
@@ -107,9 +99,6 @@ load @fate/base/json
   find array-size, name json-array-size
   find array-item, name json-array-item
   find object-keys, name json-keys
-
-load @fate/base/json/indent
-  find stringify-indented
 
 load @fate/base/float
   find round-down
@@ -371,38 +360,62 @@ load @fate/test/simulate
 load @fate/test/interleaving
   find build-dpor-replay-command
 
+load @fate/test/cache/verdict-store
+  find classify-test-effect-tier
+  find effect-tier-is-cacheable
+  find lookup-disk-backed-pass-verdict
+  find make-persistent-verdict-store
+  find persisted-pass-verdict
+  find persistent-verdict-store
+  find record-and-persist-test-verdict
+  find test-effect-profile
+  find test-effect-tier
+  find verdict-cache-key-input
+
+load @fate/test/cache/reverse-closure
+  find build-reverse-closure-from-dependencies
+  find change-impact-input
+  find make-test-selection-request
+  find persist-reverse-closure-on-disk
+  find plan-split-replay
+  find read-reverse-closure-from-disk
+  find reverse-closure-graph
+  find select-affected-tests
+  find split-replay-plan
+  find test-replay-candidate
+  find test-selection-outcome
+
+load @fate/test/cache/test-roll
+  find append-test-roll-on-disk
+  find read-test-timings-from-disk
+  find test-roll-event
+  find test-timing-event
+  find test-timing-record
+  find test-verdict-event
+  find test-verdict-record
+
 # ---- this run's own state ----
 # the readers and the session every file of one project root of
 # the run is compiled with. At a workspace (a deck.term with
 # `deck
 # ./x` members) each member is a root of its own, with its own
 # readers, graph, session and caches, and `base` is the root the
-# run was asked for, which the printed paths are relative to a
-# single verified PASS verdict stored across `term test` runs
-# for a pure test file
-form cached-verdict
-  link total, like number
-  link held, like number
-  link proved, like boolean
-  link printed, like list text
-  link cases, like list text
-
-# per-member shared verdict cache state across a round's test
-# pool
+# run was asked for, which the printed paths are relative to.
+#
+# Per-member shared 4-tier verdict cache state backed by
+# `@fate/test/cache/verdict-store` (immutable `.beam` shards +
+# fail-closed `.revoked` tombstones) and
+# `@fate/test/cache/test-roll`.
 form verdict-cache-state, mark shared
   link enabled, like boolean
   link directory, like text
-  link pending, like hash text, cached-verdict
-  link keys, like hash text, text
-  link hits, like hash text, cached-verdict
+  link store, like persistent-verdict-store
+  link key-inputs, like hash text, verdict-cache-key-input
+  link hits, like hash text, persisted-pass-verdict
+  link tiers, like hash text, test-effect-tier
+  link roll-events, like list test-roll-event
+  link revocations, like number
   link dirty, like boolean
-
-form verdict-sequence-counter, mark shared
-  link count, like number
-
-firm verdict-write-sequence
-  make verdict-sequence-counter
-    bind count, 0
 
 # observability counters for verdict caching and parallel unit
 # pre-warming
@@ -414,6 +427,21 @@ form test-cache-stats, mark shared
   link prewarm-units, like number
   link snapshot-loaded, like boolean
 
+  link revocations, like number
+    fall 0
+
+  link pure-count, like number
+    fall 0
+
+  link target-pure-count, like number
+    fall 0
+
+  link sandboxed-count, like number
+    fall 0
+
+  link host-effectful-count, like number
+    fall 0
+
 firm last-test-cache-stats
   make test-cache-stats
     bind hits, 0
@@ -422,6 +450,11 @@ firm last-test-cache-stats
     bind bypassed, 0
     bind prewarm-units, 0
     bind snapshot-loaded, false
+    bind revocations, 0
+    bind pure-count, 0
+    bind target-pure-count, 0
+    bind sandboxed-count, 0
+    bind host-effectful-count, 0
 
 task read-last-test-cache-stats
   like test-cache-stats
@@ -500,6 +533,12 @@ form test-context
   link report-log, like report-event-log
   link agent-collector, like agent-test-collector
   link temporary-directories, like hash text, text
+
+  link changed, like boolean
+    fall false
+
+  link all-reaching, like boolean
+    fall false
 
 # one project root of the run and the test files collected under
 # it
@@ -752,6 +791,16 @@ form test-ask
   # compare Rust and Node/TypeScript test runs side-by-side
   # (`--compare`)
   link compare, like boolean
+    need false
+
+  # run only tests affected by changed units via reverse-closure
+  # (`--changed`)
+  link changed, like boolean
+    need false
+
+  # confirm wide reverse-closure runs reaching > 500 tests
+  # (`--all-reaching`)
+  link all-reaching, like boolean
     need false
 
 task simulation-text-option, mark private
@@ -1793,56 +1842,25 @@ task turn-ms, mark private
     subtract subtract(now-monotonic().to-milliseconds(), turn.started)
       turn.waited
 
-# ---- the seconds each file last ran, a cache ----
-# where the seconds each test file last ran are kept:
-# `{ <env>: { <path relative to the root>: seconds } }`
-task seconds-path, mark private
+# ---- test cache directory & crash-safe `test.roll` timings ----
+
+# Canonical per-project test cache root
+# (`<project-cache-dir>/test`).
+task test-cache-directory, mark private
   take root, like text
   like text
 
-  back
-    join-path(join-path(project-cache-dir(root), 'test'), 'seconds.json')
+  back join-path(project-cache-dir(root), 'test')
 
-# the kept times of one env, in milliseconds (the seconds'
-# order), none when there are none or they cannot be read. A
-# time that is not a number of 0 or more is not kept
+# Read kept per-file timings for `env` in milliseconds from
+# `<cache>/test/test.roll` with automatic read-only fallback to
+# legacy `seconds.json`.
 task read-seconds, mark private
-  take path, like text
+  take cache-directory, like text
   take env, like text
   like hash text, number
 
-  flex table, make hash
-
-  fork
-    mark unsafe
-    flex kept, parse-json(read-path(path))
-
-    case json-is-object(kept)
-      flex own, json-field(kept, env)
-
-      case json-is-object(own)
-        walk json-keys(own)
-          take rel, like text
-
-          flex value, json-field(own, rel)
-
-          case is-equal(json-kind(value), 'number')
-            flex seconds, json-as-number(value)
-
-            case
-              and
-                is-finite(seconds)
-                not(is-below(seconds, 0.0))
-
-              table.set rel
-                float-to-number(round-down(add(multiply(seconds, 1000.0), 0.5)))
-
-  halt take
-    take problem
-
-    save table, make hash
-
-  back table
+  back read-test-timings-from-disk(cache-directory, env)
 
 # a file's last time in a table, -1 when it was never timed
 task seconds-at, mark private
@@ -1852,20 +1870,19 @@ task seconds-at, mark private
 
   back table.get-or(rel, -1)
 
-# a round's times of one root's files kept for its env over what
-# the cache holds now, written whole by a rename. The pool times
-# each file by its path relative to `base`, the root the run was
-# asked for, and the cache keeps it relative to `root`, its own
-# project root, so a run inside the member reads the same
-# seconds. Only a cache: a write that fails is left
-task keep-seconds, mark private
-  take path, like text
+# Append a round's timing observations and verdict events
+# atomically to `<cache>/test/test.roll` via
+# `@fate/test/cache/test-roll`.
+task keep-seconds
+  mark async
+  mark private
+  take cache-directory, like text
   take env, like text
   take timed, like list timed-ms
+  take extra-events, like list test-roll-event
   take root, like text
   take base, like text
   take files, like list text
-  like void
 
   fork
     mark unsafe
@@ -1877,94 +1894,70 @@ task keep-seconds, mark private
 
       mine.set relative-path(base, file), relative-path(root, file)
 
-    flex kept, json-object()
+    firm now-epoch, now-instant().to-epoch-milliseconds()
+    firm writer-id, 'fate-test-{own-process().id}'
 
-    fork
-      mark unsafe
-      save kept, parse-json(read-path(path))
-
-    halt take
-      take problem
-
-      save kept, json-object()
-
-    case not(json-is-object(kept))
-      save kept, json-object()
-
-    flex own, json-field(kept, env)
-
-    case not(json-is-object(own))
-      save own, json-object()
+    flex events, like list test-roll-event
+      make list
 
     walk timed
       take one, like timed-ms
 
-      flex own-rel, mine.get-or one.rel, ''
+      firm own-rel, mine.get-or one.rel, ''
 
       case is-present(own-rel)
-        json-set(own, own-rel, json-number(multiply(to-decimal(one.ms), 0.001)))
+        events.push
+          make test-timing-event
+            bind timing
+              make test-timing-record
+                bind environment, env
+                bind relative-path, own-rel
+                bind milliseconds, one.ms
+                bind recorded-epoch-milliseconds, now-epoch
+                bind writer-identifier, writer-id
 
-    json-set(kept, env, own)
-    make-folder(directory-of(path))
+    walk extra-events
+      take extra-event
 
-    flex part, '{path}.{own-process().id}.part'
+      events.push(extra-event)
 
-    case write-path(part, '{stringify-indented(kept, 2)}\n')
-      rename-path(part, path)
+    case is-above(events.length, 0)
+      append-test-roll-on-disk
+        bind directory, cache-directory
+        bind events
+        wait true
 
   halt take
     take problem
 
     flex left, 0
 
-# ---- sound cross-run test-verdict cache & parallel unit pre-warming ----
+# ---- 4-tier persistent `.beam` verdict cache & reverse-closure ----
 # Soundness criteria for cached PASS replay:
 #
-# 1. Bypassed automatically on `--no-cache`, `TERM_NO_TEST_CACHE`, `--watch`/`--ride`,
-#    `--update`/`--commit`, `--filter`, `--case`, native backends, `--merged`, and
-#    control files (`test/case/`).
-# 2. Only clean PASS verdicts (zero failures, zero compile errors, zero dynamic skips)
-#    are ever stored; failing or broken tests are NEVER cached.
-# 3. Every module in the test file's full transitive `.term` closure is inspected:
-#    - Explicit opt-out `# no-test-cache` in any module marks the test uncacheable.
-#    - `@fate/base/*` imports must belong to the strict pure deterministic allowlist
-#      (rejecting `file`, `process`, `environment`, `network`, `clock`, `time`, `random`,
-#      `cryptography/random`, `terminal`, `machine`, `console`, `task`, `channel`, etc.).
-#    - Non-`@fate/base` modules must contain NO top-level `dock` or `bind` declarations
-#      (the only host-interop escape hatches in Term) and no `@fate/command` /
-#      `@fate/language-server` / `@fate/test/self` imports.
-#    Thus any integration test that touches the filesystem, spawns `host/line.js`, reads
-#    external fixtures, inspects env/clock, or uses random/network APIs is automatically
-#    marked uncacheable and always executes live.
-# 4. Verdict key hashes: schema version, compiler versions (`unit` + global), Node runtime
-#    version, test bundler epoch + esbuild pin, target env, relative test path, role/lean
-#    flags, project manifests (`deck`/`lock`/`role` + tsconfig `dock-key`), companion
-#    snapshot file content, and sorted `(file, sha256(text))` for EVERY transitive module.
+# 1. Bypassed automatically on `--no-cache`, `TERM_NO_TEST_CACHE`,
+#    `--watch`/`--ride`, `--update`/`--commit`, `--filter`,
+#    `--case`, `--compare`, `--simulate`, `--dpor`, `--merged`,
+#    and control files (`test/case/`).
+# 2. Active across BOTH Node and native Rust runs!
+# 3. Every test file's full transitive closure is classified into
+#    one of 4 strict effect tiers via `@fate/test/cache/verdict-store`:
+#    - `pure`: deterministic pure closure (`ambient-capabilities == 0`)
+#    - `target-pure`: target/ABI/layout-sensitive closure (`ambient-capabilities == 0`)
+#    - `sandboxed`: virtual-sandbox closure (`ambient-capabilities == 0`)
+#    - `host-effectful`: any ambient capability, host I/O, `dock`/`bind`,
+#      or `# no-test-cache` -> NEVER cached!
+# 4. Immutable sharded `.beam` pass verdicts are stored under
+#    `<cache>/test/verdict/shards/<prefix>/<key>.beam` keyed by
+#    `(compiler-digest, target, transitive-cone-digests,
+#      shim-digests, seed-span, timeout)`.
+# 5. Any failure writes a fail-closed `.revoked` shard tombstone
+#    immediately (`revoke-only`).
 task verdict-store-directory, mark private
   take root, like text
   like text
 
-  back join-path(join-path(project-cache-dir(root), 'test'), 'verdict')
-
-task verdict-bucket-directory, mark private
-  take store-directory, like text
-  take key, like text
-  like text
-
-  flex prefix, '00'
-
-  case is-minimum(rune-count(key), 2)
-    save prefix, substring(key, 0, 2)
-
-  back join-path(store-directory, prefix)
-
-task verdict-entry-path, mark private
-  take store-directory, like text
-  take key, like text
-  like text
-
-  back
-    join-path(verdict-bucket-directory(store-directory, key), '{key}.json')
+  back join-path(test-cache-directory(root), 'verdict')
 
 task no-dynamic, mark private
   like unknown
@@ -2007,202 +2000,6 @@ task no-cache-asked, mark private
 
   back false
 
-task read-single-verdict, mark private
-  take store-directory, like text
-  take key, like text
-  like maybe cached-verdict
-
-  flex entry-path, verdict-entry-path(store-directory, key)
-
-  case not(exists(entry-path))
-    back make none
-
-  flex found, like maybe cached-verdict
-    make none
-
-  fork
-    mark unsafe
-    flex entry, parse-json(read-path(entry-path))
-
-    case json-is-object(entry)
-      flex schema-value, json-field(entry, 'schema')
-      flex stored-key, json-field(entry, 'key')
-      flex total-val, json-field(entry, 'total')
-      flex held-val, json-field(entry, 'held')
-      flex proved-val, json-field(entry, 'proved')
-
-      case
-        and
-          is-equal(json-kind(schema-value), 'number')
-          is-equal(float-to-number(round-down(add(json-as-number(schema-value), 0.5))), 1)
-          json-is-text(stored-key)
-          is-equal(json-as-text(stored-key), key)
-          is-equal(json-kind(total-val), 'number')
-          is-equal(json-kind(held-val), 'number')
-          is-equal(json-kind(proved-val), 'boolean')
-
-        flex total
-          float-to-number(round-down(add(json-as-number(total-val), 0.5)))
-
-        flex held
-          float-to-number(round-down(add(json-as-number(held-val), 0.5)))
-
-        flex proved, json-as-boolean(proved-val)
-
-        flex printed, like list text
-          make list
-
-        flex raw-printed, json-field(entry, 'printed')
-
-        case json-is-array(raw-printed)
-          flex count, json-array-size(raw-printed)
-          flex at, 0
-
-          walk case, is-below(at, count)
-            flex line-val, json-array-item(raw-printed, at)
-
-            case json-is-text(line-val)
-              printed.push(json-as-text(line-val))
-
-            save at, add(at, 1)
-
-        flex cases, like list text
-          make list
-
-        flex raw-cases, json-field(entry, 'cases')
-
-        case json-is-array(raw-cases)
-          flex case-count, json-array-size(raw-cases)
-          flex case-at, 0
-
-          walk case, is-below(case-at, case-count)
-            flex case-val, json-array-item(raw-cases, case-at)
-
-            case json-is-text(case-val)
-              cases.push(json-as-text(case-val))
-
-            save case-at, add(case-at, 1)
-
-        save found
-          make some
-            make cached-verdict
-              bind total
-              bind held
-              bind proved
-              bind printed
-              bind cases
-
-  halt take
-    take problem
-
-    save found, make none
-
-  back found
-
-task prune-verdict-bucket, mark private
-  take bucket-directory, like text
-  take keep-name, like text
-  like void
-
-  fork
-    mark unsafe
-    flex entries, list-folder(bucket-directory)
-
-    case is-above(entries.length, 40)
-      flex removable, like list text
-        make list
-
-      walk entries
-        take entry
-
-        case
-          and
-            ends-with(entry.name, '.json')
-            is-unequal(entry.name, keep-name)
-
-          removable.push(entry.name)
-
-      flex sorted-names, list-sort(removable, text-order)
-      flex overflow, subtract(entries.length, 32)
-      flex index, 0
-
-      walk case
-        and
-          is-below(index, overflow)
-          is-below(index, sorted-names.length)
-
-        remove-all(join-path(bucket-directory, get(sorted-names, index)))
-
-        save index, add(index, 1)
-
-  halt take
-    take problem
-
-    flex ignored, 0
-
-task write-single-verdict, mark private
-  take store-directory, like text
-  take key, like text
-  take verdict, like cached-verdict
-  like void
-
-  fork
-    mark unsafe
-    flex entry, json-object()
-
-    json-set(entry, 'schema', json-number(1.0))
-    json-set(entry, 'key', json-text-val(key))
-    json-set(entry, 'total', json-number(to-decimal(verdict.total)))
-    json-set(entry, 'held', json-number(to-decimal(verdict.held)))
-    json-set(entry, 'proved', json-bool(verdict.proved))
-
-    flex lines, json-array()
-
-    walk verdict.printed
-      take line
-
-      save lines, json-push(lines, json-text-val(line))
-
-    json-set(entry, 'printed', lines)
-
-    flex case-lines, json-array()
-
-    walk verdict.cases
-      take case-line-text
-
-      save case-lines, json-push(case-lines, json-text-val(case-line-text))
-
-    json-set(entry, 'cases', case-lines)
-
-    flex bucket-directory, verdict-bucket-directory(store-directory, key)
-    flex entry-path, verdict-entry-path(store-directory, key)
-
-    make-folder(bucket-directory)
-
-    save verdict-write-sequence.count, add(verdict-write-sequence.count, 1)
-
-    flex temporary-path
-      '{entry-path}.{own-process().id}.{verdict-write-sequence.count}.part'
-
-    case write-path(temporary-path, '{stringify-indented(entry, 2)}\n')
-      rename-path(temporary-path, entry-path)
-      prune-verdict-bucket(bucket-directory, '{key}.json')
-
-  halt take
-    take problem
-
-    flex left, 0
-
-task write-pending-verdicts, mark private
-  take store-directory, like text
-  take pending, like hash text, cached-verdict
-  like void
-
-  walk pending.keys()
-    take key
-
-    write-single-verdict(store-directory, key, pending.get(key))
-
 task role-label-of, mark private
   take reader, like role-reader
   take file, like text
@@ -2235,41 +2032,143 @@ task stdlib-base-subpath, mark private
 
   back ''
 
+task strip-source-extension, mark private
+  take subpath, like text
+  like text
+
+  case
+    or
+      ends-with(subpath, '.fate')
+      ends-with(subpath, '.term')
+      ends-with(subpath, '.tree')
+
+    back substring(subpath, 0, subtract(rune-count(subpath), 5))
+
+  back subpath
+
 task is-pure-stdlib-module, mark private
   take subpath, like text
   like boolean
 
-  flex clean, subpath
-
-  case
-    or
-      ends-with(clean, '.fate')
-      ends-with(clean, '.term')
-      ends-with(clean, '.tree')
-
-    save clean, substring(clean, 0, subtract(rune-count(clean), 5))
+  firm clean, strip-source-extension(subpath)
 
   case starts-with(clean, 'cryptography/random')
     back false
 
-  flex slash, index-of(clean, '/')
+  firm slash, index-of(clean, '/')
   flex head, clean
 
   case not(is-below(slash, 0))
-    save head, substring(clean, 0, slash)
+    save head
+      substring
+        bind value, clean
+        bind start-index, 0
+        bind end-index, slash
 
   walk
     make list
-      'base', 'bit', 'buffer', 'bytes', 'compare', 'cryptography', 'equal', 'exception'
-      'float', 'format', 'hash', 'json', 'list', 'math', 'maybe', 'number'
-      'ordering', 'pair', 'path', 'pattern', 'result', 'rune', 'set', 'text'
-      'truth', 'unit', 'url'
+      'algorithm', 'arithmetic', 'base', 'bit'
+      'bitset', 'boolean', 'byte-builder', 'bytes'
+      'code', 'collection', 'color', 'compare'
+      'complex', 'compression', 'count', 'cryptography'
+      'csv', 'decimal', 'encoding', 'equal'
+      'error', 'exception', 'float', 'float-deterministic'
+      'format', 'gzip', 'hash', 'identifier'
+      'integer', 'json', 'lace', 'list'
+      'mask', 'math', 'maybe', 'mill'
+      'number', 'ordering', 'pair', 'parser'
+      'path', 'pattern', 'plain-date', 'range'
+      'rational', 'regex', 'result', 'rune'
+      'set', 'sorted', 'statistics', 'text'
+      'text-builder', 'toml', 'tone', 'tree'
+      'truth', 'unit', 'url', 'wire'
+      'zstd'
     take allowed
 
     case is-equal(head, allowed)
       back true
 
   back false
+
+task is-target-layout-stdlib-module, mark private
+  take subpath, like text
+  like boolean
+
+  firm clean, strip-source-extension(subpath)
+  firm slash, index-of(clean, '/')
+  flex head, clean
+
+  case not(is-below(slash, 0))
+    save head
+      substring
+        bind value, clean
+        bind start-index, 0
+        bind end-index, slash
+
+  sift head
+    case 'arena'
+      back true
+    case 'buffer'
+      back true
+    case 'memory'
+      back true
+    case 'simd'
+      back true
+    miss back false
+
+task host-effect-for-stdlib-module, mark private
+  take subpath, like text
+  like text
+
+  firm clean, strip-source-extension(subpath)
+
+  case starts-with(clean, 'cryptography/random')
+    back 'host-random'
+
+  firm slash, index-of(clean, '/')
+  flex head, clean
+
+  case not(is-below(slash, 0))
+    save head
+      substring
+        bind value, clean
+        bind start-index, 0
+        bind end-index, slash
+
+  sift head
+    case 'file'
+      back 'host-fs'
+    case 'directory'
+      back 'host-fs'
+    case 'confined-directory'
+      back 'host-fs'
+    case 'network'
+      back 'host-net'
+    case 'socket'
+      back 'host-net'
+    case 'websocket'
+      back 'host-net'
+    case 'ssl'
+      back 'host-net'
+    case 'process'
+      back 'host-process'
+    case 'command'
+      back 'host-process'
+    case 'environment'
+      back 'host-env'
+    case 'clock'
+      back 'host-clock'
+    case 'time'
+      back 'host-clock'
+    case 'date'
+      back 'host-clock'
+    case 'calendar'
+      back 'host-clock'
+    case 'timezone'
+      back 'host-clock'
+    case 'random'
+      back 'host-random'
+    miss back 'io'
 
 task has-column-zero-keyword, mark private
   take body, like text
@@ -2294,29 +2193,309 @@ task has-column-zero-keyword, mark private
 
   back false
 
-task has-impure-surface, mark private
-  take body, like text
+task is-sandbox-test-module-path, mark private
+  take file-path, like text
   like boolean
 
-  case text-contains(body, '# no-test-cache')
-    back true
+  back
+    or
+      text-contains(file-path, '/deck/test/code/simulate')
+      text-contains(file-path, '/@fate/test/code/simulate')
+      text-contains(file-path, '/deck/test/code/deterministic-sim')
+      text-contains(file-path, '/deck/test/code/seeded-random')
+      text-contains(file-path, '/deck/test/code/choice-tape')
+      text-contains(file-path, '/deck/test/code/clock.')
+      text-contains(file-path, '/deck/test/code/mock.')
+      text-contains(file-path, '/deck/test/code/interleaving')
+
+task is-target-layout-module-path, mark private
+  take file-path, like text
+  like boolean
+
+  back
+    or
+      text-contains(file-path, '/deck/platform/code/ffi/')
+      text-contains(file-path, '/@fate/platform/code/ffi/')
+      text-contains(file-path, '/deck/machine/code/')
+      text-contains(file-path, '/@fate/machine/code/')
+
+# Build a typed `test-effect-profile` from a test's transitive
+# module closure and classify it into `pure`, `target-pure`,
+# `sandboxed` (`ambient-capabilities == 0`), or `host-effectful`
+# (never cached) via `@fate/test/cache/verdict-store`.
+task classify-test-closure-effect-tier
+  take test-identifier, like text
+  take module-paths, like list text
+  take module-texts, like list text
+  like test-effect-tier
+
+  flex declared-effects, like list text
+    make list
+
+  flex uses-target-layout, false
+  flex uses-virtual-sandbox, false
+  flex ambient-capabilities, 0
+  flex index, 0
+
+  walk case, is-below(index, module-paths.length)
+    firm module-path, module-paths.get(index)
+    flex module-body, ''
+
+    case is-below(index, module-texts.length)
+      save module-body, module-texts.get(index)
+
+    firm base-subpath, stdlib-base-subpath(module-path)
+
+    fork
+      case is-present(base-subpath)
+        fork
+          case is-pure-stdlib-module(base-subpath)
+            void
+          case is-target-layout-stdlib-module(base-subpath)
+            save uses-target-layout, true
+
+            declared-effects.push('target-layout')
+          miss
+            save ambient-capabilities, add(ambient-capabilities, 1)
+
+            declared-effects.push(host-effect-for-stdlib-module(base-subpath))
+      miss
+        case text-contains(module-body, '# no-test-cache')
+          save ambient-capabilities, add(ambient-capabilities, 1)
+
+          declared-effects.push('ambient')
+
+        case text-contains(module-body, '# test-tier: host-effectful')
+          save ambient-capabilities, add(ambient-capabilities, 1)
+
+          declared-effects.push('ambient')
+
+        case text-contains(module-body, '# test-tier: sandboxed')
+          save uses-virtual-sandbox, true
+
+          declared-effects.push('sandboxed')
+
+        case text-contains(module-body, '# test-tier: target-pure')
+          save uses-target-layout, true
+
+          declared-effects.push('target-layout')
+
+        case
+          or
+            has-column-zero-keyword(module-body, 'dock')
+            has-column-zero-keyword(module-body, 'bind')
+
+          save ambient-capabilities, add(ambient-capabilities, 1)
+
+          declared-effects.push('ffi-host')
+
+        case
+          or
+            text-contains(module-body, 'load @fate/command')
+            text-contains(module-body, 'load @fate/language-server')
+            text-contains(module-body, 'load @fate/test/self')
+
+          save ambient-capabilities, add(ambient-capabilities, 1)
+
+          declared-effects.push('host-process')
+
+        case is-sandbox-test-module-path(module-path)
+          save uses-virtual-sandbox, true
+
+          declared-effects.push('sandboxed')
+
+        case is-target-layout-module-path(module-path)
+          save uses-target-layout, true
+
+          declared-effects.push('target-abi')
+
+    save index, add(index, 1)
+
+  firm profile
+    make test-effect-profile
+      bind test-identifier
+      bind declared-effects
+      bind uses-target-layout
+      bind uses-virtual-sandbox
+      bind ambient-capabilities
+
+  back classify-test-effect-tier(profile)
+
+# Run reverse-closure selection and split replay planning via
+# `@fate/test/cache/reverse-closure`, enforcing the fail-closed
+# `> 500` affected-test guard unless `all-reaching` is true.
+task select-changed-tests-with-guard
+  take graph, like reverse-closure-graph
+  take changes, like list change-impact-input
+  take all-reaching, like boolean
+  like test-selection-outcome
+
+  firm request, make-test-selection-request(changes, all-reaching)
+  back select-affected-tests(graph, request)
+
+task plan-changed-tests-selection
+  take graph, like reverse-closure-graph
+  take changes, like list change-impact-input
+  take all-reaching, like boolean
+  take store, like persistent-verdict-store
+  take candidates, like list test-replay-candidate
+  like split-replay-plan
+
+  firm request, make-test-selection-request(changes, all-reaching)
+
+  back
+    plan-split-replay
+      bind graph
+      bind selection-request, request
+      bind store
+      bind candidates
+
+task record-tier-stat, mark private
+  take tier, like test-effect-tier
+
+  sift tier
+    case pure
+      save last-test-cache-stats.pure-count
+        add(last-test-cache-stats.pure-count, 1)
+    case target-pure
+      save last-test-cache-stats.target-pure-count
+        add(last-test-cache-stats.target-pure-count, 1)
+    case sandboxed
+      save last-test-cache-stats.sandboxed-count
+        add(last-test-cache-stats.sandboxed-count, 1)
+    case host-effectful
+      save last-test-cache-stats.host-effectful-count
+        add(last-test-cache-stats.host-effectful-count, 1)
+
+task effective-timeout-milliseconds, mark private
+  take limit-seconds, like number
+  like number
+
+  case is-above(limit-seconds, 0)
+    back multiply(limit-seconds, 1000)
+
+  back 60000
+
+task effective-seed-span, mark private
+  take context, like test-context
+  like text
 
   case
     or
-      has-column-zero-keyword(body, 'dock')
-      has-column-zero-keyword(body, 'bind')
+      context.simulation-enabled
+      context.deterministic-enabled
+      context.dpor-enabled
 
-    back true
+    back 'seed={context.simulation-seed}|runs={context.simulation-runs}|mask={context.simulation-fault-mask}|dpor={context.dpor-max-schedules}'
 
-  case
-    or
-      text-contains(body, 'load @fate/command')
-      text-contains(body, 'load @fate/language-server')
-      text-contains(body, 'load @fate/test/self')
+  back 'default'
 
-    back true
+task record-file-verdict-pass, mark private
+  take context, like test-context
+  take file, like text
+  take rel, like text
+  take total-count, like number
+  take passed-count, like number
+  take proved, like boolean
+  take printed, like list text
+  take cases, like list text
+  take duration-milliseconds, like number
 
-  back false
+  firm vcache, context.verdict-cache
+  firm now-epoch, now-instant().to-epoch-milliseconds()
+  firm writer-id, 'fate-test-{own-process().id}'
+  flex content-hash, ''
+
+  case and(vcache.enabled, vcache.key-inputs.has(file))
+    firm key-input, vcache.key-inputs.get(file)
+
+    firm outcome
+      record-and-persist-test-verdict
+        bind store, vcache.store
+        bind key-input
+        bind passed, true
+        bind total-count
+        bind passed-count
+        bind proved
+        bind printed
+        bind cases
+        bind duration-milliseconds
+        bind recorded-epoch-milliseconds, now-epoch
+
+    save vcache.store, outcome.store
+    save content-hash, outcome.cache-key
+
+  vcache.roll-events.push
+    make test-verdict-event
+      bind verdict
+        make test-verdict-record
+          bind environment, env-key-of(context)
+          bind relative-path, relative-path(context.root, file)
+          bind passed, true
+          bind passed-count
+          bind failed-count, 0
+          bind duration-milliseconds
+          bind content-hash
+          bind writer-identifier, writer-id
+
+  save vcache.dirty, true
+
+task revoke-file-verdict-on-failure, mark private
+  take context, like test-context
+  take file, like text
+  take passed-count, like number
+  take failed-count, like number
+  take duration-milliseconds, like number
+
+  firm vcache, context.verdict-cache
+  firm now-epoch, now-instant().to-epoch-milliseconds()
+  firm writer-id, 'fate-test-{own-process().id}'
+  flex content-hash, ''
+
+  case vcache.key-inputs.has(file)
+    firm key-input, vcache.key-inputs.get(file)
+
+    flex empty-lines, like list text
+      make list
+
+    firm outcome
+      record-and-persist-test-verdict
+        bind store, vcache.store
+        bind key-input
+        bind passed, false
+        bind total-count, add(passed-count, failed-count)
+        bind passed-count
+        bind proved, false
+        bind printed, empty-lines
+        bind cases, empty-lines
+        bind duration-milliseconds
+        bind recorded-epoch-milliseconds, now-epoch
+
+    save vcache.store, outcome.store
+    save vcache.revocations, add(vcache.revocations, 1)
+
+    save last-test-cache-stats.revocations
+      add(last-test-cache-stats.revocations, 1)
+
+    save content-hash, outcome.cache-key
+
+    case vcache.hits.has(file)
+      vcache.hits.remove(file)
+
+  vcache.roll-events.push
+    make test-verdict-event
+      bind verdict
+        make test-verdict-record
+          bind environment, env-key-of(context)
+          bind relative-path, relative-path(context.root, file)
+          bind passed, false
+          bind passed-count
+          bind failed-count
+          bind duration-milliseconds
+          bind content-hash
+          bind writer-identifier, writer-id
+
+  save vcache.dirty, true
 
 task has-test-block, mark private
   take body, like text
@@ -2472,38 +2651,61 @@ task as-session-face, mark private
         bind expected, 'session-face'
         bind actual, 'unknown'
 
+# Result of prewarming one workspace member: indexed
+# reverse-closure graph plus candidate key inputs for
+# `--changed` split-replay planning.
+form member-prewarm-result, mark private
+  link closure-graph, like reverse-closure-graph
+  link candidates, like list test-replay-candidate
+  link file-by-identifier, like hash text, text
+
 task prewarm-member-units
+  mark async
+  mark private
   take member, like test-member
   take moved-maybe, like maybe list(text)
   take snapped, like boolean
   take jobs, like number
-  like void
-  mark async
-  mark private
+  like member-prewarm-result
 
   flex context, member.context
   flex vcache, context.verdict-cache
   flex sface, face-build-session(context.session)
   flex session-view, as-session-face(sface)
+  firm target-label, env-key-of(context)
 
-  flex base-fp
-    join
-      make list
-        'test-verdict-v2'
-        compiler-version('unit')
-        compiler-version('')
-        read-runtime()
-        bundle-epoch()
-        bundler-version()
-        env-key-of(context)
-      '|'
+  firm compiler-digest
+    digest-sha256-text
+      join
+        make list
+          'test-verdict-beam-v3'
+          compiler-version('unit')
+          compiler-version('')
+          target-label
+        '|'
 
-  flex config-fp, project-config-fingerprint(context.root)
+  firm config-fp, project-config-fingerprint(context.root)
+  firm seed-span, effective-seed-span(context)
+  firm timeout-milliseconds, effective-timeout-milliseconds(context.limit)
+  firm runtime-signature, 'runtime:{target-label}:{read-runtime()}'
+  firm bundle-signature, 'bundle:{bundle-epoch()}:{bundler-version()}'
 
   flex dep-entries, like list text
     make list
 
   flex dep-seen, like hash text, boolean
+    make hash
+
+  flex dependencies-by-unit, like hash text, list(text)
+    make hash
+
+  flex test-identifiers, like list text
+    make list
+
+  flex candidates, like list test-replay-candidate
+    make list
+
+  flex file-by-identifier, like hash text, text
     make hash
 
   # memoize per-file SHA-256 across all test closures in this
@@ -2517,6 +2719,9 @@ task prewarm-member-units
     take file
 
     flex rel, relative-path(context.root, file)
+
+    file-by-identifier.set(rel, file)
+    test-identifiers.push(rel)
 
     case is-control(rel)
       turn next
@@ -2574,71 +2779,105 @@ task prewarm-member-units
 
     flex is-hit, false
 
-    fork
-      case vcache.enabled
-        flex eligible, and(walked-ok, is-equal(diag-count, 0))
+    # Collect reverse-closure edges and effect-summary inputs
+    # for this test's transitive closure.
+    flex module-paths, like list text
+      make list
 
-        flex mod-lines, like list text
-          make list
+    flex module-texts, like list text
+      make list
 
-        case eligible
-          walk closure-sources
-            take src
+    flex cone-digests, like list text
+      make list
 
-            flex sub, stdlib-base-subpath(src.file)
+    flex unit-deps, like list text
+      make list
 
-            fork
-              case is-present(sub)
-                case not(is-pure-stdlib-module(sub))
-                  save eligible, false
+    case walked-ok
+      walk closure-sources
+        take src
 
-                  halt
-              miss
-                case has-impure-surface(src.text)
-                  save eligible, false
+        module-paths.push(src.file)
+        module-texts.push(src.text)
 
-                  halt
+        firm dep-rel, relative-path(context.root, src.file)
 
-            flex content-hash, ''
+        case is-different(dep-rel, rel)
+          unit-deps.push(dep-rel)
 
-            fork
-              case text-hashes.has(src.file)
-                save content-hash, text-hashes.get(src.file)
-              miss
-                save content-hash, digest-sha256-text(src.text)
-
-                text-hashes.set(src.file, content-hash)
-
-            mod-lines.push('{src.file}\t{content-hash}')
+        flex content-hash, ''
 
         fork
-          case eligible
-            flex sorted-mods, list-sort(mod-lines, text-order)
-            flex snap-hash, hash-file-if-exists(snapshot-file-of(file))
-            flex role-name, role-label-of(context.reader, file)
-            flex lean-flag, '0'
+          case text-hashes.has(src.file)
+            save content-hash, text-hashes.get(src.file)
+          miss
+            save content-hash, digest-sha256-text(src.text)
 
-            case lean-of(context.reader, file)
-              save lean-flag, '1'
+            text-hashes.set(src.file, content-hash)
 
-            flex key-parts, like list text
-              make list
+        cone-digests.push('{src.file}\t{content-hash}')
 
-            key-parts.push(base-fp)
-            key-parts.push(config-fp)
-            key-parts.push(rel)
-            key-parts.push(role-name)
-            key-parts.push(lean-flag)
-            key-parts.push(snap-hash)
+    dependencies-by-unit.set(rel, unit-deps)
 
-            walk sorted-mods
-              take line
+    firm snap-hash, hash-file-if-exists(snapshot-file-of(file))
 
-              key-parts.push(line)
+    cone-digests.push('snapshot\t{snap-hash}')
 
-            flex key, digest-sha256-text(join(key-parts, '\n'))
+    firm role-name, role-label-of(context.reader, file)
+    flex lean-flag, '0'
 
-            sift read-single-verdict(vcache.directory, key)
+    case lean-of(context.reader, file)
+      save lean-flag, '1'
+
+    flex shim-digests, like list text
+      make list
+
+    shim-digests.push('config:{config-fp}')
+    shim-digests.push('role:{role-name}')
+    shim-digests.push('lean:{lean-flag}')
+    shim-digests.push(runtime-signature)
+
+    case is-absent(context.native)
+      shim-digests.push(bundle-signature)
+
+    flex effect-tier, make test-effect-tier.host-effectful
+
+    case and(walked-ok, is-equal(diag-count, 0))
+      save effect-tier
+        classify-test-closure-effect-tier
+          bind test-identifier, rel
+          bind module-paths
+          bind module-texts
+
+    vcache.tiers.set(file, effect-tier)
+    record-tier-stat(effect-tier)
+
+    firm key-input
+      make verdict-cache-key-input
+        bind test-identifier, rel
+        bind effect-tier
+        bind compiler-digest
+        bind target, target-label
+        bind transitive-cone-digests, cone-digests
+        bind shim-digests
+        bind seed-span
+        bind timeout-milliseconds
+
+    vcache.key-inputs.set(file, key-input)
+
+    candidates.push
+      make test-replay-candidate
+        bind test-identifier, rel
+        bind key-input
+
+    fork
+      case vcache.enabled
+        fork
+          case effect-tier-is-cacheable(effect-tier)
+            firm lookup, lookup-disk-backed-pass-verdict(vcache.store, key-input)
+            save vcache.store, lookup.store
+
+            sift lookup.verdict
               case some
                 take cached-entry
 
@@ -2648,8 +2887,6 @@ task prewarm-member-units
                 save is-hit, true
 
               case none
-                vcache.keys.set(file, key)
-
                 save last-test-cache-stats.misses, add(last-test-cache-stats.misses, 1)
           miss
             save last-test-cache-stats.uncacheable
@@ -2695,6 +2932,43 @@ task prewarm-member-units
 
         dep-entries.push(file)
 
+  # Build and atomically persist the typed reverse-closure graph
+  # under `<cache>/test/reverse-closure.beam` for `--changed`.
+  walk context.session.walked.keys()
+    take walked-file
+
+    firm walked-rel, relative-path(context.root, walked-file)
+
+    case not(dependencies-by-unit.has(walked-rel))
+      firm walked-entry
+        as-walked-module(context.session.walked.get(walked-file))
+
+      flex walked-deps, like list text
+        make list
+
+      walk walked-entry.edges
+        take edge-file
+
+        walked-deps.push(relative-path(context.root, edge-file))
+
+      dependencies-by-unit.set(walked-rel, walked-deps)
+
+  firm closure-graph
+    build-reverse-closure-from-dependencies
+      bind dependencies-by-unit
+      bind test-identifiers
+
+  fork
+    mark unsafe
+    persist-reverse-closure-on-disk
+      bind root-directory, test-cache-directory(context.root)
+      bind graph, closure-graph
+
+  halt take
+    take problem
+
+    flex ignored-closure-write, problem
+
   # Pre-warm the union of dirty dependency units across workers
   # for multi-file invocations so tests don't compile cold
   # dependencies serially one by one.
@@ -2738,6 +3012,12 @@ task prewarm-member-units
       take problem
 
       flex dropped, 0
+
+  back
+    make member-prewarm-result
+      bind closure-graph
+      bind candidates
+      bind file-by-identifier
 
 # ---- a package's own test script ----
 # a package script run for its output, both streams in the order
@@ -2977,6 +3257,8 @@ task test-with-root, mark private
       bind monolith, input.monolith
       bind agent, input.agent
       bind compare, input.compare
+      bind changed, input.changed
+      bind all-reaching, input.all-reaching
 
 task test-project
   take input, like test-ask
@@ -3647,7 +3929,7 @@ task run-round
         bind files, member.files
 
     flex table
-      read-seconds(seconds-path(context.root), env-key-of(context))
+      read-seconds(test-cache-directory(context.root), env-key-of(context))
 
     walk member.files
       take file
@@ -3698,32 +3980,59 @@ task run-round
     flex context, member.context
 
     # a run `--case` cut down ran only some of each file's
-    # tests, so its times are not the files'
+    # tests, so its times are not the files'; verdict events in
+    # `test.roll` still flush atomically.
     case is-absent(context.chosen)
-      keep-seconds seconds-path(context.root)
-        env-key-of(context)
-        pool.timed
-        context.root
-        base
-        member.files
+      keep-seconds
+        bind cache-directory, test-cache-directory(context.root)
+        bind env, env-key-of(context)
+        bind timed, pool.timed
+        bind extra-events, context.verdict-cache.roll-events
+        bind root, context.root
+        bind base
+        bind files, member.files
+        wait true
 
-    case context.verdict-cache.dirty
-      write-pending-verdicts context.verdict-cache.directory
-        context.verdict-cache.pending
+      flex cleared-roll, like list test-roll-event
+        make list
 
-      save context.verdict-cache.pending, make hash
+      save context.verdict-cache.roll-events, cleared-roll
+      save context.verdict-cache.dirty, false
+
+    case
+      and
+        is-present(context.chosen)
+        context.verdict-cache.dirty
+
+      flex empty-timed, like list timed-ms
+        make list
+
+      keep-seconds
+        bind cache-directory, test-cache-directory(context.root)
+        bind env, env-key-of(context)
+        bind timed, empty-timed
+        bind extra-events, context.verdict-cache.roll-events
+        bind root, context.root
+        bind base
+        bind files, member.files
+        wait true
+
+      flex cleared-roll, like list test-roll-event
+        make list
+
+      save context.verdict-cache.roll-events, cleared-roll
       save context.verdict-cache.dirty, false
 
     close-session(context.session)
 
-    firm save-node-snapshot
+    firm save-graph-snapshot
       and
         not(context.merged)
         not(context.compare)
-        is-absent(context.native)
+        or is-absent(context.native), context.changed
         is-absent(context.chosen)
 
-    case save-node-snapshot
+    case save-graph-snapshot
       save-snapshot
         bind session, context.session
         bind started, context.round-started
@@ -3791,6 +4100,13 @@ task run-turn
 
   halt take
     take problem
+
+    revoke-file-verdict-on-failure
+      bind context
+      bind file
+      bind passed-count, 0
+      bind failed-count, 1
+      bind duration-milliseconds, turn-ms(turn)
 
     save tally.broken, add(tally.broken, 1)
 
@@ -4591,11 +4907,18 @@ task run-file
 
       back
 
-    save tally.pass, add(tally.pass, hit.held)
+    firm hit-total
+      fork
+        case is-above(hit.total-count, 0)
+          hit.total-count
+        miss
+          hit.passed-count
+
+    save tally.pass, add(tally.pass, hit.passed-count)
     flex counts, make list
 
-    counts.push(count(hit.total, 'tests', 'test'))
-    counts.push(count(hit.held, 'passed'))
+    counts.push(count(hit-total, 'tests', 'test'))
+    counts.push(count(hit.passed-count, 'passed'))
 
     flex hit-item
       make-typed-item
@@ -4632,9 +4955,9 @@ task run-file
       'pass'
       turn-ms(turn)
       ''
-      hit.total
-      hit.total
-      hit.held
+      hit-total
+      hit-total
+      hit.passed-count
       0
       0
       0
@@ -4651,6 +4974,13 @@ task run-file
   sift store
     case unreadable
       take why
+
+      revoke-file-verdict-on-failure
+        bind context
+        bind file
+        bind passed-count, 0
+        bind failed-count, 1
+        bind duration-milliseconds, turn-ms(turn)
 
       save tally.broken, add(tally.broken, 1)
 
@@ -5038,6 +5368,13 @@ task run-file
     save recorded, true
 
   case is-present(ran.failure)
+    revoke-file-verdict-on-failure
+      bind context
+      bind file
+      bind passed-count, 0
+      bind failed-count, 1
+      bind duration-milliseconds, turn-ms(turn)
+
     save tally.broken, add(tally.broken, 1)
 
     record-agent-file(context.agent-collector, rel)
@@ -5168,22 +5505,22 @@ task run-file
   # a proof-only file compiled clean, so its `hold` / `rule`
   # proofs were kernel-checked: counted as such, not as a test
   case is-equal(total, 0)
-    case
-      and
-        context.verdict-cache.enabled
-        context.verdict-cache.keys.has(file)
+    flex empty-printed, like list text
+      make list
 
-      flex vkey, context.verdict-cache.keys.get(file)
+    flex empty-cases, like list text
+      make list
 
-      context.verdict-cache.pending.set vkey
-        make cached-verdict
-          bind total, 0
-          bind held, 0
-          bind proved, true
-          bind printed, make list
-          bind cases, make list
-
-      save context.verdict-cache.dirty, true
+    record-file-verdict-pass
+      bind context
+      bind file
+      bind rel
+      bind total-count, 0
+      bind passed-count, 0
+      bind proved, true
+      bind printed, empty-printed
+      bind cases, empty-cases
+      bind duration-milliseconds, turn-ms(turn)
 
     save tally.proved, add(tally.proved, 1)
 
@@ -5210,25 +5547,30 @@ task run-file
 
     back
 
-  case
-    and
-      context.verdict-cache.enabled
-      is-equal(missed, 0)
-      is-equal(skips, 0)
-      not(recorded)
-      context.verdict-cache.keys.has(file)
+  fork
+    case is-above(missed, 0)
+      revoke-file-verdict-on-failure
+        bind context
+        bind file
+        bind passed-count, held
+        bind failed-count, missed
+        bind duration-milliseconds, turn-ms(turn)
+    case
+      and
+        is-equal(missed, 0)
+        is-equal(skips, 0)
+        not(recorded)
 
-    flex vkey, context.verdict-cache.keys.get(file)
-
-    context.verdict-cache.pending.set vkey
-      make cached-verdict
-        bind total
-        bind held
+      record-file-verdict-pass
+        bind context
+        bind file
+        bind rel
+        bind total-count, total
+        bind passed-count, held
         bind proved, false
         bind printed
         bind cases, case-lines
-
-    save context.verdict-cache.dirty, true
+        bind duration-milliseconds, turn-ms(turn)
 
   save tally.pass, add(tally.pass, held)
   save tally.fail, add(tally.fail, missed)
@@ -5512,6 +5854,7 @@ task run-seed-tests
         take one, like text
 
         flex found, find-test-files(one, filter)
+
         flex unique-found, like list text
           make list
 
@@ -5869,7 +6212,15 @@ task run-seed-tests
   save last-test-cache-stats.bypassed, 0
   save last-test-cache-stats.prewarm-units, 0
   save last-test-cache-stats.snapshot-loaded, false
+  save last-test-cache-stats.revocations, 0
+  save last-test-cache-stats.pure-count, 0
+  save last-test-cache-stats.target-pure-count, 0
+  save last-test-cache-stats.sandboxed-count, 0
+  save last-test-cache-stats.host-effectful-count, 0
   flex merged, input.merged
+  firm changed-mode, simulation-boolean-option(input.changed)
+  firm all-reaching-mode, simulation-boolean-option(input.all-reaching)
+
   flex round-started, now-instant().to-epoch-milliseconds()
 
   flex bypass-verdict-cache
@@ -5882,6 +6233,8 @@ task run-seed-tests
       is-absent(filter)
       manifest-plan-loaded.enabled
 
+  # Enable 4-tier `.beam` verdict caching across BOTH Node and
+  # native Rust runs.
   flex verdict-cache-on
     and
       not(bypass-verdict-cache)
@@ -5893,7 +6246,6 @@ task run-seed-tests
       not(update)
       filter-allows-cache
       is-absent(chosen)
-      is-absent(native)
       not(merged)
 
   # how many files run at once: `--jobs` or manifest `jobs`,
@@ -5956,16 +6308,28 @@ task run-seed-tests
 
       flex verdict-directory, verdict-store-directory(at)
 
-      flex pending-verdicts, like hash text, cached-verdict
+      flex key-inputs-map, like hash text, verdict-cache-key-input
         make hash
+
+      flex hits-map, like hash text, persisted-pass-verdict
+        make hash
+
+      flex tiers-map, like hash text, test-effect-tier
+        make hash
+
+      flex roll-events-list, like list test-roll-event
+        make list
 
       flex vcache
         make verdict-cache-state
           bind enabled, verdict-cache-on
           bind directory, verdict-directory
-          bind pending, pending-verdicts
-          bind keys, make hash
-          bind hits, make hash
+          bind store, make-persistent-verdict-store(verdict-directory)
+          bind key-inputs, key-inputs-map
+          bind hits, hits-map
+          bind tiers, tiers-map
+          bind roll-events, roll-events-list
+          bind revocations, 0
           bind dirty, false
 
       flex context
@@ -6003,6 +6367,8 @@ task run-seed-tests
           bind report-log
           bind agent-collector
           bind temporary-directories, manifest-plan-loaded.temporary-directories
+          bind changed, changed-mode
+          bind all-reaching, all-reaching-mode
 
       members.push
         make test-member
@@ -6013,35 +6379,177 @@ task run-seed-tests
 
   # each session's first round: load persistent graph snapshot
   # once, turn the session ONCE for every file of it, evaluate
-  # sound verdict-cache hits, and pre-warm dirty dependency
-  # units in parallel via unit-pool
+  # 4-tier verdict-cache hits, apply `--changed` reverse-closure
+  # selection (with fail-closed `> 500` guard), and pre-warm
+  # dirty dependency units in parallel via unit-pool
+  flex active-members, like list test-member
+    make list
+
   walk members
     take member, like test-member
 
     flex snapped, false
 
-    firm load-node-snapshot
+    firm load-graph-snapshot
       and
         not(merged)
         not(compare-mode)
-        is-absent(native)
+        or is-absent(native), changed-mode
 
-    case load-node-snapshot
+    case load-graph-snapshot
       save snapped
         begin-project
           bind graph, member.context.graph
           bind started, round-started
-          bind platform, 'node'
+          bind platform, env-key-of(member.context)
 
       case snapped
         save last-test-cache-stats.snapshot-loaded, true
 
     flex moved-maybe, turn-session(member.context.session, member.files)
     save member.context.graph.turned, true
+    firm prewarmed, prewarm-member-units(member, moved-maybe, snapped, jobs)
 
-    prewarm-member-units(member, moved-maybe, snapped, jobs)
+    fork
+      case changed-mode
+        flex changes, like list change-impact-input
+          make list
 
-  flex first, run-round(members, root, jobs)
+        flex seen-change, like hash text, boolean
+          make hash
+
+        sift moved-maybe
+          case some
+            take moved-files
+
+            walk moved-files
+              take moved-file
+
+              firm moved-rel, relative-path(member.context.root, moved-file)
+
+              case not(seen-change.has(moved-rel))
+                seen-change.set(moved-rel, true)
+
+                changes.push
+                  make change-impact-input
+                    bind unit-identifier, moved-rel
+                    bind contract-changed, true
+                    bind unit-added-or-removed, false
+
+          case none
+            # Fresh session without prior snapshot: treat every
+            # discovered test as added/changed so `--changed`
+            # fails closed on wide runs (> 500 without
+            # `--all-reaching`) instead of silently running 0.
+            walk member.files
+              take discovered-file
+
+              firm discovered-rel, relative-path(member.context.root, discovered-file)
+
+              case not(seen-change.has(discovered-rel))
+                seen-change.set(discovered-rel, true)
+
+                changes.push
+                  make change-impact-input
+                    bind unit-identifier, discovered-rel
+                    bind contract-changed, true
+                    bind unit-added-or-removed, true
+
+        firm persisted-graph-maybe
+          read-reverse-closure-from-disk test-cache-directory(member.context.root)
+
+        flex selection-graph, prewarmed.closure-graph
+
+        sift persisted-graph-maybe
+          case some
+            take persisted-graph
+
+            case
+              and
+                is-same(prewarmed.closure-graph.all-edges.length, 0)
+                is-above(persisted-graph.all-edges.length, 0)
+
+              save selection-graph, persisted-graph
+
+          case none
+            void
+
+        firm replay-plan
+          plan-changed-tests-selection
+            bind graph, selection-graph
+            bind changes
+            bind all-reaching, all-reaching-mode
+            bind store, member.context.verdict-cache.store
+            bind candidates, prewarmed.candidates
+
+        case not(replay-plan.ok)
+          emit-run-end(report-log, empty-totals, 2, replay-plan.message)
+
+          fork
+            case agent-mode
+              emit-agent-test-refusal(replay-plan.message, 2)
+            miss
+              report-typed
+                make-typed-item
+                  make item-input
+                    bind glyph, 'failed'
+                    bind kind, 'problem'
+                    bind verb, 'test'
+                    bind subject, replay-plan.message
+                    bind fields, no-item-fields()
+
+              flex guard-message, like list text
+                make list
+
+              guard-message.push(replay-plan.message)
+
+              close-refused
+                bind verdict, 'Wide test selection refused'
+                bind failure, 'usage'
+                bind next, 'fate test --changed --all-reaching'
+                bind message, guard-message
+
+          back
+
+        save member.context.verdict-cache.store, replay-plan.updated-store
+
+        flex selected-files, like list text
+          make list
+
+        flex seen-selected, like hash text, boolean
+          make hash
+
+        walk replay-plan.replayed-cached-passes
+          take replayed-verdict
+
+          case prewarmed.file-by-identifier.has(replayed-verdict.test-identifier)
+            firm target-file
+              prewarmed.file-by-identifier.get(replayed-verdict.test-identifier)
+
+            member.context.verdict-cache.hits.set(target-file, replayed-verdict)
+
+            case not(seen-selected.has(target-file))
+              seen-selected.set(target-file, true)
+              selected-files.push(target-file)
+
+        walk replay-plan.tests-to-execute
+          take execute-id
+
+          case prewarmed.file-by-identifier.has(execute-id)
+            firm target-file, prewarmed.file-by-identifier.get(execute-id)
+
+            case not(seen-selected.has(target-file))
+              seen-selected.set(target-file, true)
+              selected-files.push(target-file)
+
+        active-members.push
+          make test-member
+            bind context, member.context
+            bind files, selected-files
+      miss
+        active-members.push(member)
+
+  flex first, run-round(active-members, root, jobs)
 
   case not(ride)
     # `--case` that matched no test anywhere ran nothing, which

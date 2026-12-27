@@ -1,0 +1,277 @@
+# Workspace-isolated token-bucket and sliding-window rate limiters
+# delegating all quota accounting, monotonic clock protection, and
+# O(1) bounded fail-closed key storage to `@fate/network/http/rate-limit`.
+#
+# Every quota key is length-prefixed and isolated by
+# `(bucket-name, workspace-identifier, principal-key)` so one noisy
+# tenant or IP address can never exhaust another tenant's capacity.
+mark unstable
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/text
+  find rune-count
+
+load @fate/network/http/rate-limit
+  find token-bucket-limiter, name http-token-bucket-limiter
+  find sliding-window-limiter, name http-sliding-window-limiter
+  find make-token-bucket-limiter, name make-http-token-bucket-limiter
+  find make-sliding-window-limiter, name make-http-sliding-window-limiter
+  find check-token-bucket
+  find check-sliding-window
+
+# Admission decision returned by token-bucket or sliding-window
+# limiters.
+form traffic-decision
+  case traffic-admitted
+    link remaining-tokens, like number
+    link limit, like number
+  case traffic-limited
+    link retry-after-seconds, like number
+    link limit, like number
+    link reason, like text
+
+# Configuration for a deterministic token-bucket rate limiter.
+form token-bucket-policy
+  link capacity, like number
+  link refill-tokens-per-second, like number
+
+# Shared token-bucket limiter backed by `@fate/network/http/rate-limit`'s
+# O(1) bounded fail-closed token bucket engine.
+form token-bucket-limiter, mark shared
+  link policy, like token-bucket-policy
+  link core, like http-token-bucket-limiter
+
+  # Admit `cost-tokens` from the isolated bucket at `now-seconds`.
+  task admit
+    take self
+    take bucket-name, like text
+    take workspace-identifier, like text
+    take principal-key, like text
+    take cost-tokens, like number
+    take now-seconds, like number
+    like traffic-decision
+
+    back
+      call admit-token-bucket
+        bind limiter, self
+        bind bucket-name, bucket-name
+        bind workspace-identifier, workspace-identifier
+        bind principal-key, principal-key
+        bind cost-tokens, cost-tokens
+        bind now-seconds, now-seconds
+
+# Configuration for a sliding-window counter limiter.
+form sliding-window-policy
+  link maximum-requests, like number
+  link window-seconds, like number
+
+# Shared sliding-window limiter backed by `@fate/network/http/rate-limit`'s
+# O(1) bounded fail-closed two-window counter engine.
+form sliding-window-limiter, mark shared
+  link policy, like sliding-window-policy
+  link core, like http-sliding-window-limiter
+
+  # Admit `weight` requests into the rolling window at `now-seconds`.
+  task admit
+    take self
+    take bucket-name, like text
+    take workspace-identifier, like text
+    take principal-key, like text
+    take weight, like number
+    take now-seconds, like number
+    like traffic-decision
+
+    back
+      call admit-sliding-window
+        bind limiter, self
+        bind bucket-name, bucket-name
+        bind workspace-identifier, workspace-identifier
+        bind principal-key, principal-key
+        bind weight, weight
+        bind now-seconds, now-seconds
+
+# Build an unambiguously length-prefixed isolation key from
+# `(bucket-name, workspace-identifier, principal-key)`.
+task make-traffic-key
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  like text
+
+  back '{rune-count(bucket-name)}:{bucket-name}|{rune-count(workspace-identifier)}:{workspace-identifier}|{principal-key}'
+
+# Create a bounded `token-bucket-limiter` with validated positive
+# `capacity` and `refill-tokens-per-second`.
+task make-token-bucket-limiter
+  take capacity, like number
+  take refill-tokens-per-second, like number
+  take maximum-keys, like number
+    fall 10000
+  like token-bucket-limiter
+
+  case is-maximum(capacity, 0)
+    halt defect
+      bind thing, 'capacity'
+      bind expected, 'positive token bucket capacity'
+  case is-maximum(refill-tokens-per-second, 0)
+    halt defect
+      bind thing, 'refill-tokens-per-second'
+      bind expected, 'positive refill rate in tokens per second'
+
+  firm core-limiter
+    call make-http-token-bucket-limiter
+      bind capacity, capacity
+      bind refill-tokens-per-second, to-decimal(refill-tokens-per-second)
+      bind maximum-keys, maximum-keys
+
+  firm policy
+    make token-bucket-policy
+      bind capacity, capacity
+      bind refill-tokens-per-second, refill-tokens-per-second
+
+  back
+    make token-bucket-limiter
+      bind policy, policy
+      bind core, core-limiter
+
+# Admit `cost-tokens` from the token bucket for
+# `(bucket-name, workspace-identifier, principal-key)` at `now-seconds`,
+# delegating quota accounting and `retry-after-seconds` to
+# `@fate/network/http/rate-limit`.
+task admit-token-bucket
+  take limiter, like token-bucket-limiter
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  take cost-tokens, like number
+  take now-seconds, like number
+  like traffic-decision
+
+  case is-maximum(cost-tokens, 0)
+    halt defect
+      bind thing, 'cost-tokens'
+      bind expected, 'positive token cost'
+
+  case is-above(cost-tokens, limiter.policy.capacity)
+    back
+      make traffic-limited
+        bind retry-after-seconds, 1
+        bind limit, limiter.policy.capacity
+        bind reason, 'cost-exceeds-bucket-capacity'
+
+  firm traffic-key
+    call make-traffic-key
+      bind bucket-name, bucket-name
+      bind workspace-identifier, workspace-identifier
+      bind principal-key, principal-key
+
+  firm decision
+    call check-token-bucket
+      bind limiter, limiter.core
+      bind key, traffic-key
+      bind now-milliseconds, multiply(now-seconds, 1000)
+      bind cost, cost-tokens
+
+  case decision.allowed
+    back
+      make traffic-admitted
+        bind remaining-tokens, decision.remaining
+        bind limit, decision.limit
+
+  flex retry-after, decision.retry-after-seconds
+
+  case is-maximum(retry-after, 0)
+    save retry-after, 1
+
+  back
+    make traffic-limited
+      bind retry-after-seconds, retry-after
+      bind limit, decision.limit
+      bind reason, 'token-bucket-exhausted'
+
+# Create a bounded `sliding-window-limiter` allowing up to
+# `maximum-requests` inside any rolling `window-seconds` interval.
+task make-sliding-window-limiter
+  take maximum-requests, like number
+  take window-seconds, like number
+  take maximum-keys, like number
+    fall 10000
+  like sliding-window-limiter
+
+  case is-maximum(maximum-requests, 0)
+    halt defect
+      bind thing, 'maximum-requests'
+      bind expected, 'positive maximum requests per window'
+  case is-maximum(window-seconds, 0)
+    halt defect
+      bind thing, 'window-seconds'
+      bind expected, 'positive sliding window duration in seconds'
+
+  firm core-limiter
+    call make-http-sliding-window-limiter
+      bind limit, maximum-requests
+      bind window-milliseconds, multiply(window-seconds, 1000)
+      bind maximum-keys, maximum-keys
+
+  firm policy
+    make sliding-window-policy
+      bind maximum-requests, maximum-requests
+      bind window-seconds, window-seconds
+
+  back
+    make sliding-window-limiter
+      bind policy, policy
+      bind core, core-limiter
+
+# Admit `weight` requests into the rolling sliding window for
+# `(bucket-name, workspace-identifier, principal-key)` at `now-seconds`,
+# delegating quota accounting and `retry-after-seconds` to
+# `@fate/network/http/rate-limit`.
+task admit-sliding-window
+  take limiter, like sliding-window-limiter
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  take weight, like number
+  take now-seconds, like number
+  like traffic-decision
+
+  case is-maximum(weight, 0)
+    halt defect
+      bind thing, 'weight'
+      bind expected, 'positive request weight'
+
+  firm traffic-key
+    call make-traffic-key
+      bind bucket-name, bucket-name
+      bind workspace-identifier, workspace-identifier
+      bind principal-key, principal-key
+
+  firm decision
+    call check-sliding-window
+      bind limiter, limiter.core
+      bind key, traffic-key
+      bind now-milliseconds, multiply(now-seconds, 1000)
+      bind cost, weight
+
+  case decision.allowed
+    back
+      make traffic-admitted
+        bind remaining-tokens, decision.remaining
+        bind limit, decision.limit
+
+  flex retry-after, decision.retry-after-seconds
+
+  case is-maximum(retry-after, 0)
+    save retry-after, 1
+
+  back
+    make traffic-limited
+      bind retry-after-seconds, retry-after
+      bind limit, decision.limit
+      bind reason, 'sliding-window-limit-exceeded'

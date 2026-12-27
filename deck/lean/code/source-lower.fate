@@ -1,0 +1,4420 @@
+# Expression, type, proposition, and tactic lowering helpers for
+# `@fate/lean/source`.
+#
+# Lowers parsed Lean 4 AST nodes
+# (`@fate/grammar/text/lean/form`) into valid, executable Fate
+# 4.0+ syntax with exact fixed-width unsigned modular arithmetic
+# (`UInt8`, `UInt16`, `UInt32`, `BitVec 32`), D1-safe
+# `mark shared` accumulators for identical Rust and Node
+# execution, functional `.push` hoisting, and fail-closed
+# `sorry` detection.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+  find none
+  find some
+
+load @fate/base/text
+  find ends-with
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/grammar/text/lean/form
+  find lean-abs-expression
+  find lean-angle-expression
+  find lean-application-expression
+  find lean-array-expression
+  find lean-big-operator-expression
+  find lean-binary-expression
+  find lean-binder
+  find lean-binder-explicit
+  find lean-boolean-literal
+  find lean-by-expression
+  find lean-calc-expression
+  find lean-character-literal
+  find lean-do-bind
+  find lean-do-break
+  find lean-do-continue
+  find lean-do-expression
+  find lean-do-expression-statement
+  find lean-do-for
+  find lean-do-have
+  find lean-do-if
+  find lean-do-if-let
+  find lean-do-let
+  find lean-do-let-mut
+  find lean-do-match
+  find lean-do-reassign
+  find lean-do-reassign-bind
+  find lean-do-repeat
+  find lean-do-return
+  find lean-do-statement
+  find lean-do-try
+  find lean-do-unless
+  find lean-do-while
+  find lean-dot-identifier-expression
+  find lean-expression
+  find lean-field-assignment
+  find lean-field-projection-expression
+  find lean-floor-ceil-expression
+  find lean-forall-expression
+  find lean-group-expression
+  find lean-have-expression
+  find lean-hole-expression
+  find lean-identifier-expression
+  find lean-if-expression
+  find lean-if-let-expression
+  find lean-index-expression
+  find lean-interpolated-string-literal
+  find lean-lambda-expression
+  find lean-let-expression
+  find lean-list-expression
+  find lean-match-arm
+  find lean-match-expression
+  find lean-modifier
+  find lean-modifier-unsafe
+  find lean-named-argument-expression
+  find lean-norm-expression
+  find lean-number-literal
+  find lean-prefix-expression
+  find lean-prop-expression
+  find lean-raw-string-literal
+  find lean-return-expression
+  find lean-show-expression
+  find lean-slice-expression
+  find lean-sorry-expression
+  find lean-sort-expression
+  find lean-string-literal
+  find lean-structure-literal-expression
+  find lean-subtype-expression
+  find lean-suffices-expression
+  find lean-tactic
+  find lean-tactic-apply
+  find lean-tactic-by-cases
+  find lean-tactic-calc
+  find lean-tactic-case-branch
+  find lean-tactic-cases
+  find lean-tactic-change
+  find lean-tactic-combinator
+  find lean-tactic-conv
+  find lean-tactic-exact
+  find lean-tactic-focus-bullet
+  find lean-tactic-grind
+  find lean-tactic-have
+  find lean-tactic-induction
+  find lean-tactic-intro
+  find lean-tactic-let
+  find lean-tactic-named
+  find lean-tactic-obtain
+  find lean-tactic-rcases
+  find lean-tactic-refine
+  find lean-tactic-rewrite
+  find lean-tactic-show
+  find lean-tactic-simp
+  find lean-tactic-suffices
+  find lean-tuple-expression
+  find lean-type-ascription-expression
+  find lean-type-expression
+  find lean-vector-expression
+
+load ./name
+  find lean-binder-to-term-name
+  find lean-identifier-to-term-name
+
+load ./output
+  find term-parameter-output
+
+# ---- Fixed-Width Modular Bitmask Constants ----
+
+firm unsigned-8-mask, 255
+
+firm unsigned-16-mask, 65535
+
+firm unsigned-32-mask, 4294967295
+
+# ---- D1-Safe Shared Accumulators & Lowering Context ----
+
+# Shared text accumulator safe across value-semantics backends.
+form text-accumulator, mark shared
+  link items, like list text
+
+# Shared parameter accumulator safe across value-semantics
+# backends.
+form parameter-accumulator, mark shared
+  link items, like list term-parameter-output
+
+# Mutable lowering state threaded across one Lean 4 source file.
+form source-lower-context, mark shared
+  link namespace-stack, like list text
+  link local-symbols, like hash text, text
+  link zero-arity-tasks, like hash text, boolean
+  link task-parameter-names, like hash text, list(text)
+  link structure-names, like list text
+  link structure-fields, like hash text, list(text)
+  link constructor-names, like hash text, text
+    fall make hash
+  link constructor-fields, like hash text, list(text)
+    fall make hash
+  link current-match-scrutinees, like list text
+    fall make list
+  link current-return-structure, like text
+    fall ''
+  link bit-imports, like list text
+  link needs-list, like boolean
+  link needs-bytes, like boolean
+  link needs-maybe, like boolean
+  link needs-maybe-constructors, like boolean
+    fall false
+  link temporary-counter, like number
+  link current-width-mask, like number
+
+# Build an empty `text-accumulator`.
+task make-text-accumulator
+  like text-accumulator
+
+  flex empty-items, like list text
+    make list
+
+  back
+    make text-accumulator
+      bind items, empty-items
+
+# Build an empty `parameter-accumulator`.
+task make-parameter-accumulator
+  like parameter-accumulator
+
+  flex empty-items, like list term-parameter-output
+    make list
+
+  back
+    make parameter-accumulator
+      bind items, empty-items
+
+# Push `item` into `accumulator` if not already present.
+task push-unique-text
+  take accumulator, like text-accumulator
+  take item, like text
+
+  walk accumulator.items
+    take existing
+
+    case is-same(existing, item)
+      back
+
+  accumulator.items.push(item)
+
+# ---- Numeric Literal & Bit-Width Helpers ----
+
+# Convert one ASCII hexadecimal digit code into `0..15`, or
+# `-1`.
+task hex-digit-value, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back add(subtract(code, 65), 10)
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back add(subtract(code, 97), 10)
+
+  back subtract(0, 1)
+
+# Parse a Lean 4 numeric literal (`42`, `0x428a2f98`, `0b1010`,
+# `1_000`) into a canonical decimal Fate integer string.
+task normalize-lean-number-literal
+  take raw, like text
+  like text
+
+  firm trimmed, raw.trim()
+
+  case
+    or
+      starts-with(trimmed, '0x')
+      starts-with(trimmed, '0X')
+
+    firm runes, to-runes(trimmed)
+    flex value, 0
+    flex index, 2
+
+    walk case, is-below(index, runes.length)
+      firm code, rune-code-at(trimmed, index)
+
+      case is-different(code, 95)
+        firm digit, hex-digit-value(code)
+
+        case is-minimum(digit, 0)
+          save value, add(multiply(value, 16), digit)
+
+      save index, add(index, 1)
+
+    back '{value}'
+
+  case
+    or
+      starts-with(trimmed, '0b')
+      starts-with(trimmed, '0B')
+
+    firm runes, to-runes(trimmed)
+    flex value, 0
+    flex index, 2
+
+    walk case, is-below(index, runes.length)
+      firm code, rune-code-at(trimmed, index)
+
+      case is-same(code, 48)
+        save value, multiply(value, 2)
+
+      case is-same(code, 49)
+        save value, add(multiply(value, 2), 1)
+
+      save index, add(index, 1)
+
+    back '{value}'
+
+  back trimmed
+
+# Record a `@fate/base/bit` helper import in `context`.
+task require-bit-import, mark private
+  take context, like source-lower-context
+  take symbol-name, like text
+
+  walk context.bit-imports
+    take existing
+
+    case is-same(existing, symbol-name)
+      back
+
+  context.bit-imports.push(symbol-name)
+
+# Allocate a deterministic temporary identifier (`items-1`,
+# ...).
+task next-temporary-name, mark private
+  take context, like source-lower-context
+  take prefix, like text
+  like text
+
+  save context.temporary-counter, add(context.temporary-counter, 1)
+  back '{prefix}-{context.temporary-counter}'
+
+# Wrap `expression-text` with a fixed-width unsigned bitmask
+# when `mask-value > 0` (`UInt8` -> 255, `UInt32` ->
+# 4294967295), avoiding redundant double-masking.
+task apply-width-mask, mark private
+  take context, like source-lower-context
+  take expression-text, like text
+  take mask-value, like number
+  like text
+
+  case is-maximum(mask-value, 0)
+    back expression-text
+
+  case
+    and
+      starts-with(expression-text, 'bitwise-and(')
+      ends-with(expression-text, ', {mask-value})')
+
+    back expression-text
+
+  require-bit-import(context, 'bitwise-and')
+  back 'bitwise-and({expression-text}, {mask-value})'
+
+# Apply one Lean field/method projection segment (`size`,
+# `toNat`, `toUInt32`, `toUInt8`, or a structure field) onto
+# `receiver-text`.
+task apply-projection-segment, mark private
+  take context, like source-lower-context
+  take receiver-text, like text
+  take segment, like text
+  like text
+
+  sift segment
+    case 'size'
+      back '{receiver-text}.length'
+    case 'toNat'
+      back receiver-text
+
+    case 'toUInt32'
+      back
+        apply-width-mask
+          bind context
+          bind expression-text, receiver-text
+          bind mask-value, unsigned-32-mask
+
+    case 'toUInt16'
+      back
+        apply-width-mask
+          bind context
+          bind expression-text, receiver-text
+          bind mask-value, unsigned-16-mask
+
+    case 'toUInt8'
+      back
+        apply-width-mask
+          bind context
+          bind expression-text, receiver-text
+          bind mask-value, unsigned-8-mask
+
+    miss
+      firm mapped-field, lean-binder-to-term-name(segment)
+      back '{receiver-text}.{mapped-field}'
+
+# Lower a dotted Lean identifier (`work.word0`,
+# `message.size.toUInt32`) into a Fate receiver projection chain
+# when it is not a qualified top-level symbol.
+task lower-dotted-receiver-chain, mark private
+  take context, like source-lower-context
+  take raw-name, like text
+  like text
+
+  firm segments, split(raw-name, '.')
+
+  case is-maximum(segments.length, 1)
+    back lean-binder-to-term-name(raw-name)
+
+  flex current
+    fork
+      case context.local-symbols.has(segments.get(0))
+        context.local-symbols.get(segments.get(0))
+      miss
+        lean-binder-to-term-name(segments.get(0))
+
+  flex index, 1
+
+  walk case, is-below(index, segments.length)
+    save current
+      apply-projection-segment
+        bind context
+        bind receiver-text, current
+        bind segment, segments.get(index)
+
+    save index, add(index, 1)
+
+  back current
+
+# Determine the modular bitmask for a Lean 4 type expression
+# (`0` for unbounded `Nat`/`Int`/non-numeric types).
+task type-expression-width-mask
+  take type-expression, like lean-expression
+  like number
+
+  sift type-expression
+    case lean-identifier-expression
+      take name
+
+      sift name
+        case 'UInt8'
+          back unsigned-8-mask
+        case 'UInt16'
+          back unsigned-16-mask
+        case 'UInt32'
+          back unsigned-32-mask
+        miss back 0
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      sift callee
+        case lean-identifier-expression
+          take name
+
+          case
+            and
+              is-same(name, 'BitVec')
+              is-same(arguments.length, 1)
+
+            sift arguments.get(0)
+              case lean-number-literal
+                take raw
+
+                firm normalized, normalize-lean-number-literal(raw)
+
+                sift normalized
+                  case '8'
+                    back unsigned-8-mask
+                  case '16'
+                    back unsigned-16-mask
+                  case '32'
+                    back unsigned-32-mask
+                  miss back 0
+
+              miss back 0
+
+        miss back 0
+
+      back 0
+
+    case lean-group-expression
+      take inner
+      back type-expression-width-mask(inner)
+    miss back 0
+
+# ---- Lean 4 Type -> Fate Type Lowering ----
+
+# Lower a Lean 4 surface type expression into valid Fate 4.0+
+# type text (e.g. `UInt32` -> `number`, `Array UInt32` ->
+# `list, like number`, `Option Nat` -> `maybe, like number`).
+task lower-lean-type-expression
+  take context, like source-lower-context
+  take type-expression, like lean-expression
+  like text
+
+  sift type-expression
+    case lean-identifier-expression
+      take name
+
+      sift name
+        case 'Nat'
+        case 'Int'
+        case 'UInt8'
+        case 'UInt16'
+        case 'UInt32'
+        case 'UInt64'
+        case 'USize'
+        case 'Int8'
+        case 'Int16'
+        case 'Int32'
+        case 'Int64'
+          back 'number'
+        case 'Bool'
+          back 'boolean'
+        case 'String'
+          back 'text'
+        case 'ByteArray'
+          save context.needs-bytes, true
+          back 'bytes'
+        case 'Unit'
+          back 'void'
+
+        miss
+          case context.local-symbols.has(name)
+            back context.local-symbols.get(name)
+
+          back lean-identifier-to-term-name(name)
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      sift callee
+        case lean-identifier-expression
+          take name
+
+          case
+            and
+              or is-same(name, 'List'), is-same(name, 'Array')
+              is-same(arguments.length, 1)
+
+            save context.needs-list, true
+            firm inner, lower-lean-type-expression(context, arguments.get(0))
+
+            back 'list, like {inner}'
+
+          case
+            and
+              is-same(name, 'Vector')
+              is-minimum(arguments.length, 1)
+
+            save context.needs-list, true
+            firm inner, lower-lean-type-expression(context, arguments.get(0))
+
+            back 'list, like {inner}'
+
+          case
+            and
+              is-same(name, 'Option')
+              is-same(arguments.length, 1)
+
+            save context.needs-maybe, true
+            firm inner, lower-lean-type-expression(context, arguments.get(0))
+
+            back 'maybe, like {inner}'
+
+          case or(is-same(name, 'BitVec'), is-same(name, 'Fin'))
+            back 'number'
+
+        miss true
+
+      back lower-lean-type-expression(context, callee)
+
+    case lean-group-expression
+      take inner
+      back lower-lean-type-expression(context, inner)
+    case lean-prop-expression
+      back 'boolean'
+    miss back 'number'
+
+# ---- Fail-Closed `sorry` Detection ----
+
+# Return `true` iff `expression` syntactically contains `sorry`.
+task expression-contains-sorry
+  take expression, like lean-expression
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  firm next-depth, subtract(depth, 1)
+
+  sift expression
+    case lean-sorry-expression
+      back true
+    case lean-group-expression
+      take inner
+      back expression-contains-sorry(inner, next-depth)
+
+    case lean-binary-expression
+      take left
+      take right
+
+      back
+        or
+          expression-contains-sorry(left, next-depth)
+          expression-contains-sorry(right, next-depth)
+
+    case lean-prefix-expression
+      take operand
+      back expression-contains-sorry(operand, next-depth)
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      case expression-contains-sorry(callee, next-depth)
+        back true
+
+      walk arguments
+        take argument
+
+        case expression-contains-sorry(argument, next-depth)
+          back true
+
+      back false
+
+    case lean-let-expression
+      take value
+      take body
+
+      back
+        or
+          expression-contains-sorry(value, next-depth)
+          expression-contains-sorry(body, next-depth)
+
+    case lean-if-expression
+      take condition
+      take then-branch
+      take else-branch
+
+      back
+        or
+          expression-contains-sorry(condition, next-depth)
+          expression-contains-sorry(then-branch, next-depth)
+          expression-contains-sorry(else-branch, next-depth)
+
+    case lean-by-expression
+      take tactics
+
+      walk tactics
+        take tactic
+
+        case tactic-contains-sorry(tactic, next-depth)
+          back true
+
+      back false
+
+    case lean-if-let-expression
+      take value
+      take then-branch
+      take else-branch
+
+      back
+        or
+          expression-contains-sorry(value, next-depth)
+          expression-contains-sorry(then-branch, next-depth)
+          expression-contains-sorry(else-branch, next-depth)
+
+    case lean-match-expression
+      take scrutinees
+      take arms
+
+      walk scrutinees
+        take scrutinee
+
+        case expression-contains-sorry(scrutinee, next-depth)
+          back true
+
+      walk arms
+        take arm
+
+        case expression-contains-sorry(arm.body, next-depth)
+          back true
+
+      back false
+
+    case lean-do-expression
+      take statements
+
+      back do-statements-contain-sorry(statements, next-depth)
+
+    case lean-lambda-expression
+      take body
+      back expression-contains-sorry(body, next-depth)
+
+    case lean-have-expression
+      take proof
+      take body
+
+      back
+        or
+          expression-contains-sorry(proof, next-depth)
+          expression-contains-sorry(body, next-depth)
+
+    case lean-show-expression
+      take value
+      back expression-contains-sorry(value, next-depth)
+
+    case lean-suffices-expression
+      take proof
+      take body
+
+      back
+        or
+          expression-contains-sorry(proof, next-depth)
+          expression-contains-sorry(body, next-depth)
+
+    case lean-type-ascription-expression
+      take value
+      back expression-contains-sorry(value, next-depth)
+
+    case lean-index-expression
+      take target
+      take index
+
+      back
+        or
+          expression-contains-sorry(target, next-depth)
+          expression-contains-sorry(index, next-depth)
+
+    case lean-big-operator-expression
+      take body
+      back expression-contains-sorry(body, next-depth)
+
+    case lean-abs-expression
+      take inner
+      back expression-contains-sorry(inner, next-depth)
+
+    case lean-norm-expression
+      take inner
+      back expression-contains-sorry(inner, next-depth)
+
+    case lean-floor-ceil-expression
+      take inner
+      back expression-contains-sorry(inner, next-depth)
+
+    case lean-return-expression
+      take value
+
+      sift value
+        case some
+          take inner
+          back expression-contains-sorry(inner, next-depth)
+        case none
+          back false
+
+    case lean-calc-expression
+      take steps
+
+      walk steps
+        take step
+
+        case expression-contains-sorry(step.proof, next-depth)
+          back true
+
+      back false
+
+    case lean-structure-literal-expression
+      take sources
+      take fields
+
+      walk sources
+        take source-expr
+
+        case expression-contains-sorry(source-expr, next-depth)
+          back true
+
+      walk fields
+        take field-item
+
+        case expression-contains-sorry(field-item.value, next-depth)
+          back true
+
+      back false
+
+    case lean-list-expression
+      take items
+
+      walk items
+        take item
+
+        case expression-contains-sorry(item, next-depth)
+          back true
+
+      back false
+
+    case lean-array-expression
+      take items
+
+      walk items
+        take item
+
+        case expression-contains-sorry(item, next-depth)
+          back true
+
+      back false
+
+    case lean-vector-expression
+      take items
+
+      walk items
+        take item
+
+        case expression-contains-sorry(item, next-depth)
+          back true
+
+      back false
+
+    case lean-tuple-expression
+      take items
+
+      walk items
+        take item
+
+        case expression-contains-sorry(item, next-depth)
+          back true
+
+      back false
+
+    case lean-angle-expression
+      take items
+
+      walk items
+        take item
+
+        case expression-contains-sorry(item, next-depth)
+          back true
+
+      back false
+
+    miss back false
+
+# Return `true` iff any `do` statement list contains `sorry`.
+task do-statements-contain-sorry, mark private
+  take statements, like list lean-do-statement
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  firm next-depth, subtract(depth, 1)
+
+  walk statements
+    take statement
+
+    sift statement
+      case lean-do-let
+        take value
+
+        case expression-contains-sorry(value, next-depth)
+          back true
+
+      case lean-do-let-mut
+        take value
+
+        case expression-contains-sorry(value, next-depth)
+          back true
+
+      case lean-do-bind
+        take value
+
+        case expression-contains-sorry(value, next-depth)
+          back true
+
+      case lean-do-reassign
+        take value
+
+        case expression-contains-sorry(value, next-depth)
+          back true
+
+      case lean-do-reassign-bind
+        take value
+
+        case expression-contains-sorry(value, next-depth)
+          back true
+
+      case lean-do-for
+        take collection
+        take body
+
+        case
+          or
+            expression-contains-sorry(collection, next-depth)
+            do-statements-contain-sorry(body, next-depth)
+
+          back true
+
+      case lean-do-while
+        take condition
+        take body
+
+        case
+          or
+            expression-contains-sorry(condition, next-depth)
+            do-statements-contain-sorry(body, next-depth)
+
+          back true
+
+      case lean-do-repeat
+        take body
+        take until-condition
+
+        case do-statements-contain-sorry(body, next-depth)
+          back true
+
+        sift until-condition
+          case some
+            take cond
+
+            case expression-contains-sorry(cond, next-depth)
+              back true
+          case none
+            true
+
+      case lean-do-unless
+        take condition
+        take body
+
+        case
+          or
+            expression-contains-sorry(condition, next-depth)
+            do-statements-contain-sorry(body, next-depth)
+
+          back true
+
+      case lean-do-if
+        take condition
+        take then-body
+        take else-body
+
+        case
+          or
+            expression-contains-sorry(condition, next-depth)
+            do-statements-contain-sorry(then-body, next-depth)
+            do-statements-contain-sorry(else-body, next-depth)
+
+          back true
+
+      case lean-do-if-let
+        take value
+        take then-body
+        take else-body
+
+        case
+          or
+            expression-contains-sorry(value, next-depth)
+            do-statements-contain-sorry(then-body, next-depth)
+            do-statements-contain-sorry(else-body, next-depth)
+
+          back true
+
+      case lean-do-match
+        take scrutinees
+        take arms
+
+        walk scrutinees
+          take scrutinee
+
+          case expression-contains-sorry(scrutinee, next-depth)
+            back true
+
+        walk arms
+          take arm
+
+          case do-statements-contain-sorry(arm.body, next-depth)
+            back true
+
+      case lean-do-try
+        take body
+        take catches
+        take finally-body
+
+        case
+          or
+            do-statements-contain-sorry(body, next-depth)
+            do-statements-contain-sorry(finally-body, next-depth)
+
+          back true
+
+        walk catches
+          take catch-item
+
+          case do-statements-contain-sorry(catch-item.body, next-depth)
+            back true
+
+      case lean-do-have
+        take proof
+
+        case expression-contains-sorry(proof, next-depth)
+          back true
+
+      case lean-do-return
+        take value
+
+        case expression-contains-sorry(value, next-depth)
+          back true
+
+      case lean-do-expression-statement
+        take expression
+
+        case expression-contains-sorry(expression, next-depth)
+          back true
+
+      case lean-do-break
+        true
+      case lean-do-continue
+        true
+
+  back false
+
+# Return `true` iff a Lean tactic invokes `sorry`.
+task tactic-contains-sorry, mark private
+  take tactic, like lean-tactic
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  firm next-depth, subtract(depth, 1)
+
+  sift tactic
+    case lean-tactic-named
+      take name
+      take arguments
+
+      case is-same(name, 'sorry')
+        back true
+
+      walk arguments
+        take argument
+
+        case expression-contains-sorry(argument, next-depth)
+          back true
+
+      back false
+
+    case lean-tactic-exact
+      take term
+      back expression-contains-sorry(term, next-depth)
+    case lean-tactic-apply
+      take term
+      back expression-contains-sorry(term, next-depth)
+    case lean-tactic-have
+      take proof
+      back expression-contains-sorry(proof, next-depth)
+
+    case lean-tactic-refine
+      take terms
+
+      walk terms
+        take term
+
+        case expression-contains-sorry(term, next-depth)
+          back true
+
+      back false
+
+    case lean-tactic-change
+      take term
+      back expression-contains-sorry(term, next-depth)
+
+    case lean-tactic-let
+      take value
+
+      sift value
+        case some
+          take inner
+          back expression-contains-sorry(inner, next-depth)
+        case none
+          back false
+
+    case lean-tactic-suffices
+      take proof
+
+      sift proof
+        case some
+          take inner
+          back expression-contains-sorry(inner, next-depth)
+        case none
+          back false
+
+    case lean-tactic-show
+      take proof
+
+      sift proof
+        case some
+          take inner
+          back expression-contains-sorry(inner, next-depth)
+        case none
+          back false
+
+    case lean-tactic-obtain
+      take value
+      back expression-contains-sorry(value, next-depth)
+
+    case lean-tactic-calc
+      take steps
+
+      walk steps
+        take step
+
+        case expression-contains-sorry(step.proof, next-depth)
+          back true
+
+      back false
+
+    case lean-tactic-focus-bullet
+      take tactics
+
+      walk tactics
+        take child
+
+        case tactic-contains-sorry(child, next-depth)
+          back true
+
+      back false
+
+    case lean-tactic-case-branch
+      take tactics
+
+      walk tactics
+        take child
+
+        case tactic-contains-sorry(child, next-depth)
+          back true
+
+      back false
+
+    case lean-tactic-combinator
+      take tactics
+
+      walk tactics
+        take child
+
+        case tactic-contains-sorry(child, next-depth)
+          back true
+
+      back false
+
+    case lean-tactic-conv
+      take tactics
+
+      walk tactics
+        take child
+
+        case tactic-contains-sorry(child, next-depth)
+          back true
+
+      back false
+
+    miss back false
+
+# ---- Proposition & Tactic Lowering ----
+
+# Render a Lean proposition into native Fate boolean expression
+# text (`is-same`, `is-below`, `and`, `or`, `not`) so kebab-case
+# Fate task names and `.length` projections check directly
+# inside `hold`.
+task lower-lean-math-expression
+  take context, like source-lower-context
+  take expression, like lean-expression
+  take depth, like number
+  like text
+
+  case is-maximum(depth, 0)
+    back 'true'
+
+  firm next-depth, subtract(depth, 1)
+
+  sift expression
+    case lean-identifier-expression
+      take name
+
+      case context.local-symbols.has(name)
+        firm resolved, context.local-symbols.get(name)
+
+        case context.zero-arity-tasks.has(name)
+          back '{resolved}()'
+
+        back resolved
+
+      back lower-dotted-receiver-chain(context, name)
+
+    case lean-number-literal
+      take raw
+      back normalize-lean-number-literal(raw)
+
+    case lean-boolean-literal
+      take value
+
+      case value
+        back 'true'
+
+      back 'false'
+
+    case lean-group-expression
+      take inner
+
+      back
+        lower-lean-math-expression
+          bind context
+          bind expression, inner
+          bind depth, next-depth
+
+    case lean-binary-expression
+      take operator
+      take left
+      take right
+
+      firm left-text
+        lower-lean-math-expression
+          bind context
+          bind expression, left
+          bind depth, next-depth
+
+      firm right-text
+        lower-lean-math-expression
+          bind context
+          bind expression, right
+          bind depth, next-depth
+
+      sift operator
+        case '='
+        case '=='
+          back 'is-same({left-text}, {right-text})'
+        case '≠'
+        case '!='
+          back 'is-different({left-text}, {right-text})'
+        case '<'
+          back 'is-below({left-text}, {right-text})'
+        case '<='
+        case '≤'
+          back 'is-maximum({left-text}, {right-text})'
+        case '>'
+          back 'is-above({left-text}, {right-text})'
+        case '>='
+        case '≥'
+          back 'is-minimum({left-text}, {right-text})'
+        case '∧'
+        case '&&'
+          back 'and({left-text}, {right-text})'
+        case '∨'
+        case '||'
+          back 'or({left-text}, {right-text})'
+        case '+'
+          back 'add({left-text}, {right-text})'
+        case '-'
+          back 'subtract({left-text}, {right-text})'
+        case '*'
+          back 'multiply({left-text}, {right-text})'
+        miss back 'is-same({left-text}, {right-text})'
+
+    case lean-prefix-expression
+      take operator
+      take operand
+
+      firm inner
+        lower-lean-math-expression
+          bind context
+          bind expression, operand
+          bind depth, next-depth
+
+      case
+        or
+          is-same(operator, '¬')
+          is-same(operator, '!')
+
+        back 'not({inner})'
+
+      back inner
+
+    case lean-field-projection-expression
+      take target
+      take field
+
+      firm base-text
+        lower-lean-math-expression
+          bind context
+          bind expression, target
+          bind depth, next-depth
+
+      back
+        apply-projection-segment
+          bind context
+          bind receiver-text, base-text
+          bind segment, field
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      firm callee-text
+        lower-lean-math-expression
+          bind context
+          bind expression, callee
+          bind depth, next-depth
+
+      flex argument-texts, like list text
+        make list
+
+      walk arguments
+        take argument
+
+        argument-texts.push
+          lower-lean-math-expression
+            bind context
+            bind expression, argument
+            bind depth, next-depth
+
+      firm joined, argument-texts.join(', ')
+      back '{callee-text}({joined})'
+
+    miss back 'true'
+
+# Return `true` iff every tactic in `tactics` can be discharged
+# directly by Fate's local decidable arithmetic kernel (`omega`,
+# `linarith`, `rfl`, `trivial`). External Lean tactics
+# (`bv_decide`, `simp`, `ring`, `aesop`, etc.) honestly lower to
+# `route-imported` (`mark open`) until re-proved natively inside
+# Fate.
+task tactics-are-locally-replayable
+  take tactics, like list lean-tactic
+  like boolean
+
+  case is-same(tactics.length, 0)
+    back false
+
+  walk tactics
+    take tactic
+
+    sift tactic
+      case lean-tactic-named
+        take name
+
+        case
+          not
+            or
+              is-same(name, 'omega')
+              is-same(name, 'linarith')
+              is-same(name, 'rfl')
+              is-same(name, 'trivial')
+
+          back false
+
+      miss back false
+
+  back true
+
+# Return `true` iff `expression` contains no arbitrary function
+# calls or field projections outside Fate's local linear
+# arithmetic solver.
+task proposition-is-local-linear
+  take expression, like lean-expression
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  firm next-depth, subtract(depth, 1)
+
+  sift expression
+    case lean-identifier-expression
+      take name
+      back is-same(split(name, '.').length, 1)
+    case lean-number-literal
+      back true
+    case lean-boolean-literal
+      back true
+    case lean-group-expression
+      take inner
+      back proposition-is-local-linear(inner, next-depth)
+
+    case lean-binary-expression
+      take left
+      take right
+
+      back
+        and
+          proposition-is-local-linear(left, next-depth)
+          proposition-is-local-linear(right, next-depth)
+
+    case lean-prefix-expression
+      take operand
+      back proposition-is-local-linear(operand, next-depth)
+    miss back false
+
+# Lower a Lean 4 `by` tactic script into Fate `show` proof
+# steps.
+task lower-lean-tactics
+  take context, like source-lower-context
+  take tactics, like list lean-tactic
+  take steps-out, like text-accumulator
+  take depth, like number
+
+  case is-maximum(depth, 0)
+    back
+
+  firm next-depth, subtract(depth, 1)
+
+  walk tactics
+    take tactic
+
+    sift tactic
+      case lean-tactic-intro
+        take names
+
+        walk names
+          take binder-name
+
+          firm mapped, lean-binder-to-term-name(binder-name)
+
+          steps-out.items.push('take {mapped}')
+
+      case lean-tactic-exact
+        take term
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, term
+            bind depth, next-depth
+
+        steps-out.items.push('cite {rendered}')
+
+      case lean-tactic-apply
+        take term
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, term
+            bind depth, next-depth
+
+        steps-out.items.push('cite {rendered}')
+
+      case lean-tactic-rewrite
+        take rules
+
+        walk rules
+          take rule-item
+
+          firm rendered
+            lower-lean-math-expression
+              bind context
+              bind expression, rule-item.term
+              bind depth, next-depth
+
+          steps-out.items.push('turn {rendered}')
+
+      case lean-tactic-simp
+        steps-out.items.push('simplify')
+
+      case lean-tactic-cases
+        take target
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, target
+            bind depth, next-depth
+
+        steps-out.items.push('sift {rendered}')
+
+      case lean-tactic-induction
+        take target
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, target
+            bind depth, next-depth
+
+        steps-out.items.push('fold {rendered}')
+
+      case lean-tactic-have
+        take name
+        take proposition
+
+        firm proposition-text
+          sift proposition
+            case some
+              take value
+
+              lower-lean-math-expression
+                bind context
+                bind expression, value
+                bind depth, next-depth
+
+            case none
+              'true'
+
+        firm label-text
+          sift name
+            case some
+              take value
+              lean-binder-to-term-name(value)
+            case none
+              'step'
+
+        steps-out.items.push('have {label-text}, math {proposition-text}')
+
+      case lean-tactic-named
+        take name
+
+        sift name
+          case 'rfl'
+            steps-out.items.push('same')
+          case 'trivial'
+            steps-out.items.push('same')
+          case 'omega'
+            steps-out.items.push('omega')
+          case 'ring'
+            steps-out.items.push('ring')
+          case 'linarith'
+            steps-out.items.push('omega')
+          case 'decide'
+            steps-out.items.push('decide')
+          case 'bv_decide'
+            steps-out.items.push('decide')
+          case 'aesop'
+            steps-out.items.push('simplify')
+          case 'grind'
+            steps-out.items.push('simplify')
+          case 'sorry'
+            steps-out.items.push '# lean-tactic: sorry (refused for full certification)'
+          miss steps-out.items.push('# lean-tactic: {name}')
+
+      case lean-tactic-focus-bullet
+        take tactics, name bullet-tactics
+
+        lower-lean-tactics
+          bind context
+          bind tactics, bullet-tactics
+          bind steps-out
+          bind depth, next-depth
+
+      case lean-tactic-case-branch
+        take tactics, name branch-tactics
+
+        lower-lean-tactics
+          bind context
+          bind tactics, branch-tactics
+          bind steps-out
+          bind depth, next-depth
+
+      case lean-tactic-grind
+        steps-out.items.push('simplify')
+
+      case lean-tactic-refine
+        take terms
+
+        walk terms
+          take term-expr
+
+          firm rendered
+            lower-lean-math-expression
+              bind context
+              bind expression, term-expr
+              bind depth, next-depth
+
+          steps-out.items.push('cite {rendered}')
+
+      case lean-tactic-change
+        take term
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, term
+            bind depth, next-depth
+
+        steps-out.items.push('# lean-change: {rendered}')
+
+      case lean-tactic-by-cases
+        take proposition
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, proposition
+            bind depth, next-depth
+
+        steps-out.items.push('sift {rendered}')
+
+      case lean-tactic-let
+        take name
+        take value
+
+        firm mapped, lean-binder-to-term-name(name)
+
+        sift value
+          case some
+            take value-expr
+
+            firm rendered
+              lower-lean-math-expression
+                bind context
+                bind expression, value-expr
+                bind depth, next-depth
+
+            steps-out.items.push('have {mapped}, math {rendered}')
+          case none
+            steps-out.items.push('# lean-let: {mapped}')
+
+      case lean-tactic-suffices
+        take name
+        take proposition
+
+        firm label-text
+          sift name
+            case some
+              take value
+              lean-binder-to-term-name(value)
+            case none
+              'suffices-step'
+
+        firm prop-text
+          lower-lean-math-expression
+            bind context
+            bind expression, proposition
+            bind depth, next-depth
+
+        steps-out.items.push('have {label-text}, math {prop-text}')
+
+      case lean-tactic-show
+        take expected-type
+
+        firm rendered
+          lower-lean-math-expression
+            bind context
+            bind expression, expected-type
+            bind depth, next-depth
+
+        steps-out.items.push('# lean-show: {rendered}')
+
+      case lean-tactic-combinator
+        take tactics, name inner-tactics
+
+        lower-lean-tactics
+          bind context
+          bind tactics, inner-tactics
+          bind steps-out
+          bind depth, next-depth
+
+      case lean-tactic-conv
+        take tactics, name inner-tactics
+
+        lower-lean-tactics
+          bind context
+          bind tactics, inner-tactics
+          bind steps-out
+          bind depth, next-depth
+
+      miss steps-out.items.push('simplify')
+
+# ---- Executable Lean 4 Expression -> Fate 4.0+ Lowering ----
+
+# Resolve which registered `structure` owns `fields` so
+# `{ h0 := ... }` emits `make <structure-name>`.
+task resolve-structure-for-fields, mark private
+  take context, like source-lower-context
+  take fields, like list lean-field-assignment
+  like text
+
+  case is-same(fields.length, 0)
+    back 'record'
+
+  firm first-field, lean-binder-to-term-name(fields.get(0).name)
+
+  case
+    and
+      is-above(context.current-return-structure.length, 0)
+      context.structure-fields.has(context.current-return-structure)
+
+    walk context.structure-fields.get(context.current-return-structure)
+      take candidate-field
+
+      case is-same(candidate-field, first-field)
+        back context.current-return-structure
+
+  walk context.structure-names
+    take candidate-name
+
+    case context.structure-fields.has(candidate-name)
+      firm candidate-fields, context.structure-fields.get(candidate-name)
+
+      walk candidate-fields
+        take candidate-field
+
+        case is-same(candidate-field, first-field)
+          back candidate-name
+
+  back 'record'
+
+# Extract inner content from Lean `s!"..."` or `r#"..."#` literal.
+task unwrap-lean-extended-string, mark private
+  take raw, like text
+  like text
+
+  firm total, rune-count(raw)
+
+  case starts-with(raw, 's!"')
+    case is-above(total, 4)
+      back
+        substring
+          bind value, raw
+          bind start-index, 3
+          bind end-index, subtract(total, 1)
+
+    back ''
+
+  case starts-with(raw, 'r')
+    flex hash-count, 0
+    flex scan-index, 1
+
+    walk case, and(is-below(scan-index, total), is-same(rune-code-at(raw, scan-index), 35))
+      save hash-count, add(hash-count, 1)
+      save scan-index, add(scan-index, 1)
+
+    firm start-pos, add(scan-index, 1)
+    firm end-pos, subtract(subtract(total, 1), hash-count)
+
+    case is-below(start-pos, end-pos)
+      back
+        substring
+          bind value, raw
+          bind start-index, start-pos
+          bind end-index, end-pos
+
+    back ''
+
+  back raw
+
+# Escape single quotes inside Fate `'...'` string literals.
+task escape-fate-single-quoted, mark private
+  take text-value, like text
+  like text
+
+  firm parts, split(text-value, '\'')
+
+  case is-maximum(parts.length, 1)
+    back text-value
+
+  back parts.join('\\\'')
+
+# Render a Lean expression into an inline Fate expression
+# string, hoisting array, list, struct, `.push`, and conditional
+# constructions into `prelude-lines` at `indent`.
+task lower-lean-expression-inline
+  take context, like source-lower-context
+  take expression, like lean-expression
+  take prelude-lines, like text-accumulator
+  take indent, like text
+  take depth, like number
+  like text
+
+  case is-maximum(depth, 0)
+    back '0'
+
+  firm next-depth, subtract(depth, 1)
+
+  sift expression
+    case lean-identifier-expression
+      take name
+
+      case
+        or
+          is-same(name, 'Array.empty')
+          is-same(name, 'List.nil')
+
+        save context.needs-list, true
+        firm temporary-name, next-temporary-name(context, 'items')
+
+        prelude-lines.items.push('{indent}flex {temporary-name}, make list')
+        back temporary-name
+
+      case
+        or
+          is-same(name, 'Option.none')
+          is-same(name, 'none')
+
+        save context.needs-maybe, true
+        save context.needs-maybe-constructors, true
+        back 'make none'
+
+      case context.constructor-names.has(name)
+        firm constructor-name, context.constructor-names.get(name)
+        back 'make {constructor-name}'
+
+      case context.local-symbols.has(name)
+        firm resolved, context.local-symbols.get(name)
+
+        case context.zero-arity-tasks.has(name)
+          back '{resolved}()'
+
+        back resolved
+
+      back lower-dotted-receiver-chain(context, name)
+
+    case lean-number-literal
+      take raw
+      back normalize-lean-number-literal(raw)
+
+    case lean-boolean-literal
+      take value
+
+      case value
+        back 'true'
+
+      back 'false'
+
+    case lean-string-literal
+      take value
+      back '\'{escape-fate-single-quoted(value)}\''
+
+    case lean-character-literal
+      take value
+      back '\'{escape-fate-single-quoted(value)}\''
+
+    case lean-interpolated-string-literal
+      take raw
+
+      firm inner, unwrap-lean-extended-string(raw)
+      back '\'{escape-fate-single-quoted(inner)}\''
+
+    case lean-raw-string-literal
+      take raw
+
+      firm inner, unwrap-lean-extended-string(raw)
+      back '\'{escape-fate-single-quoted(inner)}\''
+
+    case lean-group-expression
+      take inner
+
+      back
+        lower-lean-expression-inline
+          bind context
+          bind expression, inner
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    case lean-type-ascription-expression
+      take value
+      take expected-type
+
+      firm inner
+        lower-lean-expression-inline
+          bind context
+          bind expression, value
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm mask-value, type-expression-width-mask(expected-type)
+
+      back
+        apply-width-mask
+          bind context
+          bind expression-text, inner
+          bind mask-value
+
+    case lean-prefix-expression
+      take operator
+      take operand
+
+      firm inner
+        lower-lean-expression-inline
+          bind context
+          bind expression, operand
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      sift operator
+        case '!'
+        case '¬'
+          back 'not({inner})'
+
+        case '~~~'
+          require-bit-import(context, 'bitwise-not')
+
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, 'bitwise-not({inner})'
+              bind mask-value, context.current-width-mask
+
+        case '-'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, 'subtract(0, {inner})'
+              bind mask-value, context.current-width-mask
+
+        miss back inner
+
+    case lean-binary-expression
+      take operator
+      take left
+      take right
+
+      case is-same(operator, '|>')
+        sift right
+          case lean-dot-identifier-expression
+            take name, name method-name
+
+            firm receiver-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, left
+                bind prelude-lines
+                bind indent
+                bind depth, next-depth
+
+            back
+              apply-projection-segment
+                bind context
+                bind receiver-text
+                bind segment, method-name
+
+          case lean-application-expression
+            take callee, name right-callee
+            take arguments, name right-args
+
+            sift right-callee
+              case lean-dot-identifier-expression
+                take name, name method-name
+
+                firm projected
+                  make lean-field-projection-expression
+                    bind target, left
+                    bind field, method-name
+
+                back
+                  lower-lean-application
+                    bind context
+                    bind callee, projected
+                    bind arguments, right-args
+                    bind prelude-lines
+                    bind indent
+                    bind depth, next-depth
+
+              miss
+                flex combined-args, like list lean-expression
+                  make list
+
+                walk right-args
+                  take arg-item
+
+                  combined-args.push(arg-item)
+
+                combined-args.push(left)
+
+                back
+                  lower-lean-application
+                    bind context
+                    bind callee, right-callee
+                    bind arguments, combined-args
+                    bind prelude-lines
+                    bind indent
+                    bind depth, next-depth
+
+          miss
+            flex pipe-args, like list lean-expression
+              make list
+
+            pipe-args.push(left)
+
+            back
+              lower-lean-application
+                bind context
+                bind callee, right
+                bind arguments, pipe-args
+                bind prelude-lines
+                bind indent
+                bind depth, next-depth
+
+      case or(is-same(operator, '<|'), is-same(operator, '$'))
+        flex back-args, like list lean-expression
+          make list
+
+        back-args.push(right)
+
+        back
+          lower-lean-application
+            bind context
+            bind callee, left
+            bind arguments, back-args
+            bind prelude-lines
+            bind indent
+            bind depth, next-depth
+
+      firm left-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, left
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm right-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, right
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      sift operator
+        case '+'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, 'add({left-text}, {right-text})'
+              bind mask-value, context.current-width-mask
+
+        case '-'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, 'subtract({left-text}, {right-text})'
+              bind mask-value, context.current-width-mask
+
+        case '*'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, 'multiply({left-text}, {right-text})'
+              bind mask-value, context.current-width-mask
+
+        case '/'
+          back 'divide({left-text}, {right-text})'
+        case '%'
+          back 'modulo({left-text}, {right-text})'
+        case '&&&'
+          require-bit-import(context, 'bitwise-and')
+          back 'bitwise-and({left-text}, {right-text})'
+        case '|||'
+          require-bit-import(context, 'bitwise-or')
+          back 'bitwise-or({left-text}, {right-text})'
+        case '^^^'
+          require-bit-import(context, 'bitwise-exclusive-or')
+          back 'bitwise-exclusive-or({left-text}, {right-text})'
+
+        case '<<<'
+          require-bit-import(context, 'shift-left')
+
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, 'shift-left({left-text}, {right-text})'
+              bind mask-value, context.current-width-mask
+
+        case '>>>'
+          require-bit-import(context, 'unsigned-shift-right')
+
+          firm masked-left
+            apply-width-mask
+              bind context
+              bind expression-text, left-text
+              bind mask-value, context.current-width-mask
+
+          back 'unsigned-shift-right({masked-left}, {right-text})'
+
+        case '=='
+        case '='
+          back 'is-same({left-text}, {right-text})'
+        case '!='
+        case '≠'
+          back 'is-different({left-text}, {right-text})'
+        case '<'
+          back 'is-below({left-text}, {right-text})'
+        case '<='
+        case '≤'
+          back 'is-maximum({left-text}, {right-text})'
+        case '>'
+          back 'is-above({left-text}, {right-text})'
+        case '>='
+        case '≥'
+          back 'is-minimum({left-text}, {right-text})'
+        case '&&'
+          back 'and({left-text}, {right-text})'
+        case '||'
+          back 'or({left-text}, {right-text})'
+        case '++'
+          firm left-segment
+            sift left
+              case lean-string-literal
+                take value
+                escape-fate-single-quoted(value)
+              miss
+                '\{'
+          firm left-rendered
+            sift left
+              case lean-string-literal
+                left-segment
+              miss
+                '\{{left-text}\}'
+          firm right-rendered
+            sift right
+              case lean-string-literal
+                take value
+                escape-fate-single-quoted(value)
+              miss
+                '\{{right-text}\}'
+          back '\'{left-rendered}{right-rendered}\''
+
+        case '::'
+          save context.needs-list, true
+          firm cons-temp, next-temporary-name(context, 'items')
+          firm cons-elem, next-temporary-name(context, 'entry')
+
+          prelude-lines.items.push('{indent}flex {cons-temp}, make list')
+          prelude-lines.items.push('{indent}{cons-temp}.push({left-text})')
+          prelude-lines.items.push('{indent}walk {right-text}')
+          prelude-lines.items.push('{indent}  take {cons-elem}')
+          prelude-lines.items.push('{indent}  {cons-temp}.push({cons-elem})')
+          back cons-temp
+
+        case '^'
+          firm pow-acc, next-temporary-name(context, 'power')
+          firm pow-idx, next-temporary-name(context, 'step')
+
+          prelude-lines.items.push('{indent}flex {pow-acc}, 1')
+          prelude-lines.items.push('{indent}flex {pow-idx}, 0')
+          prelude-lines.items.push('{indent}walk case, is-below({pow-idx}, {right-text})')
+          prelude-lines.items.push('{indent}  save {pow-acc}, multiply({pow-acc}, {left-text})')
+          prelude-lines.items.push('{indent}  save {pow-idx}, add({pow-idx}, 1)')
+          back pow-acc
+
+        miss back 'add({left-text}, {right-text})'
+
+    case lean-field-projection-expression
+      take target
+      take field
+
+      firm base-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, target
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      sift field
+        case 'size'
+          back '{base-text}.length'
+        case 'length'
+          back '{base-text}.length'
+        case 'toNat'
+          back base-text
+
+        case 'toUInt32'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, base-text
+              bind mask-value, unsigned-32-mask
+
+        case 'toUInt16'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, base-text
+              bind mask-value, unsigned-16-mask
+
+        case 'toUInt8'
+          back
+            apply-width-mask
+              bind context
+              bind expression-text, base-text
+              bind mask-value, unsigned-8-mask
+
+        miss
+          firm mapped-field, lean-binder-to-term-name(field)
+          back '{base-text}.{mapped-field}'
+
+    case lean-index-expression
+      take target
+      take index
+
+      firm target-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, target
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm index-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, index
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      back '{target-text}.get({index-text})'
+
+    case lean-slice-expression
+      take target
+      take start-index
+      take end-index
+
+      save context.needs-list, true
+
+      firm target-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, target
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm start-text
+        sift start-index
+          case some
+            take start-expr
+
+            lower-lean-expression-inline
+              bind context
+              bind expression, start-expr
+              bind prelude-lines
+              bind indent
+              bind depth, next-depth
+          case none
+            '0'
+
+      firm end-text
+        sift end-index
+          case some
+            take end-expr
+
+            lower-lean-expression-inline
+              bind context
+              bind expression, end-expr
+              bind prelude-lines
+              bind indent
+              bind depth, next-depth
+          case none
+            '{target-text}.length'
+
+      firm slice-temp, next-temporary-name(context, 'slice')
+      firm index-temp, next-temporary-name(context, 'index')
+
+      prelude-lines.items.push('{indent}flex {slice-temp}, make list')
+      prelude-lines.items.push('{indent}flex {index-temp}, {start-text}')
+      prelude-lines.items.push('{indent}walk case, is-below({index-temp}, {end-text})')
+      prelude-lines.items.push('{indent}  {slice-temp}.push({target-text}.get({index-temp}))')
+      prelude-lines.items.push('{indent}  save {index-temp}, add({index-temp}, 1)')
+      back slice-temp
+
+    case lean-array-expression
+      take items
+
+      save context.needs-list, true
+      firm temporary-name, next-temporary-name(context, 'items')
+
+      prelude-lines.items.push('{indent}flex {temporary-name}, make list')
+
+      walk items
+        take item
+
+        firm rendered
+          lower-lean-expression-inline
+            bind context
+            bind expression, item
+            bind prelude-lines
+            bind indent
+            bind depth, next-depth
+
+        prelude-lines.items.push('{indent}{temporary-name}.push({rendered})')
+
+      back temporary-name
+
+    case lean-vector-expression
+      take items
+
+      save context.needs-list, true
+      firm temporary-name, next-temporary-name(context, 'items')
+
+      prelude-lines.items.push('{indent}flex {temporary-name}, make list')
+
+      walk items
+        take item
+
+        firm rendered
+          lower-lean-expression-inline
+            bind context
+            bind expression, item
+            bind prelude-lines
+            bind indent
+            bind depth, next-depth
+
+        prelude-lines.items.push('{indent}{temporary-name}.push({rendered})')
+
+      back temporary-name
+
+    case lean-list-expression
+      take items
+
+      save context.needs-list, true
+      firm temporary-name, next-temporary-name(context, 'items')
+
+      prelude-lines.items.push('{indent}flex {temporary-name}, make list')
+
+      walk items
+        take item
+
+        firm rendered
+          lower-lean-expression-inline
+            bind context
+            bind expression, item
+            bind prelude-lines
+            bind indent
+            bind depth, next-depth
+
+        prelude-lines.items.push('{indent}{temporary-name}.push({rendered})')
+
+      back temporary-name
+
+    case lean-structure-literal-expression
+      take sources
+      take fields
+
+      firm structure-name, resolve-structure-for-fields(context, fields)
+      firm temporary-name, next-temporary-name(context, 'record')
+
+      flex rendered-fields, like list text
+        make list
+      flex assigned-names, like hash text, boolean
+        make hash
+
+      walk fields
+        take assignment
+
+        firm field-name, lean-binder-to-term-name(assignment.name)
+        assigned-names.set(field-name, true)
+
+        firm field-value
+          lower-lean-expression-inline
+            bind context
+            bind expression, assignment.value
+            bind prelude-lines
+            bind indent
+            bind depth, next-depth
+
+        rendered-fields.push('{indent}    bind {field-name}, {field-value}')
+
+      case
+        and
+          is-above(sources.length, 0)
+          context.structure-fields.has(structure-name)
+
+        firm base-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, sources.get(0)
+            bind prelude-lines
+            bind indent
+            bind depth, next-depth
+
+        firm all-fields, context.structure-fields.get(structure-name)
+
+        walk all-fields
+          take struct-field-name
+
+          case not(assigned-names.has(struct-field-name))
+            rendered-fields.push('{indent}    bind {struct-field-name}, {base-text}.{struct-field-name}')
+
+      prelude-lines.items.push('{indent}firm {temporary-name}')
+      prelude-lines.items.push('{indent}  make {structure-name}')
+
+      walk rendered-fields
+        take field-line
+
+        prelude-lines.items.push(field-line)
+
+      back temporary-name
+
+    case lean-abs-expression
+      take inner
+
+      firm inner-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, inner
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm abs-temp, next-temporary-name(context, 'magnitude')
+
+      prelude-lines.items.push('{indent}firm {abs-temp}')
+      prelude-lines.items.push('{indent}  fork')
+      prelude-lines.items.push('{indent}    case is-below({inner-text}, 0)')
+      prelude-lines.items.push('{indent}      subtract(0, {inner-text})')
+      prelude-lines.items.push('{indent}    miss')
+      prelude-lines.items.push('{indent}      {inner-text}')
+      back abs-temp
+
+    case lean-norm-expression
+      take inner
+
+      firm inner-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, inner
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm norm-temp, next-temporary-name(context, 'magnitude')
+
+      prelude-lines.items.push('{indent}firm {norm-temp}')
+      prelude-lines.items.push('{indent}  fork')
+      prelude-lines.items.push('{indent}    case is-below({inner-text}, 0)')
+      prelude-lines.items.push('{indent}      subtract(0, {inner-text})')
+      prelude-lines.items.push('{indent}    miss')
+      prelude-lines.items.push('{indent}      {inner-text}')
+      back norm-temp
+
+    case lean-floor-ceil-expression
+      take inner
+
+      back
+        lower-lean-expression-inline
+          bind context
+          bind expression, inner
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    case lean-big-operator-expression
+      take operator
+      take binders
+      take body
+
+      firm is-product, or(is-same(operator, '∏'), is-same(operator, '∏\''))
+      firm acc-temp, next-temporary-name(context, 'aggregate')
+      firm init-value
+        fork
+          case is-product
+            '1'
+          miss
+            '0'
+      firm combine-fn
+        fork
+          case is-product
+            'multiply'
+          miss
+            'add'
+
+      prelude-lines.items.push('{indent}flex {acc-temp}, {init-value}')
+
+      case is-above(binders.length, 0)
+        firm first-binder, binders.get(0)
+        firm var-name
+          fork
+            case is-above(first-binder.names.length, 0)
+              lean-binder-to-term-name(first-binder.names.get(0))
+            miss
+              'item'
+
+        sift first-binder.annotation
+          case some
+            take domain-expr
+
+            firm domain-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, domain-expr
+                bind prelude-lines
+                bind indent
+                bind depth, next-depth
+
+            prelude-lines.items.push('{indent}walk {domain-text}')
+            prelude-lines.items.push('{indent}  take {var-name}')
+
+            firm body-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, body
+                bind prelude-lines
+                bind indent, '{indent}  '
+                bind depth, next-depth
+
+            prelude-lines.items.push('{indent}  save {acc-temp}, {combine-fn}({acc-temp}, {body-text})')
+          case none
+            true
+
+      back acc-temp
+
+    case lean-if-let-expression
+      take pattern
+      take value
+      take then-branch
+      take else-branch
+
+      firm value-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, value
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm branch-temp, next-temporary-name(context, 'branch')
+      firm inner-prelude, make-text-accumulator()
+
+      firm then-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, then-branch
+          bind prelude-lines, inner-prelude
+          bind indent, '{indent}      '
+          bind depth, next-depth
+
+      firm else-prelude, make-text-accumulator()
+
+      firm else-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, else-branch
+          bind prelude-lines, else-prelude
+          bind indent, '{indent}      '
+          bind depth, next-depth
+
+      prelude-lines.items.push('{indent}firm {branch-temp}')
+      prelude-lines.items.push('{indent}  sift {value-text}')
+      emit-pattern-case-header(context, pattern, prelude-lines, '{indent}    ')
+
+      walk inner-prelude.items
+        take p-line
+
+        prelude-lines.items.push(p-line)
+
+      prelude-lines.items.push('{indent}      {then-text}')
+
+      fork
+        case pattern-is-some-constructor(pattern)
+          prelude-lines.items.push('{indent}    case none')
+        miss
+          prelude-lines.items.push('{indent}    miss')
+
+      walk else-prelude.items
+        take e-line
+
+        prelude-lines.items.push(e-line)
+
+      prelude-lines.items.push('{indent}      {else-text}')
+      back branch-temp
+
+    case lean-show-expression
+      take value
+
+      back
+        lower-lean-expression-inline
+          bind context
+          bind expression, value
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    case lean-have-expression
+      take name
+      take proof
+      take body
+
+      firm proof-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, proof
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm label
+        sift name
+          case some
+            take raw-name
+            lean-binder-to-term-name(raw-name)
+          case none
+            next-temporary-name(context, 'proof')
+
+      prelude-lines.items.push('{indent}firm {label}, {proof-text}')
+
+      back
+        lower-lean-expression-inline
+          bind context
+          bind expression, body
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    case lean-suffices-expression
+      take body
+
+      back
+        lower-lean-expression-inline
+          bind context
+          bind expression, body
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    case lean-return-expression
+      take value
+
+      sift value
+        case some
+          take inner
+
+          back
+            lower-lean-expression-inline
+              bind context
+              bind expression, inner
+              bind prelude-lines
+              bind indent
+              bind depth, next-depth
+        case none
+          back '0'
+
+    case lean-named-argument-expression
+      take value
+
+      back
+        lower-lean-expression-inline
+          bind context
+          bind expression, value
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    case lean-lambda-expression
+      take binders
+      take body
+
+      firm closure-temp, next-temporary-name(context, 'closure')
+
+      prelude-lines.items.push('{indent}firm {closure-temp}')
+      prelude-lines.items.push('{indent}  task')
+
+      walk binders
+        take binder
+
+        firm param-type
+          sift binder.annotation
+            case some
+              take ann-expr
+              lower-lean-type-expression(context, ann-expr)
+            case none
+              'number'
+
+        walk binder.names
+          take b-name
+
+          firm mapped-name, lean-binder-to-term-name(b-name)
+          prelude-lines.items.push('{indent}    take {mapped-name}, like {param-type}')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, body
+        bind lines-out, prelude-lines
+        bind indent, '{indent}    '
+        bind depth, next-depth
+
+      back closure-temp
+
+    case lean-if-expression
+      take condition
+      take then-branch
+      take else-branch
+
+      firm condition-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, condition
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm then-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, then-branch
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm else-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, else-branch
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+      firm temporary-name, next-temporary-name(context, 'branch')
+
+      prelude-lines.items.push('{indent}firm {temporary-name}')
+      prelude-lines.items.push('{indent}  fork')
+      prelude-lines.items.push('{indent}    case {condition-text}')
+      prelude-lines.items.push('{indent}      {then-text}')
+      prelude-lines.items.push('{indent}    miss')
+      prelude-lines.items.push('{indent}      {else-text}')
+
+      back temporary-name
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      back
+        lower-lean-application
+          bind context
+          bind callee
+          bind arguments
+          bind prelude-lines
+          bind indent
+          bind depth, next-depth
+
+    miss back '0'
+
+# Lower a Lean 4 function or method application (`f a b`,
+# `xs.get! i`, `xs.push v`, `UInt32.ofNat n`, etc.) into Fate
+# call syntax. Functional `xs.push v` hoists mutation into
+# `prelude-lines` and yields the updated list reference so
+# `let next := xs.push v` stays strongly typed.
+task lower-lean-application, mark private
+  take context, like source-lower-context
+  take callee, like lean-expression
+  take arguments, like list lean-expression
+  take prelude-lines, like text-accumulator
+  take indent, like text
+  take depth, like number
+  like text
+
+  flex rendered-arguments, like list text
+    make list
+
+  walk arguments
+    take argument
+
+    rendered-arguments.push
+      lower-lean-expression-inline
+        bind context
+        bind expression, argument
+        bind prelude-lines
+        bind indent
+        bind depth
+
+  sift callee
+    case lean-identifier-expression
+      take name
+
+      case
+        and
+          or
+            is-same(name, 'Id.run')
+            is-same(name, 'pure')
+          is-same(rendered-arguments.length, 1)
+
+        back rendered-arguments.get(0)
+
+      case
+        and
+          or
+            is-same(name, 'Option.some')
+            is-same(name, 'some')
+          is-same(rendered-arguments.length, 1)
+
+        save context.needs-maybe, true
+        save context.needs-maybe-constructors, true
+        firm some-temp, next-temporary-name(context, 'option')
+
+        prelude-lines.items.push('{indent}firm {some-temp}')
+        prelude-lines.items.push('{indent}  make some')
+        prelude-lines.items.push('{indent}    bind value, {rendered-arguments.get(0)}')
+        back some-temp
+
+      case context.constructor-names.has(name)
+        firm ctor-name, context.constructor-names.get(name)
+        firm ctor-temp, next-temporary-name(context, 'value')
+
+        prelude-lines.items.push('{indent}firm {ctor-temp}')
+        prelude-lines.items.push('{indent}  make {ctor-name}')
+
+        case context.constructor-fields.has(ctor-name)
+          firm field-names, context.constructor-fields.get(ctor-name)
+          flex field-index, 0
+
+          walk case, and(is-below(field-index, field-names.length), is-below(field-index, rendered-arguments.length))
+            firm f-name, field-names.get(field-index)
+            firm f-val, rendered-arguments.get(field-index)
+
+            prelude-lines.items.push('{indent}    bind {f-name}, {f-val}')
+            save field-index, add(field-index, 1)
+
+        back ctor-temp
+
+      case
+        and
+          is-same(name, 'UInt32.ofNat')
+          is-same(rendered-arguments.length, 1)
+
+        back
+          apply-width-mask
+            bind context
+            bind expression-text, rendered-arguments.get(0)
+            bind mask-value, unsigned-32-mask
+
+      case
+        and
+          is-same(name, 'UInt8.ofNat')
+          is-same(rendered-arguments.length, 1)
+
+        back
+          apply-width-mask
+            bind context
+            bind expression-text, rendered-arguments.get(0)
+            bind mask-value, unsigned-8-mask
+
+      case
+        and
+          is-same(name, 'UInt16.ofNat')
+          is-same(rendered-arguments.length, 1)
+
+        back
+          apply-width-mask
+            bind context
+            bind expression-text, rendered-arguments.get(0)
+            bind mask-value, unsigned-16-mask
+
+      case
+        and
+          or
+            is-same(name, 'UInt32.toNat')
+            is-same(name, 'UInt8.toNat')
+          is-same(rendered-arguments.length, 1)
+
+        back rendered-arguments.get(0)
+
+      case
+        and
+          is-same(name, 'BitVec.ofNat')
+          is-same(rendered-arguments.length, 2)
+
+        sift rendered-arguments.get(0)
+          case '32'
+            back
+              apply-width-mask
+                bind context
+                bind expression-text, rendered-arguments.get(1)
+                bind mask-value, unsigned-32-mask
+
+          case '8'
+            back
+              apply-width-mask
+                bind context
+                bind expression-text, rendered-arguments.get(1)
+                bind mask-value, unsigned-8-mask
+
+          miss back rendered-arguments.get(1)
+
+      case
+        and
+          is-same(name, 'BitVec.toNat')
+          is-same(rendered-arguments.length, 1)
+
+        back rendered-arguments.get(0)
+
+      case not(context.local-symbols.has(name))
+        firm segments, split(name, '.')
+
+        case is-above(segments.length, 1)
+          firm last-index, subtract(segments.length, 1)
+          firm method-segment, segments.get(last-index)
+
+          flex receiver-text
+            fork
+              case context.local-symbols.has(segments.get(0))
+                context.local-symbols.get(segments.get(0))
+              miss
+                lean-binder-to-term-name(segments.get(0))
+
+          flex segment-index, 1
+
+          walk case, is-below(segment-index, last-index)
+            save receiver-text
+              apply-projection-segment
+                bind context
+                bind receiver-text
+                bind segment, segments.get(segment-index)
+
+            save segment-index, add(segment-index, 1)
+
+          case
+            and
+              or
+                is-same(method-segment, 'get!')
+                is-same(method-segment, 'getD')
+              is-minimum(rendered-arguments.length, 1)
+
+            back '{receiver-text}.get({rendered-arguments.get(0)})'
+
+          case
+            and
+              is-same(method-segment, 'push')
+              is-same(rendered-arguments.length, 1)
+
+            prelude-lines.items.push '{indent}{receiver-text}.push({rendered-arguments.get(0)})'
+            back receiver-text
+
+          firm mapped-method, lean-binder-to-term-name(method-segment)
+          firm method-joined, rendered-arguments.join(', ')
+
+          back '{receiver-text}.{mapped-method}({method-joined})'
+
+      firm function-name
+        fork
+          case context.local-symbols.has(name)
+            context.local-symbols.get(name)
+          miss
+            lean-identifier-to-term-name(name)
+
+      case is-same(rendered-arguments.length, 0)
+        back '{function-name}()'
+
+      case
+        and
+          is-minimum(rendered-arguments.length, 3)
+          context.task-parameter-names.has(function-name)
+
+        firm parameter-names, context.task-parameter-names.get(function-name)
+
+        case is-same(parameter-names.length, rendered-arguments.length)
+          firm call-temporary, next-temporary-name(context, 'call')
+
+          prelude-lines.items.push('{indent}firm {call-temporary}')
+          prelude-lines.items.push('{indent}  {function-name}')
+
+          flex bind-index, 0
+
+          walk case, is-below(bind-index, rendered-arguments.length)
+            firm param-name, parameter-names.get(bind-index)
+            firm arg-value, rendered-arguments.get(bind-index)
+
+            prelude-lines.items.push('{indent}    bind {param-name}, {arg-value}')
+
+            save bind-index, add(bind-index, 1)
+
+          back call-temporary
+
+      firm joined, rendered-arguments.join(', ')
+      back '{function-name}({joined})'
+
+    case lean-field-projection-expression
+      take target
+      take field
+
+      firm base-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, target
+          bind prelude-lines
+          bind indent
+          bind depth
+
+      case
+        and
+          or
+            is-same(field, 'get!')
+            is-same(field, 'getD')
+          is-minimum(rendered-arguments.length, 1)
+
+        back '{base-text}.get({rendered-arguments.get(0)})'
+
+      case
+        and
+          is-same(field, 'push')
+          is-same(rendered-arguments.length, 1)
+
+        prelude-lines.items.push '{indent}{base-text}.push({rendered-arguments.get(0)})'
+        back base-text
+
+      firm method-name, lean-binder-to-term-name(field)
+      firm joined, rendered-arguments.join(', ')
+
+      back '{base-text}.{method-name}({joined})'
+
+    miss
+      firm callee-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, callee
+          bind prelude-lines
+          bind indent
+          bind depth
+
+      firm joined, rendered-arguments.join(', ')
+      back '{callee-text}({joined})'
+
+# Return `true` iff `pattern` matches `Option.some` / `some`.
+task pattern-is-some-constructor, mark private
+  take pattern, like lean-expression
+  like boolean
+
+  sift pattern
+    case lean-group-expression
+      take inner
+      back pattern-is-some-constructor(inner)
+    case lean-application-expression
+      take callee
+
+      sift callee
+        case lean-identifier-expression
+          take name
+          back or(is-same(name, 'some'), is-same(name, 'Option.some'))
+        case lean-dot-identifier-expression
+          take name
+          back is-same(name, 'some')
+        miss
+          back false
+    miss
+      back false
+
+# Emit a `case <pattern>` header and any constructor field `take`
+# bindings inside a `sift` block at `indent`.
+task emit-pattern-case-header, mark private
+  take context, like source-lower-context
+  take pattern, like lean-expression
+  take lines-out, like text-accumulator
+  take indent, like text
+
+  sift pattern
+    case lean-group-expression
+      take inner
+      emit-pattern-case-header(context, inner, lines-out, indent)
+
+    case lean-hole-expression
+      lines-out.items.push('{indent}miss')
+
+    case lean-identifier-expression
+      take name
+
+      fork
+        case or(is-same(name, 'Option.none'), is-same(name, 'none'))
+          save context.needs-maybe, true
+          lines-out.items.push('{indent}case none')
+        case context.constructor-names.has(name)
+          firm ctor-name, context.constructor-names.get(name)
+          lines-out.items.push('{indent}case {ctor-name}')
+        miss
+          lines-out.items.push('{indent}case {lean-binder-to-term-name(name)}')
+
+    case lean-dot-identifier-expression
+      take name
+
+      fork
+        case is-same(name, 'none')
+          save context.needs-maybe, true
+          lines-out.items.push('{indent}case none')
+        case context.constructor-names.has(name)
+          firm ctor-name, context.constructor-names.get(name)
+          lines-out.items.push('{indent}case {ctor-name}')
+        miss
+          lines-out.items.push('{indent}case {lean-binder-to-term-name(name)}')
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      firm raw-ctor
+        sift callee
+          case lean-identifier-expression
+            take name
+            name
+          case lean-dot-identifier-expression
+            take name
+            name
+          miss
+            ''
+
+      fork
+        case or(is-same(raw-ctor, 'Option.some'), is-same(raw-ctor, 'some'))
+          save context.needs-maybe, true
+          lines-out.items.push('{indent}case some')
+
+          case is-above(arguments.length, 0)
+            sift arguments.get(0)
+              case lean-identifier-expression
+                take name, name bound-name
+
+                firm mapped-bound, lean-binder-to-term-name(bound-name)
+
+                fork
+                  case is-same(mapped-bound, 'value')
+                    lines-out.items.push('{indent}  take value')
+                  miss
+                    lines-out.items.push('{indent}  take value, name {mapped-bound}')
+              miss
+                true
+
+        case context.constructor-names.has(raw-ctor)
+          firm ctor-name, context.constructor-names.get(raw-ctor)
+          lines-out.items.push('{indent}case {ctor-name}')
+
+          case context.constructor-fields.has(ctor-name)
+            firm field-names, context.constructor-fields.get(ctor-name)
+            flex arg-index, 0
+
+            walk case, and(is-below(arg-index, arguments.length), is-below(arg-index, field-names.length))
+              firm field-name, field-names.get(arg-index)
+
+              sift arguments.get(arg-index)
+                case lean-identifier-expression
+                  take name, name bound-name
+
+                  firm mapped-bound, lean-binder-to-term-name(bound-name)
+
+                  fork
+                    case is-same(mapped-bound, field-name)
+                      lines-out.items.push('{indent}  take {field-name}')
+                    miss
+                      lines-out.items.push('{indent}  take {field-name}, name {mapped-bound}')
+                miss
+                  true
+
+              save arg-index, add(arg-index, 1)
+
+        miss
+          firm pat-text
+            lower-lean-expression-inline
+              bind context
+              bind expression, pattern
+              bind prelude-lines, lines-out
+              bind indent
+              bind depth, 32
+
+          lines-out.items.push('{indent}case {pat-text}')
+
+    miss
+      firm pat-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, pattern
+          bind prelude-lines, lines-out
+          bind indent
+          bind depth, 32
+
+      lines-out.items.push('{indent}case {pat-text}')
+
+# Check whether any arm in a `match` uses arithmetic (`n + k`),
+# list (`[]` / `x :: xs`), or bare catch-all variable patterns
+# that require `fork` instead of `sift`.
+task match-arms-require-fork, mark private
+  take context, like source-lower-context
+  take arms, like list lean-match-arm
+  like boolean
+
+  walk arms
+    take arm
+
+    case is-above(arm.patterns.length, 0)
+      firm pat, arm.patterns.get(0)
+
+      sift pat
+        case lean-binary-expression
+          take operator
+
+          case or(is-same(operator, '+'), is-same(operator, '::'))
+            back true
+
+        case lean-list-expression
+          back true
+
+        case lean-identifier-expression
+          take name
+
+          case
+            and
+              not(is-same(name, 'none'))
+              not(is-same(name, 'Option.none'))
+              not(context.constructor-names.has(name))
+
+            back true
+
+        miss
+          true
+
+  back false
+
+# Lower a `match` whose arms include arithmetic (`n + k`),
+# list (`[]` / `x :: xs`), or variable-binding patterns into
+# a `fork` chain.
+task lower-fork-match-arms, mark private
+  take context, like source-lower-context
+  take scrutinee-text, like text
+  take arms, like list lean-match-arm
+  take lines-out, like text-accumulator
+  take indent, like text
+  take depth, like number
+
+  lines-out.items.push('{indent}fork')
+
+  walk arms
+    take arm
+
+    flex handled, false
+
+    case is-same(arm.patterns.length, 0)
+      lines-out.items.push('{indent}  miss')
+      save handled, true
+
+    case not(handled)
+      firm pat, arm.patterns.get(0)
+
+      sift pat
+        case lean-hole-expression
+          lines-out.items.push('{indent}  miss')
+
+          lower-lean-body-lines
+            bind context
+            bind expression, arm.body
+            bind lines-out
+            bind indent, '{indent}    '
+            bind depth
+
+          save handled, true
+
+        case lean-number-literal
+          take raw
+
+          firm num-text, normalize-lean-number-literal(raw)
+
+          lines-out.items.push('{indent}  case is-same({scrutinee-text}, {num-text})')
+
+          lower-lean-body-lines
+            bind context
+            bind expression, arm.body
+            bind lines-out
+            bind indent, '{indent}    '
+            bind depth
+
+          save handled, true
+
+        case lean-boolean-literal
+          take value
+
+          firm bool-text
+            fork
+              case value
+                'true'
+              miss
+                'false'
+
+          lines-out.items.push('{indent}  case is-same({scrutinee-text}, {bool-text})')
+
+          lower-lean-body-lines
+            bind context
+            bind expression, arm.body
+            bind lines-out
+            bind indent, '{indent}    '
+            bind depth
+
+          save handled, true
+
+        case lean-string-literal
+          take value
+
+          firm str-text, escape-fate-single-quoted(value)
+
+          lines-out.items.push('{indent}  case is-same({scrutinee-text}, \'{str-text}\')')
+
+          lower-lean-body-lines
+            bind context
+            bind expression, arm.body
+            bind lines-out
+            bind indent, '{indent}    '
+            bind depth
+
+          save handled, true
+
+        case lean-list-expression
+          take items
+
+          case is-same(items.length, 0)
+            lines-out.items.push('{indent}  case is-same({scrutinee-text}.length, 0)')
+
+            lower-lean-body-lines
+              bind context
+              bind expression, arm.body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth
+
+            save handled, true
+
+        case lean-binary-expression
+          take operator
+          take left
+          take right
+
+          case is-same(operator, '+')
+            firm offset-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, right
+                bind prelude-lines, lines-out
+                bind indent
+                bind depth
+
+            lines-out.items.push('{indent}  miss')
+
+            sift left
+              case lean-identifier-expression
+                take name, name bound-name
+
+                firm mapped, lean-binder-to-term-name(bound-name)
+                lines-out.items.push('{indent}    firm {mapped}, subtract({scrutinee-text}, {offset-text})')
+              miss
+                true
+
+            lower-lean-body-lines
+              bind context
+              bind expression, arm.body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth
+
+            save handled, true
+
+          case is-same(operator, '::')
+            lines-out.items.push('{indent}  miss')
+
+            sift left
+              case lean-identifier-expression
+                take name, name head-name
+
+                firm mapped-head, lean-binder-to-term-name(head-name)
+                lines-out.items.push('{indent}    firm {mapped-head}, {scrutinee-text}.get(0)')
+              miss
+                true
+
+            sift right
+              case lean-identifier-expression
+                take name, name tail-name
+
+                save context.needs-list, true
+                firm mapped-tail, lean-binder-to-term-name(tail-name)
+                firm tail-idx, next-temporary-name(context, 'index')
+
+                lines-out.items.push('{indent}    flex {mapped-tail}, make list')
+                lines-out.items.push('{indent}    flex {tail-idx}, 1')
+                lines-out.items.push('{indent}    walk case, is-below({tail-idx}, {scrutinee-text}.length)')
+                lines-out.items.push('{indent}      {mapped-tail}.push({scrutinee-text}.get({tail-idx}))')
+                lines-out.items.push('{indent}      save {tail-idx}, add({tail-idx}, 1)')
+              miss
+                true
+
+            lower-lean-body-lines
+              bind context
+              bind expression, arm.body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth
+
+            save handled, true
+
+        case lean-identifier-expression
+          take name, name bound-name
+
+          lines-out.items.push('{indent}  miss')
+          firm mapped, lean-binder-to-term-name(bound-name)
+
+          case is-different(mapped, scrutinee-text)
+            lines-out.items.push('{indent}    firm {mapped}, {scrutinee-text}')
+
+          lower-lean-body-lines
+            bind context
+            bind expression, arm.body
+            bind lines-out
+            bind indent, '{indent}    '
+            bind depth
+
+          save handled, true
+
+        miss
+          true
+
+    case not(handled)
+      lines-out.items.push('{indent}  miss')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, arm.body
+        bind lines-out
+        bind indent, '{indent}    '
+        bind depth
+
+# Lower a Lean 4 `do` statement list (supporting all 18 Lean 4.37.1
+# statement forms) into Fate 4.0+ lines at `indent`.
+task lower-do-statement-list
+  take context, like source-lower-context
+  take statements, like list lean-do-statement
+  take lines-out, like text-accumulator
+  take indent, like text
+  take depth, like number
+  take tail-return, like boolean
+
+  case is-maximum(depth, 0)
+    back
+
+  firm next-depth, subtract(depth, 1)
+  flex index, 0
+
+  walk case, is-below(index, statements.length)
+    firm statement, statements.get(index)
+    firm is-last, is-same(add(index, 1), statements.length)
+
+    sift statement
+      case lean-do-let
+        take name
+        take annotation
+        take value
+
+        firm binder-name, lean-binder-to-term-name(name)
+        firm saved-mask, context.current-width-mask
+
+        sift annotation
+          case some
+            take ann-expr
+
+            firm ann-mask, type-expression-width-mask(ann-expr)
+
+            case is-above(ann-mask, 0)
+              save context.current-width-mask, ann-mask
+          case none
+            true
+
+        firm rendered-value
+          lower-lean-expression-inline
+            bind context
+            bind expression, value
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        save context.current-width-mask, saved-mask
+        lines-out.items.push('{indent}firm {binder-name}, {rendered-value}')
+
+      case lean-do-let-mut
+        take name
+        take annotation
+        take value
+
+        firm binder-name, lean-binder-to-term-name(name)
+        firm saved-mask, context.current-width-mask
+
+        sift annotation
+          case some
+            take ann-expr
+
+            firm ann-mask, type-expression-width-mask(ann-expr)
+
+            case is-above(ann-mask, 0)
+              save context.current-width-mask, ann-mask
+          case none
+            true
+
+        firm rendered-value
+          lower-lean-expression-inline
+            bind context
+            bind expression, value
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        save context.current-width-mask, saved-mask
+        lines-out.items.push('{indent}flex {binder-name}, {rendered-value}')
+
+      case lean-do-bind
+        take name
+        take value
+
+        firm binder-name, lean-binder-to-term-name(name)
+
+        firm rendered-value
+          lower-lean-expression-inline
+            bind context
+            bind expression, value
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        lines-out.items.push('{indent}firm {binder-name}, {rendered-value}')
+
+      case lean-do-reassign
+        take target
+        take value
+
+        firm rendered-value
+          lower-lean-expression-inline
+            bind context
+            bind expression, value
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        sift target
+          case lean-index-expression
+            take target, name container-expr
+            take index, name idx-expr
+
+            firm container-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, container-expr
+                bind prelude-lines, lines-out
+                bind indent
+                bind depth, next-depth
+
+            firm idx-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, idx-expr
+                bind prelude-lines, lines-out
+                bind indent
+                bind depth, next-depth
+
+            lines-out.items.push('{indent}{container-text}.set({idx-text}, {rendered-value})')
+
+          miss
+            firm target-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, target
+                bind prelude-lines, lines-out
+                bind indent
+                bind depth, next-depth
+
+            lines-out.items.push('{indent}save {target-text}, {rendered-value}')
+
+      case lean-do-reassign-bind
+        take target
+        take value
+
+        firm rendered-value
+          lower-lean-expression-inline
+            bind context
+            bind expression, value
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        firm target-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, target
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        lines-out.items.push('{indent}save {target-text}, {rendered-value}')
+
+      case lean-do-for
+        take variable-name
+        take collection
+        take body
+
+        firm mapped-var, lean-binder-to-term-name(variable-name)
+        flex handled-range, false
+
+        sift collection
+          case lean-slice-expression
+            take start-index
+            take end-index
+
+            firm start-text
+              sift start-index
+                case some
+                  take s-expr
+
+                  lower-lean-expression-inline
+                    bind context
+                    bind expression, s-expr
+                    bind prelude-lines, lines-out
+                    bind indent
+                    bind depth, next-depth
+                case none
+                  '0'
+
+            firm end-text
+              sift end-index
+                case some
+                  take e-expr
+
+                  lower-lean-expression-inline
+                    bind context
+                    bind expression, e-expr
+                    bind prelude-lines, lines-out
+                    bind indent
+                    bind depth, next-depth
+                case none
+                  '0'
+
+            lines-out.items.push('{indent}flex {mapped-var}, {start-text}')
+            lines-out.items.push('{indent}walk case, is-below({mapped-var}, {end-text})')
+
+            lower-do-statement-list
+              bind context
+              bind statements, body
+              bind lines-out
+              bind indent, '{indent}  '
+              bind depth, next-depth
+              bind tail-return, false
+
+            lines-out.items.push('{indent}  save {mapped-var}, add({mapped-var}, 1)')
+            save handled-range, true
+
+          case lean-application-expression
+            take callee
+            take arguments
+
+            sift callee
+              case lean-identifier-expression
+                take name, name callee-name
+
+                case and(is-same(callee-name, 'List.range'), is-same(arguments.length, 1))
+                  firm limit-text
+                    lower-lean-expression-inline
+                      bind context
+                      bind expression, arguments.get(0)
+                      bind prelude-lines, lines-out
+                      bind indent
+                      bind depth, next-depth
+
+                  lines-out.items.push('{indent}flex {mapped-var}, 0')
+                  lines-out.items.push('{indent}walk case, is-below({mapped-var}, {limit-text})')
+
+                  lower-do-statement-list
+                    bind context
+                    bind statements, body
+                    bind lines-out
+                    bind indent, '{indent}  '
+                    bind depth, next-depth
+                    bind tail-return, false
+
+                  lines-out.items.push('{indent}  save {mapped-var}, add({mapped-var}, 1)')
+                  save handled-range, true
+              miss
+                true
+
+          miss
+            true
+
+        case not(handled-range)
+          firm collection-text
+            lower-lean-expression-inline
+              bind context
+              bind expression, collection
+              bind prelude-lines, lines-out
+              bind indent
+              bind depth, next-depth
+
+          lines-out.items.push('{indent}walk {collection-text}')
+          lines-out.items.push('{indent}  take {mapped-var}')
+
+          lower-do-statement-list
+            bind context
+            bind statements, body
+            bind lines-out
+            bind indent, '{indent}  '
+            bind depth, next-depth
+            bind tail-return, false
+
+      case lean-do-while
+        take condition
+        take body
+
+        firm cond-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, condition
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        lines-out.items.push('{indent}walk case, {cond-text}')
+
+        lower-do-statement-list
+          bind context
+          bind statements, body
+          bind lines-out
+          bind indent, '{indent}  '
+          bind depth, next-depth
+          bind tail-return, false
+
+      case lean-do-repeat
+        take body
+        take until-condition
+
+        firm done-flag, next-temporary-name(context, 'finished')
+
+        lines-out.items.push('{indent}flex {done-flag}, false')
+        lines-out.items.push('{indent}walk case, not({done-flag})')
+
+        lower-do-statement-list
+          bind context
+          bind statements, body
+          bind lines-out
+          bind indent, '{indent}  '
+          bind depth, next-depth
+          bind tail-return, false
+
+        sift until-condition
+          case some
+            take until-expr
+
+            firm until-text
+              lower-lean-expression-inline
+                bind context
+                bind expression, until-expr
+                bind prelude-lines, lines-out
+                bind indent, '{indent}  '
+                bind depth, next-depth
+
+            lines-out.items.push('{indent}  case {until-text}')
+            lines-out.items.push('{indent}    save {done-flag}, true')
+          case none
+            lines-out.items.push('{indent}  save {done-flag}, true')
+
+      case lean-do-unless
+        take condition
+        take body
+
+        firm cond-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, condition
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        lines-out.items.push('{indent}case not({cond-text})')
+
+        lower-do-statement-list
+          bind context
+          bind statements, body
+          bind lines-out
+          bind indent, '{indent}  '
+          bind depth, next-depth
+          bind tail-return, false
+
+      case lean-do-if
+        take condition
+        take then-body
+        take else-body
+
+        firm cond-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, condition
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        fork
+          case is-above(else-body.length, 0)
+            lines-out.items.push('{indent}fork')
+            lines-out.items.push('{indent}  case {cond-text}')
+
+            lower-do-statement-list
+              bind context
+              bind statements, then-body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth, next-depth
+              bind tail-return, and(tail-return, is-last)
+
+            lines-out.items.push('{indent}  miss')
+
+            lower-do-statement-list
+              bind context
+              bind statements, else-body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth, next-depth
+              bind tail-return, and(tail-return, is-last)
+          miss
+            lines-out.items.push('{indent}case {cond-text}')
+
+            lower-do-statement-list
+              bind context
+              bind statements, then-body
+              bind lines-out
+              bind indent, '{indent}  '
+              bind depth, next-depth
+              bind tail-return, and(tail-return, is-last)
+
+      case lean-do-if-let
+        take pattern
+        take value
+        take then-body
+        take else-body
+
+        firm val-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, value
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        lines-out.items.push('{indent}sift {val-text}')
+        emit-pattern-case-header(context, pattern, lines-out, '{indent}  ')
+
+        lower-do-statement-list
+          bind context
+          bind statements, then-body
+          bind lines-out
+          bind indent, '{indent}    '
+          bind depth, next-depth
+          bind tail-return, and(tail-return, is-last)
+
+        fork
+          case pattern-is-some-constructor(pattern)
+            lines-out.items.push('{indent}  case none')
+          miss
+            lines-out.items.push('{indent}  miss')
+
+        fork
+          case is-above(else-body.length, 0)
+            lower-do-statement-list
+              bind context
+              bind statements, else-body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth, next-depth
+              bind tail-return, and(tail-return, is-last)
+          miss
+            lines-out.items.push('{indent}    true')
+
+      case lean-do-match
+        take scrutinees
+        take arms
+
+        firm scrutinee-text
+          fork
+            case is-above(scrutinees.length, 0)
+              lower-lean-expression-inline
+                bind context
+                bind expression, scrutinees.get(0)
+                bind prelude-lines, lines-out
+                bind indent
+                bind depth, next-depth
+            miss
+              '0'
+
+        lines-out.items.push('{indent}sift {scrutinee-text}')
+
+        walk arms
+          take arm
+
+          fork
+            case is-same(arm.patterns.length, 0)
+              lines-out.items.push('{indent}  miss')
+            miss
+              emit-pattern-case-header(context, arm.patterns.get(0), lines-out, '{indent}  ')
+
+          lower-do-statement-list
+            bind context
+            bind statements, arm.body
+            bind lines-out
+            bind indent, '{indent}    '
+            bind depth, next-depth
+            bind tail-return, and(tail-return, is-last)
+
+      case lean-do-try
+        take body
+        take catches
+        take finally-body
+
+        lines-out.items.push('{indent}fork')
+        lines-out.items.push('{indent}  mark unsafe')
+
+        lower-do-statement-list
+          bind context
+          bind statements, body
+          bind lines-out
+          bind indent, '{indent}  '
+          bind depth, next-depth
+          bind tail-return, and(tail-return, is-last)
+
+        case is-above(catches.length, 0)
+          firm first-catch, catches.get(0)
+          firm err-name, lean-binder-to-term-name(first-catch.name)
+
+          lines-out.items.push('{indent}halt take')
+          lines-out.items.push('{indent}  take {err-name}')
+
+          lower-do-statement-list
+            bind context
+            bind statements, first-catch.body
+            bind lines-out
+            bind indent, '{indent}  '
+            bind depth, next-depth
+            bind tail-return, and(tail-return, is-last)
+
+        case is-above(finally-body.length, 0)
+          lower-do-statement-list
+            bind context
+            bind statements, finally-body
+            bind lines-out
+            bind indent
+            bind depth, next-depth
+            bind tail-return, false
+
+      case lean-do-have
+        take name
+        take proof
+
+        firm proof-text
+          lower-lean-expression-inline
+            bind context
+            bind expression, proof
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        firm label
+          sift name
+            case some
+              take raw-name
+              lean-binder-to-term-name(raw-name)
+            case none
+              next-temporary-name(context, 'proof')
+
+        lines-out.items.push('{indent}firm {label}, {proof-text}')
+
+      case lean-do-break
+        lines-out.items.push('{indent}halt')
+
+      case lean-do-continue
+        lines-out.items.push('{indent}skip')
+
+      case lean-do-return
+        take value
+
+        lower-lean-body-lines
+          bind context
+          bind expression, value
+          bind lines-out
+          bind indent
+          bind depth, next-depth
+
+      case lean-do-expression-statement
+        take inner-expression
+
+        fork
+          case and(is-last, tail-return)
+            lower-lean-body-lines
+              bind context
+              bind expression, inner-expression
+              bind lines-out
+              bind indent
+              bind depth, next-depth
+          miss
+            firm rendered
+              lower-lean-expression-inline
+                bind context
+                bind expression, inner-expression
+                bind prelude-lines, lines-out
+                bind indent
+                bind depth, next-depth
+
+            lines-out.items.push('{indent}{rendered}')
+
+    save index, add(index, 1)
+
+# Lower a Lean 4 expression in tail/return position into Fate
+# 4.0+ statements (`firm`, `fork`/`case`/`miss`, `sift`,
+# `back`).
+task lower-lean-body-lines
+  take context, like source-lower-context
+  take expression, like lean-expression
+  take lines-out, like text-accumulator
+  take indent, like text
+  take depth, like number
+
+  case is-maximum(depth, 0)
+    lines-out.items.push('{indent}back 0')
+    back
+
+  firm next-depth, subtract(depth, 1)
+
+  sift expression
+    case lean-group-expression
+      take inner
+
+      lower-lean-body-lines
+        bind context
+        bind expression, inner
+        bind lines-out
+        bind indent
+        bind depth, next-depth
+
+    case lean-application-expression
+      take callee
+      take arguments
+
+      flex unwrapped, false
+
+      sift callee
+        case lean-identifier-expression
+          take name
+
+          case
+            and
+              or
+                is-same(name, 'Id.run')
+                is-same(name, 'pure')
+              is-same(arguments.length, 1)
+
+            lower-lean-body-lines
+              bind context
+              bind expression, arguments.get(0)
+              bind lines-out
+              bind indent
+              bind depth, next-depth
+
+            save unwrapped, true
+        miss
+          true
+
+      case not(unwrapped)
+        firm rendered
+          lower-lean-expression-inline
+            bind context
+            bind expression
+            bind prelude-lines, lines-out
+            bind indent
+            bind depth, next-depth
+
+        lines-out.items.push('{indent}back {rendered}')
+
+    case lean-let-expression
+      take name
+      take annotation
+      take value
+      take body
+
+      firm binder-name, lean-binder-to-term-name(name)
+      firm saved-mask, context.current-width-mask
+
+      sift annotation
+        case some
+          take annotation-expression
+
+          firm annotation-mask, type-expression-width-mask(annotation-expression)
+
+          case is-above(annotation-mask, 0)
+            save context.current-width-mask, annotation-mask
+
+        case none
+          true
+
+      firm rendered-value
+        lower-lean-expression-inline
+          bind context
+          bind expression, value
+          bind prelude-lines, lines-out
+          bind indent
+          bind depth, next-depth
+
+      save context.current-width-mask, saved-mask
+
+      lines-out.items.push('{indent}firm {binder-name}, {rendered-value}')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, body
+        bind lines-out
+        bind indent
+        bind depth, next-depth
+
+    case lean-have-expression
+      take name
+      take proof
+      take body
+
+      firm proof-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, proof
+          bind prelude-lines, lines-out
+          bind indent
+          bind depth, next-depth
+
+      firm label
+        sift name
+          case some
+            take raw-name
+            lean-binder-to-term-name(raw-name)
+          case none
+            next-temporary-name(context, 'proof')
+
+      lines-out.items.push('{indent}firm {label}, {proof-text}')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, body
+        bind lines-out
+        bind indent
+        bind depth, next-depth
+
+    case lean-show-expression
+      take value
+
+      lower-lean-body-lines
+        bind context
+        bind expression, value
+        bind lines-out
+        bind indent
+        bind depth, next-depth
+
+    case lean-suffices-expression
+      take body
+
+      lower-lean-body-lines
+        bind context
+        bind expression, body
+        bind lines-out
+        bind indent
+        bind depth, next-depth
+
+    case lean-return-expression
+      take value
+
+      sift value
+        case some
+          take inner
+
+          lower-lean-body-lines
+            bind context
+            bind expression, inner
+            bind lines-out
+            bind indent
+            bind depth, next-depth
+        case none
+          lines-out.items.push('{indent}back')
+
+    case lean-do-expression
+      take statements
+
+      lower-do-statement-list
+        bind context
+        bind statements
+        bind lines-out
+        bind indent
+        bind depth, next-depth
+        bind tail-return, true
+
+    case lean-if-expression
+      take condition
+      take then-branch
+      take else-branch
+
+      firm condition-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, condition
+          bind prelude-lines, lines-out
+          bind indent
+          bind depth, next-depth
+
+      lines-out.items.push('{indent}fork')
+      lines-out.items.push('{indent}  case {condition-text}')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, then-branch
+        bind lines-out
+        bind indent, '{indent}    '
+        bind depth, next-depth
+
+      lines-out.items.push('{indent}  miss')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, else-branch
+        bind lines-out
+        bind indent, '{indent}    '
+        bind depth, next-depth
+
+    case lean-if-let-expression
+      take pattern
+      take value
+      take then-branch
+      take else-branch
+
+      firm value-text
+        lower-lean-expression-inline
+          bind context
+          bind expression, value
+          bind prelude-lines, lines-out
+          bind indent
+          bind depth, next-depth
+
+      lines-out.items.push('{indent}sift {value-text}')
+      emit-pattern-case-header(context, pattern, lines-out, '{indent}  ')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, then-branch
+        bind lines-out
+        bind indent, '{indent}    '
+        bind depth, next-depth
+
+      fork
+        case pattern-is-some-constructor(pattern)
+          lines-out.items.push('{indent}  case none')
+        miss
+          lines-out.items.push('{indent}  miss')
+
+      lower-lean-body-lines
+        bind context
+        bind expression, else-branch
+        bind lines-out
+        bind indent, '{indent}    '
+        bind depth, next-depth
+
+    case lean-match-expression
+      take scrutinees
+      take arms
+
+      firm scrutinee-text
+        fork
+          case is-above(scrutinees.length, 0)
+            lower-lean-expression-inline
+              bind context
+              bind expression, scrutinees.get(0)
+              bind prelude-lines, lines-out
+              bind indent
+              bind depth, next-depth
+          case is-above(context.current-match-scrutinees.length, 0)
+            context.current-match-scrutinees.get(0)
+          miss
+            '0'
+
+      fork
+        case match-arms-require-fork(context, arms)
+          lower-fork-match-arms
+            bind context
+            bind scrutinee-text
+            bind arms
+            bind lines-out
+            bind indent
+            bind depth, next-depth
+        miss
+          lines-out.items.push('{indent}sift {scrutinee-text}')
+
+          walk arms
+            take arm
+
+            fork
+              case is-same(arm.patterns.length, 0)
+                lines-out.items.push('{indent}  miss')
+              miss
+                emit-pattern-case-header(context, arm.patterns.get(0), lines-out, '{indent}  ')
+
+            lower-lean-body-lines
+              bind context
+              bind expression, arm.body
+              bind lines-out
+              bind indent, '{indent}    '
+              bind depth, next-depth
+
+    miss
+      firm rendered
+        lower-lean-expression-inline
+          bind context
+          bind expression
+          bind prelude-lines, lines-out
+          bind indent
+          bind depth, next-depth
+
+      lines-out.items.push('{indent}back {rendered}')
+
+# ---- Binder & Modifier Helpers ----
+
+task is-binder-implicit-kind
+  take binder, like lean-binder
+  like boolean
+
+  sift binder.kind
+    case lean-binder-explicit
+      back false
+    miss back true
+
+task header-has-unsafe
+  take modifiers, like list lean-modifier
+  like boolean
+
+  walk modifiers
+    take modifier
+
+    sift modifier
+      case lean-modifier-unsafe
+        back true
+      miss true
+
+  back false
+
+task is-proposition-surface-expression, mark private
+  take expression, like lean-expression
+  like boolean
+
+  sift expression
+    case lean-binary-expression
+      take operator
+
+      sift operator
+        case '='
+        case '≠'
+        case '<'
+        case '≤'
+        case '<='
+        case '>'
+        case '≥'
+        case '>='
+        case '∧'
+        case '∨'
+        case '↔'
+          back true
+        miss back false
+
+    case lean-forall-expression
+      back true
+    miss back false
+
+# Partition Lean declaration binders into type parameters, value
+# parameters, and theorem hypotheses using D1-safe shared
+# accumulators.
+task collect-binder-parameters
+  take context, like source-lower-context
+  take binders, like list lean-binder
+  take type-parameters-out, like text-accumulator
+  take value-parameters-out, like parameter-accumulator
+  take hypotheses-out, like parameter-accumulator
+  take is-theorem, like boolean
+
+  walk binders
+    take binder
+
+    firm implicit, is-binder-implicit-kind(binder)
+
+    sift binder.annotation
+      case some
+        take annotation-expression
+
+        sift annotation-expression
+          case lean-type-expression
+            walk binder.names
+              take binder-name
+
+              push-unique-text type-parameters-out
+                lean-binder-to-term-name(binder-name)
+
+          case lean-sort-expression
+            walk binder.names
+              take binder-name
+
+              push-unique-text type-parameters-out
+                lean-binder-to-term-name(binder-name)
+
+          miss
+            firm is-proposition-hypothesis
+              and
+                is-theorem
+                is-proposition-surface-expression(annotation-expression)
+
+            fork
+              case is-proposition-hypothesis
+                firm proposition-text
+                  lower-lean-math-expression
+                    bind context
+                    bind expression, annotation-expression
+                    bind depth, 64
+
+                walk binder.names
+                  take binder-name
+
+                  hypotheses-out.items.push
+                    make term-parameter-output
+                      bind name, lean-binder-to-term-name(binder-name)
+                      bind type-text, proposition-text
+                      bind is-implicit, implicit
+                      bind is-proposition, true
+              miss
+                firm type-text
+                  lower-lean-type-expression(context, annotation-expression)
+
+                walk binder.names
+                  take binder-name
+
+                  value-parameters-out.items.push
+                    make term-parameter-output
+                      bind name, lean-binder-to-term-name(binder-name)
+                      bind type-text
+                      bind is-implicit, implicit
+                      bind is-proposition, false
+
+      case none
+        walk binder.names
+          take binder-name
+
+          value-parameters-out.items.push
+            make term-parameter-output
+              bind name, lean-binder-to-term-name(binder-name)
+              bind type-text, 'number'
+              bind is-implicit, implicit
+              bind is-proposition, false

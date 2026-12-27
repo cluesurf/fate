@@ -2,10 +2,14 @@
 # Processing Time first) scheduling and content-addressed cache
 # integration (`--jobs <n>`).
 
+load @fate/base/bytes
+  find length, name bytes-length
+
 load @fate/base/clock
   find sleep
 
 load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
   find digest-sha256-text
 
 load @fate/base/environment
@@ -15,9 +19,13 @@ load @fate/base/environment
 load @fate/base/file/blocking
   find exists, name path-exists
   find read, name read-file
+  find read-bytes
 
 load @fate/base/file/create
   find make-folder
+
+load @fate/base/file/remove
+  find remove-all
 
 load @fate/base/hash
   find hash
@@ -35,6 +43,9 @@ load @fate/base/ordering
 
 load @fate/base/path
   find directory, name path-directory
+  find join, name path-join
+  find relative-path
+  find resolve-path
 
 load @fate/base/process/child
   find child
@@ -42,17 +53,27 @@ load @fate/base/process/child
   find start, name start-child
   find wait, name wait-child
 
+load @fate/base/process/current
+  find read, name read-current-process
+
 load @fate/base/text
+  find replace-all
   find trim
 
 load @fate/base/text/number
   find parse-integer
 
+load @fate/base/text/unicode
+  find rune-to-text
+
 load ./emit-cache
   find cache-object-file-path
+  find compute-compiler-emit-digest
+  find compute-module-emit-cache-key
   find materialize-cached-file
   find read-cached-module-rust
   find store-cached-module-rust
+  find write-text-if-changed-atomic
 
 # One module queued for Rust emission.
 form module-emit-job
@@ -86,6 +107,7 @@ form parallel-emit-summary
 form active-emit-worker
   link job, like module-emit-job
   link process, like child
+  link staged-output-path, like text
 
 # Resolves effective concurrency from `--jobs`, `FATE_EMIT_JOBS`
 # / `FATE_NATIVE_JOBS`, or logical core count (clamped to
@@ -309,6 +331,7 @@ task emit-modules-parallel, mark async
     save poll-tick, add(poll-tick, 1)
 
     # Refill free worker slots up to `worker-limit`.
+    firm maximum-launch-steps, 32
     flex launch-steps, 0
 
     walk case
@@ -316,8 +339,9 @@ task emit-modules-parallel, mark async
         is-below(active.length, worker-limit)
         is-below(next-miss, cache-misses)
         is-below(launch-steps, worker-limit)
+        is-below(launch-steps, maximum-launch-steps)
 
-      fall subtract(worker-limit, launch-steps)
+      fall subtract(maximum-launch-steps, launch-steps)
 
       save launch-steps, add(launch-steps, 1)
       firm next-job, scheduled-misses.get(next-miss)
@@ -325,11 +349,14 @@ task emit-modules-parallel, mark async
 
       make-folder(path-directory(next-job.output-path))
 
+      firm staged-output-path
+        '{next-job.output-path}.emit.{read-current-process().id}.{next-job.slot-index}.tmp'
+
       firm arguments
         build-single-module-emit-arguments
           bind prefix-arguments, builder-prefix-arguments
           bind source-path, next-job.source-path
-          bind output-path, next-job.output-path
+          bind output-path, staged-output-path
 
       flex launched-ok, true
       flex launch-error, ''
@@ -348,6 +375,7 @@ task emit-modules-parallel, mark async
           make active-emit-worker
             bind job, next-job
             bind process, child-handle
+            bind staged-output-path
 
       halt take
         take problem
@@ -390,23 +418,37 @@ task emit-modules-parallel, mark async
           firm ok
             and
               is-same(done.code, 0)
-              path-exists(worker.job.output-path)
+              path-exists(worker.staged-output-path)
 
           fork
             case ok
+              firm emitted-rust, read-file(worker.staged-output-path)
+              flex cleanup-ignored, false
+
+              fork
+                mark unsafe
+                remove-all(worker.staged-output-path)
+
+              halt take
+                take ignored-cleanup
+
+                save cleanup-ignored, is-present('{ignored-cleanup}')
+
               case
                 and
                   use-cache
                   is-present(cache-directory)
                   is-present(worker.job.cache-key)
 
-                firm emitted-rust, read-file(worker.job.output-path)
-
                 store-cached-module-rust
                   bind cache-directory
                   bind cache-key, worker.job.cache-key
                   bind module-id, worker.job.id
                   bind rust-source, emitted-rust
+
+              write-text-if-changed-atomic
+                bind target-path, worker.job.output-path
+                bind content, emitted-rust
 
               outcomes.push
                 make module-emit-outcome
@@ -417,6 +459,18 @@ task emit-modules-parallel, mark async
                   bind from-cache, false
                   bind error-text, ''
             miss
+              case path-exists(worker.staged-output-path)
+                flex cleanup-ignored, false
+
+                fork
+                  mark unsafe
+                  remove-all(worker.staged-output-path)
+
+                halt take
+                  take ignored-cleanup
+
+                  save cleanup-ignored, is-present('{ignored-cleanup}')
+
               failed-modules.push(worker.job.id)
 
               outcomes.push
@@ -443,3 +497,64 @@ task emit-modules-parallel, mark async
       bind jobs-used, worker-limit
       bind outcomes, outcomes.sort(compare-outcomes-by-slot)
       bind failed-modules, failed-modules.sort(from-texts)
+
+# Builds deterministic `module-emit-job` entries from `.fate`
+# module file paths with per-module SHA-256 cache keys so
+# `emit-modules-parallel` re-emits only changed modules.
+task build-module-emit-jobs
+  take repository-root, like text
+  take module-paths, like list text
+  take output-directory, like text
+  take builder-artifact-hash, like text
+  take target-flags, like text
+  like list module-emit-job
+
+  firm compiler-digest
+    compute-compiler-emit-digest
+      bind repository-root
+      bind builder-artifact-hash
+      bind toolchain, ''
+
+  flex jobs, like list module-emit-job
+    make list
+
+  flex slot-index, 0
+  firm backslash, rune-to-text(92)
+
+  firm empty-dependencies, like list text
+    make list
+
+  walk module-paths
+    take raw-module-path
+
+    firm absolute-path, resolve-path(repository-root, raw-module-path)
+
+    firm relative-module
+      replace-all
+        bind value, relative-path(repository-root, absolute-path)
+        bind search, backslash
+        bind replacement, '/'
+
+    firm raw-bytes, read-bytes(absolute-path)
+    firm source-hash, digest-sha256-bytes-text(raw-bytes)
+
+    firm cache-key
+      compute-module-emit-cache-key
+        bind compiler-digest
+        bind module-id, relative-module
+        bind source-hash
+        bind dependency-hashes, empty-dependencies
+        bind target-flags
+
+    jobs.push
+      make module-emit-job
+        bind slot-index
+        bind id, relative-module
+        bind source-path, absolute-path
+        bind output-path, path-join(output-directory, 'unit_{slot-index}.rs')
+        bind cache-key
+        bind byte-size, bytes-length(raw-bytes)
+
+    save slot-index, add(slot-index, 1)
+
+  back jobs

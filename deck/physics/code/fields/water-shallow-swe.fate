@@ -1,0 +1,515 @@
+# Flux-Conserving 2D Shallow-Water Equations Solver
+# (`@fate/physics/fields/water-shallow-swe`).
+#
+# Explicit Rusanov (local Lax-Friedrichs) finite-volume solver
+# for mountain creeks, boulder wakes, and shoreline capillary
+# ripples:
+#   1. Conservative `(h, hu, hv)` face fluxes preserving total water volume
+#   2. Bed-slope hydrostatic forcing and Manning friction dissipation
+#   3. Automatic CFL wave-speed timestep clamping for strict stability
+#   4. Gravity-capillary shoreline ripple dispersion relation
+mark stable
+
+load @fate/base/float
+  find absolute
+  find power
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/math
+  find clamp-float
+
+firm swe-gravity, 9.80665
+
+firm water-surface-tension, 0.0728
+
+firm swe-water-density, 1000.0
+
+firm dry-depth-threshold, 0.0001
+
+# Conservative 2D Shallow-Water Equations grid state.
+form shallow-water-grid
+  link width, like number
+  link height, like number
+  link cell-size-meters, like float
+  link manning-roughness, like float
+  link cfl-limit, like float
+  link bed-elevations, like list float
+  link depths, like list float
+  link discharge-x, like list float
+  link discharge-y, like list float
+
+# Diagnostics emitted after advancing one conservative SWE step.
+form shallow-water-step-result
+  link next-grid, like shallow-water-grid
+  link used-timestep-seconds, like float
+  link maximum-wave-speed, like float
+  link total-water-volume-cubic-meters, like float
+  link cfl-clamped, like boolean
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task make-zero-float-list, mark private
+  take count, like number
+  like list float
+
+  flex values, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    values.push(0.0)
+
+    save index, add(index, 1)
+
+  back values
+
+task copy-float-list, mark private
+  take source, like list float
+  like list float
+
+  flex values, like list float
+    make list
+
+  walk source
+    take item
+
+    values.push(item)
+
+  back values
+
+# Create a 2D shallow-water grid with supplied bed elevations
+# and initial water depths.
+task create-shallow-water-grid
+  take width, like number
+  take height, like number
+  take cell-size-meters, like float
+  take manning-roughness, like float
+  take bed-elevations, like list float
+  take initial-depths, like list float
+  like shallow-water-grid
+
+  firm safe-w, width
+  firm safe-h, height
+  firm cell-count, multiply(safe-w, safe-h)
+  firm safe-dx, positive-floor(cell-size-meters, 0.02)
+
+  flex copied-bed, like list float
+    make list
+
+  flex copied-depth, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, cell-count)
+    fork
+      case is-below(index, bed-elevations.length)
+        copied-bed.push(bed-elevations.get(index))
+      miss
+        copied-bed.push(0.0)
+
+    fork
+      case is-below(index, initial-depths.length)
+        copied-depth.push(positive-floor(initial-depths.get(index), 0.0))
+      miss
+        copied-depth.push(0.0)
+
+    save index, add(index, 1)
+
+  back
+    make shallow-water-grid
+      bind width, safe-w
+      bind height, safe-h
+      bind cell-size-meters, safe-dx
+      bind manning-roughness, positive-floor(manning-roughness, 0.005)
+      bind cfl-limit, 0.42
+      bind bed-elevations, copied-bed
+      bind depths, copied-depth
+      bind discharge-x, make-zero-float-list(cell-count)
+      bind discharge-y, make-zero-float-list(cell-count)
+
+# Compute total conserved water volume `sum(h * dx^2)` across
+# the 2D grid.
+task compute-shallow-water-volume
+  take grid, like shallow-water-grid
+  like float
+
+  firm cell-area, multiply(grid.cell-size-meters, grid.cell-size-meters)
+
+  flex depth-sum, 0.0
+  flex index, 0
+
+  walk case, is-below(index, grid.depths.length)
+    save depth-sum, add(depth-sum, grid.depths.get(index))
+    save index, add(index, 1)
+
+  back multiply(depth-sum, cell-area)
+
+# Compute shoreline gravity-capillary wave phase speed `c(k)`
+# from `omega^2 = (g*k + (sigma/rho)*k^3) * tanh(k*h)`
+# approximated cleanly for shallow/deep regimes.
+task compute-capillary-ripple-phase-speed
+  take wavenumber-per-meter, like float
+  take water-depth-meters, like float
+  like float
+
+  firm k, positive-floor(wavenumber-per-meter, 0.1)
+  firm h, positive-floor(water-depth-meters, 0.002)
+  firm kh, multiply(k, h)
+
+  firm exp-2kh
+    divide(1.0, add(1.0, multiply(kh, add(2.0, multiply(2.0, kh)))))
+
+  firm tanh-approx
+    clamp-float
+      bind value, divide(subtract(1.0, exp-2kh), add(1.0, exp-2kh))
+      bind minimum-value, 0.001
+      bind maximum-value, 1.0
+
+  firm gravity-term, divide(swe-gravity, k)
+
+  firm capillary-term
+    multiply(divide(water-surface-tension, swe-water-density), k)
+
+  back
+    square-root(multiply(add(gravity-term, capillary-term), tanh-approx))
+
+# Advance one explicit flux-conserving 2D Shallow-Water step
+# with Rusanov face fluxes, reflective domain boundaries, bed
+# slope forcing, and CFL clamping.
+task step-shallow-water-grid
+  take grid, like shallow-water-grid
+  take requested-step-seconds, like float
+  like shallow-water-step-result
+
+  firm cell-count, multiply(grid.width, grid.height)
+  firm dx, positive-floor(grid.cell-size-meters, 0.02)
+
+  # Scan maximum characteristic wave speed |u| + sqrt(g*h) to
+  # clamp dt by CFL.
+  flex maximum-speed, 0.001
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, cell-count)
+    firm h, grid.depths.get(scan-index)
+
+    case is-above(h, dry-depth-threshold)
+      firm u, divide(grid.discharge-x.get(scan-index), h)
+      firm v, divide(grid.discharge-y.get(scan-index), h)
+      firm c, square-root(multiply(swe-gravity, h))
+      firm sx, add(absolute(u), c)
+      firm sy, add(absolute(v), c)
+      save maximum-speed, maximum-float(maximum-speed, maximum-float(sx, sy))
+
+    save scan-index, add(scan-index, 1)
+
+  firm cfl-dt, divide(multiply(grid.cfl-limit, dx), maximum-speed)
+
+  flex dt, positive-floor(requested-step-seconds, 0.0)
+  flex cfl-clamped, false
+
+  case is-above(dt, cfl-dt)
+    save dt, cfl-dt
+    save cfl-clamped, true
+
+  firm dt-over-dx, divide(dt, dx)
+
+  flex next-h, copy-float-list(grid.depths)
+  flex next-hu, copy-float-list(grid.discharge-x)
+  flex next-hv, copy-float-list(grid.discharge-y)
+
+  # X-direction internal faces (between (x, y) and (x + 1, y)):
+  # strictly conservative because the exact same face flux is
+  # subtracted from left and added to right.
+  flex row-y, 0
+
+  walk case, is-below(row-y, grid.height)
+    flex column-x, 0
+
+    walk case, is-below(add(column-x, 1), grid.width)
+      firm left-index, add(multiply(row-y, grid.width), column-x)
+      firm right-index, add(left-index, 1)
+      firm hl, grid.depths.get(left-index)
+      firm hr, grid.depths.get(right-index)
+
+      case
+        or
+          is-above(hl, dry-depth-threshold)
+          is-above(hr, dry-depth-threshold)
+
+        firm hul, grid.discharge-x.get(left-index)
+        firm hvl, grid.discharge-y.get(left-index)
+        firm hur, grid.discharge-x.get(right-index)
+        firm hvr, grid.discharge-y.get(right-index)
+        flex ul, 0.0
+        flex vl, 0.0
+        flex ur, 0.0
+        flex vr, 0.0
+
+        case is-above(hl, dry-depth-threshold)
+          save ul, divide(hul, hl)
+          save vl, divide(hvl, hl)
+
+        case is-above(hr, dry-depth-threshold)
+          save ur, divide(hur, hr)
+          save vr, divide(hvr, hr)
+
+        firm cl, square-root(multiply(swe-gravity, hl))
+        firm cr, square-root(multiply(swe-gravity, hr))
+
+        firm wave-speed
+          maximum-float(add(absolute(ul), cl), add(absolute(ur), cr))
+
+        # Rusanov mass and momentum fluxes across the vertical
+        # face.
+        firm flux-h-l, hul
+        firm flux-h-r, hur
+
+        firm raw-flux-h
+          multiply 0.5
+            subtract(add(flux-h-l, flux-h-r), multiply(wave-speed, subtract(hr, hl)))
+
+        # Positivity limiter ensures no face drains a dry or
+        # shallow cell negative.
+        firm maximum-positive-flux
+          multiply(hl, divide(0.24, positive-floor(dt-over-dx, 0.00001)))
+
+        firm maximum-negative-flux
+          multiply(hr, divide(0.24, positive-floor(dt-over-dx, 0.00001)))
+
+        firm flux-h
+          clamp-float
+            bind value, raw-flux-h
+            bind minimum-value, subtract(0.0, maximum-negative-flux)
+            bind maximum-value, maximum-positive-flux
+
+        firm f-hu-l
+          add multiply(hul, ul)
+            multiply(multiply(0.5, swe-gravity), multiply(hl, hl))
+
+        firm f-hu-r
+          add multiply(hur, ur)
+            multiply(multiply(0.5, swe-gravity), multiply(hr, hr))
+
+        firm flux-hu
+          multiply 0.5
+            subtract(add(f-hu-l, f-hu-r), multiply(wave-speed, subtract(hur, hul)))
+
+        firm f-hv-l, multiply(hvl, ul)
+        firm f-hv-r, multiply(hvr, ur)
+
+        firm flux-hv
+          multiply 0.5
+            subtract(add(f-hv-l, f-hv-r), multiply(wave-speed, subtract(hvr, hvl)))
+
+        firm delta-h, multiply(dt-over-dx, flux-h)
+        firm delta-hu, multiply(dt-over-dx, flux-hu)
+        firm delta-hv, multiply(dt-over-dx, flux-hv)
+
+        next-h.set(left-index, subtract(next-h.get(left-index), delta-h))
+        next-h.set(right-index, add(next-h.get(right-index), delta-h))
+        next-hu.set(left-index, subtract(next-hu.get(left-index), delta-hu))
+        next-hu.set(right-index, add(next-hu.get(right-index), delta-hu))
+        next-hv.set(left-index, subtract(next-hv.get(left-index), delta-hv))
+        next-hv.set(right-index, add(next-hv.get(right-index), delta-hv))
+
+        # Well-balanced bed-slope hydrostatic source term across
+        # the face.
+        firm bed-diff
+          subtract grid.bed-elevations.get(right-index)
+            grid.bed-elevations.get(left-index)
+
+        firm mean-h, multiply(0.5, add(hl, hr))
+
+        firm slope-impulse
+          multiply multiply(subtract(0.0, swe-gravity), mean-h)
+            multiply(dt-over-dx, multiply(0.5, bed-diff))
+
+        case is-above(hl, dry-depth-threshold)
+          next-hu.set(left-index, add(next-hu.get(left-index), slope-impulse))
+
+        case is-above(hr, dry-depth-threshold)
+          next-hu.set(right-index, add(next-hu.get(right-index), slope-impulse))
+
+      save column-x, add(column-x, 1)
+
+    save row-y, add(row-y, 1)
+
+  # Y-direction internal faces (between (x, y) and (x, y + 1)).
+  save row-y, 0
+
+  walk case, is-below(add(row-y, 1), grid.height)
+    flex column-x, 0
+
+    walk case, is-below(column-x, grid.width)
+      firm top-index, add(multiply(row-y, grid.width), column-x)
+      firm bottom-index, add(top-index, grid.width)
+      firm ht, grid.depths.get(top-index)
+      firm hb, grid.depths.get(bottom-index)
+
+      case
+        or
+          is-above(ht, dry-depth-threshold)
+          is-above(hb, dry-depth-threshold)
+
+        firm hut, grid.discharge-x.get(top-index)
+        firm hvt, grid.discharge-y.get(top-index)
+        firm hub, grid.discharge-x.get(bottom-index)
+        firm hvb, grid.discharge-y.get(bottom-index)
+        flex ut, 0.0
+        flex vt, 0.0
+        flex ub, 0.0
+        flex vb, 0.0
+
+        case is-above(ht, dry-depth-threshold)
+          save ut, divide(hut, ht)
+          save vt, divide(hvt, ht)
+
+        case is-above(hb, dry-depth-threshold)
+          save ub, divide(hub, hb)
+          save vb, divide(hvb, hb)
+
+        firm ct, square-root(multiply(swe-gravity, ht))
+        firm cb, square-root(multiply(swe-gravity, hb))
+
+        firm wave-speed
+          maximum-float(add(absolute(vt), ct), add(absolute(vb), cb))
+
+        firm raw-flux-h
+          multiply 0.5
+            subtract(add(hvt, hvb), multiply(wave-speed, subtract(hb, ht)))
+
+        firm maximum-positive-flux
+          multiply(ht, divide(0.24, positive-floor(dt-over-dx, 0.00001)))
+
+        firm maximum-negative-flux
+          multiply(hb, divide(0.24, positive-floor(dt-over-dx, 0.00001)))
+
+        firm flux-h
+          clamp-float
+            bind value, raw-flux-h
+            bind minimum-value, subtract(0.0, maximum-negative-flux)
+            bind maximum-value, maximum-positive-flux
+
+        firm g-hu-t, multiply(hut, vt)
+        firm g-hu-b, multiply(hub, vb)
+
+        firm flux-hu
+          multiply 0.5
+            subtract(add(g-hu-t, g-hu-b), multiply(wave-speed, subtract(hub, hut)))
+
+        firm g-hv-t
+          add multiply(hvt, vt)
+            multiply(multiply(0.5, swe-gravity), multiply(ht, ht))
+
+        firm g-hv-b
+          add multiply(hvb, vb)
+            multiply(multiply(0.5, swe-gravity), multiply(hb, hb))
+
+        firm flux-hv
+          multiply 0.5
+            subtract(add(g-hv-t, g-hv-b), multiply(wave-speed, subtract(hvb, hvt)))
+
+        firm delta-h, multiply(dt-over-dx, flux-h)
+        firm delta-hu, multiply(dt-over-dx, flux-hu)
+        firm delta-hv, multiply(dt-over-dx, flux-hv)
+
+        next-h.set(top-index, subtract(next-h.get(top-index), delta-h))
+        next-h.set(bottom-index, add(next-h.get(bottom-index), delta-h))
+        next-hu.set(top-index, subtract(next-hu.get(top-index), delta-hu))
+        next-hu.set(bottom-index, add(next-hu.get(bottom-index), delta-hu))
+        next-hv.set(top-index, subtract(next-hv.get(top-index), delta-hv))
+        next-hv.set(bottom-index, add(next-hv.get(bottom-index), delta-hv))
+
+        firm bed-diff
+          subtract grid.bed-elevations.get(bottom-index)
+            grid.bed-elevations.get(top-index)
+
+        firm mean-h, multiply(0.5, add(ht, hb))
+
+        firm slope-impulse
+          multiply multiply(subtract(0.0, swe-gravity), mean-h)
+            multiply(dt-over-dx, multiply(0.5, bed-diff))
+
+        case is-above(ht, dry-depth-threshold)
+          next-hv.set(top-index, add(next-hv.get(top-index), slope-impulse))
+
+        case is-above(hb, dry-depth-threshold)
+          next-hv.set(bottom-index, add(next-hv.get(bottom-index), slope-impulse))
+
+      save column-x, add(column-x, 1)
+
+    save row-y, add(row-y, 1)
+
+  # Semi-implicit Manning bed friction damping on momentum
+  # (never alters water mass h).
+  firm n2, multiply(grid.manning-roughness, grid.manning-roughness)
+  flex damp-index, 0
+
+  walk case, is-below(damp-index, cell-count)
+    firm h, next-h.get(damp-index)
+
+    fork
+      case is-above(h, dry-depth-threshold)
+        firm hu, next-hu.get(damp-index)
+        firm hv, next-hv.get(damp-index)
+
+        firm speed
+          divide(square-root(add(multiply(hu, hu), multiply(hv, hv))), h)
+
+        firm friction
+          divide multiply(multiply(swe-gravity, n2), multiply(speed, dt))
+            power(h, 1.3333333333)
+
+        firm divisor, add(1.0, friction)
+
+        next-hu.set(damp-index, divide(hu, divisor))
+        next-hv.set(damp-index, divide(hv, divisor))
+      miss
+        next-hu.set(damp-index, 0.0)
+        next-hv.set(damp-index, 0.0)
+
+    save damp-index, add(damp-index, 1)
+
+  firm next-grid
+    make shallow-water-grid
+      bind width, grid.width
+      bind height, grid.height
+      bind cell-size-meters, grid.cell-size-meters
+      bind manning-roughness, grid.manning-roughness
+      bind cfl-limit, grid.cfl-limit
+      bind bed-elevations, copy-float-list(grid.bed-elevations)
+      bind depths, next-h
+      bind discharge-x, next-hu
+      bind discharge-y, next-hv
+
+  back
+    make shallow-water-step-result
+      bind next-grid
+      bind used-timestep-seconds, dt
+      bind maximum-wave-speed, maximum-speed
+      bind total-water-volume-cubic-meters
+        compute-shallow-water-volume(next-grid)
+      bind cfl-clamped

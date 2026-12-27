@@ -1,0 +1,503 @@
+# Pure-Fate Apple Silicon MetalRT and Vulkan KHR hardware
+# ray-tracing bridge: hardware capability descriptor, static vs
+# dynamic BLAS/TLAS memory and scratch planning, throughput
+# telemetry aggregation, and declarative `lace` RFC 8259 JSON
+# reporting for `@fate/graphics`.
+mark stable
+
+load @fate/base/float
+  find is-finite
+  find to-decimal
+
+# Apple Silicon Metal acceleration structure buffer alignment
+# boundary in bytes.
+firm hardware-rt-buffer-alignment-bytes, 256
+
+# Fixed per-structure header overhead in bytes.
+firm hardware-rt-header-bytes, 4096
+
+# Backend kind constants: 0 = software-bvh, 1 = metal-rt, 2 =
+# vulkan-khr.
+firm hardware-rt-backend-software-bvh, 0
+
+firm hardware-rt-backend-metal-rt, 1
+
+firm hardware-rt-backend-vulkan-khr, 2
+
+# Hardware ray-query device capabilities reported by the active
+# GPU backend (`backend-kind`: 0 = software-bvh, 1 = metal-rt, 2
+# = vulkan-khr).
+form hardware-rt-capability
+  link supports-ray-query, like boolean
+  link supports-vertex-return, like boolean
+  link maximum-blas-primitives, like number
+  link maximum-tlas-instances, like number
+  link backend-kind, like number
+
+# Deterministic bottom-level acceleration structure build plan
+# and scratch/storage byte estimates.
+form hardware-blas-plan
+  link geometry-count, like number
+  link triangle-count, like number
+  link vertex-count, like number
+  link allow-compaction, like boolean
+  link prefer-fast-trace, like boolean
+  link estimated-scratch-bytes, like number
+  link estimated-blas-bytes, like number
+
+# Deterministic top-level acceleration structure instance layout
+# and storage byte estimate.
+form hardware-tlas-plan
+  link instance-count, like number
+  link static-instance-count, like number
+  link dynamic-instance-count, like number
+  link estimated-tlas-bytes, like number
+  link allow-update, like boolean
+
+# Complete hardware ray-tracing benchmark telemetry record
+# covering build timings, trace throughput, and CPU oracle
+# parity.
+form hardware-rt-benchmark-report
+  link backend-name, like text
+  link hardware-rt-active, like boolean
+  link ray-count, like number
+  link triangle-count, like number
+  link instance-count, like number
+  link blas-build-milliseconds, like float
+  link tlas-build-milliseconds, like float
+  link trace-milliseconds, like float
+  link million-rays-per-second, like float
+  link hit-count, like number
+  link parity-matched-count, like number
+  link parity-total-count, like number
+
+task clamp-non-negative-number, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+
+  back value
+
+task sanitize-non-negative-float, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+task align-up-bytes, mark private
+  take byte-size, like number
+  take alignment, like number
+  like number
+
+  case
+    or
+      is-maximum(byte-size, 0)
+      is-maximum(alignment, 1)
+
+    back clamp-non-negative-number(byte-size)
+
+  firm remainder, modulo(byte-size, alignment)
+
+  case is-same(remainder, 0)
+    back byte-size
+
+  back add(byte-size, subtract(alignment, remainder))
+
+# Plan a bottom-level acceleration structure (BLAS) build with
+# deterministic Apple Silicon MetalRT / Vulkan KHR storage and
+# scratch byte estimates. Static geometry enables compaction and
+# fast-trace optimization; dynamic geometry reserves refit
+# headroom.
+task plan-hardware-blas
+  take triangle-count, like number
+  take vertex-count, like number
+  take is-dynamic, like boolean
+  like hardware-blas-plan
+
+  firm safe-triangles, clamp-non-negative-number(triangle-count)
+  firm safe-vertices, clamp-non-negative-number(vertex-count)
+  firm allow-compaction, not(is-dynamic)
+  firm prefer-fast-trace, not(is-dynamic)
+
+  case is-same(safe-triangles, 0)
+    back
+      make hardware-blas-plan
+        bind geometry-count, 0
+        bind triangle-count, 0
+        bind vertex-count, safe-vertices
+        bind allow-compaction
+        bind prefer-fast-trace
+        bind estimated-scratch-bytes, 0
+        bind estimated-blas-bytes, 0
+
+  flex bytes-per-triangle, 128
+  flex scratch-bytes-per-triangle, 96
+
+  case is-dynamic
+    save bytes-per-triangle, 160
+    save scratch-bytes-per-triangle, 128
+
+  firm raw-blas-bytes
+    add hardware-rt-header-bytes
+      add multiply(safe-triangles, bytes-per-triangle)
+        multiply(safe-vertices, 16)
+
+  firm raw-scratch-bytes
+    add hardware-rt-header-bytes
+      multiply(safe-triangles, scratch-bytes-per-triangle)
+
+  firm estimated-blas-bytes
+    align-up-bytes(raw-blas-bytes, hardware-rt-buffer-alignment-bytes)
+
+  firm estimated-scratch-bytes
+    align-up-bytes(raw-scratch-bytes, hardware-rt-buffer-alignment-bytes)
+
+  back
+    make hardware-blas-plan
+      bind geometry-count, 1
+      bind triangle-count, safe-triangles
+      bind vertex-count, safe-vertices
+      bind allow-compaction
+      bind prefer-fast-trace
+      bind estimated-scratch-bytes
+      bind estimated-blas-bytes
+
+# Plan a top-level acceleration structure (TLAS) over static and
+# dynamic instances with 256-byte aligned memory estimation and
+# automatic incremental update enablement when dynamic instances
+# are present.
+task plan-hardware-tlas
+  take static-count, like number
+  take dynamic-count, like number
+  like hardware-tlas-plan
+
+  firm safe-static, clamp-non-negative-number(static-count)
+  firm safe-dynamic, clamp-non-negative-number(dynamic-count)
+  firm instance-count, add(safe-static, safe-dynamic)
+  firm allow-update, is-above(safe-dynamic, 0)
+
+  case is-same(instance-count, 0)
+    back
+      make hardware-tlas-plan
+        bind instance-count, 0
+        bind static-instance-count, 0
+        bind dynamic-instance-count, 0
+        bind estimated-tlas-bytes, 0
+        bind allow-update, false
+
+  firm raw-tlas-bytes
+    add(hardware-rt-header-bytes, multiply(instance-count, 192))
+
+  firm estimated-tlas-bytes
+    align-up-bytes(raw-tlas-bytes, hardware-rt-buffer-alignment-bytes)
+
+  back
+    make hardware-tlas-plan
+      bind instance-count
+      bind static-instance-count, safe-static
+      bind dynamic-instance-count, safe-dynamic
+      bind estimated-tlas-bytes
+      bind allow-update
+
+# Summarize a hardware ray-tracing benchmark run, computing
+# `million-rays-per-second` safely with zero-millisecond and
+# non-finite guards.
+task summarize-hardware-rt-benchmark
+  take backend-name, like text
+  take hardware-rt-active, like boolean
+  take ray-count, like number
+  take triangle-count, like number
+  take instance-count, like number
+  take blas-build-milliseconds, like float
+  take tlas-build-milliseconds, like float
+  take trace-milliseconds, like float
+  take hit-count, like number
+  take parity-matched-count, like number
+  take parity-total-count, like number
+  like hardware-rt-benchmark-report
+
+  firm safe-rays, clamp-non-negative-number(ray-count)
+  firm safe-triangles, clamp-non-negative-number(triangle-count)
+  firm safe-instances, clamp-non-negative-number(instance-count)
+  firm safe-blas-ms, sanitize-non-negative-float(blas-build-milliseconds)
+  firm safe-tlas-ms, sanitize-non-negative-float(tlas-build-milliseconds)
+  firm safe-trace-ms, sanitize-non-negative-float(trace-milliseconds)
+  firm safe-hits, clamp-non-negative-number(hit-count)
+
+  firm safe-parity-matched
+    clamp-non-negative-number(parity-matched-count)
+
+  firm safe-parity-total, clamp-non-negative-number(parity-total-count)
+  flex million-rays-per-second, 0.0
+
+  case
+    and
+      is-above(safe-rays, 0)
+      is-above(safe-trace-ms, 0.000001)
+
+    save million-rays-per-second
+      divide(to-decimal(safe-rays), multiply(safe-trace-ms, 1000.0))
+
+  back
+    make hardware-rt-benchmark-report
+      bind backend-name
+      bind hardware-rt-active
+      bind ray-count, safe-rays
+      bind triangle-count, safe-triangles
+      bind instance-count, safe-instances
+      bind blas-build-milliseconds, safe-blas-ms
+      bind tlas-build-milliseconds, safe-tlas-ms
+      bind trace-milliseconds, safe-trace-ms
+      bind million-rays-per-second
+      bind hit-count, safe-hits
+      bind parity-matched-count, safe-parity-matched
+      bind parity-total-count, safe-parity-total
+
+# Emit one compact RFC 8259 JSON object for a
+# `hardware-rt-benchmark-report` using declarative streaming
+# `lace`.
+lace render-hardware-rt-report-json
+  mark braces, 2
+  take report, like hardware-rt-benchmark-report
+
+  '{"backend_name":"{{report.backend-name}}","hardware_rt_active":'
+  fork
+    case report.hardware-rt-active
+      'true'
+    miss
+      'false'
+  ',"ray_count":{{report.ray-count}}'
+  ',"triangle_count":{{report.triangle-count}}'
+  ',"instance_count":{{report.instance-count}}'
+  ',"blas_build_milliseconds":{{report.blas-build-milliseconds}}'
+  ',"tlas_build_milliseconds":{{report.tlas-build-milliseconds}}'
+  ',"trace_milliseconds":{{report.trace-milliseconds}}'
+  ',"million_rays_per_second":{{report.million-rays-per-second}}'
+  ',"hit_count":{{report.hit-count}}'
+  ',"parity_matched_count":{{report.parity-matched-count}}'
+  ',"parity_total_count":{{report.parity-total-count}}}'
+
+# Deterministic multi-bounce MetalRT path-tracing dispatch plan
+# with primary, NEE shadow, and indirect bounce ray budgets.
+form hardware-rt-pathtrace-plan
+  link width, like number
+  link height, like number
+  link samples-per-pixel, like number
+  link maximum-bounces, like number
+  link enable-nee-shadows, like boolean
+  link enable-glossy-reflections, like boolean
+  link estimated-primary-rays, like number
+  link estimated-shadow-rays, like number
+  link estimated-bounce-rays, like number
+  link estimated-total-rays, like number
+
+# Combined hardware ray-query primary + 2-bounce path-tracing
+# benchmark report.
+form hardware-rt-pathtrace-report
+  link backend-name, like text
+  link hardware-rt-active, like boolean
+  link ray-count, like number
+  link triangle-count, like number
+  link instance-count, like number
+  link blas-build-milliseconds, like float
+  link tlas-build-milliseconds, like float
+  link trace-milliseconds, like float
+  link million-rays-per-second, like float
+  link hit-count, like number
+  link parity-matched-count, like number
+  link parity-total-count, like number
+  link pathtrace-trace-milliseconds, like float
+  link pathtrace-million-rays-per-second, like float
+  link shadow-rays, like number
+  link bounce-rays, like number
+
+# Build a deterministic multi-bounce MetalRT path-tracing plan
+# estimating primary, shadow NEE, and indirect bounce ray counts.
+task build-metalrt-pathtrace-plan
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  take maximum-bounces, like number
+  take enable-nee-shadows, like boolean
+  take enable-glossy-reflections, like boolean
+  like hardware-rt-pathtrace-plan
+
+  flex safe-width, width
+
+  case is-below(safe-width, 1)
+    save safe-width, 1
+
+  flex safe-height, height
+
+  case is-below(safe-height, 1)
+    save safe-height, 1
+
+  flex safe-samples, samples-per-pixel
+
+  case is-below(safe-samples, 1)
+    save safe-samples, 1
+
+  flex safe-bounces, maximum-bounces
+
+  case is-below(safe-bounces, 1)
+    save safe-bounces, 1
+
+  firm pixel-count, multiply(safe-width, safe-height)
+  firm estimated-primary-rays, multiply(pixel-count, safe-samples)
+
+  flex estimated-shadow-rays, 0
+
+  case enable-nee-shadows
+    save estimated-shadow-rays, multiply(estimated-primary-rays, safe-bounces)
+
+  firm bounce-stages, subtract(safe-bounces, 1)
+  flex estimated-bounce-rays, 0
+
+  case is-above(bounce-stages, 0)
+    save estimated-bounce-rays, multiply(estimated-primary-rays, bounce-stages)
+
+  case enable-glossy-reflections
+    save estimated-bounce-rays
+      add(estimated-bounce-rays, estimated-primary-rays)
+
+  firm estimated-total-rays
+    add
+      add(estimated-primary-rays, estimated-shadow-rays)
+      estimated-bounce-rays
+
+  back
+    make hardware-rt-pathtrace-plan
+      bind width, safe-width
+      bind height, safe-height
+      bind samples-per-pixel, safe-samples
+      bind maximum-bounces, safe-bounces
+      bind enable-nee-shadows
+      bind enable-glossy-reflections
+      bind estimated-primary-rays
+      bind estimated-shadow-rays
+      bind estimated-bounce-rays
+      bind estimated-total-rays
+
+# Host alias for `build-metalrt-pathtrace-plan`.
+task host-build-metalrt-pathtrace-plan
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  take maximum-bounces, like number
+  take enable-nee-shadows, like boolean
+  take enable-glossy-reflections, like boolean
+  like hardware-rt-pathtrace-plan
+
+  back
+    build-metalrt-pathtrace-plan
+      bind width
+      bind height
+      bind samples-per-pixel
+      bind maximum-bounces
+      bind enable-nee-shadows
+      bind enable-glossy-reflections
+
+# Summarize a combined MetalRT primary + multi-bounce path-trace
+# benchmark run, safely computing both primary and total
+# path-trace throughput in MRays/s.
+task summarize-hardware-rt-pathtrace-benchmark
+  take backend-name, like text
+  take hardware-rt-active, like boolean
+  take ray-count, like number
+  take triangle-count, like number
+  take instance-count, like number
+  take blas-build-milliseconds, like float
+  take tlas-build-milliseconds, like float
+  take trace-milliseconds, like float
+  take hit-count, like number
+  take parity-matched-count, like number
+  take parity-total-count, like number
+  take pathtrace-trace-milliseconds, like float
+  take pathtrace-primary-rays, like number
+  take shadow-rays, like number
+  take bounce-rays, like number
+  like hardware-rt-pathtrace-report
+
+  firm primary-summary
+    summarize-hardware-rt-benchmark
+      bind backend-name
+      bind hardware-rt-active
+      bind ray-count
+      bind triangle-count
+      bind instance-count
+      bind blas-build-milliseconds
+      bind tlas-build-milliseconds
+      bind trace-milliseconds
+      bind hit-count
+      bind parity-matched-count
+      bind parity-total-count
+
+  firm safe-pt-ms, sanitize-non-negative-float(pathtrace-trace-milliseconds)
+  firm safe-pt-primary, clamp-non-negative-number(pathtrace-primary-rays)
+  firm safe-shadow-rays, clamp-non-negative-number(shadow-rays)
+  firm safe-bounce-rays, clamp-non-negative-number(bounce-rays)
+
+  firm total-pathtrace-rays
+    add(add(safe-pt-primary, safe-shadow-rays), safe-bounce-rays)
+
+  flex pathtrace-million-rays-per-second, 0.0
+
+  case
+    and
+      is-above(total-pathtrace-rays, 0)
+      is-above(safe-pt-ms, 0.000001)
+
+    save pathtrace-million-rays-per-second
+      divide(to-decimal(total-pathtrace-rays), multiply(safe-pt-ms, 1000.0))
+
+  back
+    make hardware-rt-pathtrace-report
+      bind backend-name, primary-summary.backend-name
+      bind hardware-rt-active, primary-summary.hardware-rt-active
+      bind ray-count, primary-summary.ray-count
+      bind triangle-count, primary-summary.triangle-count
+      bind instance-count, primary-summary.instance-count
+      bind blas-build-milliseconds, primary-summary.blas-build-milliseconds
+      bind tlas-build-milliseconds, primary-summary.tlas-build-milliseconds
+      bind trace-milliseconds, primary-summary.trace-milliseconds
+      bind million-rays-per-second, primary-summary.million-rays-per-second
+      bind hit-count, primary-summary.hit-count
+      bind parity-matched-count, primary-summary.parity-matched-count
+      bind parity-total-count, primary-summary.parity-total-count
+      bind pathtrace-trace-milliseconds, safe-pt-ms
+      bind pathtrace-million-rays-per-second
+      bind shadow-rays, safe-shadow-rays
+      bind bounce-rays, safe-bounce-rays
+
+# Emit one compact RFC 8259 JSON object for a combined
+# `hardware-rt-pathtrace-report` using declarative streaming
+# `lace`.
+lace render-hardware-rt-pathtrace-report-json
+  mark braces, 2
+  take report, like hardware-rt-pathtrace-report
+
+  '{"backend_name":"{{report.backend-name}}","hardware_rt_active":'
+  fork
+    case report.hardware-rt-active
+      'true'
+    miss
+      'false'
+  ',"ray_count":{{report.ray-count}}'
+  ',"triangle_count":{{report.triangle-count}}'
+  ',"instance_count":{{report.instance-count}}'
+  ',"blas_build_milliseconds":{{report.blas-build-milliseconds}}'
+  ',"tlas_build_milliseconds":{{report.tlas-build-milliseconds}}'
+  ',"trace_milliseconds":{{report.trace-milliseconds}}'
+  ',"million_rays_per_second":{{report.million-rays-per-second}}'
+  ',"hit_count":{{report.hit-count}}'
+  ',"parity_matched_count":{{report.parity-matched-count}}'
+  ',"parity_total_count":{{report.parity-total-count}}'
+  ',"pathtrace_trace_ms":{{report.pathtrace-trace-milliseconds}}'
+  ',"pathtrace_mrays_per_sec":{{report.pathtrace-million-rays-per-second}}'
+  ',"shadow_rays":{{report.shadow-rays}}'
+  ',"bounce_rays":{{report.bounce-rays}}}'

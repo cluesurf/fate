@@ -147,6 +147,22 @@ form emit-cache-populate-result
   link misses, like number
   link stored-files, like number
 
+# Partition of a scanned `.fate` closure into modules already
+# present in the per-module Rust emit cache versus dirty modules
+# needing fresh emission.
+form per-module-cache-plan
+  link cached-modules, like list fate-module-entry
+  link dirty-modules, like list fate-module-entry
+  link hit-count, like number
+  link miss-count, like number
+
+# Summary of per-module `.rs` cache sync against an emitted
+# workspace.
+form unit-cache-sync-summary
+  link unit-hits, like number
+  link unit-misses, like number
+  link total-units, like number
+
 # Resolves emit cache directory and enabled state from CLI flags
 # and env vars.
 task resolve-emit-cache-configuration
@@ -306,6 +322,32 @@ task write-cache-text-atomic
     save cleanup-ignored, true
 
   back fallback
+
+# Atomically writes `content` to `target-path` only when absent
+# or its UTF-8 bytes differ, preserving mtime for Cargo
+# incremental caches and using a fresh inode so hardlinked cache
+# objects are never mutated in place.
+task write-text-if-changed-atomic
+  take target-path, like text
+  take content, like text
+  like boolean
+
+  case path-exists(target-path)
+    flex same, false
+
+    fork
+      mark unsafe
+      save same, is-same(read-file(target-path), content)
+
+    halt take
+      take ignored-problem
+
+      save same, false
+
+    case same
+      back false
+
+  back write-cache-text-atomic(target-path, content)
 
 # Resolves one Fate `load <specification>` path relative to
 # `from-file` and `repository-root`.
@@ -901,10 +943,15 @@ task decode-json-text-array, mark private
     back items
 
   firm total, array-size(node)
+  firm maximum-items, 1048576
   flex index, 0
 
-  walk case, is-below(index, total)
-    fall subtract(total, index)
+  walk case
+    and
+      is-below(index, total)
+      is-below(index, maximum-items)
+
+    fall subtract(maximum-items, index)
     items.push(as-text(array-item(node, index)))
 
     save index, add(index, 1)
@@ -947,6 +994,79 @@ task count-per-module-cache-hits
       save hits, add(hits, 1)
 
   back hits
+
+# Extracts the portable relative `.fate` module path from an
+# emitted Rust unit header (`// @term-unit: <path>` or
+# `// @fate-unit: <path>`), or empty text when absent.
+task extract-emitted-unit-module-path
+  take rust-source, like text
+  like text
+
+  firm newline-index, index-of(rust-source, '\n')
+  flex first-line, rust-source
+
+  case is-minimum(newline-index, 0)
+    save first-line
+      substring
+        bind value, rust-source
+        bind start-index, 0
+        bind end-index, newline-index
+
+  firm trimmed, first-line.trim()
+  flex raw-path, ''
+
+  fork
+    case starts-with(trimmed, '// @term-unit:')
+      save raw-path, substring(trimmed, 14).trim()
+    case starts-with(trimmed, '// @fate-unit:')
+      save raw-path, substring(trimmed, 14).trim()
+    miss back ''
+
+  firm backslash, rune-to-text(92)
+
+  flex normalized
+    replace-all
+      bind value, raw-path
+      bind search, backslash
+      bind replacement, '/'
+
+  case starts-with(normalized, './')
+    save normalized, substring(normalized, 2)
+
+  back normalized
+
+# Partitions a closure fingerprint into modules already cached
+# under `read-cached-module-rust` versus dirty modules requiring
+# fresh Rust emission.
+task plan-per-module-emit-cache
+  take cache-directory, like text
+  take fingerprint, like fate-closure-fingerprint
+  like per-module-cache-plan
+
+  flex cached-modules, like list fate-module-entry
+    make list
+
+  flex dirty-modules, like list fate-module-entry
+    make list
+
+  walk fingerprint.modules
+    take entry
+
+    firm cached-rust
+      read-cached-module-rust(cache-directory, entry.cache-key)
+
+    fork
+      case is-present(cached-rust)
+        cached-modules.push(entry)
+      miss
+        dirty-modules.push(entry)
+
+  back
+    make per-module-cache-plan
+      bind cached-modules
+      bind dirty-modules
+      bind hit-count, cached-modules.length
+      bind miss-count, dirty-modules.length
 
 # Probes the emit cache for a full closure hit; when every
 # referenced object exists and verifies against its recorded
@@ -1033,10 +1153,16 @@ task probe-and-materialize-emit-cache, mark async
     make list
 
   flex all-verified, true
+  firm maximum-files, 1048576
   flex index, 0
 
-  walk case, and(is-below(index, total-files), all-verified)
-    fall subtract(total-files, index)
+  walk case
+    and
+      is-below(index, total-files)
+      is-below(index, maximum-files)
+      all-verified
+
+    fall subtract(maximum-files, index)
 
     firm row, array-item(files-node, index)
     firm relative-file, field-text(row, 'path')
@@ -1115,6 +1241,7 @@ task probe-and-materialize-emit-cache, mark async
         bind cached-path, object-path
         bind destination-path
         bind expected-sha256, artifact.sha256
+        wait true
 
     case not(ok)
       save materialized-ok, false
@@ -1174,6 +1301,7 @@ task collect-cacheable-crate-files, mark private
 
     flex entries, like list
       make list
+
     flex list-failed, false
 
     fork
@@ -1284,6 +1412,27 @@ task populate-emit-cache-closure
         case write-cache-text-atomic(object-path, content)
           save stored-files, add(stored-files, 1)
 
+    case is-same(extension, 'rs')
+      firm unit-module, extract-emitted-unit-module-path(content)
+
+      case
+        and
+          is-present(unit-module)
+          fingerprint.module-key-by-path.has(unit-module)
+
+        firm unit-key, fingerprint.module-key-by-path.get-or(unit-module, '')
+
+        case
+          and
+            is-present(unit-key)
+            is-absent(read-cached-module-rust(cache-directory, unit-key))
+
+          store-cached-module-rust
+            bind cache-directory
+            bind cache-key, unit-key
+            bind module-id, unit-module
+            bind rust-source, content
+
     flex row, make-object()
 
     save row
@@ -1379,3 +1528,134 @@ task populate-emit-cache-closure
       bind hits, cache-hits
       bind misses, cache-misses
       bind stored-files
+
+# Synchronizes emitted Rust unit files (`// @term-unit: <path>`)
+# under `crate-directory` against per-module cache entries via
+# `read-cached-module-rust` and `store-cached-module-rust`.
+task sync-workspace-units-with-module-cache
+  take cache-directory, like text
+  take fingerprint, like fate-closure-fingerprint
+  take crate-directory, like text
+  like unit-cache-sync-summary
+
+  flex unit-hits, 0
+  flex unit-misses, 0
+  flex total-units, 0
+
+  case
+    or
+      is-absent(cache-directory)
+      not(path-exists(crate-directory))
+
+    back
+      make unit-cache-sync-summary
+        bind unit-hits, 0
+        bind unit-misses, 0
+        bind total-units, 0
+
+  walk collect-cacheable-crate-files(crate-directory)
+    take relative-file
+
+    case not(ends-with(relative-file, '.rs'))
+      turn next
+
+    firm file-path, path-join(crate-directory, relative-file)
+    firm content, read-file(file-path)
+    firm unit-module, extract-emitted-unit-module-path(content)
+
+    case
+      or
+        is-absent(unit-module)
+        not(fingerprint.module-key-by-path.has(unit-module))
+
+      turn next
+
+    firm module-key, fingerprint.module-key-by-path.get-or(unit-module, '')
+
+    case is-absent(module-key)
+      turn next
+
+    save total-units, add(total-units, 1)
+    firm cached-rust, read-cached-module-rust(cache-directory, module-key)
+
+    fork
+      case
+        and
+          is-present(cached-rust)
+          is-same(cached-rust, content)
+
+        save unit-hits, add(unit-hits, 1)
+      miss
+        store-cached-module-rust
+          bind cache-directory
+          bind cache-key, module-key
+          bind module-id, unit-module
+          bind rust-source, content
+
+        save unit-misses, add(unit-misses, 1)
+
+  back
+    make unit-cache-sync-summary
+      bind unit-hits
+      bind unit-misses
+      bind total-units
+
+# Materializes an existing emitted workspace directly from
+# per-module `read-cached-module-rust` entries via
+# mtime-preserving `write-text-if-changed-atomic` whenever every
+# module in `fingerprint` is already cached and mapped on disk.
+task try-materialize-workspace-from-module-cache
+  take cache-directory, like text
+  take fingerprint, like fate-closure-fingerprint
+  take crate-directory, like text
+  like boolean
+
+  case
+    or
+      is-absent(cache-directory)
+      not(path-exists(path-join(crate-directory, 'Cargo.toml')))
+      not(path-exists(path-join(crate-directory, 'src/main.rs')))
+
+    back false
+
+  flex matched-modules, like hash text, boolean
+    make hash
+
+  flex matched-count, 0
+
+  walk collect-cacheable-crate-files(crate-directory)
+    take relative-file
+
+    case not(ends-with(relative-file, '.rs'))
+      turn next
+
+    firm file-path, path-join(crate-directory, relative-file)
+    firm existing-content, read-file(file-path)
+    firm unit-module, extract-emitted-unit-module-path(existing-content)
+
+    case
+      or
+        is-absent(unit-module)
+        not(fingerprint.module-key-by-path.has(unit-module))
+
+      turn next
+
+    firm module-key, fingerprint.module-key-by-path.get-or(unit-module, '')
+    firm cached-rust, read-cached-module-rust(cache-directory, module-key)
+
+    case is-absent(cached-rust)
+      back false
+
+    write-text-if-changed-atomic
+      bind target-path, file-path
+      bind content, cached-rust
+
+    case not(matched-modules.has(unit-module))
+      matched-modules.set(unit-module, true)
+
+      save matched-count, add(matched-count, 1)
+
+  back
+    and
+      is-above(matched-count, 0)
+      is-same(matched-count, fingerprint.modules.length)
