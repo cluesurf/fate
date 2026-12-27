@@ -1,0 +1,1030 @@
+# Unified multi-target runtime stack-trace, crash, panic, and
+# compact WASM trap remapper built on `./codec`.
+#
+# Recognizes:
+# - Node / V8 JavaScript & TypeScript frames (`at fn (file.ts:12:5)`)
+# - Rust panic, backtrace, and `rustc` frames (`at src/foo.rs:42:9`)
+# - Swift crash and precondition frames (`file.swift:18` and
+#   `file App.swift, line 18`)
+# - Kotlin / JVM stack frames (`(Foo.kt:27)` and `Foo.kt:27:4`)
+# - Compact WASM trap pairs (`wasm trap (fn=3, expr=7)`,
+#   `wasm trap (3, 7)`, `__fate_last_trap(3, 7)`, `wasm-trap:3:7`)
+#
+# Emits ONE uniform Fate traceback format pointing directly to
+# exact `.fate:line:column` coordinates via O(log N) binary search.
+mark stable
+
+load @fate/base/float
+  find to-number, name sm-trace-float-to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item, name sm-trace-json-array-item
+  find array-size, name sm-trace-json-array-size
+  find as-number, name sm-trace-json-as-number
+  find as-text, name sm-trace-json-as-text
+  find get-field, name sm-trace-json-field
+  find is-array, name sm-trace-json-is-array
+  find is-null, name sm-trace-json-is-null
+  find is-object, name sm-trace-json-is-object
+  find is-text, name sm-trace-json-is-text
+  find parse, name sm-trace-json-parse
+
+load @fate/base/list
+  find join, name sm-trace-join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all, name sm-trace-replace-all
+  find split, name sm-trace-split
+  find starts-with, name sm-trace-starts-with
+  find trim, name sm-trace-trim
+
+load @fate/base/text/unicode
+  find from-runes, name sm-trace-from-runes
+  find to-runes, name sm-trace-to-runes
+
+load ./codec
+  find build-source-map-index
+  find lookup-indexed-position
+  find source-map-index
+  find source-map-v3
+  find source-mapping
+  find source-position
+
+# Target backend kind recognized by `parse-target-frame-line`.
+form target-frame-kind
+  case javascript
+  case rust
+  case swift
+  case kotlin
+  case wasm-trap
+
+# One parsed frame extracted from a target runtime error or trace.
+form target-frame
+  link kind, like target-frame-kind
+  link generated-file, like text
+  link generated-line, like number
+  link generated-column, like number
+  link has-column, like boolean
+  link host-symbol, like text
+
+# Offline compact WASM trap location decoded from
+# `fate-wasm-trap-map-v1` JSON or supplied directly by callers.
+form wasm-trap-location
+  link function-id, like number
+  link expression-id, like number
+  link function-name, like text
+  link reason, like text
+  link source-file, like text
+  link line, like number
+  link column, like number
+
+# One remapped Fate traceback frame pointing to exact 1-based
+# `.fate:line:column` coordinates.
+form remapped-frame
+  link kind, like target-frame-kind
+  link generated-file, like text
+  link generated-line, like number
+  link generated-column, like number
+  link source-file, like text
+  link line, like number
+  link column, like number
+  link symbol-name, like text
+  link found, like boolean
+  link formatted-line, like text
+
+# Complete remapped multi-target traceback output.
+form remapped-trace
+  link lines, like list text
+  link text, like text
+  link frames, like list remapped-frame
+  link remapped-count, like number
+
+task is-digit-rune
+  mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-boundary-rune
+  mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-same(code, 32)
+      is-same(code, 9)
+      is-same(code, 40)
+      is-same(code, 41)
+      is-same(code, 34)
+      is-same(code, 39)
+      is-same(code, 44)
+      is-same(code, 60)
+      is-same(code, 62)
+
+task slice-rune-range
+  mark private
+  take runes, like list number
+  take start, like number
+  take end, like number
+  like text
+
+  flex out, like list number
+    make list
+
+  flex cursor, start
+
+  walk case, and(is-below(cursor, end), is-below(cursor, runes.length))
+    out.push(runes.get(cursor))
+    save cursor, add(cursor, 1)
+
+  back sm-trace-from-runes(out)
+
+task parse-decimal-range
+  mark private
+  take runes, like list number
+  take start, like number
+  take end, like number
+  like number
+
+  case not(is-below(start, end))
+    back -1
+
+  case is-above(subtract(end, start), 12)
+    back -1
+
+  flex total, 0
+  flex cursor, start
+
+  walk case, is-below(cursor, end)
+    firm code, runes.get(cursor)
+
+    case not(is-digit-rune(code))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+    save cursor, add(cursor, 1)
+
+  back total
+
+task matches-runes-at
+  mark private
+  take runes, like list number
+  take offset, like number
+  take needle, like list number
+  like boolean
+
+  case is-above(add(offset, needle.length), runes.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, needle.length)
+    case is-different(runes.get(add(offset, index)), needle.get(index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task scan-digits-end
+  mark private
+  take runes, like list number
+  take start, like number
+  like number
+
+  flex cursor, start
+
+  walk case, and(is-below(cursor, runes.length), is-digit-rune(runes.get(cursor)))
+    save cursor, add(cursor, 1)
+
+  back cursor
+
+task extract-path-before
+  mark private
+  take runes, like list number
+  take extension-end, like number
+  like text
+
+  flex path-start, extension-end
+
+  walk case, is-above(path-start, 0)
+    case is-boundary-rune(runes.get(subtract(path-start, 1)))
+      halt
+
+    save path-start, subtract(path-start, 1)
+
+  back
+    slice-rune-range
+      bind runes
+      bind start, path-start
+      bind end, extension-end
+
+task extract-host-symbol-before-paren
+  mark private
+  take runes, like list number
+  take path-start, like number
+  like text
+
+  case is-maximum(path-start, 1)
+    back ''
+
+  case is-different(runes.get(subtract(path-start, 1)), 40)
+    back ''
+
+  flex end-cursor, subtract(path-start, 1)
+
+  walk case, and(is-above(end-cursor, 0), is-same(runes.get(subtract(end-cursor, 1)), 32))
+    save end-cursor, subtract(end-cursor, 1)
+
+  flex start-cursor, end-cursor
+
+  walk case, is-above(start-cursor, 0)
+    firm code, runes.get(subtract(start-cursor, 1))
+
+    case or(is-same(code, 32), is-same(code, 9))
+      halt
+
+    save start-cursor, subtract(start-cursor, 1)
+
+  firm candidate
+    slice-rune-range
+      bind runes
+      bind start, start-cursor
+      bind end, end-cursor
+
+  case or(is-same(candidate, 'at'), is-same(candidate, 'async'))
+    back ''
+
+  back candidate
+
+task match-extension-colon-frame
+  mark private
+  take runes, like list number
+  take extension-text, like text
+  take kind, like target-frame-kind
+  like maybe target-frame
+
+  firm needle, sm-trace-to-runes('{extension-text}:')
+  firm extension-length, subtract(needle.length, 1)
+  firm total, runes.length
+  flex cursor, 0
+
+  walk case, is-below(add(cursor, needle.length), total)
+    firm matched
+      matches-runes-at
+        bind runes
+        bind offset, cursor
+        bind needle
+
+    case matched
+      firm line-start, add(cursor, needle.length)
+      firm line-end, scan-digits-end(runes, line-start)
+
+      firm line-number
+        parse-decimal-range
+          bind runes
+          bind start, line-start
+          bind end, line-end
+
+      case is-above(line-number, 0)
+        flex column-number, 1
+        flex has-column, false
+
+        firm has-colon-digits
+          and
+            is-below(add(line-end, 1), total)
+            is-same(runes.get(line-end), 58)
+            is-digit-rune(runes.get(add(line-end, 1)))
+
+        case has-colon-digits
+          firm col-start, add(line-end, 1)
+          firm col-end, scan-digits-end(runes, col-start)
+
+          firm parsed-column
+            parse-decimal-range
+              bind runes
+              bind start, col-start
+              bind end, col-end
+
+          case is-above(parsed-column, 0)
+            save column-number, parsed-column
+            save has-column, true
+
+        firm extension-end, add(cursor, extension-length)
+        firm file-path, extract-path-before(runes, extension-end)
+
+        case is-present(file-path)
+          firm path-start, subtract(extension-end, sm-trace-to-runes(file-path).length)
+          firm host-symbol, extract-host-symbol-before-paren(runes, path-start)
+
+          back
+            make some
+              bind value
+                make target-frame
+                  bind kind
+                  bind generated-file, file-path
+                  bind generated-line, line-number
+                  bind generated-column, column-number
+                  bind has-column
+                  bind host-symbol
+
+    save cursor, add(cursor, 1)
+
+  back make none
+
+task match-swift-comma-line-frame
+  mark private
+  take runes, like list number
+  like maybe target-frame
+
+  firm needle, sm-trace-to-runes('.swift, line ')
+  firm total, runes.length
+  flex cursor, 0
+
+  walk case, is-below(add(cursor, needle.length), total)
+    firm matched
+      matches-runes-at
+        bind runes
+        bind offset, cursor
+        bind needle
+
+    case matched
+      firm line-start, add(cursor, needle.length)
+      firm line-end, scan-digits-end(runes, line-start)
+
+      firm line-number
+        parse-decimal-range
+          bind runes
+          bind start, line-start
+          bind end, line-end
+
+      case is-above(line-number, 0)
+        firm file-path, extract-path-before(runes, add(cursor, 6))
+
+        case is-present(file-path)
+          back
+            make some
+              bind value
+                make target-frame
+                  bind kind, make target-frame-kind.swift
+                  bind generated-file, file-path
+                  bind generated-line, line-number
+                  bind generated-column, 1
+                  bind has-column, false
+                  bind host-symbol, ''
+
+    save cursor, add(cursor, 1)
+
+  back make none
+
+task parse-two-trap-integers
+  mark private
+  take runes, like list number
+  take start, like number
+  like maybe target-frame
+
+  firm total, runes.length
+  flex cursor, start
+
+  walk case, and(is-below(cursor, total), not(is-digit-rune(runes.get(cursor))))
+    save cursor, add(cursor, 1)
+
+  case is-minimum(cursor, total)
+    back make none
+
+  firm first-end, scan-digits-end(runes, cursor)
+
+  firm function-id
+    parse-decimal-range
+      bind runes
+      bind start, cursor
+      bind end, first-end
+
+  case is-below(function-id, 0)
+    back make none
+
+  save cursor, first-end
+
+  walk case, and(is-below(cursor, total), not(is-digit-rune(runes.get(cursor))))
+    save cursor, add(cursor, 1)
+
+  case is-minimum(cursor, total)
+    back make none
+
+  firm second-end, scan-digits-end(runes, cursor)
+
+  firm expression-id
+    parse-decimal-range
+      bind runes
+      bind start, cursor
+      bind end, second-end
+
+  case is-below(expression-id, 0)
+    back make none
+
+  back
+    make some
+      bind value
+        make target-frame
+          bind kind, make target-frame-kind.wasm-trap
+          bind generated-file, 'wasm'
+          bind generated-line, function-id
+          bind generated-column, expression-id
+          bind has-column, true
+          bind host-symbol, ''
+
+task match-wasm-trap-frame
+  mark private
+  take runes, like list number
+  like maybe target-frame
+
+  firm markers
+    make list
+      'wasm trap ('
+      '__fate_last_trap('
+      'wasm-trap:'
+
+  walk markers
+    take marker-text
+
+    firm needle, sm-trace-to-runes(marker-text)
+    flex cursor, 0
+
+    walk case, is-below(add(cursor, needle.length), runes.length)
+      firm matched
+        matches-runes-at
+          bind runes
+          bind offset, cursor
+          bind needle
+
+      case matched
+        firm parsed, parse-two-trap-integers(runes, add(cursor, needle.length))
+
+        sift parsed
+          case some
+            take trap-frame
+
+            back
+              make some
+                bind value, trap-frame
+
+          case none
+            void
+
+      save cursor, add(cursor, 1)
+
+  back make none
+
+# Parse one runtime stack-trace, crash, panic, or WASM trap line
+# across JS/TS, Rust, Swift, Kotlin/JVM, and WASM targets.
+task parse-target-frame-line
+  take raw-line, like text
+  like maybe target-frame
+
+  case is-absent(raw-line)
+    back make none
+
+  firm runes, sm-trace-to-runes(raw-line)
+
+  sift match-wasm-trap-frame(runes)
+    case some
+      take frame
+
+      back
+        make some
+          bind value, frame
+    case none
+      void
+
+  sift
+    match-extension-colon-frame
+      bind runes
+      bind extension-text, '.rs'
+      bind kind, make target-frame-kind.rust
+
+    case some
+      take frame
+
+      back
+        make some
+          bind value, frame
+    case none
+      void
+
+  sift
+    match-extension-colon-frame
+      bind runes
+      bind extension-text, '.swift'
+      bind kind, make target-frame-kind.swift
+
+    case some
+      take frame
+
+      back
+        make some
+          bind value, frame
+    case none
+      void
+
+  sift match-swift-comma-line-frame(runes)
+    case some
+      take frame
+
+      back
+        make some
+          bind value, frame
+    case none
+      void
+
+  sift
+    match-extension-colon-frame
+      bind runes
+      bind extension-text, '.kt'
+      bind kind, make target-frame-kind.kotlin
+
+    case some
+      take frame
+
+      back
+        make some
+          bind value, frame
+    case none
+      void
+
+  firm js-extensions
+    make list
+      '.ts'
+      '.tsx'
+      '.js'
+      '.mjs'
+      '.cjs'
+
+  walk js-extensions
+    take extension-text
+
+    sift
+      match-extension-colon-frame
+        bind runes
+        bind extension-text
+        bind kind, make target-frame-kind.javascript
+
+      case some
+        take frame
+
+        back
+          make some
+            bind value, frame
+      case none
+        void
+
+  back make none
+
+# Parse an offline `fate-wasm-trap-map-v1` JSON sidecar into
+# structured `wasm-trap-location` entries, failing closed to an
+# empty list on malformed JSON.
+task parse-wasm-trap-map-json
+  take raw-json, like text
+  like list wasm-trap-location
+
+  flex entries, like list wasm-trap-location
+    make list
+
+  case is-absent(raw-json)
+    back entries
+
+  fork
+    mark unsafe
+    firm parsed, sm-trace-json-parse(raw-json)
+
+    case not(sm-trace-json-is-object(parsed))
+      back entries
+
+    firm traps-node, sm-trace-json-field(parsed, 'traps')
+
+    case not(sm-trace-json-is-array(traps-node))
+      back entries
+
+    firm count, sm-trace-json-array-size(traps-node)
+    flex index, 0
+
+    walk case, is-below(index, count)
+      firm item, sm-trace-json-array-item(traps-node, index)
+
+      case sm-trace-json-is-object(item)
+        firm function-id-node, sm-trace-json-field(item, 'function_id')
+        firm expression-id-node, sm-trace-json-field(item, 'expression_id')
+        firm name-node, sm-trace-json-field(item, 'function_name')
+        firm reason-node, sm-trace-json-field(item, 'reason')
+        firm file-node, sm-trace-json-field(item, 'file')
+        firm line-node, sm-trace-json-field(item, 'line')
+        firm column-node, sm-trace-json-field(item, 'column')
+
+        firm valid-nodes
+          and
+            not(sm-trace-json-is-null(function-id-node))
+            not(sm-trace-json-is-null(expression-id-node))
+            sm-trace-json-is-text(file-node)
+            not(sm-trace-json-is-null(line-node))
+
+        case valid-nodes
+          firm function-id, sm-trace-float-to-number(sm-trace-json-as-number(function-id-node))
+          firm expression-id, sm-trace-float-to-number(sm-trace-json-as-number(expression-id-node))
+          flex function-name, ''
+
+          case sm-trace-json-is-text(name-node)
+            save function-name, sm-trace-json-as-text(name-node)
+
+          flex reason, ''
+
+          case sm-trace-json-is-text(reason-node)
+            save reason, sm-trace-json-as-text(reason-node)
+
+          firm source-file, sm-trace-json-as-text(file-node)
+          firm line-value, sm-trace-float-to-number(sm-trace-json-as-number(line-node))
+          flex column-value, 1
+
+          case not(sm-trace-json-is-null(column-node))
+            save column-value, sm-trace-float-to-number(sm-trace-json-as-number(column-node))
+
+          entries.push
+            make wasm-trap-location
+              bind function-id
+              bind expression-id
+              bind function-name
+              bind reason
+              bind source-file
+              bind line, line-value
+              bind column, column-value
+
+      save index, add(index, 1)
+
+    back entries
+
+  halt take
+    take failure
+    back entries
+
+task normalize-path-slashes
+  mark private
+  take raw-path, like text
+  like text
+
+  flex cleaned
+    sm-trace-replace-all
+      bind value, sm-trace-trim(raw-path)
+      bind search, '\\'
+      bind replacement, '/'
+
+  case sm-trace-starts-with(cleaned, './')
+    firm runes, sm-trace-to-runes(cleaned)
+
+    save cleaned
+      slice-rune-range
+        bind runes
+        bind start, 2
+        bind end, runes.length
+
+  back cleaned
+
+task path-basename
+  mark private
+  take normalized-path, like text
+  like text
+
+  firm parts, sm-trace-split(normalized-path, '/')
+
+  case is-same(parts.length, 0)
+    back normalized-path
+
+  back parts.get(subtract(parts.length, 1))
+
+# Format one canonical Fate traceback line pointing to exact
+# 1-based `.fate:line:column` coordinates.
+task format-fate-frame
+  take source-file, like text
+  take line, like number
+  take column, like number
+  take symbol-name, like text
+  like text
+
+  case is-present(symbol-name)
+    back '  at {symbol-name} ({source-file}:{line}:{column})'
+
+  back '  at {source-file}:{line}:{column}'
+
+task lookup-map-for-path
+  mark private
+  take by-exact
+    like hash
+      like text
+      like source-map-index
+  take by-basename
+    like hash
+      like text
+      like source-map-index
+  take fallback-single, like maybe source-map-index
+  take generated-file, like text
+  like maybe source-map-index
+
+  firm normalized, normalize-path-slashes(generated-file)
+
+  case by-exact.has(normalized)
+    firm found, by-exact.get(normalized)
+
+    back
+      make some
+        bind value, found
+
+  firm base-name, path-basename(normalized)
+
+  case by-basename.has(base-name)
+    firm found, by-basename.get(base-name)
+
+    back
+      make some
+        bind value, found
+
+  back fallback-single
+
+task resolve-frame-in-index
+  mark private
+  take index, like source-map-index
+  take frame, like target-frame
+  like maybe source-position
+
+  firm zero-line, subtract(frame.generated-line, 1)
+  flex zero-column, subtract(frame.generated-column, 1)
+
+  case is-below(zero-column, 0)
+    save zero-column, 0
+
+  firm exact
+    lookup-indexed-position
+      bind index
+      bind generated-line, zero-line
+      bind generated-column, zero-column
+
+  sift exact
+    case some
+      take position
+
+      back
+        make some
+          bind value, position
+    case none
+      case not(index.line-buckets.has(zero-line))
+        back make none
+
+      firm entries, index.line-buckets.get(zero-line)
+
+      case is-same(entries.length, 0)
+        back make none
+
+      firm first-entry, entries.get(0)
+
+      back
+        make some
+          bind value
+            make source-position
+              bind source-file, first-entry.source-file
+              bind original-line, first-entry.source-line
+              bind original-column, first-entry.source-column
+              bind name, first-entry.name
+
+# Remap a multi-target stack trace, panic, crash log, or compact
+# WASM trap output against a list of v3 source maps and optional
+# WASM trap locations into ONE uniform Fate traceback pointing to
+# exact `.fate:line:column` positions.
+task remap-target-trace-with-wasm
+  take trace-text, like text
+  take source-maps, like list source-map-v3
+  take wasm-traps, like list wasm-trap-location
+  like remapped-trace
+
+  flex by-exact
+    like hash
+      like text
+      like source-map-index
+    make hash
+
+  flex by-basename
+    like hash
+      like text
+      like source-map-index
+    make hash
+
+  flex single-fallback, like maybe source-map-index
+    make none
+
+  walk source-maps
+    take map
+
+    firm built-index, build-source-map-index(map)
+    firm normalized-file, normalize-path-slashes(map.file)
+
+    case is-present(normalized-file)
+      by-exact.set(normalized-file, built-index)
+      by-basename.set(path-basename(normalized-file), built-index)
+
+    case is-same(source-maps.length, 1)
+      save single-fallback
+        make some
+          bind value, built-index
+
+  flex trap-table
+    like hash
+      like text
+      like wasm-trap-location
+    make hash
+
+  walk wasm-traps
+    take trap-entry
+
+    firm trap-key, '{trap-entry.function-id}:{trap-entry.expression-id}'
+    trap-table.set(trap-key, trap-entry)
+
+  firm raw-lines, sm-trace-split(trace-text, '\n')
+
+  flex output-lines, like list text
+    make list
+
+  flex frames, like list remapped-frame
+    make list
+
+  flex remapped-count, 0
+
+  walk raw-lines
+    take raw-line
+
+    sift parse-target-frame-line(raw-line)
+      case none
+        output-lines.push(raw-line)
+
+      case some
+        take parsed-frame
+
+        sift parsed-frame.kind
+          case wasm-trap
+            firm lookup-key, '{parsed-frame.generated-line}:{parsed-frame.generated-column}'
+
+            fork
+              case trap-table.has(lookup-key)
+                firm trap-info, trap-table.get(lookup-key)
+                flex trap-line, trap-info.line
+                flex trap-column, trap-info.column
+
+                case is-below(trap-line, 1)
+                  save trap-line, add(trap-line, 1)
+
+                case is-below(trap-column, 1)
+                  save trap-column, add(trap-column, 1)
+
+                firm formatted
+                  format-fate-frame
+                    bind source-file, trap-info.source-file
+                    bind line, trap-line
+                    bind column, trap-column
+                    bind symbol-name, trap-info.function-name
+
+                output-lines.push(formatted)
+
+                frames.push
+                  make remapped-frame
+                    bind kind, parsed-frame.kind
+                    bind generated-file, parsed-frame.generated-file
+                    bind generated-line, parsed-frame.generated-line
+                    bind generated-column, parsed-frame.generated-column
+                    bind source-file, trap-info.source-file
+                    bind line, trap-line
+                    bind column, trap-column
+                    bind symbol-name, trap-info.function-name
+                    bind found, true
+                    bind formatted-line, formatted
+
+                save remapped-count, add(remapped-count, 1)
+              miss
+                output-lines.push(raw-line)
+
+                frames.push
+                  make remapped-frame
+                    bind kind, parsed-frame.kind
+                    bind generated-file, parsed-frame.generated-file
+                    bind generated-line, parsed-frame.generated-line
+                    bind generated-column, parsed-frame.generated-column
+                    bind source-file, ''
+                    bind line, 0
+                    bind column, 0
+                    bind symbol-name, ''
+                    bind found, false
+                    bind formatted-line, raw-line
+
+          miss
+            firm chosen-map
+              lookup-map-for-path
+                bind by-exact
+                bind by-basename
+                bind fallback-single, single-fallback
+                bind generated-file, parsed-frame.generated-file
+
+            flex resolved-position, like maybe source-position
+              make none
+
+            sift chosen-map
+              case some
+                take map-index
+
+                save resolved-position
+                  resolve-frame-in-index
+                    bind index, map-index
+                    bind frame, parsed-frame
+              case none
+                void
+
+            sift resolved-position
+              case some
+                take position
+
+                firm one-based-line, add(position.original-line, 1)
+                firm one-based-column, add(position.original-column, 1)
+                flex symbol-text, parsed-frame.host-symbol
+
+                sift position.name
+                  case some
+                    take mapped-name
+
+                    case is-present(mapped-name)
+                      save symbol-text, mapped-name
+                  case none
+                    void
+
+                firm formatted
+                  format-fate-frame
+                    bind source-file, position.source-file
+                    bind line, one-based-line
+                    bind column, one-based-column
+                    bind symbol-name, symbol-text
+
+                output-lines.push(formatted)
+
+                frames.push
+                  make remapped-frame
+                    bind kind, parsed-frame.kind
+                    bind generated-file, parsed-frame.generated-file
+                    bind generated-line, parsed-frame.generated-line
+                    bind generated-column, parsed-frame.generated-column
+                    bind source-file, position.source-file
+                    bind line, one-based-line
+                    bind column, one-based-column
+                    bind symbol-name, symbol-text
+                    bind found, true
+                    bind formatted-line, formatted
+
+                save remapped-count, add(remapped-count, 1)
+
+              case none
+                output-lines.push(raw-line)
+
+                frames.push
+                  make remapped-frame
+                    bind kind, parsed-frame.kind
+                    bind generated-file, parsed-frame.generated-file
+                    bind generated-line, parsed-frame.generated-line
+                    bind generated-column, parsed-frame.generated-column
+                    bind source-file, ''
+                    bind line, 0
+                    bind column, 0
+                    bind symbol-name, parsed-frame.host-symbol
+                    bind found, false
+                    bind formatted-line, raw-line
+
+  back
+    make remapped-trace
+      bind lines, output-lines
+      bind text, sm-trace-join(output-lines, '\n')
+      bind frames
+      bind remapped-count
+
+# Convenience remapper over Source Map v3 entries with no WASM
+# trap table.
+task remap-target-trace
+  take trace-text, like text
+  take source-maps, like list source-map-v3
+  like remapped-trace
+
+  firm empty-traps, like list wasm-trap-location
+    make list
+
+  back
+    remap-target-trace-with-wasm
+      bind trace-text
+      bind source-maps
+      bind wasm-traps, empty-traps

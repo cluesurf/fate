@@ -41,7 +41,7 @@ fn opt_path(value: &str) -> Option<PathBuf> {
 
 pub(crate) fn resolve_asset_path(raw: &str) -> Result<PathBuf> {
     if raw.starts_with("land://") {
-        let cache = std::env::var("CLUESURF_LAND_CACHE").unwrap_or_else(|_| ".base/land".to_string());
+        let cache = std::env::var("CLUESURF_LAND_CACHE").unwrap_or_else(|_| ".base/@fate/code/land".to_string());
         let nas = std::env::var("CLUESURF_NAS_BAKED_WORLDS").unwrap_or_else(|_| "/Volumes/Data/datasets/baked-worlds".to_string());
         let r2 = std::env::var("CLUESURF_LAND_R2_ORIGIN").unwrap_or_else(|_| "https://land.term.surf".to_string());
         let hf = std::env::var("CLUESURF_LAND_HF_ORIGIN").unwrap_or_else(|_| "https://huggingface.co/datasets/cluesurf".to_string());

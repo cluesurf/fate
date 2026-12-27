@@ -172,7 +172,7 @@ pub struct KernelModule {
 
 /// Canonical compiled-in SHA-256 digest of `deck/proof/code/kernel/KERNEL.lock`.
 pub const FROZEN_KERNEL_LOCK_DIGEST: &str =
-    "fcd185ca4e37a3ceacff43a0f880d32cf990cc5cedb2a1afb72ad55eaf57ac58";
+    "4cca9213b01ff0fc994d64fd4b16700d0a7d29629901344d483f4e31cad68cd3";
 
 #[derive(Clone, Debug)]
 pub struct VerifyPolicy {
@@ -702,13 +702,15 @@ impl Checker {
     }
 
     fn scale_many((_lo, hi): (usize, usize)) -> (usize, usize) {
-        if hi == 0 { (0, 0) } else { (0, hi.saturating_mul(2).max(2)) }
+        if hi == 0 { (0, 0) } else { (0, 2) }
     }
 
     fn count_usage(&mut self, expr: &Expr, target: u32, linear: bool) -> Result<(usize, usize), &'static str> {
         self.step()?;
         let c = &expr.children;
-        let add = |(a, b): (usize, usize), (x, y): (usize, usize)| (a.saturating_add(x), b.saturating_add(y));
+        let add = |(a, b): (usize, usize), (x, y): (usize, usize)| {
+            (a.saturating_add(x).min(2), b.saturating_add(y).min(2))
+        };
         match expr.tag {
             0 => Ok(if expr.data == target { (1, 1) } else { (0, 0) }),
             4 => {
@@ -760,17 +762,26 @@ impl Checker {
         let rh = self.whnf(right)?;
         if self.defeq_head(&lh, &rh)? { return Ok(true); }
         if self.allow_prop_irrelevance && !is_type_former(lh.tag) && !is_type_former(rh.tag) {
-            if let Ok(lt) = self.infer_type(&lh) {
-                if let Ok(ls) = self.infer_sort(&lt) {
-                    if is_prop_level(&ls) {
-                        if let Ok(rt) = self.infer_type(&rh) {
-                            self.allow_prop_irrelevance = false;
-                            let res = self.defeq(&lt, &rt);
-                            self.allow_prop_irrelevance = true;
-                            return res;
-                        }
-                    }
-                }
+            let lt = match self.infer_type(&lh) {
+                Ok(ty) => ty,
+                Err("step-budget-exhausted") => return Err("step-budget-exhausted"),
+                Err(_) => return Ok(false),
+            };
+            let ls = match self.infer_sort(&lt) {
+                Ok(sort) => sort,
+                Err("step-budget-exhausted") => return Err("step-budget-exhausted"),
+                Err(_) => return Ok(false),
+            };
+            if is_prop_level(&ls) {
+                let rt = match self.infer_type(&rh) {
+                    Ok(ty) => ty,
+                    Err("step-budget-exhausted") => return Err("step-budget-exhausted"),
+                    Err(_) => return Ok(false),
+                };
+                self.allow_prop_irrelevance = false;
+                let res = self.defeq(&lt, &rt);
+                self.allow_prop_irrelevance = true;
+                return res;
             }
         }
         Ok(false)
@@ -1128,6 +1139,9 @@ pub fn verify_module(module: &KernelModule, policy: &VerifyPolicy) -> TrustManif
         }
     }
     for (module_path, expected) in &policy.expected_import_seals {
+        if expected.is_empty() {
+            return TrustManifest::fail("import-seal-mismatch");
+        }
         match actual_seals.get(module_path.as_str()) {
             None => return TrustManifest::fail("missing-import-seal"),
             Some(actual) if *actual != expected.as_str() => {
@@ -1747,5 +1761,64 @@ mod tests {
             "expected matching linear eta conversion (lambda on left) to pass, got {:?}",
             pos_left
         );
+    }
+
+    #[test]
+    fn negative_qtt_nested_lambda_in_callee_does_not_bypass_linearity() {
+        // Re-entrancy control matching Checker A: evaluating an inner q=0 lambda application
+        // inside a nested lambda before a second use of linear x MUST NOT hide the duplication.
+        let e = Encoder::new(default_lock_bytes());
+        let unit = e.node(12, &[]);
+        let star = e.node(13, &[]);
+        let clobber_fn = e.lam(0, unit, star);
+        let clobber_app = e.node(5, &[clobber_fn, star]);
+        let nested_lam = e.lam(2, unit, clobber_app);
+        let pi_uu = e.pi(2, unit, unit);
+        let left_sigma = e.node(6, &[unit, pi_uu]);
+        let left_pair = e.node(7, &[e.var(0), nested_lam, left_sigma]);
+        let outer_sigma = e.node(6, &[left_sigma, unit]);
+        let dup_pair = e.node(7, &[left_pair, e.var(0), outer_sigma]);
+        let bad_ty = e.pi(1, unit, outer_sigma);
+        let bad_fn = e.lam(1, unit, dup_pair);
+        e.add_decl(1, "reentrant-dup-linear", bad_ty, Some(bad_fn), 0);
+        let m = verify_tproof_min(&e.finish(), &VerifyPolicy::default());
+        assert!(!m.ok, "expected re-entrant linear duplication to fail, got {:?}", m);
+        assert_eq!(m.error_code, "qtt-linear-violation");
+    }
+
+    #[test]
+    fn negative_qtt_deep_nested_lambdas_do_not_overflow_erased_check() {
+        // 65 nested lambdas around a q=0 erased variable MUST stay saturated at 2 and fail closed.
+        let e = Encoder::new(default_lock_bytes());
+        let unit = e.node(12, &[]);
+        let depth: u32 = 65;
+        let mut body = e.var(depth);
+        let mut ret_ty = unit;
+        for _ in 0..depth {
+            body = e.lam(2, unit, body);
+            ret_ty = e.pi(2, unit, ret_ty);
+        }
+        let bad_ty = e.pi(0, unit, ret_ty);
+        let bad_fn = e.lam(0, unit, body);
+        e.add_decl(1, "deep-erased-leak", bad_ty, Some(bad_fn), 0);
+        let m = verify_tproof_min(&e.finish(), &VerifyPolicy::default());
+        assert!(!m.ok, "expected 65-deep erased leak to fail, got {:?}", m);
+        assert_eq!(m.error_code, "qtt-erased-variable-used");
+    }
+
+    #[test]
+    fn negative_proof_irrelevance_propagates_step_budget_exhausted() {
+        // Exhausting step budget inside proof-irrelevance MUST fail closed with step-budget-exhausted.
+        let e = Encoder::new(default_lock_bytes());
+        let unit = e.node(12, &[]);
+        let star = e.node(13, &[]);
+        let id_ty = e.node(22, &[unit, star, star]);
+        let refl = e.node(23, &[unit, star]);
+        e.add_decl(1, "tiny-refl", id_ty, Some(refl), 0);
+        let mut policy = VerifyPolicy::default();
+        policy.step_limit = 3;
+        let m = verify_tproof_min(&e.finish(), &policy);
+        assert!(!m.ok);
+        assert_eq!(m.error_code, "step-budget-exhausted");
     }
 }
