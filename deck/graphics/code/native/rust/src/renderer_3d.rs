@@ -15,6 +15,7 @@ const SCENE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
 const COMPOSITE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/composite.wgsl"));
 const IMPOSTOR_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/impostor.wgsl"));
 const IMPOSTOR_BAKE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/impostor_bake.wgsl"));
+const ATLAS_MIPGEN_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/atlas_mipgen.wgsl"));
 const FOREST_GENERATE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_generate.wgsl"));
 const FOREST_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_cull.wgsl"));
 const MESHLET_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlet_cull.wgsl"));
@@ -22,6 +23,10 @@ const MESHLET_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlet_
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct ImpostorUniform { atlas_params: [f32; 4], foliage_tint: [f32; 4] }
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct MipGenUniform { dst_width: u32, dst_height: u32, is_normal: u32, alpha_boost: f32 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -54,6 +59,8 @@ struct ForestCullUniform {
     frustum_4: [f32; 4],
     frustum_5: [f32; 4],
     dist_and_pixels: [f32; 4],
+    species_native_heights: [f32; 4],
+    species_native_min_y: [f32; 4],
     counts: [u32; 4],
 }
 
@@ -70,6 +77,16 @@ struct DrawIndirectArgs {
     vertex_count: u32,
     instance_count: u32,
     first_vertex: u32,
+    first_instance: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct DrawIndexedIndirectArgs {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
     first_instance: u32,
 }
 
@@ -95,12 +112,25 @@ struct GpuInstanceTransform {
 const IMPOSTOR_GRID: u32 = 8;
 const IMPOSTOR_CELL_SIZE: u32 = 256;
 const IMPOSTOR_ATLAS_SIZE: u32 = IMPOSTOR_GRID * IMPOSTOR_CELL_SIZE;
+const IMPOSTOR_MIP_LEVELS: u32 = 6;
 const IMPOSTOR_SPECIES_COUNT: usize = 4;
 const BAKE_UNIFORM_STRIDE: usize = 256;
 const FOREST_GRID_N: u32 = 1024;
 const FOREST_TOTAL_TREES: u32 = FOREST_GRID_N * FOREST_GRID_N;
 const FOREST_MAX_VISIBLE_PER_SPECIES: u32 = 262_144;
+const FOREST_MAX_NEAR_3D_PER_SPECIES: u32 = 2048;
+const FOREST_MAX_PRIMS_PER_SPECIES: usize = 8;
 const MESHLET_CULL_MAX: u32 = 4096;
+
+fn forest_species_asset_indices(n_assets: usize) -> [usize; IMPOSTOR_SPECIES_COUNT] {
+    if n_assets == 0 { return [0; IMPOSTOR_SPECIES_COUNT]; }
+    [
+        0,
+        1.min(n_assets - 1),
+        if n_assets > 26 { 26 } else { 2.min(n_assets - 1) },
+        3.min(n_assets - 1),
+    ]
+}
 
 fn impostor_species_index(material_name: &str, asset_index: usize) -> usize {
     let lower = material_name.to_ascii_lowercase();
@@ -145,16 +175,22 @@ pub struct Renderer3d {
     forest_impostor_pipeline: wgpu::RenderPipeline,
     impostor_bake_bgl: wgpu::BindGroupLayout,
     impostor_bake_pipeline: wgpu::RenderPipeline,
+    atlas_mipgen_bgl: wgpu::BindGroupLayout,
+    atlas_mipgen_pipeline: wgpu::ComputePipeline,
     impostor_atlases: ([(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT], AtomicBool),
     forest_gen_bgl: wgpu::BindGroupLayout,
     forest_gen_pipeline: wgpu::ComputePipeline,
     forest_gen_uniform_buf: wgpu::Buffer,
     forest_cull_pipeline: wgpu::ComputePipeline,
+    forest_finalize_pipeline: wgpu::ComputePipeline,
     forest_cull_uniform_buf: wgpu::Buffer,
     forest_cull_bg: wgpu::BindGroup,
     forest_all_buf: wgpu::Buffer,
-    forest_visible_bufs: [wgpu::Buffer; IMPOSTOR_SPECIES_COUNT],
+    forest_visible_buf: wgpu::Buffer,
     forest_indirect_buf: wgpu::Buffer,
+    forest_near3d_buf: wgpu::Buffer,
+    forest_near3d_indirect_buf: wgpu::Buffer,
+    forest_species_metrics: Mutex<([f32; 4], [f32; 4])>,
     meshlet_cull_bgl: wgpu::BindGroupLayout,
     meshlet_cull_pipeline: wgpu::ComputePipeline,
     meshlet_cull_uniform_buf: wgpu::Buffer,
@@ -163,6 +199,7 @@ pub struct Renderer3d {
     meshlet_cull_indirect_buf: wgpu::Buffer,
     composite_pipeline: wgpu::RenderPipeline,
     static_cascade_sun: Mutex<Option<[f32; 3]>>,
+    cached_c0: Mutex<Option<([i32; 2], [f32; 3], (u32, u32), [[f32; 4]; 4])>>,
 }
 
 fn hemi_octahedron_decode(ix: u32, iy: u32, grid: u32) -> Vec3 {
@@ -177,27 +214,26 @@ fn hemi_octahedron_decode(ix: u32, iy: u32, grid: u32) -> Vec3 {
     Vec3::new(ox, oy, oz).normalize_or_zero()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bake_species_atlases_and_forest(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     bake_bgl: &wgpu::BindGroupLayout,
     bake_pipeline: &wgpu::RenderPipeline,
+    mipgen_bgl: &wgpu::BindGroupLayout,
+    mipgen_pipeline: &wgpu::ComputePipeline,
     atlases: &[(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT],
     forest_gen_bgl: &wgpu::BindGroupLayout,
     forest_gen_pipeline: &wgpu::ComputePipeline,
     forest_gen_uniform_buf: &wgpu::Buffer,
     forest_all_buf: &wgpu::Buffer,
+    species_metrics: &Mutex<([f32; 4], [f32; 4])>,
     scene: &WorldScene,
 ) {
     let n_assets = scene.assets.len();
     if n_assets == 0 { return; }
-    let species_asset_indices: [usize; IMPOSTOR_SPECIES_COUNT] = [
-        0,
-        1.min(n_assets - 1),
-        if n_assets > 26 { 26 } else { 2.min(n_assets - 1) },
-        3.min(n_assets - 1),
-    ];
+    let species_asset_indices = forest_species_asset_indices(n_assets);
 
     let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("r3d.imp_bake_depth"),
@@ -210,12 +246,15 @@ fn bake_species_atlases_and_forest(
 
     let cells = (IMPOSTOR_GRID * IMPOSTOR_GRID) as usize;
     let uniform_bytes_len = cells * BAKE_UNIFORM_STRIDE;
+    let mut native_heights = [16.0f32; 4];
+    let mut native_min_ys = [0.0f32; 4];
 
     for (sp, (albedo_tex, normal_tex, imp_uniform_buf)) in atlases.iter().enumerate() {
         let asset = &scene.assets[species_asset_indices[sp]];
+        let (prim_start, prim_end) = asset.mesh_primitive_ranges.first().copied().unwrap_or((0, asset.primitives.len()));
         let mut min_b = Vec3::splat(f32::INFINITY);
         let mut max_b = Vec3::splat(f32::NEG_INFINITY);
-        for prim in &asset.primitives {
+        for prim in &asset.primitives[prim_start..prim_end] {
             min_b = min_b.min(prim.min_bounds);
             max_b = max_b.max(prim.max_bounds);
         }
@@ -223,6 +262,8 @@ fn bake_species_atlases_and_forest(
             min_b = Vec3::new(-2.0, 0.0, -2.0);
             max_b = Vec3::new(2.0, 10.0, 2.0);
         }
+        native_heights[sp] = (max_b.y - min_b.y).max(0.25);
+        native_min_ys[sp] = min_b.y;
         let center = (min_b + max_b) * 0.5;
         let ext = max_b - min_b;
         let card_r = (0.5 * ext.x.max(ext.z)).max(0.5 * ext.y).max(0.25) * 1.06;
@@ -269,8 +310,9 @@ fn bake_species_atlases_and_forest(
             }],
         });
 
-        let albedo_view = albedo_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mip0_desc = wgpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() };
+        let albedo_view = albedo_tex.create_view(&mip0_desc);
+        let normal_view = normal_tex.create_view(&mip0_desc);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -302,7 +344,7 @@ fn bake_species_atlases_and_forest(
                     pass.set_viewport(vx, vy, sz, sz, 0.0, 1.0);
                     pass.set_scissor_rect(ix * IMPOSTOR_CELL_SIZE, iy * IMPOSTOR_CELL_SIZE, IMPOSTOR_CELL_SIZE, IMPOSTOR_CELL_SIZE);
                     pass.set_bind_group(0, &bake_bg, &[cell_idx * (BAKE_UNIFORM_STRIDE as u32)]);
-                    for prim in &asset.primitives {
+                    for prim in &asset.primitives[prim_start..prim_end] {
                         let mat = &asset.materials[prim.material_index];
                         pass.set_bind_group(1, &mat.bind_group, &[]);
                         pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
@@ -313,11 +355,36 @@ fn bake_species_atlases_and_forest(
             }
         }
 
+        // Generate 5 tile-safe Castano alpha-preserved mip levels (1024 -> 64) for both albedo & normal atlases
+        for (tex, is_normal, alpha_boost) in [(albedo_tex, 0u32, 1.09f32), (normal_tex, 1u32, 1.0f32)] {
+            for mip in 1..IMPOSTOR_MIP_LEVELS {
+                let dst_dim = (IMPOSTOR_ATLAS_SIZE >> mip).max(1);
+                let src_view = tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip - 1, mip_level_count: Some(1), ..Default::default() });
+                let dst_view = tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() });
+                let u_buf = make_uniform_buf(device, "r3d.mipgen_u", std::mem::size_of::<MipGenUniform>() as u64);
+                queue.write_buffer(&u_buf, 0, bytemuck::bytes_of(&MipGenUniform { dst_width: dst_dim, dst_height: dst_dim, is_normal, alpha_boost }));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("r3d.mipgen_bg"),
+                    layout: mipgen_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dst_view) },
+                    ],
+                });
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.atlas_mipgen"), timestamp_writes: None });
+                cpass.set_pipeline(mipgen_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups((dst_dim + 7) / 8, (dst_dim + 7) / 8, 1);
+            }
+        }
+
         queue.write_buffer(imp_uniform_buf, 0, bytemuck::bytes_of(&ImpostorUniform {
             atlas_params: [IMPOSTOR_GRID as f32, 1.0 / (IMPOSTOR_GRID as f32), 0.34, 1.06],
             foliage_tint: [1.0, 1.0, 1.0, 0.34],
         }));
     }
+    *species_metrics.lock().unwrap() = (native_heights, native_min_ys);
 
     // Dispatch one-time GPU 1,048,576-tree forest generator directly onto DEM + 9 km valley skirt
     let mp = scene.massif_params;
@@ -670,13 +737,19 @@ impl Renderer3d {
         let imp_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("r3d.imp_frame_bgl"), entries: &[bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
         let impostor_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("r3d.imp_frame_bg"), layout: &imp_frame_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }] });
         let imp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("r3d.imp_bgl"), entries: &[bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), bgl_tex_2d(1), bgl_tex_2d(2), bgl_sampler(3, wgpu::SamplerBindingType::Filtering)] });
-        let mk_imp_tex = |l: &str| device.create_texture(&wgpu::TextureDescriptor { label: Some(l), size: wgpu::Extent3d { width: IMPOSTOR_ATLAS_SIZE, height: IMPOSTOR_ATLAS_SIZE, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let impostor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("r3d.impostor_trilinear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8, ..Default::default()
+        });
+        let mk_imp_tex = |l: &str| device.create_texture(&wgpu::TextureDescriptor { label: Some(l), size: wgpu::Extent3d { width: IMPOSTOR_ATLAS_SIZE, height: IMPOSTOR_ATLAS_SIZE, depth_or_array_layers: 1 }, mip_level_count: IMPOSTOR_MIP_LEVELS, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
         let imp_atlases: [(wgpu::Texture, wgpu::Texture, wgpu::Buffer); IMPOSTOR_SPECIES_COUNT] = std::array::from_fn(|sp| {
             (mk_imp_tex(&format!("r3d.imp_alb.{sp}")), mk_imp_tex(&format!("r3d.imp_nrm.{sp}")), make_uniform_buf(device, &format!("r3d.imp_uniform.{sp}"), std::mem::size_of::<ImpostorUniform>() as u64))
         });
         let impostor_species_bgs: [wgpu::BindGroup; IMPOSTOR_SPECIES_COUNT] = std::array::from_fn(|sp| {
             let (av, nv) = (imp_atlases[sp].0.create_view(&Default::default()), imp_atlases[sp].1.create_view(&Default::default()));
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(&format!("r3d.imp_bg.{sp}")), layout: &imp_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: imp_atlases[sp].2.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&av) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&nv) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&clamp_sampler) }] })
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(&format!("r3d.imp_bg.{sp}")), layout: &imp_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: imp_atlases[sp].2.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&av) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&nv) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&impostor_sampler) }] })
         });
         let imp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.imp_layout"), bind_group_layouts: &[Some(&imp_frame_bgl), Some(&imp_bgl)], immediate_size: 0 });
         let imp_vbl = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress, step_mode: wgpu::VertexStepMode::Instance, attributes: &[wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x4 }, wgpu::VertexAttribute { offset: 16, shader_location: 1, format: wgpu::VertexFormat::Float32x4 }] };
@@ -724,6 +797,26 @@ impl Renderer3d {
             multisample: wgpu::MultisampleState::default(), multiview_mask: None, cache: None,
         });
 
+        let mipgen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("term.wgsl.atlas_mipgen"), source: wgpu::ShaderSource::Wgsl(ATLAS_MIPGEN_WGSL.into()) });
+        let atlas_mipgen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.atlas_mipgen_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba8Unorm, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+            ],
+        });
+        let mipgen_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.atlas_mipgen_layout"), bind_group_layouts: &[Some(&atlas_mipgen_bgl)], immediate_size: 0 });
+        let atlas_mipgen_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("r3d.atlas_mipgen"), layout: Some(&mipgen_layout), module: &mipgen_shader, entry_point: Some("cs_atlas_mipgen"), compilation_options: Default::default(), cache: None });
+
         let forest_gen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("term.wgsl.forest_gen"), source: wgpu::ShaderSource::Wgsl(FOREST_GENERATE_WGSL.into()) });
         let forest_gen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("r3d.forest_gen_bgl"),
@@ -751,11 +844,11 @@ impl Renderer3d {
                 bgl_storage(3, false),
                 bgl_storage(4, false),
                 bgl_storage(5, false),
-                bgl_storage(6, false),
             ],
         });
         let forest_cull_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.forest_cull_layout"), bind_group_layouts: &[Some(&forest_cull_bgl)], immediate_size: 0 });
         let forest_cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("r3d.forest_cull"), layout: Some(&forest_cull_layout), module: &forest_cull_shader, entry_point: Some("cs_forest_cull"), compilation_options: Default::default(), cache: None });
+        let forest_finalize_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("r3d.forest_finalize"), layout: Some(&forest_cull_layout), module: &forest_cull_shader, entry_point: Some("cs_forest_finalize_indirect"), compilation_options: Default::default(), cache: None });
         let forest_cull_uniform_buf = make_uniform_buf(device, "r3d.forest_cull_uniform", std::mem::size_of::<ForestCullUniform>() as u64);
         let forest_all_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("r3d.forest_all_1m"),
@@ -763,17 +856,27 @@ impl Renderer3d {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let forest_visible_bufs: [wgpu::Buffer; IMPOSTOR_SPECIES_COUNT] = std::array::from_fn(|sp| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("r3d.forest_vis.{sp}")),
-                size: (FOREST_MAX_VISIBLE_PER_SPECIES as u64) * (std::mem::size_of::<ForestTreeGpu>() as u64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
-                mapped_at_creation: false,
-            })
+        let forest_visible_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.forest_vis_all"),
+            size: (IMPOSTOR_SPECIES_COUNT as u64) * (FOREST_MAX_VISIBLE_PER_SPECIES as u64) * (std::mem::size_of::<ForestTreeGpu>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
         });
         let forest_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("r3d.forest_indirect"),
             size: (IMPOSTOR_SPECIES_COUNT as u64) * (std::mem::size_of::<DrawIndirectArgs>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let forest_near3d_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.forest_near3d_all"),
+            size: (IMPOSTOR_SPECIES_COUNT as u64) * (FOREST_MAX_NEAR_3D_PER_SPECIES as u64) * (std::mem::size_of::<InstanceRaw>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let forest_near3d_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.forest_near3d_indirect"),
+            size: ((IMPOSTOR_SPECIES_COUNT * FOREST_MAX_PRIMS_PER_SPECIES) as u64) * (std::mem::size_of::<DrawIndexedIndirectArgs>() as u64),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -783,11 +886,10 @@ impl Renderer3d {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: forest_cull_uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: forest_all_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: forest_visible_bufs[0].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: forest_visible_bufs[1].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: forest_visible_bufs[2].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: forest_visible_bufs[3].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: forest_indirect_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: forest_visible_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: forest_indirect_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: forest_near3d_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: forest_near3d_indirect_buf.as_entire_binding() },
             ],
         });
 
@@ -886,16 +988,22 @@ impl Renderer3d {
             forest_impostor_pipeline,
             impostor_bake_bgl,
             impostor_bake_pipeline,
+            atlas_mipgen_bgl,
+            atlas_mipgen_pipeline,
             impostor_atlases: (imp_atlases, AtomicBool::new(false)),
             forest_gen_bgl,
             forest_gen_pipeline,
             forest_gen_uniform_buf,
             forest_cull_pipeline,
+            forest_finalize_pipeline,
             forest_cull_uniform_buf,
             forest_cull_bg,
             forest_all_buf,
-            forest_visible_bufs,
+            forest_visible_buf,
             forest_indirect_buf,
+            forest_near3d_buf,
+            forest_near3d_indirect_buf,
+            forest_species_metrics: Mutex::new(([16.0, 14.0, 14.0, 10.0], [0.0; 4])),
             meshlet_cull_bgl,
             meshlet_cull_pipeline,
             meshlet_cull_uniform_buf,
@@ -904,6 +1012,7 @@ impl Renderer3d {
             meshlet_cull_indirect_buf,
             composite_pipeline,
             static_cascade_sun: Mutex::new(None),
+            cached_c0: Mutex::new(None),
         }
     }
 
@@ -946,10 +1055,37 @@ impl Renderer3d {
         }
 
         let inv_vp_cols = plan.inverse_view_projection.borrow();
-        let c0_cols = plan.light_view_projection_0.borrow();
         let c1_cols = plan.light_view_projection_1.borrow();
-        let c0_arr = cols_f64_to_mat4_arr(&c0_cols);
         let c1_arr = cols_f64_to_mat4_arr(&c1_cols);
+
+        // 4m-quantized world-locked Cascade 0 caching: shadows never move when
+        // rotating/zooming/standing still and skip redundant shadow passes.
+        let cell_x = (camera.position_x / 4.0).round() as i32;
+        let cell_z = (camera.position_z / 4.0).round() as i32;
+        let anchor_x = (cell_x as f64) * 4.0;
+        let anchor_z = (cell_z as f64) * 4.0;
+        let cur_sun = [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z];
+        let cur_dims = (targets.width, targets.height);
+        let (refresh_c0, c0_arr, c0_cols_vec) = {
+            let mut guard = self.cached_c0.lock().unwrap();
+            let hit = guard.as_ref().and_then(|(c, s, d, m)| {
+                let sun_same = (s[0] - cur_sun[0]).abs() + (s[1] - cur_sun[1]).abs() + (s[2] - cur_sun[2]).abs() < 1e-4;
+                if *c == [cell_x, cell_z] && sun_same && *d == cur_dims && !refresh_c1 { Some(*m) } else { None }
+            });
+            if let Some(m) = hit {
+                (false, m, Vec::new())
+            } else {
+                let cols_rc = crate::compute_snapped_shadow_matrix(
+                    anchor_x, 2.0, anchor_z,
+                    ibl.sun_direction.x as f64, ibl.sun_direction.y as f64, ibl.sun_direction.z as f64,
+                    34.0, 2048,
+                );
+                let cols_v = cols_rc.to_f64_vec();
+                let m = cols_f64_to_mat4_arr(&cols_v);
+                *guard = Some(([cell_x, cell_z], cur_sun, cur_dims, m));
+                (true, m, cols_v)
+            }
+        };
 
         let frame_uniform = FrameUniform {
             view_projection: cols_f64_to_mat4_arr(&plan.view_projection),
@@ -1002,16 +1138,34 @@ impl Renderer3d {
         if !self.impostor_atlases.1.swap(true, Ordering::AcqRel) {
             bake_species_atlases_and_forest(
                 device, queue, encoder,
-                &self.impostor_bake_bgl, &self.impostor_bake_pipeline, &self.impostor_atlases.0,
+                &self.impostor_bake_bgl, &self.impostor_bake_pipeline,
+                &self.atlas_mipgen_bgl, &self.atlas_mipgen_pipeline,
+                &self.impostor_atlases.0,
                 &self.forest_gen_bgl, &self.forest_gen_pipeline, &self.forest_gen_uniform_buf,
-                &self.forest_all_buf, scene,
+                &self.forest_all_buf, &self.forest_species_metrics, scene,
             );
         }
 
-        // Per-frame GPU frustum + projected-pixel indirect cull across all 1,048,576 Cascade trees (< 0.4 ms)
+        // Per-frame GPU frustum + projected-pixel indirect cull + land-anywhere near-3D glTF promotion (< 0.4 ms)
+        let sp_assets = forest_species_asset_indices(scene.assets.len());
         {
             let reset_args = [DrawIndirectArgs { vertex_count: 6, instance_count: 0, first_vertex: 0, first_instance: 0 }; IMPOSTOR_SPECIES_COUNT];
             queue.write_buffer(&self.forest_indirect_buf, 0, bytemuck::cast_slice(&reset_args));
+            let mut near_reset = [DrawIndexedIndirectArgs { index_count: 0, instance_count: 0, first_index: 0, base_vertex: 0, first_instance: 0 }; IMPOSTOR_SPECIES_COUNT * FOREST_MAX_PRIMS_PER_SPECIES];
+            if !scene.assets.is_empty() {
+                for sp in 0..IMPOSTOR_SPECIES_COUNT {
+                    let asset = &scene.assets[sp_assets[sp]];
+                    let (ps, pe) = asset.mesh_primitive_ranges.first().copied().unwrap_or((0, asset.primitives.len()));
+                    for (slot, prim_idx) in (ps..pe).take(FOREST_MAX_PRIMS_PER_SPECIES).enumerate() {
+                        let (io, ic) = asset.primitives[prim_idx].lod_ranges[1];
+                        near_reset[sp * FOREST_MAX_PRIMS_PER_SPECIES + slot] = DrawIndexedIndirectArgs {
+                            index_count: ic, instance_count: 0, first_index: io, base_vertex: 0, first_instance: 0,
+                        };
+                    }
+                }
+            }
+            queue.write_buffer(&self.forest_near3d_indirect_buf, 0, bytemuck::cast_slice(&near_reset));
+
             let fp = crate::extract_world_frustum_planes(&plan.view_projection);
             let fp_ref = fp.borrow();
             let plane = |i: usize| -> [f32; 4] {
@@ -1019,18 +1173,23 @@ impl Renderer3d {
                 if o + 3 < fp_ref.len() { [fp_ref[o] as f32, fp_ref[o + 1] as f32, fp_ref[o + 2] as f32, fp_ref[o + 3] as f32] } else { [0.0, 1.0, 0.0, 1.0e6] }
             };
             let focal_px = (targets.render_height.max(1) as f32) / (2.0 * (camera.field_of_view_degrees.to_radians() as f32 * 0.5).tan().max(0.01));
+            let (native_h, native_min_y) = *self.forest_species_metrics.lock().unwrap();
             let cull_u = ForestCullUniform {
                 cam_pos_focal: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, focal_px],
                 frustum_0: plane(0), frustum_1: plane(1), frustum_2: plane(2),
                 frustum_3: plane(3), frustum_4: plane(4), frustum_5: plane(5),
-                dist_and_pixels: [0.0, 8800.0, 1.55, 0.0],
-                counts: [FOREST_TOTAL_TREES, FOREST_MAX_VISIBLE_PER_SPECIES, 0, 0],
+                dist_and_pixels: [74.0, 8800.0, 1.55, 58.0],
+                species_native_heights: native_h,
+                species_native_min_y: native_min_y,
+                counts: [FOREST_TOTAL_TREES, FOREST_MAX_VISIBLE_PER_SPECIES, FOREST_MAX_NEAR_3D_PER_SPECIES, 0],
             };
             queue.write_buffer(&self.forest_cull_uniform_buf, 0, bytemuck::bytes_of(&cull_u));
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.forest_cull_1m"), timestamp_writes: None });
             cpass.set_pipeline(&self.forest_cull_pipeline);
             cpass.set_bind_group(0, &self.forest_cull_bg, &[]);
             cpass.dispatch_workgroups((FOREST_TOTAL_TREES + 63) / 64, 1, 1);
+            cpass.set_pipeline(&self.forest_finalize_pipeline);
+            cpass.dispatch_workgroups(1, 1, 1);
         }
 
         // Pure-Fate 5-tier 60 FPS steady-state LOD budget, frustum/impostor culling, and indirect draw batching
@@ -1087,15 +1246,17 @@ impl Renderer3d {
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             main_lod_ranges.push(ranges);
 
-            // World-locked orthographic light-frustum culling for Cascade 0 (never camera distance/FOV!)
-            let vis0 = crate::cull_shadow_cascade_instances(
-                &*c0_cols, cx, 2.0, cz, 74.0, 0.55,
-                &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r,
-            );
-            tmp_inst.clear();
-            for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
-            if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
-            c0_counts.push(tmp_inst.len() as u32);
+            // World-locked 4m-quantized light-frustum culling for Cascade 0 (cached across stationary/rotating frames!)
+            if refresh_c0 {
+                let vis0 = crate::cull_shadow_cascade_instances(
+                    &c0_cols_vec, anchor_x, 2.0, anchor_z, 74.0, 0.55,
+                    &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r,
+                );
+                tmp_inst.clear();
+                for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
+                if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
+                c0_counts.push(tmp_inst.len() as u32);
+            } else { c0_counts.push(0); }
 
             if refresh_c1 && scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
                 let vis1 = crate::cull_shadow_cascade_instances(&*c1_cols, 0.0, 4.0, -24.0, 190.0, 0.85, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
@@ -1159,8 +1320,9 @@ impl Renderer3d {
         // Metal compute-to-render barrier before indirect meshlet draws replace CPU LOD ranges.
         let _ = (&self.meshlet_cull_pipeline, &self.meshlet_cull_bgl, &self.meshlet_cull_uniform_buf, &self.meshlet_cull_instance_buf, &self.meshlet_cull_visible_buf, &self.meshlet_cull_indirect_buf);
 
-        // Pass 1 & 2: World-locked 2048x2048 dynamic near shadow cascade (ALWAYS cleared!) + static far shadow cascade (LOD2)
+        // Pass 1 & 2: World-locked 4m-cached 2048x2048 near shadow cascade + static far shadow cascade (LOD2)
         for cascade_index in 0..2 {
+            if cascade_index == 0 && !refresh_c0 { continue; }
             if cascade_index == 1 && !refresh_c1 { continue; }
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if cascade_index == 0 { "rdg.shadow_cascade_0" } else { "rdg.shadow_cascade_1" }),
@@ -1279,12 +1441,38 @@ impl Renderer3d {
                 }
             }
 
-            // GPU-driven 1,048,576-tree octahedral forest (4 indirect draw calls, 2048x2048 real baked species atlases!)
+            // Land-anywhere GPU-promoted near-3D scanned glTF trees (0..74 m anywhere in the 9 km valley!)
+            if !scene.assets.is_empty() {
+                main_pass.set_bind_group(0, &frame_bg, &[]);
+                let sp_near_bytes = (FOREST_MAX_NEAR_3D_PER_SPECIES as u64) * (std::mem::size_of::<InstanceRaw>() as u64);
+                let arg_stride = std::mem::size_of::<DrawIndexedIndirectArgs>() as u64;
+                for sp in 0..IMPOSTOR_SPECIES_COUNT {
+                    let asset = &scene.assets[sp_assets[sp]];
+                    let (ps, pe) = asset.mesh_primitive_ranges.first().copied().unwrap_or((0, asset.primitives.len()));
+                    let inst_start = (sp as u64) * sp_near_bytes;
+                    let inst_end = inst_start + sp_near_bytes;
+                    for (slot, prim_idx) in (ps..pe).take(FOREST_MAX_PRIMS_PER_SPECIES).enumerate() {
+                        let primitive = &asset.primitives[prim_idx];
+                        let material = &asset.materials[primitive.material_index];
+                        main_pass.set_pipeline(if material.is_alpha_masked { &self.scene_foliage_pipeline } else { &self.scene_opaque_pipeline });
+                        main_pass.set_bind_group(1, &material.bind_group, &[]);
+                        main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
+                        main_pass.set_vertex_buffer(1, self.forest_near3d_buf.slice(inst_start..inst_end));
+                        main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        let indirect_off = ((sp * FOREST_MAX_PRIMS_PER_SPECIES + slot) as u64) * arg_stride;
+                        main_pass.draw_indexed_indirect(&self.forest_near3d_indirect_buf, indirect_off);
+                    }
+                }
+            }
+
+            // GPU-driven 1,048,576-tree octahedral forest (4 indirect draw calls, mipmapped 2048x2048 real baked species atlases!)
             main_pass.set_pipeline(&self.forest_impostor_pipeline);
             main_pass.set_bind_group(0, &self.impostor_frame_bg, &[]);
+            let sp_vis_bytes = (FOREST_MAX_VISIBLE_PER_SPECIES as u64) * (std::mem::size_of::<ForestTreeGpu>() as u64);
             for sp in 0..IMPOSTOR_SPECIES_COUNT {
+                let start = (sp as u64) * sp_vis_bytes;
                 main_pass.set_bind_group(1, &self.impostor_species_bgs[sp], &[]);
-                main_pass.set_vertex_buffer(0, self.forest_visible_bufs[sp].slice(..));
+                main_pass.set_vertex_buffer(0, self.forest_visible_buf.slice(start..start + sp_vis_bytes));
                 main_pass.draw_indirect(&self.forest_indirect_buf, (sp as u64) * (std::mem::size_of::<DrawIndirectArgs>() as u64));
             }
 

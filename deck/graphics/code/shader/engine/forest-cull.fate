@@ -1,7 +1,10 @@
 # Declarative `lace` WGSL per-frame GPU frustum + projected-pixel
-# indirect culler (`cs_forest_cull`) for 1,048,576 Cascade trees.
-# Atomically compacts visible trees into 4 per-species indirect
-# draw buffers in < 0.4 ms with zero CPU per-tree iteration.
+# indirect culler (`cs_forest_cull`) and indirect finalizer
+# (`cs_forest_finalize_indirect`) for 1,048,576 Cascade trees.
+# Promotes trees within 74 m of the camera anywhere in the 9 km
+# valley into live 3D glTF `InstanceRaw` indirect draws while
+# rendering 58 m .. 8.8 km trees as 2048x2048 octahedral
+# impostors with zero CPU per-tree iteration.
 mark stable
 
 lace forest-cull-wgsl-template
@@ -12,6 +15,21 @@ lace forest-cull-wgsl-template
   indent 'pos_radius: vec4<f32>,'
     line
     'height_meta: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  'struct InstanceRawGpu {'
+  line
+  indent 'col0: vec4<f32>,'
+    line
+    'col1: vec4<f32>,'
+    line
+    'col2: vec4<f32>,'
+    line
+    'col3: vec4<f32>,'
+    line
+    'tint: vec4<f32>,'
     line
   '};'
   line
@@ -34,6 +52,10 @@ lace forest-cull-wgsl-template
     line
     'dist_and_pixels: vec4<f32>,'
     line
+    'species_native_heights: vec4<f32>,'
+    line
+    'species_native_min_y: vec4<f32>,'
+    line
     'counts: vec4<u32>,'
     line
   '};'
@@ -52,19 +74,58 @@ lace forest-cull-wgsl-template
   '};'
   line
   line
+  'struct DrawIndexedIndirectArgs {'
+  line
+  indent 'index_count: u32,'
+    line
+    'instance_count: atomic<u32>,'
+    line
+    'first_index: u32,'
+    line
+    'base_vertex: i32,'
+    line
+    'first_instance: u32,'
+    line
+  '};'
+  line
+  line
   '@group(0) @binding(0) var<uniform> u_cull: ForestCullUniform;'
   line
   '@group(0) @binding(1) var<storage, read> all_trees: array<ForestTreeGpu>;'
   line
-  '@group(0) @binding(2) var<storage, read_write> vis_sp0: array<ForestTreeGpu>;'
+  '@group(0) @binding(2) var<storage, read_write> vis_trees: array<ForestTreeGpu>;'
   line
-  '@group(0) @binding(3) var<storage, read_write> vis_sp1: array<ForestTreeGpu>;'
+  '@group(0) @binding(3) var<storage, read_write> indirect_args: array<DrawIndirectArgs>;'
   line
-  '@group(0) @binding(4) var<storage, read_write> vis_sp2: array<ForestTreeGpu>;'
+  '@group(0) @binding(4) var<storage, read_write> near3d_instances: array<InstanceRawGpu>;'
   line
-  '@group(0) @binding(5) var<storage, read_write> vis_sp3: array<ForestTreeGpu>;'
+  '@group(0) @binding(5) var<storage, read_write> near3d_indirect: array<DrawIndexedIndirectArgs>;'
   line
-  '@group(0) @binding(6) var<storage, read_write> indirect_args: array<DrawIndirectArgs>;'
+  line
+  'fn species_native_height(sp: u32) -> f32 {'
+  line
+  indent 'if (sp == 0u) { return u_cull.species_native_heights.x; }'
+    line
+    'if (sp == 1u) { return u_cull.species_native_heights.y; }'
+    line
+    'if (sp == 2u) { return u_cull.species_native_heights.z; }'
+    line
+    'return u_cull.species_native_heights.w;'
+    line
+  '}'
+  line
+  line
+  'fn species_native_min_y(sp: u32) -> f32 {'
+  line
+  indent 'if (sp == 0u) { return u_cull.species_native_min_y.x; }'
+    line
+    'if (sp == 1u) { return u_cull.species_native_min_y.y; }'
+    line
+    'if (sp == 2u) { return u_cull.species_native_min_y.z; }'
+    line
+    'return u_cull.species_native_min_y.w;'
+    line
+  '}'
   line
   line
   '@compute @workgroup_size(64, 1, 1)'
@@ -113,30 +174,73 @@ lace forest-cull-wgsl-template
     line
     'let wind_phase = packed - f32(sp) * 16.0;'
     line
-    'let max_per_species = u_cull.counts.y;'
+    'let near_3d_cutoff = u_cull.dist_and_pixels.x;'
     line
-    'let slot = atomicAdd(&indirect_args[sp].instance_count, 1u);'
+    'let imp_fade_start = u_cull.dist_and_pixels.w;'
     line
-    'if (slot >= max_per_species) {'
+    'if (dist < near_3d_cutoff) {'
     line
-    indent 'atomicMin(&indirect_args[sp].instance_count, max_per_species);', line
-      'return;', line
+    indent 'let max_near = u_cull.counts.z;', line
+      'let near_slot = atomicAdd(&near3d_indirect[sp * 8u].instance_count, 1u);', line
+      'if (near_slot < max_near) {', line
+      indent 'let native_h = max(species_native_height(sp), 0.25);', line
+        'let native_min_y = species_native_min_y(sp);', line
+        'let s = height / native_h;', line
+        'let yaw = tree.height_meta.y;', line
+        'let c = cos(yaw) * s;', line
+        'let sn = sin(yaw) * s;', line
+        'let wy = tree.pos_radius.y - native_min_y * s;', line
+        'let t = tree.height_meta.z;', line
+        'let inst = InstanceRawGpu(', line
+        indent 'vec4<f32>(c, 0.0, -sn, 0.0),', line
+          'vec4<f32>(0.0, s, 0.0, 0.0),', line
+          'vec4<f32>(sn, 0.0, c, 0.0),', line
+          'vec4<f32>(tree.pos_radius.x, wy, tree.pos_radius.z, 1.0),', line
+          'vec4<f32>(t * 0.94, t, t * 0.92, 1.0)', line
+        ');', line
+        'near3d_instances[sp * max_near + near_slot] = inst;', line
+      '}', line
     '}'
     line
-    'let out_tree = ForestTreeGpu(tree.pos_radius, vec4<f32>(height, tree.height_meta.y, tree.height_meta.z, wind_phase));'
+    'if (dist >= imp_fade_start) {'
     line
-    'if (sp == 0u) { vis_sp0[slot] = out_tree; }'
+    indent 'let max_per_species = u_cull.counts.y;', line
+      'let slot = atomicAdd(&indirect_args[sp].instance_count, 1u);', line
+      'if (slot < max_per_species) {', line
+      indent 'vis_trees[sp * max_per_species + slot] = ForestTreeGpu(tree.pos_radius, vec4<f32>(height, tree.height_meta.y, tree.height_meta.z, wind_phase));', line
+      '}', line
+    '}'
     line
-    'else if (sp == 1u) { vis_sp1[slot] = out_tree; }'
+  '}'
+  line
+  line
+  '@compute @workgroup_size(4, 1, 1)'
+  line
+  'fn cs_forest_finalize_indirect(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let sp = gid.x;'
     line
-    'else if (sp == 2u) { vis_sp2[slot] = out_tree; }'
+    'if (sp >= 4u) { return; }'
     line
-    'else { vis_sp3[slot] = out_tree; }'
+    'let max_imp = u_cull.counts.y;'
+    line
+    'let max_near = u_cull.counts.z;'
+    line
+    'let imp_n = min(atomicLoad(&indirect_args[sp].instance_count), max_imp);'
+    line
+    'atomicStore(&indirect_args[sp].instance_count, imp_n);'
+    line
+    'let near_n = min(atomicLoad(&near3d_indirect[sp * 8u].instance_count), max_near);'
+    line
+    'for (var p: u32 = 0u; p < 8u; p = p + 1u) {'
+    line
+    indent 'atomicStore(&near3d_indirect[sp * 8u + p].instance_count, near_n);', line
+    '}'
     line
   '}'
   line
 
-# Emit the Naga-valid WGSL GPU 1M-tree per-frame frustum culler compute shader.
+# Emit the Naga-valid WGSL GPU 1M-tree culler + land-anywhere 3D promoter.
 task render-forest-cull-wgsl
   like text
 
