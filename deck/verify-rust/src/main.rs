@@ -25,7 +25,12 @@ fn main() {
             "--expected-lock-hash" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    policy.expected_lock_digest = v.to_lowercase();
+                    let normalized = v.trim().to_lowercase();
+                    if normalized.len() != 64 || from_hex(&normalized).is_err() {
+                        eprintln!("invalid value for --expected-lock-hash (expected 64-character hex SHA-256)");
+                        process::exit(2);
+                    }
+                    policy.expected_lock_digest = normalized;
                 } else {
                     eprintln!("missing value for --expected-lock-hash");
                     process::exit(2);
@@ -58,11 +63,21 @@ fn main() {
                     }
                 };
                 match entry.split_once('=') {
-                    Some((module_path, digest)) if !module_path.is_empty() && !digest.is_empty() => {
-                        policy.expected_import_seals.insert(module_path.to_string(), digest.to_lowercase());
+                    Some((module_path, digest)) => {
+                        let normalized = digest.trim().to_lowercase();
+                        if module_path.is_empty() || normalized.len() != 64 || from_hex(&normalized).is_err() {
+                            eprintln!("invalid value for --expected-import-seal (expected <module>=<64-hex>)");
+                            process::exit(2);
+                        }
+                        if let Some(previous) = policy.expected_import_seals.insert(module_path.to_string(), normalized.clone()) {
+                            if previous != normalized {
+                                eprintln!("conflicting duplicate --expected-import-seal for module {module_path}");
+                                process::exit(2);
+                            }
+                        }
                     }
                     _ => {
-                        eprintln!("invalid value for --expected-import-seal (expected <module>=<hex>)");
+                        eprintln!("invalid value for --expected-import-seal (expected <module>=<64-hex>)");
                         process::exit(2);
                     }
                 }

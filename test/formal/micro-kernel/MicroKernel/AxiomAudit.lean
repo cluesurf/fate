@@ -3,6 +3,9 @@ import MicroKernel.Reduction
 import MicroKernel.Preservation
 import MicroKernel.Model
 import MicroKernel.Checker
+import MicroKernel.ClosureLinearity
+import MicroKernel.FailClosedFuel
+import MicroKernel.NumericLifting
 
 /-!
 # End-to-End Soundness Corollaries and Axiom Audit
@@ -82,3 +85,16 @@ end MicroKernel
 #print axioms MicroKernel.checkDecl_sound
 #print axioms MicroKernel.checker_rejects_empty
 #print axioms MicroKernel.checker_rejects_bit0_eq_bit1
+#print axioms MicroKernel.scaleManySat_idempotent_and_bounded
+#print axioms MicroKernel.closure_capture_linear_rejected
+#print axioms MicroKernel.nested_lambdas_erased_rejected
+#print axioms MicroKernel.eta_requires_equal_multiplicity
+#print axioms MicroKernel.eta_rejects_mismatched_multiplicity
+#print axioms MicroKernel.zero_fuel_fails_closed
+#print axioms MicroKernel.cachedWhnf_sound_and_pure
+#print axioms MicroKernel.cachedDefeq_sound_and_pure
+#print axioms MicroKernel.fuelGuarded_zero_rejects
+#print axioms MicroKernel.i64_guard_binop_sound
+#print axioms MicroKernel.i64_guard_neg_sound
+#print axioms MicroKernel.ieee_ulp_guard_binop_sound
+#print axioms MicroKernel.ieee_div_never_lifts_to_int
