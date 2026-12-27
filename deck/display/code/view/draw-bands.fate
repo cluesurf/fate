@@ -1,0 +1,420 @@
+# Spatial draw-band batching for 2D GPU pipelines (`@fate/display/view/draw-bands`).
+#
+# Packs disjoint 2D primitives (`quad`, `path`, `image`, `stroke`, `text-run`)
+# into minimal GPU draw bands using per-lane expanding AABB bounding boxes.
+# Disjoint primitives collapse into shared bands to minimize GPU pipeline
+# switches, while any AABB overlap advances to a higher band whenever an
+# earlier primitive already occupies a later lane, strictly preserving exact
+# painter z-order.
+mark stable
+
+load @fate/base/float-deterministic
+  find maximum-float
+  find minimum-float
+
+load @fate/base/list
+  find list
+
+load ./render-arena
+  find arena-emitted-primitive
+  find arena-primitive-image
+  find arena-primitive-kind
+  find arena-primitive-path
+  find arena-primitive-quad
+  find arena-primitive-stroke
+  find arena-primitive-text-run
+  find view-boxes-intersect
+
+load ./scene
+  find view-box
+
+# Five ordered painter lanes inside each draw band (`0..4`).
+form draw-band-kind
+  case quad
+  case path
+  case image
+  case stroke
+  case text-run
+
+# One 2D primitive submitted for spatial draw-band assignment.
+form band-primitive
+  link kind, like draw-band-kind
+  link bounds, like view-box
+  link clip-index, like number
+  link payload-index, like number
+  link order, like number
+
+# One primitive tagged with its assigned band, lane, and original arrival index.
+form band-entry
+  link arrival-index, like number
+  link band-index, like number
+  link lane-index, like number
+  link primitive, like band-primitive
+
+# Expanding AABB summary for one painter lane inside one draw band.
+form lane-bounds, mark shared
+  link active, like boolean
+  link box, like view-box
+
+# One GPU draw band partitioning primitives across five ordered lanes.
+form draw-band, mark shared
+  link band-index, like number
+  link quad-bounds, like lane-bounds
+  link path-bounds, like lane-bounds
+  link image-bounds, like lane-bounds
+  link stroke-bounds, like lane-bounds
+  link text-run-bounds, like lane-bounds
+  link quads, like list, like band-entry
+  link paths, like list, like band-entry
+  link images, like list, like band-entry
+  link strokes, like list, like band-entry
+  link text-runs, like list, like band-entry
+
+# Stateful spatial draw-band packer tracking active bands and expanding AABBs.
+form draw-band-packer, mark shared
+  link bands, like list, like draw-band
+  link assigned-bands, like list, like number
+  link primitive-count, like number
+
+# Flattened GPU-ready draw-band compilation output.
+form compiled-draw-bands
+  link bands, like list, like draw-band
+  link assigned-bands, like list, like number
+  link ordered-entries, like list, like band-entry
+  link band-count, like number
+  link pipeline-switch-count, like number
+
+# Map a `draw-band-kind` to its fixed painter lane index (`0..4`).
+task lane-index-of-kind
+  take kind, like draw-band-kind
+  like number
+
+  sift kind
+    case quad
+      back 0
+    case path
+      back 1
+    case image
+      back 2
+    case stroke
+      back 3
+    case text-run
+      back 4
+
+# Map an `arena-primitive-kind` from `render-arena` to a `draw-band-kind`.
+task draw-band-kind-from-arena
+  take kind, like arena-primitive-kind
+  like draw-band-kind
+
+  sift kind
+    case arena-primitive-quad
+      back make quad
+    case arena-primitive-path
+      back make path
+    case arena-primitive-image
+      back make image
+    case arena-primitive-stroke
+      back make stroke
+    case arena-primitive-text-run
+      back make text-run
+
+# Construct a `band-primitive` cleanly.
+task make-band-primitive
+  take kind, like draw-band-kind
+  take bounds, like view-box
+  take clip-index, like number
+    fall 0
+  take payload-index, like number
+    fall 0
+  take order, like number
+    fall 0
+  like band-primitive
+
+  back
+    make band-primitive
+      bind kind, kind
+      bind bounds, bounds
+      bind clip-index, clip-index
+      bind payload-index, payload-index
+      bind order, order
+
+# Compute the minimal enclosing AABB union of two `view-box` rectangles.
+task union-view-boxes
+  take first, like view-box
+  take second, like view-box
+  like view-box
+
+  firm left, minimum-float(first.x, second.x)
+  firm top, minimum-float(first.y, second.y)
+  firm first-right, add(first.x, first.width)
+  firm second-right, add(second.x, second.width)
+  firm first-bottom, add(first.y, first.height)
+  firm second-bottom, add(second.y, second.height)
+  firm right, maximum-float(first-right, second-right)
+  firm bottom, maximum-float(first-bottom, second-bottom)
+
+  back
+    make view-box
+      bind x, left
+      bind y, top
+      bind width, subtract(right, left)
+      bind height, subtract(bottom, top)
+
+task make-empty-lane-bounds, mark private
+  like lane-bounds
+
+  back
+    make lane-bounds
+      bind active, false
+      bind box, make view-box
+
+task make-draw-band, mark private
+  take band-index, like number
+  like draw-band
+
+  flex quads, like list, like band-entry
+    make list
+
+  flex paths, like list, like band-entry
+    make list
+
+  flex images, like list, like band-entry
+    make list
+
+  flex strokes, like list, like band-entry
+    make list
+
+  flex text-runs, like list, like band-entry
+    make list
+
+  back
+    make draw-band
+      bind band-index, band-index
+      bind quad-bounds, make-empty-lane-bounds()
+      bind path-bounds, make-empty-lane-bounds()
+      bind image-bounds, make-empty-lane-bounds()
+      bind stroke-bounds, make-empty-lane-bounds()
+      bind text-run-bounds, make-empty-lane-bounds()
+      bind quads, quads
+      bind paths, paths
+      bind images, images
+      bind strokes, strokes
+      bind text-runs, text-runs
+
+# Construct an empty `draw-band-packer`.
+task make-draw-band-packer
+  like draw-band-packer
+
+  flex bands, like list, like draw-band
+    make list
+
+  flex assigned-bands, like list, like number
+    make list
+
+  back
+    make draw-band-packer
+      bind bands, bands
+      bind assigned-bands, assigned-bands
+      bind primitive-count, 0
+
+task expand-lane-bounds, mark private
+  take lane, like lane-bounds
+  take addition, like view-box
+
+  fork
+    case lane.active
+      save lane.box, union-view-boxes(lane.box, addition)
+    miss
+      save lane.active, true
+      save lane.box, addition
+
+task lane-overlaps-box, mark private
+  take lane, like lane-bounds
+  take candidate, like view-box
+  like boolean
+
+  case not(lane.active)
+    back false
+
+  back view-boxes-intersect(lane.box, candidate)
+
+# Inspect one band against `(lane, box)` and return the minimum required band
+# index (`-1` when no lane in this band overlaps `box`, `band-index` when only
+# lanes `<= lane` overlap, or `band-index + 1` when any lane `> lane` overlaps).
+task required-band-from-band, mark private
+  take band, like draw-band
+  take lane, like number
+  take candidate, like view-box
+  like number
+
+  firm hit-text, lane-overlaps-box(band.text-run-bounds, candidate)
+  firm hit-stroke, lane-overlaps-box(band.stroke-bounds, candidate)
+  firm hit-image, lane-overlaps-box(band.image-bounds, candidate)
+  firm hit-path, lane-overlaps-box(band.path-bounds, candidate)
+  firm hit-quad, lane-overlaps-box(band.quad-bounds, candidate)
+
+  firm later-lane-overlap
+    or
+      and(hit-text, is-below(lane, 4))
+      and(hit-stroke, is-below(lane, 3))
+      and(hit-image, is-below(lane, 2))
+      and(hit-path, is-below(lane, 1))
+
+  case later-lane-overlap
+    back add(band.band-index, 1)
+
+  firm any-overlap
+    or
+      hit-quad
+      hit-path
+      hit-image
+      hit-stroke
+      hit-text
+
+  case any-overlap
+    back band.band-index
+
+  back subtract(0, 1)
+
+# Assign `primitive` into the lowest painter-safe band and update that band's
+# expanding per-lane AABB. Returns the assigned band index.
+task assign-draw-band
+  take packer, like draw-band-packer
+  take primitive, like band-primitive
+  like number
+
+  firm lane, lane-index-of-kind(primitive.kind)
+
+  flex target-band, 0
+  flex scan-index, subtract(packer.bands.length, 1)
+
+  walk case, is-minimum(scan-index, 0)
+    firm band, packer.bands.get(scan-index)
+    firm requirement
+      required-band-from-band
+        bind band, band
+        bind lane, lane
+        bind candidate, primitive.bounds
+
+    case is-minimum(requirement, 0)
+      save target-band, requirement
+      save scan-index, subtract(0, 1)
+
+    case is-minimum(scan-index, 0)
+      save scan-index, subtract(scan-index, 1)
+
+  walk case, is-maximum(packer.bands.length, target-band)
+    firm next-band-index, packer.bands.length
+
+    packer.bands.push(make-draw-band(next-band-index))
+
+  firm chosen-band, packer.bands.get(target-band)
+  firm arrival-index, packer.primitive-count
+
+  save packer.primitive-count, add(arrival-index, 1)
+  packer.assigned-bands.push(target-band)
+
+  firm entry
+    make band-entry
+      bind arrival-index, arrival-index
+      bind band-index, target-band
+      bind lane-index, lane
+      bind primitive, primitive
+
+  sift primitive.kind
+    case quad
+      expand-lane-bounds(chosen-band.quad-bounds, primitive.bounds)
+      chosen-band.quads.push(entry)
+    case path
+      expand-lane-bounds(chosen-band.path-bounds, primitive.bounds)
+      chosen-band.paths.push(entry)
+    case image
+      expand-lane-bounds(chosen-band.image-bounds, primitive.bounds)
+      chosen-band.images.push(entry)
+    case stroke
+      expand-lane-bounds(chosen-band.stroke-bounds, primitive.bounds)
+      chosen-band.strokes.push(entry)
+    case text-run
+      expand-lane-bounds(chosen-band.text-run-bounds, primitive.bounds)
+      chosen-band.text-runs.push(entry)
+
+  back target-band
+
+task append-band-lane, mark private
+  take source, like list, like band-entry
+  take destination, like list, like band-entry
+  like number
+
+  case is-same(source.length, 0)
+    back 0
+
+  walk source
+    take item
+
+    destination.push(item)
+
+  back 1
+
+# Finalize a `draw-band-packer` into an ordered GPU submission stream grouped
+# by `(band-index, lane-index)`.
+task finish-draw-bands
+  take packer, like draw-band-packer
+  like compiled-draw-bands
+
+  flex ordered-entries, like list, like band-entry
+    make list
+
+  flex pipeline-switches, 0
+
+  walk packer.bands
+    take band
+
+    save pipeline-switches, add(pipeline-switches, append-band-lane(band.quads, ordered-entries))
+    save pipeline-switches, add(pipeline-switches, append-band-lane(band.paths, ordered-entries))
+    save pipeline-switches, add(pipeline-switches, append-band-lane(band.images, ordered-entries))
+    save pipeline-switches, add(pipeline-switches, append-band-lane(band.strokes, ordered-entries))
+    save pipeline-switches, add(pipeline-switches, append-band-lane(band.text-runs, ordered-entries))
+
+  back
+    make compiled-draw-bands
+      bind bands, packer.bands
+      bind assigned-bands, packer.assigned-bands
+      bind ordered-entries, ordered-entries
+      bind band-count, packer.bands.length
+      bind pipeline-switch-count, pipeline-switches
+
+# Compile a list of `band-primitive` items into minimal spatial draw bands.
+task compile-draw-bands
+  take primitives, like list, like band-primitive
+  like compiled-draw-bands
+
+  firm packer, make-draw-band-packer()
+
+  walk primitives
+    take primitive
+
+    assign-draw-band(packer, primitive)
+
+  back finish-draw-bands(packer)
+
+# Bridge `render-arena` clipped primitives directly into spatial draw bands.
+task compile-arena-draw-bands
+  take emitted, like list, like arena-emitted-primitive
+  like compiled-draw-bands
+
+  firm packer, make-draw-band-packer()
+
+  walk emitted
+    take item
+
+    firm primitive
+      make-band-primitive
+        bind kind, draw-band-kind-from-arena(item.kind)
+        bind bounds, item.clip-bounds
+        bind clip-index, item.clip-index
+        bind payload-index, item.payload-index
+        bind order, item.order
+
+    assign-draw-band(packer, primitive)
+
+  back finish-draw-bands(packer)

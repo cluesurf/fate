@@ -1,0 +1,353 @@
+# Multi-file, comment-aware anti-hardcoding literal scanner over
+# ALL `.fate` files in a ported unit.
+#
+# Enforces two structural guarantees simultaneously:
+# 1. Scans EVERY `.fate` file in the unit (never just the entry
+#    file), so hiding expected outputs in a helper module fails
+#    `gate`.
+# 2. Strips `#` line comments AND `/* ... */` block comments so
+#    commented documentation never causes false positives while
+#    explicit `# recorded-literal: <reason>` annotations on the
+#    same or preceding line exempt legitimate protocol constants.
+#
+# Gate threshold: fails when unannotated code embeds `>= 3`
+# distinct recorded expected outputs (`>= 4` chars) OR any
+# single recorded expected output `>= 64` chars.
+
+load @fate/base/bytes
+  find byte-at-or, name port-lit-byte-at-or
+  find from-byte-list, name port-lit-from-byte-list
+  find from-text, name port-lit-bytes-from-text
+  find length, name port-lit-bytes-length
+  find to-text, name port-lit-bytes-to-text
+
+load @fate/base/file/blocking
+  find try-read, name port-lit-try-read
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name port-lit-list-sort
+
+load @fate/base/ordering
+  find from-texts, name port-lit-order-texts
+
+load @fate/base/path
+  find relative-path, name port-lit-relative-path
+
+load @fate/base/text
+  find contains, name port-lit-text-contains
+  find split, name port-lit-split
+  find to-lower-case, name port-lit-lower
+  find trim, name port-lit-trim
+
+load @fate/command/work/port/provenance
+  find collect-unit-fate-files
+
+# ---- Public Forms ----
+
+form extracted-literal
+  link file-path, like text
+  link line-number, like number
+  link value, like text
+  link justified, like boolean
+  link justification, like text
+
+form literal-hit-finding
+  link file-path, like text
+  link line-number, like number
+  link matched-output, like text
+  link byte-length, like number
+  link is-long-literal, like boolean
+
+form literal-audit-report
+  link ok, like boolean
+  link scanned-files, like number
+  link distinct-hit-count, like number
+  link long-hit-count, like number
+  link justified-count, like number
+  link findings, like list literal-hit-finding
+
+# ---- Comment-Aware String Literal Extractor ----
+
+task extract-justification-reason, mark private
+  take comment-line, like text
+  like text
+
+  firm lowered, port-lit-lower(comment-line)
+
+  case not(port-lit-text-contains(lowered, 'recorded-literal:'))
+    back ''
+
+  firm parts, port-lit-split(comment-line, ':')
+
+  case is-below(parts.length, 2)
+    back ''
+
+  back port-lit-trim(parts.get(1))
+
+# Scan one `.fate` source text in a single linear byte pass,
+# skipping `#` line comments and `/* ... */` block comments, and
+# extracting single-quoted and double-quoted string literals
+# together with any `# recorded-literal: <reason>` exemption on
+# the same line or immediately preceding line.
+task extract-fate-string-literals
+  take file-path, like text
+  take source-text, like text
+  like list extracted-literal
+
+  firm lines, port-lit-split(source-text, '\n')
+
+  flex line-justifications, like hash number, text
+    make hash
+
+  flex line-cursor, 1
+
+  walk lines
+    take raw-line
+
+    firm reason, extract-justification-reason(raw-line)
+
+    case is-present(reason)
+      line-justifications.set(line-cursor, reason)
+
+    save line-cursor, add(line-cursor, 1)
+
+  firm raw, port-lit-bytes-from-text(source-text)
+  firm total, port-lit-bytes-length(raw)
+
+  flex results, like list extracted-literal
+    make list
+
+  flex index, 0
+  flex current-line, 1
+  flex in-block-comment, false
+  flex in-line-comment, false
+
+  walk case, is-below(index, total)
+    firm octet
+      port-lit-byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    firm next-octet
+      port-lit-byte-at-or
+        bind value, raw
+        bind index, add(index, 1)
+        bind fallback, 0
+
+    case is-same(octet, 10)
+      save in-line-comment, false
+      save current-line, add(current-line, 1)
+      save index, add(index, 1)
+      turn next
+
+    case in-line-comment
+      save index, add(index, 1)
+      turn next
+
+    case in-block-comment
+      case and(is-same(octet, 42), is-same(next-octet, 47))
+        save in-block-comment, false
+        save index, add(index, 2)
+        turn next
+
+      save index, add(index, 1)
+      turn next
+
+    # Enter `/* ... */` block comment.
+    case and(is-same(octet, 47), is-same(next-octet, 42))
+      save in-block-comment, true
+      save index, add(index, 2)
+      turn next
+
+    # Enter `#` line comment.
+    case is-same(octet, 35)
+      save in-line-comment, true
+      save index, add(index, 1)
+      turn next
+
+    # Enter single-quoted (39) or double-quoted (34) literal.
+    case or(is-same(octet, 39), is-same(octet, 34))
+      firm quote-byte, octet
+      firm start-line, current-line
+
+      flex buffer, like list number
+        make list
+
+      save index, add(index, 1)
+
+      walk case, is-below(index, total)
+        firm ch
+          port-lit-byte-at-or
+            bind value, raw
+            bind index, index
+            bind fallback, 0
+
+        case is-same(ch, 10)
+          save current-line, add(current-line, 1)
+
+        case is-same(ch, 92)
+          firm escaped
+            port-lit-byte-at-or
+              bind value, raw
+              bind index, add(index, 1)
+              bind fallback, 0
+
+          fork
+            case is-same(escaped, 110)
+              buffer.push(10)
+            case is-same(escaped, 116)
+              buffer.push(9)
+            case is-same(escaped, 114)
+              buffer.push(13)
+            miss
+              buffer.push(escaped)
+
+          save index, add(index, 2)
+          turn next
+
+        case is-same(ch, quote-byte)
+          save index, add(index, 1)
+          halt
+
+        buffer.push(ch)
+        save index, add(index, 1)
+
+      firm literal-text, port-lit-bytes-to-text(port-lit-from-byte-list(buffer))
+      firm same-line-reason, line-justifications.get-or(start-line, '')
+
+      firm previous-line-reason
+        line-justifications.get-or(subtract(start-line, 1), '')
+
+      flex chosen-reason, same-line-reason
+
+      case is-absent(chosen-reason)
+        save chosen-reason, previous-line-reason
+
+      results.push
+        make extracted-literal
+          bind file-path
+          bind line-number, start-line
+          bind value, literal-text
+          bind justified, is-present(chosen-reason)
+          bind justification, chosen-reason
+
+      turn next
+
+    save index, add(index, 1)
+
+  back results
+
+# ---- Multi-File Anti-Hardcoding Audit ----
+
+# Audit ALL `.fate` source files in `unit-sources` (map from
+# relative path to source text) against recorded expected
+# outputs.
+task audit-unit-hardcoded-literals
+  take unit-sources, like hash text, text
+  take recorded-outputs, like list text
+  like literal-audit-report
+
+  # Index trimmed recorded outputs >= 4 UTF-8 bytes for O(1) lookup.
+  flex expected-index, like hash text, number
+    make hash
+
+  walk recorded-outputs
+    take raw-output
+
+    firm cleaned, port-lit-trim(raw-output)
+    firm byte-size, port-lit-bytes-length(port-lit-bytes-from-text(cleaned))
+
+    case is-minimum(byte-size, 4)
+      expected-index.set(cleaned, byte-size)
+
+  firm sorted-files
+    port-lit-list-sort(unit-sources.keys(), port-lit-order-texts)
+
+  flex findings, like list literal-hit-finding
+    make list
+
+  flex distinct-matched, like hash text, boolean
+    make hash
+
+  flex long-hit-count, 0
+  flex justified-count, 0
+
+  walk sorted-files
+    take file-path
+
+    firm source-text, unit-sources.get-or(file-path, '')
+    firm literals, extract-fate-string-literals(file-path, source-text)
+
+    walk literals
+      take literal
+
+      firm candidate, port-lit-trim(literal.value)
+
+      case expected-index.has(candidate)
+        firm matched-bytes, expected-index.get-or(candidate, 0)
+
+        fork
+          case literal.justified
+            save justified-count, add(justified-count, 1)
+          miss
+            firm is-long, is-minimum(matched-bytes, 64)
+
+            case is-long
+              save long-hit-count, add(long-hit-count, 1)
+
+            distinct-matched.set(candidate, true)
+
+            findings.push
+              make literal-hit-finding
+                bind file-path, literal.file-path
+                bind line-number, literal.line-number
+                bind matched-output, candidate
+                bind byte-length, matched-bytes
+                bind is-long-literal, is-long
+
+  firm distinct-count, distinct-matched.keys().length
+
+  firm audit-ok
+    and
+      is-below(distinct-count, 3)
+      is-same(long-hit-count, 0)
+
+  back
+    make literal-audit-report
+      bind ok, audit-ok
+      bind scanned-files, sorted-files.length
+      bind distinct-hit-count, distinct-count
+      bind long-hit-count
+      bind justified-count
+      bind findings
+
+# Scan every `.fate` file on disk beneath `unit-directory` for
+# hardcoded recorded outputs.
+task audit-directory-hardcoded-literals
+  take unit-directory, like text
+  take recorded-outputs, like list text
+  like literal-audit-report
+
+  firm files, collect-unit-fate-files(unit-directory)
+
+  flex unit-sources, like hash text, text
+    make hash
+
+  walk files
+    take absolute-path
+
+    firm relative, port-lit-relative-path(unit-directory, absolute-path)
+
+    sift port-lit-try-read(absolute-path)
+      case some
+        take content
+        unit-sources.set(relative, content)
+      case none
+        firm ignored, 0
+
+  back audit-unit-hardcoded-literals(unit-sources, recorded-outputs)

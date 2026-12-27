@@ -1,26 +1,31 @@
-# Virtual — fixed-size list/grid virtualization, the Seed
-# equivalent of
-# @tanstack/solid-virtual. `compute-range` is the
-# pure windowing core (framework-agnostic, like
-# @tanstack/virtual's core + compute-fit): given the scroll
-# offset, viewport height, item size, count, and overscan, it
-# returns the visible index range [start, end) plus the top
-# padding offset. The consumer renders only items[start..end]
-# inside a spacer of total height (count * item-size) with the
-# row block translated by `offset`; scroll position comes from a
-# scroll listener, size from observe-size. Pure math — no DOM,
-# testable in isolation.
+# Virtual — fixed-size O(1) list windowing plus O(log N) Fenwick-tree
+# variable-height virtualization (`@fate/interface/logic/virtual`).
+#
+# Preserves `virtual-range` and `compute-range` for uniform fixed-height lists
+# while adding `variable-list-state` backed by a 1-indexed Binary Indexed Tree
+# (Fenwick tree) supporting O(N) linear construction, O(log N) single-item
+# height updates, O(log N) prefix-sum offset queries, and O(log N) binary
+# lifting visible-range lookup without O(N) prefix-sum array rebuilds.
+load @fate/base/bit
+  find bitwise-and
+
+load @fate/base/list
+  find list
+
 load @fate/base/math
+  find clamp
+  find maximum
+  find minimum
   find round-down
   find round-up
-  find minimum
-  find maximum
 
+# Visible index slice `[start, end)` plus pixel `offset` of item `start`.
 form virtual-range
   link start, like number
   link end, like number
   link offset, like number
 
+# O(1) fixed-size list/grid virtualization windowing.
 task compute-range
   take scroll-top, like number
   take viewport, like number
@@ -29,11 +34,12 @@ task compute-range
   take overscan, like number
   like virtual-range
 
-  case
+  firm empty-range
     or
       is-maximum(item-size, 0)
       is-maximum(count, 0)
 
+  case empty-range
     back
       make virtual-range
         bind start, 0
@@ -44,16 +50,271 @@ task compute-range
   firm safe-viewport, maximum(viewport, 0)
   firm safe-overscan, maximum(overscan, 0)
 
-  # first visible row, minus overscan, clamped to 0
-  firm first, maximum(subtract(round-down(divide(safe-scroll, item-size)), safe-overscan), 0)
+  # First visible row minus overscan, clamped to 0.
+  firm first-raw, divide(safe-scroll, item-size)
+  firm first, maximum(subtract(round-down(first-raw), safe-overscan), 0)
 
-  # last visible row (exclusive), plus overscan, clamped to
-  # count
-  firm last
-    minimum add(round-up(divide(add(safe-scroll, safe-viewport), item-size)), safe-overscan), count
+  # Last visible row (exclusive) plus overscan, clamped to count.
+  firm bottom-edge, add(safe-scroll, safe-viewport)
+  firm last-raw, round-up(divide(bottom-edge, item-size))
+  firm last, minimum(add(last-raw, safe-overscan), count)
 
   back
     make virtual-range
       bind start, first
       bind end, last
       bind offset, multiply(first, item-size)
+
+# ---- O(log N) Fenwick-Tree Variable-Height Virtualization ----
+
+# Mutable Binary Indexed Tree (Fenwick tree) indexing variable integer item
+# heights for O(log N) updates, prefix sums, and visible-range queries.
+form variable-list-state, mark shared
+  link count, like number
+  link heights, like list, like number
+  link tree, like list, like number
+  link total-height, like number
+
+task lowest-set-bit, mark private
+  take index, like number
+  like number
+
+  back bitwise-and(index, subtract(0, index))
+
+# Build a `variable-list-state` from initial per-item heights in O(N) time.
+# Negative heights clamp cleanly to zero.
+task make-variable-list
+  take item-heights, like list, like number
+  like variable-list-state
+
+  firm count, item-heights.length
+
+  flex heights, like list, like number
+    make list
+
+  flex tree, like list, like number
+    make list
+
+  # 1-indexed Fenwick tree uses slot 0 as an unused sentinel.
+  tree.push(0)
+
+  flex total-height, 0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm safe-height, maximum(item-heights.get(index), 0)
+
+    heights.push(safe-height)
+    tree.push(safe-height)
+    save total-height, add(total-height, safe-height)
+    save index, add(index, 1)
+
+  # Linear O(N) Fenwick parent accumulation pass.
+  flex cursor, 1
+
+  walk case, is-maximum(cursor, count)
+    firm parent, add(cursor, lowest-set-bit(cursor))
+
+    case is-maximum(parent, count)
+      save tree.{parent}, add(tree.get(parent), tree.get(cursor))
+
+    save cursor, add(cursor, 1)
+
+  back
+    make variable-list-state
+      bind count, count
+      bind heights, heights
+      bind tree, tree
+      bind total-height, total-height
+
+# Build a `variable-list-state` with `count` rows initialized to `default-height`
+# in O(N) time.
+task make-uniform-variable-list
+  take count, like number
+  take default-height, like number
+  like variable-list-state
+
+  firm safe-count, maximum(count, 0)
+  firm safe-height, maximum(default-height, 0)
+
+  flex heights, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, safe-count)
+    heights.push(safe-height)
+    save index, add(index, 1)
+
+  back make-variable-list(heights)
+
+# Read the current height of item `index` (or `0` when out of bounds) in O(1).
+task item-height-at
+  take state, like variable-list-state
+  take index, like number
+  like number
+
+  firm out-of-bounds
+    or
+      is-below(index, 0)
+      is-minimum(index, state.count)
+
+  case out-of-bounds
+    back 0
+
+  back state.heights.get(index)
+
+# Update the height of item `index` in O(log N) time without rebuilding the
+# prefix-sum table.
+task update-item-height
+  take state, like variable-list-state
+  take index, like number
+  take new-height, like number
+  like boolean
+
+  firm out-of-bounds
+    or
+      is-below(index, 0)
+      is-minimum(index, state.count)
+
+  case out-of-bounds
+    back false
+
+  firm safe-height, maximum(new-height, 0)
+  firm previous-height, state.heights.get(index)
+  firm delta, subtract(safe-height, previous-height)
+
+  case is-same(delta, 0)
+    back true
+
+  save state.heights.{index}, safe-height
+  save state.total-height, add(state.total-height, delta)
+
+  flex cursor, add(index, 1)
+
+  walk case, is-maximum(cursor, state.count)
+    save state.tree.{cursor}, add(state.tree.get(cursor), delta)
+    save cursor, add(cursor, lowest-set-bit(cursor))
+
+  back true
+
+# Compute the exact sum of `heights[0..end-exclusive)` in O(log N) time.
+task prefix-height-sum
+  take state, like variable-list-state
+  take end-exclusive, like number
+  like number
+
+  firm clamped
+    clamp
+      bind value, end-exclusive
+      bind low, 0
+      bind high, state.count
+
+  flex cursor, clamped
+  flex total, 0
+
+  walk case, is-above(cursor, 0)
+    save total, add(total, state.tree.get(cursor))
+    save cursor, subtract(cursor, lowest-set-bit(cursor))
+
+  back total
+
+# Compute the top pixel offset of item `index` in O(log N) time.
+task item-offset-at
+  take state, like variable-list-state
+  take index, like number
+  like number
+
+  back prefix-height-sum(state, index)
+
+# Locate the smallest 0-based item index whose bottom edge strictly exceeds
+# `target-offset` via O(log N) Fenwick binary lifting.
+# Returns `0` when `target-offset <= 0` and `state.count` when
+# `target-offset >= state.total-height`.
+task find-item-at-offset
+  take state, like variable-list-state
+  take target-offset, like number
+  like number
+
+  firm before-start
+    or
+      is-maximum(state.count, 0)
+      is-maximum(state.total-height, 0)
+      is-maximum(target-offset, 0)
+
+  case before-start
+    back 0
+
+  case is-minimum(target-offset, state.total-height)
+    back state.count
+
+  flex bit, 1
+
+  walk case, is-maximum(multiply(bit, 2), state.count)
+    save bit, multiply(bit, 2)
+
+  flex position, 0
+  flex accumulated, 0
+
+  walk case, is-above(bit, 0)
+    firm candidate, add(position, bit)
+
+    case is-maximum(candidate, state.count)
+      firm candidate-sum, add(accumulated, state.tree.get(candidate))
+
+      case is-maximum(candidate-sum, target-offset)
+        save position, candidate
+        save accumulated, candidate-sum
+
+    save bit, divide(bit, 2)
+
+  back position
+
+# Compute the visible variable-height `[start, end)` slice and top pixel
+# `offset` of `start` in O(log N) time.
+task compute-variable-range
+  take state, like variable-list-state
+  take scroll-top, like number
+  take viewport, like number
+  take overscan, like number
+  like virtual-range
+
+  firm empty-list
+    or
+      is-maximum(state.count, 0)
+      is-maximum(state.total-height, 0)
+
+  case empty-list
+    back
+      make virtual-range
+        bind start, 0
+        bind end, 0
+        bind offset, 0
+
+  firm safe-scroll, maximum(scroll-top, 0)
+  firm safe-viewport, maximum(viewport, 0)
+  firm safe-overscan, maximum(overscan, 0)
+  firm first-visible, minimum(find-item-at-offset(state, safe-scroll), state.count)
+  firm bottom-edge, add(safe-scroll, safe-viewport)
+
+  flex last-visible, first-visible
+
+  fork
+    case is-maximum(safe-viewport, 0)
+      save last-visible, first-visible
+    case is-minimum(bottom-edge, state.total-height)
+      save last-visible, state.count
+    miss
+      firm last-covered, find-item-at-offset(state, subtract(bottom-edge, 1))
+
+      save last-visible, minimum(add(last-covered, 1), state.count)
+
+  firm start, maximum(subtract(first-visible, safe-overscan), 0)
+  firm end, minimum(add(last-visible, safe-overscan), state.count)
+  firm offset, prefix-height-sum(state, start)
+
+  back
+    make virtual-range
+      bind start, start
+      bind end, end
+      bind offset, offset

@@ -22,6 +22,7 @@ load @fate/base/text
   find substring
 
 load ./memory-fs
+  find memory-file-stat
   find memory-fs-layer
   find memory-fs-snapshot
   find make-memory-fs
@@ -36,12 +37,63 @@ form fault-disk-error
     link path, like text
     link write-number, like number
     link reason, like text
+  case injected-sync-failure
+    link path, like text
+    link sync-number, like number
+    link reason, like text
   case torn-write
     link path, like text
     link written-bytes, like number
     link attempted-bytes, like number
   case storage-io
     link inner, like io-error
+
+# Convert any `fault-disk-error` into a standard `io-error` so
+# `fault-disk-layer` plugs cleanly into narrow filesystem masks.
+task fault-disk-error-to-io-error
+  take failure, like fault-disk-error
+  like io-error
+
+  sift failure
+    case disk-full
+      take path
+      take attempted-bytes
+      take capacity-bytes
+
+      back
+        make failed
+          bind message
+            'disk full on "{path}" ({attempted-bytes} bytes exceeds capacity {capacity-bytes})'
+    case injected-write-failure
+      take path
+      take write-number
+      take reason
+
+      back
+        make failed
+          bind message
+            'injected write failure #{write-number} on "{path}": {reason}'
+    case injected-sync-failure
+      take path
+      take sync-number
+      take reason
+
+      back
+        make failed
+          bind message
+            'injected sync failure #{sync-number} on "{path}": {reason}'
+    case torn-write
+      take path
+      take written-bytes
+      take attempted-bytes
+
+      back
+        make failed
+          bind message
+            'torn write on "{path}" ({written-bytes} of {attempted-bytes} bytes written)'
+    case storage-io
+      take inner
+      back inner
 
 # Single recorded storage event in a `fault-disk-layer` journal.
 form fault-disk-event
@@ -63,10 +115,14 @@ task fault-disk-utf8-length, mark private
 form fault-disk-layer, mark shared
   link backing, like memory-fs-layer
   link fail-on-write-number, like number
+  link fail-on-sync-number, like number
+    fall 0
   link partial-write-number, like number
   link partial-write-runes, like number
   link capacity-bytes, like number
   link write-attempts, like number
+  link sync-attempts, like number
+    fall 0
   link faults-triggered, like number
   link events, like list fault-disk-event
 
@@ -94,6 +150,13 @@ form fault-disk-layer, mark shared
 
     save self.fail-on-write-number, target-write-number
 
+  # Arm a deterministic failure on the Nth sync (`1`-indexed).
+  task arm-fail-on-sync
+    take self
+    take target-sync-number, like number
+
+    save self.fail-on-sync-number, target-sync-number
+
   # Arm a deterministic torn/partial write on the Nth write
   # (`1`-indexed), persisting only `prefix-runes` characters
   # before returning `fault-disk-error.torn-write`.
@@ -118,6 +181,7 @@ form fault-disk-layer, mark shared
     take self
 
     save self.fail-on-write-number, 0
+    save self.fail-on-sync-number, 0
     save self.partial-write-number, 0
     save self.partial-write-runes, 0
     save self.capacity-bytes, -1
@@ -378,6 +442,96 @@ form fault-disk-layer, mark shared
               make storage-io
                 bind inner, inner-error
 
+  task sync-path
+    take self
+    take path, like text
+    like result boolean, fault-disk-error
+
+    firm attempt, add(self.sync-attempts, 1)
+    save self.sync-attempts, attempt
+
+    case
+      and
+        is-above(self.fail-on-sync-number, 0)
+        is-same(attempt, self.fail-on-sync-number)
+
+      save self.faults-triggered, add(self.faults-triggered, 1)
+
+      self.record-event
+        bind operation, 'sync'
+        bind path
+        bind outcome, 'injected-sync-failure'
+        bind bytes-affected, 0
+
+      back
+        make error
+          bind value
+            make injected-sync-failure
+              bind path
+              bind sync-number, attempt
+              bind reason, 'injected failure on scheduled sync'
+
+    firm synced, self.backing.sync-path(path)
+
+    sift synced
+      case okay
+        take value, name completed
+
+        self.record-event
+          bind operation, 'sync'
+          bind path
+          bind outcome, 'okay'
+          bind bytes-affected, 0
+
+        back
+          make okay
+            bind value, completed
+
+      case error
+        take value, name inner-error
+
+        self.record-event
+          bind operation, 'sync'
+          bind path
+          bind outcome, 'storage-io'
+          bind bytes-affected, 0
+
+        back
+          make error
+            bind value
+              make storage-io
+                bind inner, inner-error
+
+  task sync-all
+    take self
+    like result boolean, fault-disk-error
+
+    back self.sync-path('')
+
+  task stat
+    take self
+    take path, like text
+    like result memory-file-stat, fault-disk-error
+
+    firm metadata, self.backing.stat(path)
+
+    sift metadata
+      case okay
+        take value, name record
+
+        back
+          make okay
+            bind value, record
+
+      case error
+        take value, name inner-error
+
+        back
+          make error
+            bind value
+              make storage-io
+                bind inner, inner-error
+
   task crash-snapshot
     take self
     like memory-fs-snapshot
@@ -403,10 +557,12 @@ task make-fault-disk
     make fault-disk-layer
       bind backing
       bind fail-on-write-number, 0
+      bind fail-on-sync-number, 0
       bind partial-write-number, 0
       bind partial-write-runes, 0
       bind capacity-bytes, -1
       bind write-attempts, 0
+      bind sync-attempts, 0
       bind faults-triggered, 0
       bind events, empty-events
 
