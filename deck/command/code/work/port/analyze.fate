@@ -1,0 +1,757 @@
+# Leaf-first polyglot migration planner (`fate port analyze` and
+# `fate convert --analyze`).
+#
+# Uses real comment-stripped, string-stripped, word-boundary
+# tokenization (NEVER raw substring matching, so `inputs` or
+# `outputs` never falsely triggers `puts` Console IO and
+# comments like `/* puts */` are ignored) plus Kahn's
+# topological sort to rank pure leaves first with suggested Fate
+# `mask` / `need` capability signatures.
+
+load @fate/base/bytes
+  find byte-at-or, name port-anl-byte-at-or
+  find from-byte-list, name port-anl-from-byte-list
+  find from-text, name port-anl-bytes-from-text
+  find length, name port-anl-bytes-length
+  find to-text, name port-anl-bytes-to-text
+
+load @fate/base/file/blocking
+  find try-read, name port-anl-try-read
+
+load @fate/base/file/directory
+  find exists, name port-anl-directory-exists
+  find walk, name port-anl-directory-walk
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join, name port-anl-list-join
+  find list
+  find sort, name port-anl-list-sort
+
+load @fate/base/ordering
+  find from-texts, name port-anl-order-texts
+
+load @fate/base/path
+  find file-extension, name port-anl-extension
+  find relative-path, name port-anl-relative-path
+
+load @fate/base/text
+  find ends-with, name port-anl-ends-with
+  find split, name port-anl-split
+  find starts-with, name port-anl-starts-with
+  find strip-prefix, name port-anl-strip-prefix
+  find strip-suffix, name port-anl-strip-suffix
+  find to-lower-case, name port-anl-lower
+  find trim, name port-anl-trim
+
+# ---- Public Forms ----
+
+form polyglot-source-file
+  link path, like text
+  link language, like text
+  link source-text, like text
+
+form module-analysis-entry
+  link path, like text
+  link language, like text
+  link imports, like list text
+  link capabilities, like list text
+  link suggested-signature, like text
+  link is-pure, like boolean
+  link dependency-tier, like number
+  link rank, like number
+
+form migration-plan-report
+  link ok, like boolean
+  link total-modules, like number
+  link pure-leaf-count, like number
+  link cyclic-modules, like list text
+  link ordered-modules, like list module-analysis-entry
+
+# ---- Comment-Stripped Word-Boundary Tokenizer ----
+
+task is-identifier-byte, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(octet, 65), is-maximum(octet, 90)
+      and is-minimum(octet, 97), is-maximum(octet, 122)
+      and is-minimum(octet, 48), is-maximum(octet, 57)
+      is-same(octet, 95)
+
+task language-uses-hash-comments, mark private
+  take language, like text
+  like boolean
+
+  firm lowered, port-anl-lower(language)
+
+  back
+    or
+      is-same(lowered, 'python')
+      is-same(lowered, 'ruby')
+      is-same(lowered, 'perl')
+      is-same(lowered, 'fate')
+
+# Strip line comments (`//` or `#`), block comments (`/* ... */`),
+# and string literals from `source-text` in a single O(N) byte
+# pass so identifier scanning never reads comments or strings.
+task strip-comments-and-strings
+  take source-text, like text
+  take language, like text
+  like text
+
+  firm hash-comments, language-uses-hash-comments(language)
+  firm raw, port-anl-bytes-from-text(source-text)
+  firm total, port-anl-bytes-length(raw)
+
+  flex kept, like list number
+    make list
+
+  flex index, 0
+  flex in-block-comment, false
+  flex in-line-comment, false
+  flex quote-byte, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      port-anl-byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    firm next-octet
+      port-anl-byte-at-or
+        bind value, raw
+        bind index, add(index, 1)
+        bind fallback, 0
+
+    case is-above(quote-byte, 0)
+      case is-same(octet, 92)
+        save index, add(index, 2)
+        turn next
+
+      case is-same(octet, quote-byte)
+        save quote-byte, 0
+        kept.push(32)
+
+      save index, add(index, 1)
+      turn next
+
+    case in-line-comment
+      case is-same(octet, 10)
+        save in-line-comment, false
+        kept.push(10)
+
+      save index, add(index, 1)
+      turn next
+
+    case in-block-comment
+      case and(is-same(octet, 42), is-same(next-octet, 47))
+        save in-block-comment, false
+        kept.push(32)
+        save index, add(index, 2)
+        turn next
+
+      case is-same(octet, 10)
+        kept.push(10)
+
+      save index, add(index, 1)
+      turn next
+
+    # Enter `/* ... */` block comment.
+    case and(is-same(octet, 47), is-same(next-octet, 42))
+      save in-block-comment, true
+      save index, add(index, 2)
+      turn next
+
+    # Enter `//` line comment.
+    case and(is-same(octet, 47), is-same(next-octet, 47))
+      save in-line-comment, true
+      save index, add(index, 2)
+      turn next
+
+    # Enter `#` line comment for Python, Ruby, Perl, Fate.
+    case and(hash-comments, is-same(octet, 35))
+      save in-line-comment, true
+      save index, add(index, 1)
+      turn next
+
+    # Enter single, double, or backtick string literal.
+    case or(is-same(octet, 39), is-same(octet, 34), is-same(octet, 96))
+      save quote-byte, octet
+      kept.push(32)
+      save index, add(index, 1)
+      turn next
+
+    kept.push(octet)
+    save index, add(index, 1)
+
+  back port-anl-bytes-to-text(port-anl-from-byte-list(kept))
+
+# Extract exact word-boundary identifier tokens from already
+# comment- and string-stripped code in O(N) time.
+task tokenize-identifiers
+  take stripped-code, like text
+  like list text
+
+  firm raw, port-anl-bytes-from-text(stripped-code)
+  firm total, port-anl-bytes-length(raw)
+
+  flex tokens, like list text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      port-anl-byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    case not(is-identifier-byte(octet))
+      save index, add(index, 1)
+      turn next
+
+    flex word-bytes, like list number
+      make list
+
+    walk case, is-below(index, total)
+      firm current
+        port-anl-byte-at-or
+          bind value, raw
+          bind index, index
+          bind fallback, 0
+
+      case not(is-identifier-byte(current))
+        halt
+
+      word-bytes.push(current)
+      save index, add(index, 1)
+
+    tokens.push(port-anl-bytes-to-text(port-anl-from-byte-list(word-bytes)))
+
+  back tokens
+
+# ---- Capability Detection Over Exact Tokens ----
+
+task build-capability-token-map, mark private
+  like hash text, text
+
+  flex table, like hash text, text
+    make hash
+
+  # Console IO (exact token match only: `inputs`/`outputs` NEVER match `puts`).
+  table.set('puts', 'console')
+  table.set('print', 'console')
+  table.set('println', 'console')
+  table.set('console', 'console')
+  table.set('stdout', 'console')
+  table.set('stderr', 'console')
+  table.set('stdin', 'console')
+
+  # Filesystem IO
+  table.set('fs', 'file-system')
+  table.set('readFileSync', 'file-system')
+  table.set('writeFileSync', 'file-system')
+  table.set('open', 'file-system')
+  table.set('File', 'file-system')
+  table.set('PathBuf', 'file-system')
+
+  # Network IO
+  table.set('fetch', 'network')
+  table.set('http', 'network')
+  table.set('https', 'network')
+  table.set('socket', 'network')
+  table.set('TcpStream', 'network')
+  table.set('urllib', 'network')
+
+  # Clock / Time
+  table.set('Date', 'clock')
+  table.set('Instant', 'clock')
+  table.set('SystemTime', 'clock')
+  table.set('time', 'clock')
+  table.set('datetime', 'clock')
+
+  # Process / Environment
+  table.set('spawn', 'process')
+  table.set('execFile', 'process')
+  table.set('subprocess', 'process')
+  table.set('Command', 'process')
+  table.set('getenv', 'environment')
+  table.set('environ', 'environment')
+
+  # Non-determinism
+  table.set('random', 'random')
+  table.set('rand', 'random')
+
+  back table
+
+# Detect capabilities from exact comment-stripped tokens.
+task detect-source-capabilities
+  take source-text, like text
+  take language, like text
+  like list text
+
+  firm stripped, strip-comments-and-strings(source-text, language)
+  firm tokens, tokenize-identifiers(stripped)
+  firm capability-map, build-capability-token-map()
+
+  flex seen, like hash text, boolean
+    make hash
+
+  walk tokens
+    take token
+
+    case capability-map.has(token)
+      firm capability, capability-map.get-or(token, '')
+
+      case is-present(capability)
+        seen.set(capability, true)
+
+  back port-anl-list-sort(seen.keys(), port-anl-order-texts)
+
+# Suggest canonical Fate `mark pure` or `need <mask>` capability
+# signatures from detected capabilities.
+task suggest-fate-capability-signature
+  take capabilities, like list text
+  like text
+
+  case is-same(capabilities.length, 0)
+    back 'mark pure'
+
+  flex needs, like list text
+    make list
+
+  walk capabilities
+    take capability
+
+    needs.push('need {capability}')
+
+  back port-anl-list-join(needs, ', ')
+
+# ---- Import Extraction ----
+
+task extract-quoted-specifier, mark private
+  take line-text, like text
+  like text
+
+  firm raw, port-anl-bytes-from-text(line-text)
+  firm total, port-anl-bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      port-anl-byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    case or(is-same(octet, 39), is-same(octet, 34))
+      firm quote-byte, octet
+
+      flex collected, like list number
+        make list
+
+      save index, add(index, 1)
+
+      walk case, is-below(index, total)
+        firm ch
+          port-anl-byte-at-or
+            bind value, raw
+            bind index, index
+            bind fallback, 0
+
+        case is-same(ch, quote-byte)
+          back port-anl-bytes-to-text(port-anl-from-byte-list(collected))
+
+        collected.push(ch)
+        save index, add(index, 1)
+
+    save index, add(index, 1)
+
+  back ''
+
+task normalize-import-stem, mark private
+  take raw-specifier, like text
+  like text
+
+  flex cleaned, port-anl-trim(raw-specifier)
+
+  save cleaned, port-anl-strip-prefix(cleaned, './')
+  save cleaned, port-anl-strip-prefix(cleaned, '../')
+  save cleaned, port-anl-strip-suffix(cleaned, '.ts')
+  save cleaned, port-anl-strip-suffix(cleaned, '.js')
+  save cleaned, port-anl-strip-suffix(cleaned, '.py')
+  save cleaned, port-anl-strip-suffix(cleaned, '.rb')
+  save cleaned, port-anl-strip-suffix(cleaned, '.rs')
+  save cleaned, port-anl-strip-suffix(cleaned, '.go')
+  save cleaned, port-anl-strip-suffix(cleaned, '.fate')
+
+  back cleaned
+
+# Extract raw local import module stems from comment-free lines.
+task extract-module-imports
+  take source-text, like text
+  take language, like text
+  like list text
+
+  firm hash-comments, language-uses-hash-comments(language)
+  firm lines, port-anl-split(source-text, '\n')
+
+  flex seen, like hash text, boolean
+    make hash
+
+  flex in-block, false
+
+  walk lines
+    take raw-line
+
+    firm trimmed, port-anl-trim(raw-line)
+
+    case is-absent(trimmed)
+      turn next
+
+    case in-block
+      case port-anl-ends-with(trimmed, '*/')
+        save in-block, false
+
+      turn next
+
+    case port-anl-starts-with(trimmed, '/*')
+      case not(port-anl-ends-with(trimmed, '*/'))
+        save in-block, true
+
+      turn next
+
+    case port-anl-starts-with(trimmed, '//')
+      turn next
+
+    case and(hash-comments, port-anl-starts-with(trimmed, '#'))
+      turn next
+
+    case
+      or
+        port-anl-starts-with(trimmed, 'import ')
+        port-anl-starts-with(trimmed, 'require(')
+        port-anl-starts-with(trimmed, 'require ')
+        port-anl-starts-with(trimmed, 'require_relative ')
+
+      firm quoted, extract-quoted-specifier(trimmed)
+
+      fork
+        case is-present(quoted)
+          seen.set(normalize-import-stem(quoted), true)
+        miss
+          firm words, port-anl-split(trimmed, ' ')
+
+          case is-minimum(words.length, 2)
+            seen.set(normalize-import-stem(words.get(1)), true)
+
+      turn next
+
+    case port-anl-starts-with(trimmed, 'from ')
+      firm words, port-anl-split(trimmed, ' ')
+
+      case is-minimum(words.length, 2)
+        seen.set(normalize-import-stem(words.get(1)), true)
+
+      turn next
+
+    case
+      or
+        port-anl-starts-with(trimmed, 'use ')
+        port-anl-starts-with(trimmed, 'load ')
+
+      firm words, port-anl-split(trimmed, ' ')
+
+      case is-minimum(words.length, 2)
+        firm target, port-anl-strip-suffix(words.get(1), ';')
+        seen.set(normalize-import-stem(target), true)
+
+  back port-anl-list-sort(seen.keys(), port-anl-order-texts)
+
+# ---- Kahn's Topological Sort (Pure Leaves First) ----
+
+# Analyze polyglot source modules and return a leaf-first
+# migration plan via Kahn's topological sort ranking pure leaves
+# first with suggested Fate capability signatures.
+task plan-leaf-first-migration
+  take files, like list polyglot-source-file
+  like migration-plan-report
+
+  # Map normalized stems to canonical module paths so local
+  # imports resolve to intra-project dependency edges.
+  flex stem-to-path, like hash text, text
+    make hash
+
+  flex file-by-path, like hash text, polyglot-source-file
+    make hash
+
+  walk files
+    take item
+
+    file-by-path.set(item.path, item)
+    stem-to-path.set(normalize-import-stem(item.path), item.path)
+
+  flex dependencies-of, like hash text, list(text)
+    make hash
+
+  flex reverse-dependents, like hash text, list(text)
+    make hash
+
+  flex remaining-dependencies, like hash text, number
+    make hash
+
+  flex capabilities-of, like hash text, list(text)
+    make hash
+
+  walk files
+    take item
+
+    flex empty-rev, like list text
+      make list
+
+    reverse-dependents.set(item.path, empty-rev)
+
+  walk files
+    take item
+
+    firm raw-imports, extract-module-imports(item.source-text, item.language)
+    firm capabilities, detect-source-capabilities(item.source-text, item.language)
+
+    capabilities-of.set(item.path, capabilities)
+
+    flex local-deps, like list text
+      make list
+
+    flex seen-dep, like hash text, boolean
+      make hash
+
+    walk raw-imports
+      take stem
+
+      case stem-to-path.has(stem)
+        firm target-path, stem-to-path.get-or(stem, '')
+
+        case
+          and
+            is-present(target-path)
+            is-different(target-path, item.path)
+            not(seen-dep.has(target-path))
+
+          seen-dep.set(target-path, true)
+          local-deps.push(target-path)
+
+          firm rev-list, reverse-dependents.get-or(target-path, make list)
+
+          rev-list.push(item.path)
+          reverse-dependents.set(target-path, rev-list)
+
+    dependencies-of.set(item.path, local-deps)
+    remaining-dependencies.set(item.path, local-deps.length)
+
+  # Kahn's algorithm wave by wave: pure modules come before
+  # impure modules within every tier, sorted lexicographically.
+  flex visited, like hash text, boolean
+    make hash
+
+  flex ordered, like list module-analysis-entry
+    make list
+
+  flex current-tier, 0
+  flex pure-leaf-count, 0
+  flex current-rank, 1
+  flex progress, true
+
+  walk case, progress
+    save progress, false
+
+    flex ready-pure, like list text
+      make list
+
+    flex ready-impure, like list text
+      make list
+
+    walk files
+      take item
+
+      case not(visited.has(item.path))
+        firm degree, remaining-dependencies.get-or(item.path, 0)
+
+        case is-same(degree, 0)
+          firm caps, capabilities-of.get-or(item.path, make list)
+
+          fork
+            case is-same(caps.length, 0)
+              ready-pure.push(item.path)
+            miss
+              ready-impure.push(item.path)
+
+    firm sorted-pure, port-anl-list-sort(ready-pure, port-anl-order-texts)
+    firm sorted-impure, port-anl-list-sort(ready-impure, port-anl-order-texts)
+
+    flex wave, like list text
+      make list
+
+    walk sorted-pure
+      take item-path
+      wave.push(item-path)
+
+    walk sorted-impure
+      take item-path
+      wave.push(item-path)
+
+    case is-above(wave.length, 0)
+      save progress, true
+
+      walk wave
+        take item-path
+
+        visited.set(item-path, true)
+
+        firm source-file, file-by-path.get-or(item-path, files.get(0))
+        firm caps, capabilities-of.get-or(item-path, make list)
+        firm deps, dependencies-of.get-or(item-path, make list)
+        firm is-pure-module, is-same(caps.length, 0)
+
+        case and(is-same(current-tier, 0), is-pure-module)
+          save pure-leaf-count, add(pure-leaf-count, 1)
+
+        ordered.push
+          make module-analysis-entry
+            bind path, item-path
+            bind language, source-file.language
+            bind imports, deps
+            bind capabilities, caps
+            bind suggested-signature, suggest-fate-capability-signature(caps)
+            bind is-pure, is-pure-module
+            bind dependency-tier, current-tier
+            bind rank, current-rank
+
+        save current-rank, add(current-rank, 1)
+
+      # Decrement dependency counts for callers of completed wave.
+      walk wave
+        take completed-path
+
+        walk reverse-dependents.get-or(completed-path, make list)
+          take dependent-path
+
+          firm old-degree, remaining-dependencies.get-or(dependent-path, 0)
+
+          case is-above(old-degree, 0)
+            remaining-dependencies.set(dependent-path, subtract(old-degree, 1))
+
+      save current-tier, add(current-tier, 1)
+
+  # Any unvisited module participates in a dependency cycle.
+  flex cyclic, like list text
+    make list
+
+  walk files
+    take item
+
+    case not(visited.has(item.path))
+      cyclic.push(item.path)
+
+  firm sorted-cyclic, port-anl-list-sort(cyclic, port-anl-order-texts)
+
+  back
+    make migration-plan-report
+      bind ok, is-same(sorted-cyclic.length, 0)
+      bind total-modules, files.length
+      bind pure-leaf-count
+      bind cyclic-modules, sorted-cyclic
+      bind ordered-modules, ordered
+
+# Infer source language from file extension.
+task infer-polyglot-language
+  take file-path, like text
+  like text
+
+  firm extension, port-anl-lower(port-anl-extension(file-path))
+
+  case or(is-same(extension, '.ts'), is-same(extension, '.tsx'))
+    back 'typescript'
+  case or(is-same(extension, '.js'), is-same(extension, '.mjs'))
+    back 'javascript'
+  case is-same(extension, '.py')
+    back 'python'
+  case is-same(extension, '.rb')
+    back 'ruby'
+  case is-same(extension, '.pl')
+    back 'perl'
+  case is-same(extension, '.go')
+    back 'go'
+  case is-same(extension, '.rs')
+    back 'rust'
+  case is-same(extension, '.fate')
+    back 'fate'
+
+  back ''
+
+# Analyze all supported source files under `target-directory`.
+task analyze-directory-for-migration
+  take target-directory, like text
+  like migration-plan-report
+
+  flex sources, like list polyglot-source-file
+    make list
+
+  case not(port-anl-directory-exists(target-directory))
+    back plan-leaf-first-migration(sources)
+
+  firm walked
+    port-anl-list-sort(port-anl-directory-walk(target-directory), port-anl-order-texts)
+
+  walk walked
+    take absolute-path
+
+    firm language, infer-polyglot-language(absolute-path)
+
+    case is-present(language)
+      sift port-anl-try-read(absolute-path)
+        case some
+          take content
+
+          sources.push
+            make polyglot-source-file
+              bind path, port-anl-relative-path(target-directory, absolute-path)
+              bind language
+              bind source-text, content
+        case none
+          firm skipped, 0
+
+  back plan-leaf-first-migration(sources)
+
+# ---- Declarative `lace` Migration Plan Renderer ----
+
+lace migration-plan-lace
+  mark private
+  mark indent, 2
+  take report, like migration-plan-report
+
+  'Fate Leaf-First Migration Plan'
+  line
+  'Modules: {report.total-modules} | Pure leaves: {report.pure-leaf-count} | Cycles: {report.cyclic-modules.length}'
+  line
+  walk report.ordered-modules
+    take entry
+
+    '#{entry.rank} [tier {entry.dependency-tier}] {entry.path} ({entry.language}) -> {entry.suggested-signature}'
+    line
+
+task render-migration-plan
+  take report, like migration-plan-report
+  like text
+
+  firm rendered
+    lace
+      migration-plan-lace(report)
+
+  back rendered

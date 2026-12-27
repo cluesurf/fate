@@ -1,0 +1,778 @@
+# Flat hot/cold render arena with stack-scoped scratch buffers and fused
+# single-pass clip-culled traversal (`@fate/display/view/render-arena`).
+#
+# Keeps high-frequency layout and paint fields inline inside a dense flat
+# `arena-node` table linked intrusively by integer indices (zero per-node
+# child list allocations), spills uncommon attributes (shadows, anchors,
+# borders, debug labels) into an indexed `rare-node` side table, reuses
+# stack-scoped `layout-scratch` lists truncated via base markers, and emits
+# clipped hitboxes and primitives in one iterative pass while culling
+# offscreen `overflow-hidden` subtrees early.
+mark stable
+
+load @fate/base/float-deterministic
+  find maximum-float
+  find minimum-float
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ./scene
+  find paint-none
+  find view-box
+  find view-paint
+
+# Sentinel index for missing arena links and absent side-table slots.
+firm arena-none, subtract(0, 1)
+
+# Container overflow clipping mode for hot arena nodes.
+form arena-overflow
+  case overflow-visible
+  case overflow-hidden
+  case overflow-clip
+  case overflow-scroll
+
+# Primitive lane family emitted by an arena node.
+form arena-primitive-kind
+  case arena-primitive-quad
+  case arena-primitive-path
+  case arena-primitive-image
+  case arena-primitive-stroke
+  case arena-primitive-text-run
+
+# Cold side-table record allocated only when a node sets rare attributes.
+form rare-node
+  link element-key, like text
+    fall ''
+  link has-shadow, like boolean
+    fall false
+  link shadow-blur, like float
+    fall 0.0
+  link shadow-spread, like float
+    fall 0.0
+  link shadow-offset-x, like float
+    fall 0.0
+  link shadow-offset-y, like float
+    fall 0.0
+  link has-anchor, like boolean
+    fall false
+  link anchor-x, like float
+    fall 0.0
+  link anchor-y, like float
+    fall 0.0
+  link border-width, like float
+    fall 0.0
+  link border-radius, like float
+    fall 0.0
+  link debug-label, like text
+    fall ''
+
+# Compact hot arena record storing intrusive tree links and inline paint state.
+form arena-node, mark shared
+  link first-child, like number
+  link last-child, like number
+  link next-sibling, like number
+  link parent, like number
+  link bounds, like view-box
+  link background, like view-paint
+  link opacity, like float
+  link overflow, like arena-overflow
+  link clip-index, like number
+  link rare-index, like number
+  link primitive-kind, like arena-primitive-kind
+  link interactive, like boolean
+  link payload-index, like number
+  link order, like number
+
+# Saved stack offsets for zero-allocation nested scratch-buffer truncation.
+form scratch-mark
+  link item-base, like number
+  link line-base, like number
+  link place-base, like number
+
+# Reusable scratch buffers truncated back to base markers after each pass.
+form layout-scratch, mark shared
+  link items, like list, like number
+  link lines, like list, like number
+  link placements, like list, like view-box
+  link item-base, like number
+  link line-base, like number
+  link place-base, like number
+  link peak-items, like number
+  link peak-lines, like number
+  link peak-placements, like number
+  link reuse-count, like number
+
+# Clipped interactive hitbox emitted during fused arena traversal.
+form arena-hitbox
+  link node-index, like number
+  link bounds, like view-box
+  link clip-bounds, like view-box
+  link element-key, like text
+  link order, like number
+
+# Clipped primitive record emitted during fused arena traversal.
+form arena-emitted-primitive
+  link node-index, like number
+  link kind, like arena-primitive-kind
+  link bounds, like view-box
+  link clip-bounds, like view-box
+  link clip-index, like number
+  link background, like view-paint
+  link opacity, like float
+  link payload-index, like number
+  link order, like number
+
+# Output frame buffers produced by fused single-pass clip-culled traversal.
+form arena-traversal-frame, mark shared
+  link clips, like list, like view-box
+  link hitboxes, like list, like arena-hitbox
+  link primitives, like list, like arena-emitted-primitive
+  link visited-count, like number
+  link culled-count, like number
+
+# Complete flat render arena owning hot nodes, cold rare records, and scratch.
+form render-arena, mark shared
+  link nodes, like list, like arena-node
+  link rare-nodes, like list, like rare-node
+  link scratch, like layout-scratch
+  link frame, like arena-traversal-frame
+  link frame-generation, like number
+
+# Internal explicit DFS frame used to traverse without call-stack recursion.
+form traversal-entry
+  link node-index, like number
+  link clip-box, like view-box
+  link clip-index, like number
+  link inherited-opacity, like float
+
+# Construct an empty reusable `layout-scratch` buffer set.
+task make-layout-scratch
+  like layout-scratch
+
+  flex items, like list, like number
+    make list
+
+  flex lines, like list, like number
+    make list
+
+  flex placements, like list, like view-box
+    make list
+
+  back
+    make layout-scratch
+      bind items, items
+      bind lines, lines
+      bind placements, placements
+      bind item-base, 0
+      bind line-base, 0
+      bind place-base, 0
+      bind peak-items, 0
+      bind peak-lines, 0
+      bind peak-placements, 0
+      bind reuse-count, 0
+
+# Construct an empty traversal output frame.
+task make-arena-traversal-frame
+  like arena-traversal-frame
+
+  flex clips, like list, like view-box
+    make list
+
+  flex hitboxes, like list, like arena-hitbox
+    make list
+
+  flex primitives, like list, like arena-emitted-primitive
+    make list
+
+  back
+    make arena-traversal-frame
+      bind clips, clips
+      bind hitboxes, hitboxes
+      bind primitives, primitives
+      bind visited-count, 0
+      bind culled-count, 0
+
+# Construct a fresh empty `render-arena`.
+task make-render-arena
+  like render-arena
+
+  flex nodes, like list, like arena-node
+    make list
+
+  flex rare-nodes, like list, like rare-node
+    make list
+
+  back
+    make render-arena
+      bind nodes, nodes
+      bind rare-nodes, rare-nodes
+      bind scratch, make-layout-scratch()
+      bind frame, make-arena-traversal-frame()
+      bind frame-generation, 0
+
+# Construct a cold `rare-node` with clean defaults.
+task make-rare-node
+  take element-key, like text
+    fall ''
+  take has-shadow, like boolean
+    fall false
+  take shadow-blur, like float
+    fall 0.0
+  take shadow-spread, like float
+    fall 0.0
+  take shadow-offset-x, like float
+    fall 0.0
+  take shadow-offset-y, like float
+    fall 0.0
+  take has-anchor, like boolean
+    fall false
+  take anchor-x, like float
+    fall 0.0
+  take anchor-y, like float
+    fall 0.0
+  take border-width, like float
+    fall 0.0
+  take border-radius, like float
+    fall 0.0
+  take debug-label, like text
+    fall ''
+  like rare-node
+
+  back
+    make rare-node
+      bind element-key, element-key
+      bind has-shadow, has-shadow
+      bind shadow-blur, shadow-blur
+      bind shadow-spread, shadow-spread
+      bind shadow-offset-x, shadow-offset-x
+      bind shadow-offset-y, shadow-offset-y
+      bind has-anchor, has-anchor
+      bind anchor-x, anchor-x
+      bind anchor-y, anchor-y
+      bind border-width, border-width
+      bind border-radius, border-radius
+      bind debug-label, debug-label
+
+# Reset all per-frame arena tables in place for the next frame while retaining
+# scratch buffer reuse statistics.
+task reset-render-arena
+  take arena, like render-arena
+
+  arena.nodes.clear()
+  arena.rare-nodes.clear()
+  arena.frame.clips.clear()
+  arena.frame.hitboxes.clear()
+  arena.frame.primitives.clear()
+  save arena.frame.visited-count, 0
+  save arena.frame.culled-count, 0
+  arena.scratch.items.clear()
+  arena.scratch.lines.clear()
+  arena.scratch.placements.clear()
+  save arena.scratch.item-base, 0
+  save arena.scratch.line-base, 0
+  save arena.scratch.place-base, 0
+  save arena.frame-generation, add(arena.frame-generation, 1)
+
+# Capture current scratch lengths as a stack-scoped mark before a pass.
+task push-scratch-mark
+  take scratch, like layout-scratch
+  like scratch-mark
+
+  firm saved
+    make scratch-mark
+      bind item-base, scratch.item-base
+      bind line-base, scratch.line-base
+      bind place-base, scratch.place-base
+
+  save scratch.item-base, scratch.items.length
+  save scratch.line-base, scratch.lines.length
+  save scratch.place-base, scratch.placements.length
+
+  back saved
+
+# Truncate scratch vectors back to the active base and restore the previous
+# outer mark in place without allocating new lists.
+task pop-scratch-mark
+  take scratch, like layout-scratch
+  take previous-mark, like scratch-mark
+
+  firm target-items, scratch.item-base
+  firm target-lines, scratch.line-base
+  firm target-places, scratch.place-base
+
+  flex item-steps, scratch.items.length
+
+  walk case, and(is-above(scratch.items.length, target-items), is-above(item-steps, 0))
+    scratch.items.pop()
+    save item-steps, subtract(item-steps, 1)
+
+  flex line-steps, scratch.lines.length
+
+  walk case, and(is-above(scratch.lines.length, target-lines), is-above(line-steps, 0))
+    scratch.lines.pop()
+    save line-steps, subtract(line-steps, 1)
+
+  flex place-steps, scratch.placements.length
+
+  walk case, and(is-above(scratch.placements.length, target-places), is-above(place-steps, 0))
+    scratch.placements.pop()
+    save place-steps, subtract(place-steps, 1)
+
+  save scratch.item-base, previous-mark.item-base
+  save scratch.line-base, previous-mark.line-base
+  save scratch.place-base, previous-mark.place-base
+  save scratch.reuse-count, add(scratch.reuse-count, 1)
+
+# Append an item index to the reusable scratch item stack and track peak usage.
+task scratch-push-item
+  take scratch, like layout-scratch
+  take value, like number
+
+  scratch.items.push(value)
+
+  case is-above(scratch.items.length, scratch.peak-items)
+    save scratch.peak-items, scratch.items.length
+
+# Append a line break offset to the reusable scratch line stack.
+task scratch-push-line
+  take scratch, like layout-scratch
+  take value, like number
+
+  scratch.lines.push(value)
+
+  case is-above(scratch.lines.length, scratch.peak-lines)
+    save scratch.peak-lines, scratch.lines.length
+
+# Append a placement box to the reusable scratch placement stack.
+task scratch-push-placement
+  take scratch, like layout-scratch
+  take box, like view-box
+
+  scratch.placements.push(box)
+
+  case is-above(scratch.placements.length, scratch.peak-placements)
+    save scratch.peak-placements, scratch.placements.length
+
+# Append a hot `arena-node` into `arena.nodes` and return its dense index.
+task push-arena-node
+  take arena, like render-arena
+  take bounds, like view-box
+  take background, like view-paint
+    fall make paint-none
+  take opacity, like float
+    fall 1.0
+  take overflow, like arena-overflow
+    fall make overflow-visible
+  take primitive-kind, like arena-primitive-kind
+    fall make arena-primitive-quad
+  take interactive, like boolean
+    fall false
+  take payload-index, like number
+    fall 0
+  like number
+
+  firm node-index, arena.nodes.length
+
+  arena.nodes.push
+    make arena-node
+      bind first-child, arena-none
+      bind last-child, arena-none
+      bind next-sibling, arena-none
+      bind parent, arena-none
+      bind bounds, bounds
+      bind background, background
+      bind opacity, opacity
+      bind overflow, overflow
+      bind clip-index, arena-none
+      bind rare-index, arena-none
+      bind primitive-kind, primitive-kind
+      bind interactive, interactive
+      bind payload-index, payload-index
+      bind order, node-index
+
+  back node-index
+
+# Link `child-index` as the last intrusive child of `parent-index` in O(1)
+# with zero per-node child list allocation.
+task attach-arena-child
+  take arena, like render-arena
+  take parent-index, like number
+  take child-index, like number
+  like boolean
+
+  firm invalid-parent
+    or
+      is-below(parent-index, 0)
+      is-minimum(parent-index, arena.nodes.length)
+
+  case invalid-parent
+    back false
+
+  firm invalid-child
+    or
+      is-below(child-index, 0)
+      is-minimum(child-index, arena.nodes.length)
+      is-same(parent-index, child-index)
+
+  case invalid-child
+    back false
+
+  firm parent-node, arena.nodes.get(parent-index)
+  firm child-node, arena.nodes.get(child-index)
+
+  save child-node.parent, parent-index
+  save child-node.next-sibling, arena-none
+
+  fork
+    case is-same(parent-node.first-child, arena-none)
+      save parent-node.first-child, child-index
+      save parent-node.last-child, child-index
+    miss
+      firm previous-last, arena.nodes.get(parent-node.last-child)
+
+      save previous-last.next-sibling, child-index
+      save parent-node.last-child, child-index
+
+  back true
+
+# Attach cold `rare-node` attributes to an existing hot `arena-node`.
+task attach-rare-node
+  take arena, like render-arena
+  take node-index, like number
+  take rare, like rare-node
+  like number
+
+  firm invalid-node
+    or
+      is-below(node-index, 0)
+      is-minimum(node-index, arena.nodes.length)
+
+  case invalid-node
+    back arena-none
+
+  firm rare-slot, arena.rare-nodes.length
+
+  arena.rare-nodes.push(rare)
+
+  firm target-node, arena.nodes.get(node-index)
+
+  save target-node.rare-index, rare-slot
+
+  back rare-slot
+
+# Read the optional cold `rare-node` attached to `node-index`.
+task read-rare-node
+  take arena, like render-arena
+  take node-index, like number
+  like maybe, like rare-node
+
+  firm invalid-node
+    or
+      is-below(node-index, 0)
+      is-minimum(node-index, arena.nodes.length)
+
+  case invalid-node
+    back make none
+
+  firm node, arena.nodes.get(node-index)
+  firm rare-slot, node.rare-index
+
+  firm valid-slot
+    and
+      is-minimum(rare-slot, 0)
+      is-below(rare-slot, arena.rare-nodes.length)
+
+  fork
+    case valid-slot
+      back make some, arena.rare-nodes.get(rare-slot)
+    miss
+      back make none
+
+# Compute the exact 2D AABB intersection of two `view-box` rectangles.
+task intersect-view-boxes
+  take first, like view-box
+  take second, like view-box
+  like view-box
+
+  firm left, maximum-float(first.x, second.x)
+  firm top, maximum-float(first.y, second.y)
+  firm first-right, add(first.x, first.width)
+  firm second-right, add(second.x, second.width)
+  firm first-bottom, add(first.y, first.height)
+  firm second-bottom, add(second.y, second.height)
+  firm right, minimum-float(first-right, second-right)
+  firm bottom, minimum-float(first-bottom, second-bottom)
+
+  flex width, subtract(right, left)
+  flex height, subtract(bottom, top)
+
+  case is-below(width, 0.0)
+    save width, 0.0
+
+  case is-below(height, 0.0)
+    save height, 0.0
+
+  back
+    make view-box
+      bind x, left
+      bind y, top
+      bind width, width
+      bind height, height
+
+# Return true when a `view-box` has strictly positive width and height.
+task view-box-has-area
+  take box, like view-box
+  like boolean
+
+  back and(is-above(box.width, 0.0), is-above(box.height, 0.0))
+
+# Return true when two `view-box` rectangles have non-empty intersection area.
+task view-boxes-intersect
+  take first, like view-box
+  take second, like view-box
+  like boolean
+
+  firm overlap, intersect-view-boxes(first, second)
+
+  back view-box-has-area(overlap)
+
+# Return true when two `view-box` rectangles match coordinate-for-coordinate.
+task view-boxes-equal
+  take first, like view-box
+  take second, like view-box
+  like boolean
+
+  back
+    and
+      is-same(first.x, second.x)
+      is-same(first.y, second.y)
+      is-same(first.width, second.width)
+      is-same(first.height, second.height)
+
+task is-overflow-clipping, mark private
+  take overflow, like arena-overflow
+  like boolean
+
+  sift overflow
+    case overflow-visible
+      back false
+    case overflow-hidden
+      back true
+    case overflow-clip
+      back true
+    case overflow-scroll
+      back true
+
+task is-background-visible, mark private
+  take paint, like view-paint
+  like boolean
+
+  sift paint
+    case paint-none
+      back false
+    miss
+      back true
+
+task primitive-always-emits, mark private
+  take kind, like arena-primitive-kind
+  like boolean
+
+  sift kind
+    case arena-primitive-quad
+      back false
+    case arena-primitive-path
+      back true
+    case arena-primitive-image
+      back true
+    case arena-primitive-stroke
+      back true
+    case arena-primitive-text-run
+      back true
+
+task push-deduplicated-clip, mark private
+  take frame, like arena-traversal-frame
+  take candidate, like view-box
+  take current-clip-index, like number
+  like number
+
+  firm has-existing
+    and
+      is-minimum(current-clip-index, 0)
+      is-below(current-clip-index, frame.clips.length)
+
+  case has-existing
+    firm existing, frame.clips.get(current-clip-index)
+
+    case view-boxes-equal(existing, candidate)
+      back current-clip-index
+
+  firm next-index, frame.clips.length
+
+  frame.clips.push(candidate)
+
+  back next-index
+
+# Fused single-pass clip-culled traversal over `arena` rooted at `root-index`.
+# Emits clipped bounds, interactive hitboxes, and primitives in exact forward
+# painter order while skipping offscreen `overflow-hidden`/`clip`/`scroll`
+# subtrees early without allocating per-container child lists.
+task traverse-arena-clipped
+  take arena, like render-arena
+  take root-index, like number
+  take viewport, like view-box
+  like arena-traversal-frame
+
+  arena.frame.clips.clear()
+  arena.frame.hitboxes.clear()
+  arena.frame.primitives.clear()
+  save arena.frame.visited-count, 0
+  save arena.frame.culled-count, 0
+
+  firm invalid-root
+    or
+      is-below(root-index, 0)
+      is-minimum(root-index, arena.nodes.length)
+
+  case invalid-root
+    back arena.frame
+
+  firm viewport-clip-index
+    push-deduplicated-clip
+      bind frame, arena.frame
+      bind candidate, viewport
+      bind current-clip-index, arena-none
+
+  flex stack, like list, like traversal-entry
+    make list
+
+  stack.push
+    make traversal-entry
+      bind node-index, root-index
+      bind clip-box, viewport
+      bind clip-index, viewport-clip-index
+      bind inherited-opacity, 1.0
+
+  # Fail-closed traversal step budget prevents infinite loops on malformed
+  # cyclic graphs without requiring `mark roam`.
+  firm maximum-steps, multiply(add(arena.nodes.length, 1), 2)
+  flex steps, 0
+
+  walk case, and(is-above(stack.length, 0), is-below(steps, maximum-steps))
+    save steps, add(steps, 1)
+
+    firm entry, stack.pop()
+    firm node, arena.nodes.get(entry.node-index)
+    firm clipping, is-overflow-clipping(node.overflow)
+    firm clipped-box, intersect-view-boxes(node.bounds, entry.clip-box)
+    firm intersects, view-box-has-area(clipped-box)
+
+    flex has-shadow, false
+    flex element-key, ''
+
+    firm rare-slot, node.rare-index
+    firm has-rare
+      and
+        is-minimum(rare-slot, 0)
+        is-below(rare-slot, arena.rare-nodes.length)
+
+    case has-rare
+      firm rare, arena.rare-nodes.get(rare-slot)
+
+      save has-shadow, rare.has-shadow
+      save element-key, rare.element-key
+
+    firm should-cull
+      and
+        not(intersects)
+        clipping
+        not(has-shadow)
+
+    fork
+      case should-cull
+        save arena.frame.culled-count, add(arena.frame.culled-count, 1)
+      miss
+        save arena.frame.visited-count, add(arena.frame.visited-count, 1)
+
+        firm effective-opacity, multiply(entry.inherited-opacity, node.opacity)
+
+        flex child-clip-box, entry.clip-box
+        flex child-clip-index, entry.clip-index
+
+        case clipping
+          save child-clip-box, clipped-box
+          save child-clip-index
+            push-deduplicated-clip
+              bind frame, arena.frame
+              bind candidate, clipped-box
+              bind current-clip-index, entry.clip-index
+
+        save node.clip-index, entry.clip-index
+
+        firm visible-opacity, is-above(effective-opacity, 0.0)
+
+        case and(visible-opacity, or(intersects, has-shadow))
+          firm should-emit-primitive
+            or
+              is-background-visible(node.background)
+              primitive-always-emits(node.primitive-kind)
+              has-shadow
+
+          case should-emit-primitive
+            arena.frame.primitives.push
+              make arena-emitted-primitive
+                bind node-index, entry.node-index
+                bind kind, node.primitive-kind
+                bind bounds, node.bounds
+                bind clip-bounds, clipped-box
+                bind clip-index, entry.clip-index
+                bind background, node.background
+                bind opacity, effective-opacity
+                bind payload-index, node.payload-index
+                bind order, node.order
+
+          case and(node.interactive, intersects)
+            arena.frame.hitboxes.push
+              make arena-hitbox
+                bind node-index, entry.node-index
+                bind bounds, node.bounds
+                bind clip-bounds, clipped-box
+                bind element-key, element-key
+                bind order, node.order
+
+        # Push children onto the explicit stack and reverse the newly pushed
+        # slice in place so popping visits siblings in exact forward order.
+        firm stack-slice-start, stack.length
+        flex child-cursor, node.first-child
+        flex child-guard, arena.nodes.length
+
+        walk case, and(is-minimum(child-cursor, 0), is-below(child-cursor, arena.nodes.length), is-above(child-guard, 0))
+          save child-guard, subtract(child-guard, 1)
+
+          stack.push
+            make traversal-entry
+              bind node-index, child-cursor
+              bind clip-box, child-clip-box
+              bind clip-index, child-clip-index
+              bind inherited-opacity, effective-opacity
+
+          firm child-node, arena.nodes.get(child-cursor)
+
+          save child-cursor, child-node.next-sibling
+
+        flex left-index, stack-slice-start
+        flex right-index, subtract(stack.length, 1)
+
+        walk case, is-below(left-index, right-index)
+          firm left-entry, stack.get(left-index)
+          firm right-entry, stack.get(right-index)
+
+          save stack.{left-index}, right-entry
+          save stack.{right-index}, left-entry
+          save left-index, add(left-index, 1)
+          save right-index, subtract(right-index, 1)
+
+  back arena.frame
