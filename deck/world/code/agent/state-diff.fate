@@ -1,0 +1,795 @@
+# Agent-first deterministic world scene serializer and
+# `world-sequence` staleness-guarded `state-diff` / undo-redo log
+# for `@fate/world/agent`.
+#
+# Serializes scenes as canonical 1-line-per-entity NDJSON sorted
+# by persistent entity identity for clean diffs, computes O(N)
+# hash-indexed state diffs, and guards every edit, undo, and redo
+# against stale `world-sequence` numbers.
+mark stable
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name world-agent-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name world-agent-json-format
+  find from-number, name world-agent-json-number
+  find from-text, name world-agent-json-text
+  find make-array, name world-agent-json-array
+  find make-object, name world-agent-json-object
+  find push-item, name world-agent-json-push
+  find set-field, name world-agent-json-set
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find from-numbers
+  find ordering
+
+load @fate/base/result
+  find result
+
+load @fate/world/studio/world-hierarchy
+  find hierarchy-level-ordinal
+  find make-studio-world-object
+  find studio-world-object
+  find studio-world-scene
+
+# ---- Public diff, command, and session forms ----
+
+# Classification of one entity transition inside `world-state-diff`.
+form agent-entity-change-kind
+  case entity-added
+  case entity-updated
+  case entity-removed
+
+# Single entity delta between two scene revisions.
+form agent-entity-delta
+  link kind, like agent-entity-change-kind
+  link identity, like number
+  link before-line, like text
+  link after-line, like text
+
+# Deterministic state diff produced by comparing two scenes or
+# applying one guarded agent edit.
+form world-state-diff
+  link from-world-sequence, like number
+  link to-world-sequence, like number
+  link added-count, like number
+  link updated-count, like number
+  link removed-count, like number
+  link changes, like list agent-entity-delta
+
+# Declarative agent edit command guarded by `world-sequence`.
+form agent-edit-command
+  case command-upsert
+    link entity, like studio-world-object
+  case command-move
+    link identity, like number
+    link position-x, like float
+    link position-y, like float
+    link position-z, like float
+    link scale, like float
+    link yaw, like float
+  case command-set-material
+    link identity, like number
+    link material-reference, like text
+  case command-remove
+    link identity, like number
+
+# Fail-closed error returned when a guarded world edit, undo, or
+# redo is rejected.
+form agent-edit-error
+  case stale-world-sequence
+    link expected-world-sequence, like number
+    link actual-world-sequence, like number
+    link client-identifier, like text
+    link reason, like text
+  case entity-not-found
+    link identity, like number
+  case empty-undo-stack
+    link client-identifier, like text
+  case empty-redo-stack
+    link client-identifier, like text
+
+# Immutable history entry stored on the session undo/redo stacks.
+form agent-edit-history-entry
+  link world-sequence, like number
+  link client-identifier, like text
+  link before-scene, like studio-world-scene
+  link after-scene, like studio-world-scene
+  link diff, like world-state-diff
+
+# Stateful deterministic agent world session tracking monotonic
+# `world-sequence` and undo/redo history.
+form agent-world-session, mark shared
+  link current-scene, like studio-world-scene
+  link world-sequence, like number
+  link undo-stack, like list agent-edit-history-entry
+  link redo-stack, like list agent-edit-history-entry
+
+# ---- Canonical 1-line-per-entity deterministic JSON serializer ----
+
+task compare-objects-by-identity, mark private
+  take left, like studio-world-object
+  take right, like studio-world-object
+  like ordering
+
+  back from-numbers(left.identity, right.identity)
+
+task level-label, mark private
+  take object, like studio-world-object
+  like text
+
+  sift hierarchy-level-ordinal(object.level)
+    case 1
+      back 'forest'
+    case 2
+      back 'tree'
+    case 3
+      back 'trunk'
+    case 4
+      back 'branch'
+    case 5
+      back 'shoot'
+    case 6
+      back 'bundle'
+    case 7
+      back 'needle'
+    case 8
+      back 'geology'
+    case 9
+      back 'flora'
+    case 10
+      back 'water'
+    case 11
+      back 'architecture'
+    miss
+      back 'unknown'
+
+# Serialize one `studio-world-object` into a compact single-line
+# RFC 8259 JSON record with deterministic field order.
+task serialize-world-entity-line
+  take entity, like studio-world-object
+  like text
+
+  firm record, world-agent-json-object()
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'kind'
+    bind field, world-agent-json-text('entity')
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'identity'
+    bind field, world-agent-json-number(entity.identity)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'parent_identity'
+    bind field, world-agent-json-number(entity.parent-identity)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'seed'
+    bind field, world-agent-json-number(entity.seed)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'level'
+    bind field, world-agent-json-text(level-label(entity))
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'name'
+    bind field, world-agent-json-text(entity.name)
+
+  firm position, world-agent-json-array()
+
+  world-agent-json-push(position, world-agent-json-number(entity.position-x))
+  world-agent-json-push(position, world-agent-json-number(entity.position-y))
+  world-agent-json-push(position, world-agent-json-number(entity.position-z))
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'position'
+    bind field, position
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'scale'
+    bind field, world-agent-json-number(entity.scale)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'yaw'
+    bind field, world-agent-json-number(entity.yaw)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'geometry'
+    bind field, world-agent-json-text(entity.geometry-reference)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'material'
+    bind field, world-agent-json-text(entity.material-reference)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'bounds_radius'
+    bind field, world-agent-json-number(entity.bounds-radius)
+
+  world-agent-json-set
+    bind value, record
+    bind key, 'revision'
+    bind field, world-agent-json-number(entity.revision)
+
+  back world-agent-json-format(record)
+
+task serialize-scene-header-line, mark private
+  take scene, like studio-world-scene
+  like text
+
+  firm header, world-agent-json-object()
+
+  world-agent-json-set
+    bind value, header
+    bind key, 'kind'
+    bind field, world-agent-json-text('scene')
+
+  world-agent-json-set
+    bind value, header
+    bind key, 'world_identifier'
+    bind field, world-agent-json-text(scene.world-identifier)
+
+  world-agent-json-set
+    bind value, header
+    bind key, 'biome_name'
+    bind field, world-agent-json-text(scene.biome-name)
+
+  world-agent-json-set
+    bind value, header
+    bind key, 'world_sequence'
+    bind field, world-agent-json-number(scene.revision)
+
+  world-agent-json-set
+    bind value, header
+    bind key, 'entity_count'
+    bind field, world-agent-json-number(scene.objects.length)
+
+  back world-agent-json-format(header)
+
+lace world-scene-ndjson-lace
+  mark private
+  mark braces, 2
+  take header-line, like text
+  take entity-lines, like list text
+
+  '{{header-line}}'
+  line
+  walk entity-lines
+    take entry
+
+    '{{entry}}'
+    line
+
+# Serialize `scene` into canonical 1-line-per-entity NDJSON
+# sorted strictly by ascending persistent `identity`.
+task serialize-world-scene-lines
+  take scene, like studio-world-scene
+  like text
+
+  firm sorted-objects, sort(scene.objects, compare-objects-by-identity)
+  firm header-line, serialize-scene-header-line(scene)
+
+  flex entity-lines, like list text
+    make list
+
+  walk sorted-objects
+    take entity
+
+    entity-lines.push(serialize-world-entity-line(entity))
+
+  back
+    lace world-scene-ndjson-lace
+      bind header-line
+      bind entity-lines
+
+# Compute the deterministic SHA-256 digest of `scene` from its
+# canonical 1-line-per-entity serialization.
+task compute-scene-state-digest
+  take scene, like studio-world-scene
+  like text
+
+  back world-agent-sha256-text(serialize-world-scene-lines(scene))
+
+# ---- O(N) hash-indexed deterministic state diff ----
+
+# Compute a deterministic, identity-sorted `world-state-diff`
+# between `before-scene` and `after-scene` in linear O(N log N)
+# time using hash maps.
+task compute-world-state-diff
+  take before-scene, like studio-world-scene
+  take after-scene, like studio-world-scene
+  like world-state-diff
+
+  flex before-lines, like hash text, text
+    make hash
+
+  flex after-lines, like hash text, text
+    make hash
+
+  flex seen-keys, like hash text, boolean
+    make hash
+
+  flex all-identities, like list number
+    make list
+
+  walk before-scene.objects
+    take item
+
+    firm key, '{item.identity}'
+    save before-lines.{key}, serialize-world-entity-line(item)
+
+    case not(seen-keys.has(key))
+      save seen-keys.{key}, true
+      all-identities.push(item.identity)
+
+  walk after-scene.objects
+    take item
+
+    firm key, '{item.identity}'
+    save after-lines.{key}, serialize-world-entity-line(item)
+
+    case not(seen-keys.has(key))
+      save seen-keys.{key}, true
+      all-identities.push(item.identity)
+
+  firm sorted-identities, sort(all-identities, from-numbers)
+
+  flex changes, like list agent-entity-delta
+    make list
+
+  flex added-count, 0
+  flex updated-count, 0
+  flex removed-count, 0
+
+  walk sorted-identities
+    take identity
+
+    firm key, '{identity}'
+    firm had-before, before-lines.has(key)
+    firm has-after, after-lines.has(key)
+
+    fork
+      case and(not(had-before), has-after)
+        save added-count, add(added-count, 1)
+
+        changes.push
+          make agent-entity-delta
+            bind kind, make agent-entity-change-kind.entity-added
+            bind identity
+            bind before-line, ''
+            bind after-line, after-lines.get(key)
+
+      case and(had-before, not(has-after))
+        save removed-count, add(removed-count, 1)
+
+        changes.push
+          make agent-entity-delta
+            bind kind, make agent-entity-change-kind.entity-removed
+            bind identity
+            bind before-line, before-lines.get(key)
+            bind after-line, ''
+
+      case and(had-before, has-after)
+        firm before-text, before-lines.get(key)
+        firm after-text, after-lines.get(key)
+
+        case is-different(before-text, after-text)
+          save updated-count, add(updated-count, 1)
+
+          changes.push
+            make agent-entity-delta
+              bind kind, make agent-entity-change-kind.entity-updated
+              bind identity
+              bind before-line, before-text
+              bind after-line, after-text
+
+      miss
+        void
+
+  back
+    make world-state-diff
+      bind from-world-sequence, before-scene.revision
+      bind to-world-sequence, after-scene.revision
+      bind added-count
+      bind updated-count
+      bind removed-count
+      bind changes
+
+# ---- Guarded world session and undo/redo log ----
+
+# Create a deterministic agent world session anchored at
+# `initial-scene.revision`.
+task make-agent-world-session
+  take initial-scene, like studio-world-scene
+  like agent-world-session
+
+  flex empty-undo, like list agent-edit-history-entry
+    make list
+
+  flex empty-redo, like list agent-edit-history-entry
+    make list
+
+  back
+    make agent-world-session
+      bind current-scene, initial-scene
+      bind world-sequence, initial-scene.revision
+      bind undo-stack, empty-undo
+      bind redo-stack, empty-redo
+
+task rebuild-scene-with-sequence, mark private
+  take template-scene, like studio-world-scene
+  take objects, like list studio-world-object
+  take next-sequence, like number
+  like studio-world-scene
+
+  back
+    make studio-world-scene
+      bind world-identifier, template-scene.world-identifier
+      bind biome-name, template-scene.biome-name
+      bind sky-elevation-degrees, template-scene.sky-elevation-degrees
+      bind sun-azimuth-degrees, template-scene.sun-azimuth-degrees
+      bind fog-density, template-scene.fog-density
+      bind ambient-kelvin, template-scene.ambient-kelvin
+      bind objects
+      bind revision, next-sequence
+
+task apply-command-to-scene, mark private
+  take scene, like studio-world-scene
+  take command, like agent-edit-command
+  take next-sequence, like number
+  like result studio-world-scene, agent-edit-error
+
+  flex updated-objects, like list studio-world-object
+    make list
+
+  sift command
+    case command-upsert
+      take entity
+
+      flex replaced, false
+
+      walk scene.objects
+        take item
+
+        fork
+          case is-same(item.identity, entity.identity)
+            updated-objects.push
+              make-studio-world-object
+                bind identity, entity.identity
+                bind parent-identity, entity.parent-identity
+                bind seed, entity.seed
+                bind level, entity.level
+                bind name, entity.name
+                bind position-x, entity.position-x
+                bind position-y, entity.position-y
+                bind position-z, entity.position-z
+                bind scale, entity.scale
+                bind yaw, entity.yaw
+                bind geometry-reference, entity.geometry-reference
+                bind material-reference, entity.material-reference
+                bind bounds-radius, entity.bounds-radius
+                bind revision, next-sequence
+            save replaced, true
+          miss
+            updated-objects.push(item)
+
+      case not(replaced)
+        updated-objects.push
+          make-studio-world-object
+            bind identity, entity.identity
+            bind parent-identity, entity.parent-identity
+            bind seed, entity.seed
+            bind level, entity.level
+            bind name, entity.name
+            bind position-x, entity.position-x
+            bind position-y, entity.position-y
+            bind position-z, entity.position-z
+            bind scale, entity.scale
+            bind yaw, entity.yaw
+            bind geometry-reference, entity.geometry-reference
+            bind material-reference, entity.material-reference
+            bind bounds-radius, entity.bounds-radius
+            bind revision, next-sequence
+
+      firm next-scene
+        rebuild-scene-with-sequence
+          bind template-scene, scene
+          bind objects, updated-objects
+          bind next-sequence
+
+      back make okay, next-scene
+
+    case command-move
+      take identity
+      take position-x
+      take position-y
+      take position-z
+      take scale
+      take yaw
+
+      flex matched, false
+
+      walk scene.objects
+        take item
+
+        fork
+          case is-same(item.identity, identity)
+            updated-objects.push
+              make-studio-world-object
+                bind identity, item.identity
+                bind parent-identity, item.parent-identity
+                bind seed, item.seed
+                bind level, item.level
+                bind name, item.name
+                bind position-x
+                bind position-y
+                bind position-z
+                bind scale
+                bind yaw
+                bind geometry-reference, item.geometry-reference
+                bind material-reference, item.material-reference
+                bind bounds-radius, item.bounds-radius
+                bind revision, next-sequence
+            save matched, true
+          miss
+            updated-objects.push(item)
+
+      case not(matched)
+        back
+          make error
+            bind value
+              make agent-edit-error.entity-not-found
+                bind identity
+
+      firm next-scene
+        rebuild-scene-with-sequence
+          bind template-scene, scene
+          bind objects, updated-objects
+          bind next-sequence
+
+      back make okay, next-scene
+
+    case command-set-material
+      take identity
+      take material-reference
+
+      flex matched, false
+
+      walk scene.objects
+        take item
+
+        fork
+          case is-same(item.identity, identity)
+            updated-objects.push
+              make-studio-world-object
+                bind identity, item.identity
+                bind parent-identity, item.parent-identity
+                bind seed, item.seed
+                bind level, item.level
+                bind name, item.name
+                bind position-x, item.position-x
+                bind position-y, item.position-y
+                bind position-z, item.position-z
+                bind scale, item.scale
+                bind yaw, item.yaw
+                bind geometry-reference, item.geometry-reference
+                bind material-reference
+                bind bounds-radius, item.bounds-radius
+                bind revision, next-sequence
+            save matched, true
+          miss
+            updated-objects.push(item)
+
+      case not(matched)
+        back
+          make error
+            bind value
+              make agent-edit-error.entity-not-found
+                bind identity
+
+      firm next-scene
+        rebuild-scene-with-sequence
+          bind template-scene, scene
+          bind objects, updated-objects
+          bind next-sequence
+
+      back make okay, next-scene
+
+    case command-remove
+      take identity
+
+      flex matched, false
+
+      walk scene.objects
+        take item
+
+        fork
+          case is-same(item.identity, identity)
+            save matched, true
+          miss
+            updated-objects.push(item)
+
+      case not(matched)
+        back
+          make error
+            bind value
+              make agent-edit-error.entity-not-found
+                bind identity
+
+      firm next-scene
+        rebuild-scene-with-sequence
+          bind template-scene, scene
+          bind objects, updated-objects
+          bind next-sequence
+
+      back make okay, next-scene
+
+# Apply `command` to `session` ONLY if `expected-world-sequence`
+# equals `session.world-sequence`. Stale edits fail closed with
+# `stale-world-sequence` without mutating scene state or stacks.
+task apply-guarded-world-edit
+  take session, like agent-world-session
+  take client-identifier, like text
+  take expected-world-sequence, like number
+  take command, like agent-edit-command
+  like result world-state-diff, agent-edit-error
+
+  case is-different(expected-world-sequence, session.world-sequence)
+    back
+      make error
+        bind value
+          make agent-edit-error.stale-world-sequence
+            bind expected-world-sequence
+            bind actual-world-sequence, session.world-sequence
+            bind client-identifier
+            bind reason
+              'client "{client-identifier}" sent stale world-sequence {expected-world-sequence} (current is {session.world-sequence})'
+
+  firm before-scene, session.current-scene
+  firm next-sequence, add(session.world-sequence, 1)
+
+  firm applied
+    apply-command-to-scene
+      bind scene, before-scene
+      bind command
+      bind next-sequence
+
+  sift applied
+    case error
+      take value, name edit-problem
+      back make error, edit-problem
+
+    case okay
+      take value, name after-scene
+
+      firm diff, compute-world-state-diff(before-scene, after-scene)
+
+      session.undo-stack.push
+        make agent-edit-history-entry
+          bind world-sequence, next-sequence
+          bind client-identifier
+          bind before-scene
+          bind after-scene
+          bind diff
+
+      flex cleared-redo, like list agent-edit-history-entry
+        make list
+
+      save session.redo-stack, cleared-redo
+      save session.current-scene, after-scene
+      save session.world-sequence, next-sequence
+
+      back make okay, diff
+
+# Undo the most recent edit on `session` with `world-sequence`
+# staleness enforcement, advancing `world-sequence` monotonically
+# and pushing the undone transition onto `redo-stack`.
+task undo-world-edit
+  take session, like agent-world-session
+  take client-identifier, like text
+  take expected-world-sequence, like number
+  like result world-state-diff, agent-edit-error
+
+  case is-different(expected-world-sequence, session.world-sequence)
+    back
+      make error
+        bind value
+          make agent-edit-error.stale-world-sequence
+            bind expected-world-sequence
+            bind actual-world-sequence, session.world-sequence
+            bind client-identifier
+            bind reason
+              'client "{client-identifier}" sent stale undo world-sequence {expected-world-sequence} (current is {session.world-sequence})'
+
+  sift session.undo-stack.pop()
+    case none
+      back
+        make error
+          bind value
+            make agent-edit-error.empty-undo-stack
+              bind client-identifier
+
+    case some
+      take entry
+
+      firm next-sequence, add(session.world-sequence, 1)
+
+      firm restored-scene
+        rebuild-scene-with-sequence
+          bind template-scene, entry.before-scene
+          bind objects, entry.before-scene.objects
+          bind next-sequence
+
+      firm diff, compute-world-state-diff(session.current-scene, restored-scene)
+
+      session.redo-stack.push(entry)
+      save session.current-scene, restored-scene
+      save session.world-sequence, next-sequence
+
+      back make okay, diff
+
+# Redo the most recently undone edit on `session` with
+# `world-sequence` staleness enforcement.
+task redo-world-edit
+  take session, like agent-world-session
+  take client-identifier, like text
+  take expected-world-sequence, like number
+  like result world-state-diff, agent-edit-error
+
+  case is-different(expected-world-sequence, session.world-sequence)
+    back
+      make error
+        bind value
+          make agent-edit-error.stale-world-sequence
+            bind expected-world-sequence
+            bind actual-world-sequence, session.world-sequence
+            bind client-identifier
+            bind reason
+              'client "{client-identifier}" sent stale redo world-sequence {expected-world-sequence} (current is {session.world-sequence})'
+
+  sift session.redo-stack.pop()
+    case none
+      back
+        make error
+          bind value
+            make agent-edit-error.empty-redo-stack
+              bind client-identifier
+
+    case some
+      take entry
+
+      firm next-sequence, add(session.world-sequence, 1)
+
+      firm reapplied-scene
+        rebuild-scene-with-sequence
+          bind template-scene, entry.after-scene
+          bind objects, entry.after-scene.objects
+          bind next-sequence
+
+      firm diff, compute-world-state-diff(session.current-scene, reapplied-scene)
+
+      session.undo-stack.push(entry)
+      save session.current-scene, reapplied-scene
+      save session.world-sequence, next-sequence
+
+      back make okay, diff

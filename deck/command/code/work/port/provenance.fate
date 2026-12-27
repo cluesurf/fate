@@ -1,0 +1,558 @@
+# Cryptographic SHA-256 provenance (`recorded-from.json`) and
+# verifier self-fingerprinting for differential porting gates.
+#
+# Binds:
+# 1. Canonical recorded `cases.jsonl` SHA-256 digest
+# 2. Exact `original-command` oracle string
+# 3. EVERY `.fate` file across the entire target unit directory
+#    (closing the single-file port blind spot)
+# 4. `verifier-sha256` self-fingerprint of the running verifier
+#    binary so toolchain upgrades automatically mark prior gate
+#    receipts `stale`
+#
+# `minimize` and `keep` operations refuse to proceed whenever
+# provenance is `tampered`, preventing baseline laundering.
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text, name port-prov-sha256-bytes
+  find digest-sha256-text, name port-prov-sha256-text
+
+load @fate/base/file/blocking
+  find exists, name port-prov-file-exists
+  find read-bytes, name port-prov-read-bytes
+  find try-read, name port-prov-try-read
+  find write-path, name port-prov-write-path
+
+load @fate/base/file/directory
+  find exists, name port-prov-directory-exists
+  find walk, name port-prov-directory-walk
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item, name port-prov-json-item
+  find array-size, name port-prov-json-size
+  find as-boolean, name port-prov-json-as-boolean
+  find as-number, name port-prov-json-as-number
+  find as-text, name port-prov-json-as-text
+  find format, name port-prov-json-format
+  find from-boolean, name port-prov-json-boolean
+  find from-number, name port-prov-json-number
+  find from-text, name port-prov-json-text
+  find get-field, name port-prov-json-field
+  find is-array, name port-prov-json-is-array
+  find is-object, name port-prov-json-is-object
+  find is-text, name port-prov-json-is-text
+  find make-array, name port-prov-json-array
+  find make-null, name port-prov-json-null
+  find make-object, name port-prov-json-object
+  find parse, name port-prov-json-parse
+  find push-item, name port-prov-json-push
+  find set-field, name port-prov-json-set
+
+load @fate/base/list
+  find join, name port-prov-list-join
+  find list
+  find sort, name port-prov-list-sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts, name port-prov-order-texts
+
+load @fate/base/path
+  find relative-path, name port-prov-relative-path
+
+load @fate/base/process/current
+  find read, name port-prov-current-process
+
+load @fate/base/text
+  find ends-with, name port-prov-ends-with
+  find trim, name port-prov-trim
+
+# ---- Public Forms ----
+
+form file-digest-entry
+  link relative-path, like text
+  link sha256, like text
+
+form provenance-record
+  link schema-version, like number
+  link original-command, like text
+  link cases-sha256, like text
+  link unit-sha256, like text
+  link verifier-sha256, like text
+  link unit-files, like list file-digest-entry
+
+form provenance-check-result
+  link ok, like boolean
+  link status, like text
+  link reason, like text
+  link changed-files, like list text
+
+form mutation-guard-result
+  link allowed, like boolean
+  link operation, like text
+  link reason, like text
+
+form gate-receipt
+  link schema-version, like number
+  link passed, like boolean
+  link cases-sha256, like text
+  link unit-sha256, like text
+  link verifier-sha256, like text
+  link total-cases, like number
+  link failed-cases, like number
+
+# ---- Multi-File Unit Digest Computation ----
+
+# Recursively collect every `.fate` file inside `unit-directory`
+# in deterministic lexicographical order.
+task collect-unit-fate-files
+  take unit-directory, like text
+  like list text
+
+  flex collected, like list text
+    make list
+
+  case not(port-prov-directory-exists(unit-directory))
+    back collected
+
+  walk port-prov-directory-walk(unit-directory)
+    take entry
+
+    case port-prov-ends-with(entry, '.fate')
+      collected.push(entry)
+
+  back port-prov-list-sort(collected, port-prov-order-texts)
+
+# Compute per-file SHA-256 entries over an in-memory map of
+# `{ relative-path -> source-text }` in sorted path order.
+task hash-unit-source-map
+  take sources, like hash text, text
+  like list file-digest-entry
+
+  firm sorted-paths
+    port-prov-list-sort(sources.keys(), port-prov-order-texts)
+
+  flex entries, like list file-digest-entry
+    make list
+
+  walk sorted-paths
+    take file-path
+
+    firm content, sources.get-or(file-path, '')
+    firm digest, port-prov-sha256-text(content)
+
+    entries.push
+      make file-digest-entry
+        bind relative-path, file-path
+        bind sha256, digest
+
+  back entries
+
+# Compute per-file SHA-256 entries for ALL `.fate` files under
+# `unit-directory`.
+task hash-unit-directory
+  take unit-directory, like text
+  like list file-digest-entry
+
+  firm paths, collect-unit-fate-files(unit-directory)
+
+  flex sources, like hash text, text
+    make hash
+
+  walk paths
+    take absolute-path
+
+    firm relative, port-prov-relative-path(unit-directory, absolute-path)
+
+    sift port-prov-try-read(absolute-path)
+      case some
+        take content
+        sources.set(relative, content)
+      case none
+        firm skipped, 0
+
+  back hash-unit-source-map(sources)
+
+# Compute the deterministic rollup SHA-256 across all sorted
+# `(relative-path, sha256)` entries in a unit.
+task compute-unit-rollup-sha256
+  take entries, like list file-digest-entry
+  like text
+
+  flex manifest-lines, like list text
+    make list
+
+  walk entries
+    take entry
+
+    manifest-lines.push('{entry.relative-path}:{entry.sha256}')
+
+  firm joined, port-prov-list-join(manifest-lines, '\n')
+
+  back port-prov-sha256-text(joined)
+
+# Compute the self-fingerprint SHA-256 of the active verifier
+# binary (or a deterministic fallback digest when unavailable).
+task compute-verifier-sha256
+  take executable-path, like text
+  like text
+
+  flex target, port-prov-trim(executable-path)
+
+  case is-absent(target)
+    save target, port-prov-current-process().executable
+
+  case and(is-present(target), port-prov-file-exists(target))
+    flex digest, ''
+
+    fork
+      mark unsafe
+      firm binary-bytes, port-prov-read-bytes(target)
+      save digest, port-prov-sha256-bytes(binary-bytes)
+
+    halt take
+      take problem
+
+      save digest, ''
+
+    case is-present(digest)
+      back digest
+
+  back port-prov-sha256-text('fate-verifier:{target}')
+
+# ---- Provenance Record Construction & Serialization ----
+
+# Build a fresh cryptographic `provenance-record` binding cases,
+# oracle command, ALL `.fate` files in the unit, and the active
+# verifier fingerprint.
+task build-provenance-record
+  take original-command, like text
+  take canonical-cases-text, like text
+  take unit-files, like list file-digest-entry
+  take verifier-sha256, like text
+  like provenance-record
+
+  firm cases-sha256, port-prov-sha256-text(canonical-cases-text)
+  firm unit-sha256, compute-unit-rollup-sha256(unit-files)
+
+  back
+    make provenance-record
+      bind schema-version, 1
+      bind original-command
+      bind cases-sha256
+      bind unit-sha256
+      bind verifier-sha256
+      bind unit-files
+
+# Serialize `provenance-record` into deterministic JSON for
+# `recorded-from.json`.
+task serialize-provenance-record
+  take record, like provenance-record
+  like text
+
+  flex root, port-prov-json-object()
+
+  save root
+    port-prov-json-set
+      bind value, root
+      bind key, 'schema_version'
+      bind field, port-prov-json-number(1.0)
+
+  save root
+    port-prov-json-set
+      bind value, root
+      bind key, 'original_command'
+      bind field, port-prov-json-text(record.original-command)
+
+  save root
+    port-prov-json-set
+      bind value, root
+      bind key, 'cases_sha256'
+      bind field, port-prov-json-text(record.cases-sha256)
+
+  save root
+    port-prov-json-set
+      bind value, root
+      bind key, 'unit_sha256'
+      bind field, port-prov-json-text(record.unit-sha256)
+
+  save root
+    port-prov-json-set
+      bind value, root
+      bind key, 'verifier_sha256'
+      bind field, port-prov-json-text(record.verifier-sha256)
+
+  flex files-array, port-prov-json-array()
+
+  walk record.unit-files
+    take entry
+
+    flex item, port-prov-json-object()
+
+    save item
+      port-prov-json-set
+        bind value, item
+        bind key, 'path'
+        bind field, port-prov-json-text(entry.relative-path)
+
+    save item
+      port-prov-json-set
+        bind value, item
+        bind key, 'sha256'
+        bind field, port-prov-json-text(entry.sha256)
+
+    save files-array, port-prov-json-push(files-array, item)
+
+  save root
+    port-prov-json-set
+      bind value, root
+      bind key, 'unit_files'
+      bind field, files-array
+
+  back port-prov-json-format(root)
+
+# Parse `recorded-from.json` text back into a typed
+# `provenance-record`, returning `none` if malformed.
+task parse-provenance-record
+  take raw-json, like text
+  like maybe provenance-record
+
+  flex parsed, port-prov-json-null()
+  flex parse-ok, false
+
+  fork
+    mark unsafe
+    save parsed, port-prov-json-parse(raw-json)
+    save parse-ok, true
+
+  halt take
+    take problem
+
+    save parse-ok, false
+
+  case or(not(parse-ok), not(port-prov-json-is-object(parsed)))
+    back make none
+
+  firm command-field, port-prov-json-field(parsed, 'original_command')
+  firm cases-field, port-prov-json-field(parsed, 'cases_sha256')
+  firm unit-field, port-prov-json-field(parsed, 'unit_sha256')
+  firm verifier-field, port-prov-json-field(parsed, 'verifier_sha256')
+
+  case
+    or
+      not(port-prov-json-is-text(command-field))
+      not(port-prov-json-is-text(cases-field))
+      not(port-prov-json-is-text(unit-field))
+      not(port-prov-json-is-text(verifier-field))
+
+    back make none
+
+  flex entries, like list file-digest-entry
+    make list
+
+  firm files-field, port-prov-json-field(parsed, 'unit_files')
+
+  case port-prov-json-is-array(files-field)
+    firm count, port-prov-json-size(files-field)
+    flex index, 0
+
+    walk case, is-below(index, count)
+      firm item, port-prov-json-item(files-field, index)
+
+      case port-prov-json-is-object(item)
+        firm path-value, port-prov-json-field(item, 'path')
+        firm sha-value, port-prov-json-field(item, 'sha256')
+
+        case and(port-prov-json-is-text(path-value), port-prov-json-is-text(sha-value))
+          entries.push
+            make file-digest-entry
+              bind relative-path, port-prov-json-as-text(path-value)
+              bind sha256, port-prov-json-as-text(sha-value)
+
+      save index, add(index, 1)
+
+  firm record
+    make provenance-record
+      bind schema-version, 1
+      bind original-command, port-prov-json-as-text(command-field)
+      bind cases-sha256, port-prov-json-as-text(cases-field)
+      bind unit-sha256, port-prov-json-as-text(unit-field)
+      bind verifier-sha256, port-prov-json-as-text(verifier-field)
+      bind unit-files, entries
+
+  back make some, record
+
+# ---- Provenance Verification & Anti-Laundering Guards ----
+
+task collect-changed-unit-files, mark private
+  take recorded, like list file-digest-entry
+  take current, like list file-digest-entry
+  like list text
+
+  flex recorded-map, like hash text, text
+    make hash
+
+  walk recorded
+    take entry
+
+    recorded-map.set(entry.relative-path, entry.sha256)
+
+  flex current-map, like hash text, text
+    make hash
+
+  walk current
+    take entry
+
+    current-map.set(entry.relative-path, entry.sha256)
+
+  flex changed, like list text
+    make list
+
+  walk recorded
+    take entry
+
+    firm live-sha, current-map.get-or(entry.relative-path, '')
+
+    case is-different(live-sha, entry.sha256)
+      changed.push(entry.relative-path)
+
+  walk current
+    take entry
+
+    case not(recorded-map.has(entry.relative-path))
+      changed.push(entry.relative-path)
+
+  back port-prov-list-sort(changed, port-prov-order-texts)
+
+# Verify recorded provenance against live `cases.jsonl`, live
+# oracle command, ALL `.fate` files in the unit, and the active
+# `verifier-sha256` fingerprint.
+task verify-provenance
+  take recorded, like provenance-record
+  take live-command, like text
+  take live-cases-text, like text
+  take live-unit-files, like list file-digest-entry
+  take live-verifier-sha256, like text
+  like provenance-check-result
+
+  firm live-cases-sha, port-prov-sha256-text(live-cases-text)
+  firm live-unit-sha, compute-unit-rollup-sha256(live-unit-files)
+
+  case is-different(recorded.cases-sha256, live-cases-sha)
+    back
+      make provenance-check-result
+        bind ok, false
+        bind status, 'tampered'
+        bind reason, 'recorded cases.jsonl digest mismatch (expectations modified)'
+        bind changed-files, make list
+
+  case is-different(recorded.original-command, live-command)
+    back
+      make provenance-check-result
+        bind ok, false
+        bind status, 'tampered'
+        bind reason, 'original oracle command does not match recorded provenance'
+        bind changed-files, make list
+
+  case is-different(recorded.verifier-sha256, live-verifier-sha256)
+    back
+      make provenance-check-result
+        bind ok, false
+        bind status, 'stale-verifier'
+        bind reason, 'verifier binary fingerprint changed since baseline was recorded'
+        bind changed-files, make list
+
+  case is-different(recorded.unit-sha256, live-unit-sha)
+    firm changed-files, collect-changed-unit-files(recorded.unit-files, live-unit-files)
+
+    back
+      make provenance-check-result
+        bind ok, false
+        bind status, 'stale-source'
+        bind reason, 'one or more .fate files in target unit changed since recording'
+        bind changed-files
+
+  back
+    make provenance-check-result
+      bind ok, true
+      bind status, 'valid'
+      bind reason, 'provenance verified across cases, command, unit files, and verifier'
+      bind changed-files, make list
+
+# Refuse `minimize` and `keep` operations whenever provenance is
+# tampered so tampered expectations can never be laundered into
+# a freshly hashed baseline.
+task guard-baseline-mutation
+  take check-result, like provenance-check-result
+  take operation-name, like text
+  like mutation-guard-result
+
+  case is-same(check-result.status, 'tampered')
+    back
+      make mutation-guard-result
+        bind allowed, false
+        bind operation, operation-name
+        bind reason
+          'refusing {operation-name}: cannot launder tampered recorded-from.json provenance'
+
+  case is-same(check-result.status, 'missing')
+    back
+      make mutation-guard-result
+        bind allowed, false
+        bind operation, operation-name
+        bind reason, 'refusing {operation-name}: recorded-from.json provenance is missing'
+
+  back
+    make mutation-guard-result
+      bind allowed, true
+      bind operation, operation-name
+      bind reason, 'provenance clean for {operation-name}'
+
+# ---- Gate Receipt Freshness ----
+
+task build-gate-receipt
+  take passed, like boolean
+  take cases-sha256, like text
+  take unit-sha256, like text
+  take verifier-sha256, like text
+  take total-cases, like number
+  take failed-cases, like number
+  like gate-receipt
+
+  back
+    make gate-receipt
+      bind schema-version, 1
+      bind passed
+      bind cases-sha256
+      bind unit-sha256
+      bind verifier-sha256
+      bind total-cases
+      bind failed-cases
+
+# True when a prior gate receipt is stale due to changed cases,
+# changed unit `.fate` files, or a changed verifier binary.
+task is-gate-receipt-stale
+  take receipt, like gate-receipt
+  take live-cases-sha256, like text
+  take live-unit-sha256, like text
+  take live-verifier-sha256, like text
+  like boolean
+
+  back
+    or
+      is-different(receipt.cases-sha256, live-cases-sha256)
+      is-different(receipt.unit-sha256, live-unit-sha256)
+      is-different(receipt.verifier-sha256, live-verifier-sha256)
+
+# Write `recorded-from.json` to disk.
+task write-provenance-file
+  take file-path, like text
+  take record, like provenance-record
+  like boolean
+
+  back port-prov-write-path(file-path, serialize-provenance-record(record))
