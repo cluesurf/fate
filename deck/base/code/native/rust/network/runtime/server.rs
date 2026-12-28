@@ -148,6 +148,7 @@ mod runtime {
     // off unix: the first look again on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(tries: &mut u32) {
+        crate::__fate_mark_reactor_wait();
         let quiet = if *tries == 0 {
             0
         } else {
@@ -172,7 +173,7 @@ mod runtime {
 
         fn poll(
             self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
+            _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<()> {
             let this = self.get_mut();
 
@@ -190,7 +191,6 @@ mod runtime {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         wait(&mut this.tries);
-                        cx.waker().wake_by_ref();
 
                         return std::task::Poll::Pending;
                     }
