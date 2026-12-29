@@ -1,0 +1,811 @@
+# Deterministic `@fate/cluster` simulation harness driving
+# `workflow-engine`, `local-lease-store`, and `job-queue` through
+# `simulation-scheduler` and `simulated-network` under explicit
+# `(seed, fault-mask)` configurations.
+#
+# Verifies three distributed safety invariants under packet drops,
+# network partitions, and worker crashes:
+#   1. Single active lease owner (monotonic fencing-token mutual exclusion)
+#   2. Idempotent step memoization on crash recovery (completed steps never re-run)
+#   3. Strict reverse LIFO compensation completeness on failure
+# Integrates Zeller ddmin 1-minimal fault-mask shrinking for exact
+# minimal fault reproduction.
+mark unstable
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text/number
+  find to-radix
+
+load @fate/test/simulate/base
+  find advance-milliseconds
+  find check-fault
+  find fault-bit-index
+  find fault-mask
+  find fault-network-drop
+  find fault-network-partition
+  find fault-node-crash
+  find format-trace-lines
+  find make-empty-fault-mask
+  find make-simulation-scheduler
+  find next-word
+  find record-trace
+  find shrink-fault-mask
+  find shrink-result
+  find simulation-scheduler
+
+load @fate/test/simulate/network
+  find deliver-due-packets
+  find heal-partition
+  find make-simulated-network
+  find partition-nodes
+  find receive-packet
+  find register-node
+  find send-packet
+  find simulated-network
+
+load ./job-queue
+  find claim-next-job
+  find complete-job
+  find enqueue-job
+  find job-enqueue-request
+  find job-queue
+  find make-job-queue
+  find reclaim-expired-jobs
+
+load ./lease
+  find acquire-lease
+  find lease-acquire-result
+  find lease-check-result
+  find lease-record
+  find local-lease-store
+  find make-lease-store
+  find release-lease
+  find renew-lease
+  find validate-fencing-token
+
+load ./retry
+  find default-retry-policy
+
+load ./workflow
+  find compensation-report
+  find complete-workflow
+  find fail-and-compensate-workflow
+  find make-workflow-engine
+  find register-workflow-compensation
+  find run-memoized-step
+  find start-workflow-with-identifier
+  find workflow-engine
+  find workflow-instance
+  find workflow-step-outcome
+
+# One workflow step specification executed by the cluster simulation harness.
+form cluster-step-specification
+  link step-name, like text
+  link compensation-action, like text
+  link payload-json, like text
+  link output-json, like text
+
+# Claimed lease witness checked for single-active-owner mutual exclusion.
+form cluster-lease-claim
+  link holder-identifier, like text
+  link fencing-generation, like number
+
+# Distributed invariant verification verdict over a simulated cluster run.
+form cluster-invariant-report
+  link all-held, like boolean
+  link single-active-lease-owner, like boolean
+  link idempotent-step-memoization, like boolean
+  link lifo-compensation-complete, like boolean
+  link violations, like list, like text
+
+# Shared simulated cluster runtime state.
+form cluster-simulation-environment
+  mark shared
+  link seed, like number
+  link mask, like fault-mask
+  link scheduler, like simulation-scheduler
+  link network, like simulated-network
+  link workflows, like workflow-engine
+  link leases, like local-lease-store
+  link next-workflow-sequence, like number
+  link step-execution-counts
+    like hash
+      like text
+      like number
+  link compensation-log, like list, like text
+  link lease-claims, like list, like cluster-lease-claim
+  link single-owner-violations, like number
+  link crashes-injected, like number
+  link stale-fencing-rejections, like number
+  link jobs-completed, like number
+
+# Structured report emitted after executing one deterministic cluster scenario.
+form cluster-simulation-report
+  link seed, like number
+  link workflow-identifier, like text
+  link completed, like boolean
+  link compensated, like boolean
+  link crashes-injected, like number
+  link packets-dropped, like number
+  link partitions-hit, like number
+  link stale-fencing-rejections, like number
+  link jobs-completed, like number
+  link step-execution-counts
+    like hash
+      like text
+      like number
+  link executed-compensations, like list, like text
+  link invariants, like cluster-invariant-report
+  link trace-lines, like list, like text
+  link trace-digest, like text
+  link failure-reason, like text
+
+# Create a deterministic simulated cluster environment driven strictly
+# by `(seed, mask)`.
+task make-cluster-simulation
+  take seed, like number
+  take mask, like fault-mask
+  like cluster-simulation-environment
+
+  firm scheduler
+    make-simulation-scheduler
+      bind seed, seed
+      bind mask, mask
+      bind maximum-steps, 4096
+      bind trace-capacity, 512
+  firm network
+    make-simulated-network
+      bind scheduler, scheduler
+      bind base-latency-milliseconds, 10
+      bind jitter-milliseconds, 5
+
+  register-node(network, 'coordinator')
+  register-node(network, 'worker-a')
+  register-node(network, 'worker-b')
+  register-node(network, 'lease-store')
+
+  flex step-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex compensation-log, like list, like text
+    make list
+  flex lease-claims, like list, like cluster-lease-claim
+    make list
+
+  back
+    make cluster-simulation-environment
+      bind seed, seed
+      bind mask, mask
+      bind scheduler, scheduler
+      bind network, network
+      bind workflows, make-workflow-engine()
+      bind leases, make-lease-store()
+      bind next-workflow-sequence, 1
+      bind step-execution-counts, step-counts
+      bind compensation-log, compensation-log
+      bind lease-claims, lease-claims
+      bind single-owner-violations, 0
+      bind crashes-injected, 0
+      bind stale-fencing-rejections, 0
+      bind jobs-completed, 0
+
+# Read current monotonic virtual time in whole seconds.
+task cluster-now-seconds
+  take environment, like cluster-simulation-environment
+  like number
+
+  back divide(environment.scheduler.clock.current-milliseconds, 1000)
+
+# Generate a deterministic workflow identifier from `(seed, sequence, prng)`.
+task cluster-next-workflow-identifier
+  take environment, like cluster-simulation-environment
+  take prefix, like text
+    fall 'wf'
+  like text
+
+  firm sequence, environment.next-workflow-sequence
+  save environment.next-workflow-sequence, add(sequence, 1)
+  firm drawn, next-word(environment.scheduler.random)
+  firm hex-token, to-radix(drawn, 16)
+
+  back '{prefix}-{environment.seed}-{sequence}-{hex-token}'
+
+# Start a durable workflow with a deterministic identifier (zero host randomness).
+task cluster-start-workflow
+  take environment, like cluster-simulation-environment
+  take workspace-identifier, like text
+  take definition-name, like text
+  take definition-version, like number
+  take input-json, like text
+  like workflow-instance
+
+  firm workflow-id, cluster-next-workflow-identifier(environment, 'wf')
+  firm now-seconds, cluster-now-seconds(environment)
+
+  record-trace
+    bind scheduler, environment.scheduler
+    bind kind, 'workflow-start'
+    bind actor, 'coordinator'
+    bind detail, 'id={workflow-id} def={definition-name}'
+
+  back
+    start-workflow-with-identifier
+      bind engine, environment.workflows
+      bind workflow-identifier, workflow-id
+      bind workspace-identifier, workspace-identifier
+      bind definition-name, definition-name
+      bind definition-version, definition-version
+      bind input-json, input-json
+      bind now-seconds, now-seconds
+
+# Verify at most ONE historical or active `(holder, generation)` claim
+# holds a currently valid fencing token for `resource-key`.
+task verify-single-active-lease-owner
+  take environment, like cluster-simulation-environment
+  take resource-key, like text
+  like boolean
+
+  firm now-seconds, cluster-now-seconds(environment)
+  flex valid-holders, like list, like text
+    make list
+
+  walk environment.lease-claims
+    take claim
+    firm checked
+      validate-fencing-token
+        bind store, environment.leases
+        bind resource-key, resource-key
+        bind holder-identifier, claim.holder-identifier
+        bind fencing-generation, claim.fencing-generation
+        bind now-seconds, now-seconds
+
+    sift checked
+      case lease-current
+        case not(valid-holders.contains(claim.holder-identifier))
+          valid-holders.push(claim.holder-identifier)
+      case lease-stale
+        code 0
+
+  case is-above(valid-holders.length, 1)
+    save environment.single-owner-violations, add(environment.single-owner-violations, 1)
+    back false
+
+  back true
+
+# Send a fenced RPC over `simulated-network` with deterministic retry
+# across dropped packets or temporary partitions.
+task send-simulated-cluster-rpc
+  mark private
+  take environment, like cluster-simulation-environment
+  take sender, like text
+  take receiver, like text
+  take topic, like text
+  take payload, like text
+  take maximum-attempts, like number
+  like boolean
+
+  flex attempt, 0
+
+  walk case, is-below(attempt, maximum-attempts)
+    firm sent
+      send-packet
+        bind network, environment.network
+        bind sender, sender
+        bind receiver, receiver
+        bind topic, topic
+        bind payload, payload
+
+    advance-milliseconds(environment.scheduler.clock, 500)
+    deliver-due-packets(environment.network)
+
+    case sent
+      sift receive-packet(environment.network, receiver)
+        case some
+          back true
+        case none
+          code 0
+
+    save attempt, add(attempt, 1)
+
+  back false
+
+task acquire-fenced-worker-lease
+  mark private
+  take environment, like cluster-simulation-environment
+  take resource-key, like text
+  take worker-name, like text
+  take lease-seconds, like number
+  like maybe, like lease-record
+
+  firm rpc-ok
+    send-simulated-cluster-rpc
+      bind environment, environment
+      bind sender, worker-name
+      bind receiver, 'lease-store'
+      bind topic, 'lease-acquire'
+      bind payload, resource-key
+      bind maximum-attempts, 8
+
+  case not(rpc-ok)
+    back make none
+
+  firm acquired
+    acquire-lease
+      bind store, environment.leases
+      bind resource-key, resource-key
+      bind holder-identifier, worker-name
+      bind duration-seconds, lease-seconds
+      bind now-seconds, cluster-now-seconds(environment)
+
+  sift acquired
+    case lease-acquired
+      take lease
+      environment.lease-claims.push
+        make cluster-lease-claim
+          bind holder-identifier, lease.holder-identifier
+          bind fencing-generation, lease.fencing-generation
+      verify-single-active-lease-owner(environment, resource-key)
+      record-trace
+        bind scheduler, environment.scheduler
+        bind kind, 'lease-acquired'
+        bind actor, worker-name
+        bind detail, 'key={resource-key} gen={lease.fencing-generation}'
+      back
+        make some
+          bind value, lease
+    case lease-busy
+      back make none
+
+task build-step-runner
+  mark private
+  take environment, like cluster-simulation-environment
+  take step-spec, like cluster-step-specification
+  like task
+    like text
+
+  back
+    task execute-cluster-step
+      like text
+
+      firm prior, environment.step-execution-counts.get-or(step-spec.step-name, 0)
+      environment.step-execution-counts.set(step-spec.step-name, add(prior, 1))
+      record-trace
+        bind scheduler, environment.scheduler
+        bind kind, 'step-execute'
+        bind actor, step-spec.step-name
+        bind detail, 'count={add(prior, 1)}'
+      back step-spec.output-json
+
+# Run a deterministic multi-step durable workflow + fenced lease +
+# job-queue dispatch scenario under `(seed, mask)`.
+#
+# When `fault-node-crash` triggers after a step completes, the active
+# worker crashes, virtual time advances past its lease TTL, a recovery
+# worker reclaims the fenced lease (verifying the crashed worker's
+# stale generation is fenced out), and replays the workflow from step 0
+# proving completed steps return `step-replayed` without re-executing.
+# When `fail-step-name` matches a step, or `fail-on-unrecoverable-rpc`
+# triggers, runs `fail-and-compensate-workflow` and checks strict
+# reverse LIFO compensation completeness.
+task run-cluster-workflow-simulation
+  take seed, like number
+  take mask, like fault-mask
+  take steps, like list, like cluster-step-specification
+  take fail-step-name, like text
+    fall ''
+  take fail-on-unrecoverable-rpc, like boolean
+    fall false
+  like cluster-simulation-report
+
+  firm environment, make-cluster-simulation(seed, mask)
+  firm instance
+    cluster-start-workflow
+      bind environment, environment
+      bind workspace-identifier, 'sim-workspace'
+      bind definition-name, 'order-saga'
+      bind definition-version, 1
+      bind input-json, '{"order":1}'
+
+  firm lease-key, 'workflow:{instance.workflow-identifier}'
+  firm lease-duration, 10
+  flex active-worker, 'worker-a'
+  flex active-generation, 0
+
+  # Enqueue and process one deterministic job through `job-queue`
+  firm queue, make-job-queue(65536)
+  firm job-request
+    make job-enqueue-request
+      bind workspace-identifier, 'sim-workspace'
+      bind job-kind, 'workflow-dispatch'
+      bind payload-version, 1
+      bind payload-json, '\{"workflow":"{instance.workflow-identifier}"\}'
+      bind business-intent-key, 'dispatch:{instance.workflow-identifier}'
+      bind run-at-seconds, cluster-now-seconds(environment)
+      bind priority, 10
+      bind is-idempotent, true
+      bind retry-policy, default-retry-policy()
+
+  enqueue-job
+    bind queue, queue
+    bind request, job-request
+    bind now-seconds, cluster-now-seconds(environment)
+
+  reclaim-expired-jobs(queue, cluster-now-seconds(environment))
+
+  firm claimed-job
+    claim-next-job
+      bind queue, queue
+      bind worker-identifier, active-worker
+      bind lease-duration-seconds, lease-duration
+      bind now-seconds, cluster-now-seconds(environment)
+
+  sift claimed-job
+    case some
+      take claimed
+      complete-job
+        bind queue, queue
+        bind job-identifier, claimed.job.job-identifier
+        bind worker-identifier, active-worker
+        bind fencing-generation, claimed.fencing-generation
+        bind result-summary, 'dispatched'
+        bind now-seconds, cluster-now-seconds(environment)
+      save environment.jobs-completed, add(environment.jobs-completed, 1)
+    case none
+      code 0
+
+  # Acquire initial fenced lease for worker-a
+  firm initial-lease
+    acquire-fenced-worker-lease
+      bind environment, environment
+      bind resource-key, lease-key
+      bind worker-name, active-worker
+      bind lease-seconds, lease-duration
+
+  sift initial-lease
+    case some
+      take lease
+      save active-generation, lease.fencing-generation
+    case none
+      code 0
+
+  flex completed-order, like list, like text
+    make list
+  flex failed, false
+  flex failure-reason, ''
+  flex attempt-round, 0
+  flex workflow-done, false
+  firm max-rounds, add(multiply(steps.length, 3), 4)
+
+  walk case, and(not(workflow-done), not(failed), is-below(attempt-round, max-rounds))
+    save attempt-round, add(attempt-round, 1)
+    flex crashed-this-round, false
+    flex step-index, 0
+
+    walk case, and(is-below(step-index, steps.length), not(crashed-this-round), not(failed))
+      firm step-spec, steps.get(step-index)
+
+      # Ensure active worker owns a valid fenced lease
+      firm lease-valid
+        validate-fencing-token
+          bind store, environment.leases
+          bind resource-key, lease-key
+          bind holder-identifier, active-worker
+          bind fencing-generation, active-generation
+          bind now-seconds, cluster-now-seconds(environment)
+
+      sift lease-valid
+        case lease-current
+          code 0
+        case lease-stale
+          firm reacquired-lease
+            acquire-fenced-worker-lease
+              bind environment, environment
+              bind resource-key, lease-key
+              bind worker-name, active-worker
+              bind lease-seconds, lease-duration
+
+          sift reacquired-lease
+            case some
+              take new-lease
+              save active-generation, new-lease.fencing-generation
+            case none
+              save failed, true
+              save failure-reason, 'unable to acquire fenced lease for {active-worker}'
+
+      case failed
+        halt
+
+      verify-single-active-lease-owner(environment, lease-key)
+
+      # Deliver step coordination RPC across simulated network (subject to drops/partitions)
+      firm rpc-limit, 8
+      flex rpc-attempts, rpc-limit
+
+      case fail-on-unrecoverable-rpc
+        save rpc-attempts, 1
+
+      firm rpc-delivered
+        send-simulated-cluster-rpc
+          bind environment, environment
+          bind sender, active-worker
+          bind receiver, 'coordinator'
+          bind topic, 'workflow-step'
+          bind payload, step-spec.step-name
+          bind maximum-attempts, rpc-attempts
+
+      case not(rpc-delivered)
+        save failed, true
+        save failure-reason, 'rpc-failed:{step-spec.step-name}'
+        halt
+
+      # Check configured business failure at `fail-step-name`
+      case and(is-present(fail-step-name), is-equal(step-spec.step-name, fail-step-name))
+        save failed, true
+        save failure-reason, 'step-failed:{step-spec.step-name}'
+        halt
+
+      firm step-runner, build-step-runner(environment, step-spec)
+      firm outcome
+        run-memoized-step
+          bind instance, instance
+          bind step-name, step-spec.step-name
+          bind execute, step-runner
+          bind now-seconds, cluster-now-seconds(environment)
+
+      sift outcome
+        case step-executed
+          completed-order.push(step-spec.compensation-action)
+          register-workflow-compensation
+            bind instance, instance
+            bind step-name, step-spec.step-name
+            bind action-name, step-spec.compensation-action
+            bind payload-json, step-spec.payload-json
+          record-trace
+            bind scheduler, environment.scheduler
+            bind kind, 'step-memoized'
+            bind actor, active-worker
+            bind detail, 'step={step-spec.step-name} status=executed'
+        case step-replayed
+          record-trace
+            bind scheduler, environment.scheduler
+            bind kind, 'step-memoized'
+            bind actor, active-worker
+            bind detail, 'step={step-spec.step-name} status=replayed'
+        case step-blocked
+          take reason
+          save failed, true
+          save failure-reason, 'step-blocked:{reason}'
+
+      case failed
+        halt
+
+      # Check deterministic worker crash fault AFTER step persistence
+      firm crash-hit
+        check-fault
+          bind scheduler, environment.scheduler
+          bind category, fault-node-crash
+          bind actor, active-worker
+          bind detail, 'after-step={step-spec.step-name}'
+
+      case crash-hit
+        save environment.crashes-injected, add(environment.crashes-injected, 1)
+        save crashed-this-round, true
+        firm crashed-worker, active-worker
+        firm crashed-generation, active-generation
+
+        # Advance virtual clock past crashed worker's lease TTL so recovery worker reclaims
+        advance-milliseconds(environment.scheduler.clock, multiply(add(lease-duration, 2), 1000))
+
+        fork
+          case is-equal(active-worker, 'worker-a')
+            save active-worker, 'worker-b'
+          miss
+            save active-worker, 'worker-a'
+
+        firm recovered-lease-attempt
+          acquire-fenced-worker-lease
+            bind environment, environment
+            bind resource-key, lease-key
+            bind worker-name, active-worker
+            bind lease-seconds, lease-duration
+
+        sift recovered-lease-attempt
+          case some
+            take recovered-lease
+            save active-generation, recovered-lease.fencing-generation
+          case none
+            save failed, true
+            save failure-reason, 'recovery lease acquisition failed'
+
+        # Verify crashed worker's stale fencing generation is rejected by lease store
+        firm stale-check
+          renew-lease
+            bind store, environment.leases
+            bind resource-key, lease-key
+            bind holder-identifier, crashed-worker
+            bind fencing-generation, crashed-generation
+            bind extension-seconds, 5
+            bind now-seconds, cluster-now-seconds(environment)
+
+        sift stale-check
+          case lease-stale
+            save environment.stale-fencing-rejections
+              add(environment.stale-fencing-rejections, 1)
+          case lease-current
+            save environment.single-owner-violations
+              add(environment.single-owner-violations, 1)
+
+        verify-single-active-lease-owner(environment, lease-key)
+
+      save step-index, add(step-index, 1)
+
+    case and(not(crashed-this-round), not(failed))
+      save workflow-done, true
+
+  flex compensated, false
+  flex executed-compensations, like list, like text
+    make list
+
+  fork
+    case failed
+      firm run-compensation
+        task log-compensation
+          take action-name, like text
+          take payload-json, like text
+
+          environment.compensation-log.push(action-name)
+          record-trace
+            bind scheduler, environment.scheduler
+            bind kind, 'compensate'
+            bind actor, action-name
+            bind detail, payload-json
+
+      firm comp-report
+        fail-and-compensate-workflow
+          bind instance, instance
+          bind failure-reason, failure-reason
+          bind run-action, run-compensation
+          bind now-seconds, cluster-now-seconds(environment)
+
+      # Re-invoking compensation must be strictly idempotent (zero duplicates)
+      firm replay-comp
+        fail-and-compensate-workflow
+          bind instance, instance
+          bind failure-reason, failure-reason
+          bind run-action, run-compensation
+          bind now-seconds, cluster-now-seconds(environment)
+
+      save compensated, true
+      save executed-compensations, comp-report.executed-actions
+
+      case is-above(replay-comp.executed-actions.length, 0)
+        save environment.single-owner-violations
+          add(environment.single-owner-violations, 1)
+    miss
+      complete-workflow
+        bind instance, instance
+        bind output-json, '{"status":"ok"}'
+        bind now-seconds, cluster-now-seconds(environment)
+
+  # Release active lease cleanly at end
+  release-lease
+    bind store, environment.leases
+    bind resource-key, lease-key
+    bind holder-identifier, active-worker
+    bind fencing-generation, active-generation
+    bind now-seconds, cluster-now-seconds(environment)
+
+  # Evaluate all three Quint distributed invariants
+  flex violations, like list, like text
+    make list
+
+  firm single-owner-ok, is-equal(environment.single-owner-violations, 0)
+
+  case not(single-owner-ok)
+    violations.push('single-active-lease-owner violated ({environment.single-owner-violations})')
+
+  flex memoization-ok, true
+
+  walk environment.step-execution-counts.keys()
+    take key
+    firm count, environment.step-execution-counts.get-or(key, 0)
+
+    case is-above(count, 1)
+      save memoization-ok, false
+      violations.push('step {key} executed {count} times (expected <= 1)')
+
+  flex lifo-ok, true
+
+  case compensated
+    case is-unequal(executed-compensations.length, completed-order.length)
+      save lifo-ok, false
+      violations.push('compensation count mismatch: got {executed-compensations.length}, expected {completed-order.length}')
+
+    case lifo-ok
+      flex check-index, 0
+
+      walk case, is-below(check-index, completed-order.length)
+        firm reverse-index, subtract(subtract(completed-order.length, 1), check-index)
+        firm expected-action, completed-order.get(reverse-index)
+        firm actual-action, executed-compensations.get(check-index)
+
+        case is-unequal(actual-action, expected-action)
+          save lifo-ok, false
+          violations.push('compensation order mismatch at {check-index}: expected {expected-action}, got {actual-action}')
+
+        save check-index, add(check-index, 1)
+
+  firm invariants
+    make cluster-invariant-report
+      bind all-held, and(single-owner-ok, memoization-ok, lifo-ok)
+      bind single-active-lease-owner, single-owner-ok
+      bind idempotent-step-memoization, memoization-ok
+      bind lifo-compensation-complete, lifo-ok
+      bind violations, violations
+
+  firm trace-lines, format-trace-lines(environment.scheduler, 256)
+  firm trace-digest, digest-sha256-text(join(trace-lines, '\n'))
+
+  back
+    make cluster-simulation-report
+      bind seed, seed
+      bind workflow-identifier, instance.workflow-identifier
+      bind completed, workflow-done
+      bind compensated, compensated
+      bind crashes-injected, environment.crashes-injected
+      bind packets-dropped, environment.network.statistics.dropped-count
+      bind partitions-hit, environment.network.statistics.partition-blocked-count
+      bind stale-fencing-rejections, environment.stale-fencing-rejections
+      bind jobs-completed, environment.jobs-completed
+      bind step-execution-counts, environment.step-execution-counts
+      bind executed-compensations, executed-compensations
+      bind invariants, invariants
+      bind trace-lines, trace-lines
+      bind trace-digest, trace-digest
+      bind failure-reason, failure-reason
+
+# Shrink a multi-fault failing mask down to a verified 1-minimal
+# failing bit subset using `@fate/test/simulate/base.shrink-fault-mask`.
+task shrink-cluster-fault-mask
+  take seed, like number
+  take failing-mask, like fault-mask
+  take steps, like list, like cluster-step-specification
+  take fail-on-unrecoverable-rpc, like boolean
+    fall true
+  like shrink-result
+
+  firm predicate
+    task reproduces-cluster-failure
+      take candidate-seed, like number
+      take candidate-mask, like fault-mask
+      like boolean
+
+      firm report
+        run-cluster-workflow-simulation
+          bind seed, candidate-seed
+          bind mask, candidate-mask
+          bind steps, steps
+          bind fail-step-name, ''
+          bind fail-on-unrecoverable-rpc, fail-on-unrecoverable-rpc
+
+      back or(not(report.completed), not(report.invariants.all-held))
+
+  back
+    shrink-fault-mask
+      bind seed, seed
+      bind failing-mask, failing-mask
+      bind reproduces-failure, predicate

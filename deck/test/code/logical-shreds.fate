@@ -1,0 +1,632 @@
+# Strongly-timed logical-time shreds layered over
+# `simulation-scheduler`.
+#
+# Every runnable shred executes strictly in lexicographic
+# `(logical-tick, priority, shred-id)` order with zero wall-clock
+# nondeterminism. Shreds advance logical time via `chuck-advance`,
+# synchronize on named signals via `wait-signal` and
+# `broadcast-signal`, settle within explicit causal-wave barriers,
+# and fail closed on circular-wait deadlocks.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load ./simulate/base
+  find advance-milliseconds
+  find make-empty-fault-mask
+  find make-simulation-scheduler
+  find record-trace
+  find simulation-scheduler
+
+# Step action returned by a logical-time shred handler.
+form shred-step-outcome
+  case shred-advance
+    link duration-ticks, like number
+  case shred-wait-signal
+    link signal-name, like text
+  case shred-broadcast
+    link signal-name, like text
+    link delay-ticks, like number
+  case shred-complete
+
+# Deterministic chronological trace record emitted by the shred VM.
+form shred-trace-event
+  link sequence-number, like number
+  link logical-tick, like number
+  link causal-wave, like number
+  link priority, like number
+  link shred-id, like number
+  link shred-name, like text
+  link kind, like text
+  link detail, like text
+
+# Cooperative strongly-timed shred scheduled by `(wake-tick, priority, shred-id)`.
+form logical-shred
+  mark shared
+  link shred-id, like number
+  link name, like text
+  link priority, like number
+  link status, like text
+  link wake-tick, like number
+  link waiting-signal, like text
+  link steps-executed, like number
+  link handler
+    like task
+      take shred-id, like number
+      take logical-tick, like number
+      take step-index, like number
+      like shred-step-outcome
+
+# Deterministic strongly-timed logical-time shred virtual machine.
+form logical-shred-vm
+  mark shared
+  link scheduler, like simulation-scheduler
+  link current-tick, like number
+  link current-wave, like number
+  link shreds, like list, like logical-shred
+  link next-shred-id, like number
+  link signal-waiters
+    like hash
+      like text
+      like list, like number
+  link trace, like list, like shred-trace-event
+  link next-trace-sequence, like number
+  link step-count, like number
+  link maximum-steps, like number
+  link deadlock-detected, like boolean
+  link step-limit-reached, like boolean
+  link deadlock-reason, like text
+  link deadlocked-shreds, like list, like number
+
+# Summary report returned after running a `logical-shred-vm` to completion or halt.
+form shred-run-report
+  link completed, like boolean
+  link deadlock-detected, like boolean
+  link step-limit-reached, like boolean
+  link deadlock-reason, like text
+  link deadlocked-shreds, like list, like number
+  link final-tick, like number
+  link waves-executed, like number
+  link steps-executed, like number
+  link trace, like list, like shred-trace-event
+  link formatted-trace, like text
+
+# ---- Shred step outcome constructors ----
+
+task chuck-advance
+  take duration-ticks, like number
+  like shred-step-outcome
+
+  flex bounded, duration-ticks
+
+  case is-below(bounded, 0)
+    save bounded, 0
+
+  back
+    make shred-advance
+      bind duration-ticks, bounded
+
+task wait-signal
+  take signal-name, like text
+  like shred-step-outcome
+
+  back
+    make shred-wait-signal
+      bind signal-name, signal-name
+
+task broadcast-and-advance
+  take signal-name, like text
+  take delay-ticks, like number
+    fall 0
+  like shred-step-outcome
+
+  flex bounded, delay-ticks
+
+  case is-below(bounded, 0)
+    save bounded, 0
+
+  back
+    make shred-broadcast
+      bind signal-name, signal-name
+      bind delay-ticks, bounded
+
+task shred-done
+  like shred-step-outcome
+
+  back make shred-complete
+
+# ---- VM construction and trace helpers ----
+
+task make-logical-shred-vm
+  take seed, like number
+    fall 0
+  take maximum-steps, like number
+    fall 4096
+  like logical-shred-vm
+
+  flex bounded-steps, maximum-steps
+
+  case is-below(bounded-steps, 1)
+    save bounded-steps, 1
+
+  firm scheduler
+    make-simulation-scheduler
+      bind seed, seed
+      bind mask, make-empty-fault-mask()
+      bind maximum-steps, add(bounded-steps, 16)
+      bind trace-capacity, 512
+
+  flex shreds, like list, like logical-shred
+    make list
+  flex signal-waiters
+    like hash
+      like text
+      like list, like number
+    make hash
+  flex trace, like list, like shred-trace-event
+    make list
+  flex deadlocked-shreds, like list, like number
+    make list
+
+  back
+    make logical-shred-vm
+      bind scheduler, scheduler
+      bind current-tick, 0
+      bind current-wave, 0
+      bind shreds, shreds
+      bind next-shred-id, 1
+      bind signal-waiters, signal-waiters
+      bind trace, trace
+      bind next-trace-sequence, 1
+      bind step-count, 0
+      bind maximum-steps, bounded-steps
+      bind deadlock-detected, false
+      bind step-limit-reached, false
+      bind deadlock-reason, ''
+      bind deadlocked-shreds, deadlocked-shreds
+
+task record-shred-event
+  mark private
+  take vm, like logical-shred-vm
+  take priority, like number
+  take shred-id, like number
+  take shred-name, like text
+  take kind, like text
+  take detail, like text
+
+  firm sequence-number, vm.next-trace-sequence
+  save vm.next-trace-sequence, add(sequence-number, 1)
+
+  vm.trace.push
+    make shred-trace-event
+      bind sequence-number, sequence-number
+      bind logical-tick, vm.current-tick
+      bind causal-wave, vm.current-wave
+      bind priority, priority
+      bind shred-id, shred-id
+      bind shred-name, shred-name
+      bind kind, kind
+      bind detail, detail
+
+  record-trace
+    bind scheduler, vm.scheduler
+    bind kind, 'shred-{kind}'
+    bind actor, shred-name
+    bind detail, 't={vm.current-tick} w={vm.current-wave} p={priority} id={shred-id} {detail}'
+
+task find-shred-by-id
+  mark private
+  take vm, like logical-shred-vm
+  take target-id, like number
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, vm.shreds.length)
+    firm item, vm.shreds.get(index)
+
+    case is-equal(item.shred-id, target-id)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+# Spork a new logical-time shred scheduled at `start-tick` with
+# deterministic tie-breaking `(logical-tick, priority, shred-id)`.
+task spork-shred-at
+  take vm, like logical-shred-vm
+  take name, like text
+  take priority, like number
+  take start-tick, like number
+  take handler
+    like task
+      take shred-id, like number
+      take logical-tick, like number
+      take step-index, like number
+      like shred-step-outcome
+  like number
+
+  firm shred-id, vm.next-shred-id
+  save vm.next-shred-id, add(shred-id, 1)
+
+  flex wake-tick, start-tick
+
+  case is-below(wake-tick, vm.current-tick)
+    save wake-tick, vm.current-tick
+
+  flex initial-status, 'ready'
+
+  case is-above(wake-tick, vm.current-tick)
+    save initial-status, 'sleeping'
+
+  vm.shreds.push
+    make logical-shred
+      bind shred-id, shred-id
+      bind name, name
+      bind priority, priority
+      bind status, initial-status
+      bind wake-tick, wake-tick
+      bind waiting-signal, ''
+      bind steps-executed, 0
+      bind handler, handler
+
+  record-shred-event
+    bind vm, vm
+    bind priority, priority
+    bind shred-id, shred-id
+    bind shred-name, name
+    bind kind, 'spork'
+    bind detail, 'wake={wake-tick}'
+
+  back shred-id
+
+# Spork a new logical-time shred ready at the current logical tick.
+task spork-shred
+  take vm, like logical-shred-vm
+  take name, like text
+  take priority, like number
+  take handler
+    like task
+      take shred-id, like number
+      take logical-tick, like number
+      take step-index, like number
+      like shred-step-outcome
+  like number
+
+  back
+    spork-shred-at
+      bind vm, vm
+      bind name, name
+      bind priority, priority
+      bind start-tick, vm.current-tick
+      bind handler, handler
+
+# Wake every shred waiting on `signal-name` at the exact current
+# `logical-tick` so woken shreds run in strict `(priority, shred-id)`
+# order within the current causal wave.
+task broadcast-signal
+  take vm, like logical-shred-vm
+  take signal-name, like text
+  like number
+
+  flex woken-count, 0
+
+  case vm.signal-waiters.has(signal-name)
+    firm waiter-ids, vm.signal-waiters.get(signal-name)
+    flex empty-waiters, like list, like number
+      make list
+    vm.signal-waiters.set(signal-name, empty-waiters)
+
+    walk waiter-ids
+      take waiter-id
+      firm shred-index, find-shred-by-id(vm, waiter-id)
+
+      case is-minimum(shred-index, 0)
+        firm waiter, vm.shreds.get(shred-index)
+
+        case and(is-equal(waiter.status, 'waiting'), is-equal(waiter.waiting-signal, signal-name))
+          save waiter.status, 'ready'
+          save waiter.waiting-signal, ''
+          save waiter.wake-tick, vm.current-tick
+          save woken-count, add(woken-count, 1)
+
+          record-shred-event
+            bind vm, vm
+            bind priority, waiter.priority
+            bind shred-id, waiter.shred-id
+            bind shred-name, waiter.name
+            bind kind, 'wake'
+            bind detail, 'signal={signal-name}'
+
+  record-shred-event
+    bind vm, vm
+    bind priority, 0
+    bind shred-id, 0
+    bind shred-name, 'signal'
+    bind kind, 'broadcast'
+    bind detail, 'signal={signal-name} woken={woken-count}'
+
+  back woken-count
+
+task register-signal-waiter
+  mark private
+  take vm, like logical-shred-vm
+  take shred, like logical-shred
+  take signal-name, like text
+
+  save shred.status, 'waiting'
+  save shred.waiting-signal, signal-name
+
+  case not(vm.signal-waiters.has(signal-name))
+    flex bucket, like list, like number
+      make list
+    vm.signal-waiters.set(signal-name, bucket)
+
+  firm waiters, vm.signal-waiters.get(signal-name)
+  waiters.push(shred.shred-id)
+
+  record-shred-event
+    bind vm, vm
+    bind priority, shred.priority
+    bind shred-id, shred.shred-id
+    bind shred-name, shred.name
+    bind kind, 'wait'
+    bind detail, 'signal={signal-name}'
+
+# Pick the next ready shred at or before `vm.current-tick` strictly
+# minimizing `(wake-tick, priority, shred-id)`.
+task select-next-ready-shred
+  mark private
+  take vm, like logical-shred-vm
+  like number
+
+  flex best-index, -1
+  flex index, 0
+
+  walk case, is-below(index, vm.shreds.length)
+    firm candidate, vm.shreds.get(index)
+
+    case and(is-equal(candidate.status, 'ready'), is-maximum(candidate.wake-tick, vm.current-tick))
+      fork
+        case is-below(best-index, 0)
+          save best-index, index
+        miss
+          firm incumbent, vm.shreds.get(best-index)
+          firm beats-tick, is-below(candidate.wake-tick, incumbent.wake-tick)
+          firm same-tick, is-equal(candidate.wake-tick, incumbent.wake-tick)
+          firm beats-priority, and(same-tick, is-below(candidate.priority, incumbent.priority))
+          firm same-priority, and(same-tick, is-equal(candidate.priority, incumbent.priority))
+          firm beats-id, and(same-priority, is-below(candidate.shred-id, incumbent.shred-id))
+
+          case or(beats-tick, beats-priority, beats-id)
+            save best-index, index
+
+    save index, add(index, 1)
+
+  back best-index
+
+# Execute one complete causal-wave barrier at the next active logical
+# tick. Advances virtual time to the earliest sleeping shred when no
+# ready shreds remain, and fails closed with a circular-wait deadlock
+# report if shreds remain blocked on signals with zero active or
+# sleeping shreds.
+task step-causal-wave
+  take vm, like logical-shred-vm
+  like boolean
+
+  case or(vm.deadlock-detected, vm.step-limit-reached)
+    back false
+
+  # 1. Wake any sleeping shreds due at current-tick
+  walk vm.shreds
+    take shred
+
+    case and(is-equal(shred.status, 'sleeping'), is-maximum(shred.wake-tick, vm.current-tick))
+      save shred.status, 'ready'
+
+  # 2. If no shred is ready, advance to earliest sleeping wake-tick or detect completion/deadlock
+  flex ready-index, select-next-ready-shred(vm)
+
+  case is-below(ready-index, 0)
+    flex earliest-tick, -1
+    flex waiting-descriptions, like list, like text
+      make list
+    flex waiting-ids, like list, like number
+      make list
+
+    walk vm.shreds
+      take shred
+
+      fork
+        case is-equal(shred.status, 'sleeping')
+          case or(is-below(earliest-tick, 0), is-below(shred.wake-tick, earliest-tick))
+            save earliest-tick, shred.wake-tick
+        miss
+          case is-equal(shred.status, 'waiting')
+            waiting-ids.push(shred.shred-id)
+            waiting-descriptions.push('{shred.name}(id={shred.shred-id})->{shred.waiting-signal}')
+
+    fork
+      case is-minimum(earliest-tick, 0)
+        firm delta, subtract(earliest-tick, vm.current-tick)
+        save vm.current-tick, earliest-tick
+
+        case is-above(delta, 0)
+          advance-milliseconds(vm.scheduler.clock, delta)
+
+        walk vm.shreds
+          take shred
+
+          case and(is-equal(shred.status, 'sleeping'), is-maximum(shred.wake-tick, vm.current-tick))
+            save shred.status, 'ready'
+
+        save ready-index, select-next-ready-shred(vm)
+      miss
+        case is-above(waiting-ids.length, 0)
+          firm summary, join(waiting-descriptions, ', ')
+          save vm.deadlock-detected, true
+          save vm.deadlocked-shreds, waiting-ids
+          save vm.deadlock-reason, 'circular-wait deadlock at tick {vm.current-tick}: {summary}'
+
+          record-shred-event
+            bind vm, vm
+            bind priority, 0
+            bind shred-id, 0
+            bind shred-name, 'vm'
+            bind kind, 'deadlock'
+            bind detail, vm.deadlock-reason
+
+          back false
+
+        back false
+
+  case is-below(ready-index, 0)
+    back false
+
+  # 3. Drain all ready shreds within this causal wave in strict (tick, priority, id) order
+  save vm.current-wave, add(vm.current-wave, 1)
+
+  walk case, is-minimum(ready-index, 0)
+    case is-minimum(vm.step-count, vm.maximum-steps)
+      save vm.step-limit-reached, true
+      record-shred-event
+        bind vm, vm
+        bind priority, 0
+        bind shred-id, 0
+        bind shred-name, 'vm'
+        bind kind, 'limit'
+        bind detail, 'step limit {vm.maximum-steps} reached'
+      back false
+
+    firm active, vm.shreds.get(ready-index)
+    firm step-index, active.steps-executed
+    save vm.step-count, add(vm.step-count, 1)
+    save active.steps-executed, add(step-index, 1)
+
+    record-shred-event
+      bind vm, vm
+      bind priority, active.priority
+      bind shred-id, active.shred-id
+      bind shred-name, active.name
+      bind kind, 'run'
+      bind detail, 'step={step-index}'
+
+    firm outcome
+      active.handler(active.shred-id, vm.current-tick, step-index)
+
+    sift outcome
+      case shred-advance
+        take duration-ticks
+
+        fork
+          case is-above(duration-ticks, 0)
+            save active.status, 'sleeping'
+            save active.wake-tick, add(vm.current-tick, duration-ticks)
+            record-shred-event
+              bind vm, vm
+              bind priority, active.priority
+              bind shred-id, active.shred-id
+              bind shred-name, active.name
+              bind kind, 'advance'
+              bind detail, 'delta={duration-ticks} next={active.wake-tick}'
+          miss
+            save active.status, 'ready'
+            save active.wake-tick, vm.current-tick
+            record-shred-event
+              bind vm, vm
+              bind priority, active.priority
+              bind shred-id, active.shred-id
+              bind shred-name, active.name
+              bind kind, 'yield'
+              bind detail, 'tick={vm.current-tick}'
+
+      case shred-wait-signal
+        take signal-name
+        register-signal-waiter
+          bind vm, vm
+          bind shred, active
+          bind signal-name, signal-name
+
+      case shred-broadcast
+        take signal-name
+        take delay-ticks
+        broadcast-signal(vm, signal-name)
+
+        fork
+          case is-above(delay-ticks, 0)
+            save active.status, 'sleeping'
+            save active.wake-tick, add(vm.current-tick, delay-ticks)
+          miss
+            save active.status, 'ready'
+            save active.wake-tick, vm.current-tick
+
+      case shred-complete
+        save active.status, 'done'
+        record-shred-event
+          bind vm, vm
+          bind priority, active.priority
+          bind shred-id, active.shred-id
+          bind shred-name, active.name
+          bind kind, 'done'
+          bind detail, 'steps={active.steps-executed}'
+
+    save ready-index, select-next-ready-shred(vm)
+
+  back true
+
+# Format a logical-shred trace into deterministic canonical lines.
+task format-shred-trace
+  take trace, like list, like shred-trace-event
+  like text
+
+  firm builder, make-text-builder()
+  flex index, 0
+
+  walk case, is-below(index, trace.length)
+    firm entry, trace.get(index)
+
+    case is-above(index, 0)
+      builder.append('\n')
+
+    builder.append('t={entry.logical-tick} w={entry.causal-wave} p={entry.priority} id={entry.shred-id} [{entry.kind}] {entry.shred-name}: {entry.detail}')
+    save index, add(index, 1)
+
+  back builder.finish()
+
+# Run `vm` across causal waves until all shreds complete, a circular-wait
+# deadlock is detected, or `maximum-steps` is reached.
+task run-logical-shreds
+  take vm, like logical-shred-vm
+  like shred-run-report
+
+  flex wave-guard, 0
+  firm wave-limit, add(vm.maximum-steps, 4)
+  flex active, true
+
+  walk case, and(active, is-below(wave-guard, wave-limit))
+    save active, step-causal-wave(vm)
+    save wave-guard, add(wave-guard, 1)
+
+  firm completed, and(not(vm.deadlock-detected), not(vm.step-limit-reached))
+
+  back
+    make shred-run-report
+      bind completed, completed
+      bind deadlock-detected, vm.deadlock-detected
+      bind step-limit-reached, vm.step-limit-reached
+      bind deadlock-reason, vm.deadlock-reason
+      bind deadlocked-shreds, vm.deadlocked-shreds
+      bind final-tick, vm.current-tick
+      bind waves-executed, vm.current-wave
+      bind steps-executed, vm.step-count
+      bind trace, vm.trace
+      bind formatted-trace, format-shred-trace(vm.trace)

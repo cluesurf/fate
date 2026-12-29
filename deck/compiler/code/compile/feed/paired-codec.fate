@@ -1,0 +1,961 @@
+# Unified paired binary `mine` + `lace mark bytes` codec verifier
+# and pure-Fate proof-obligation synthesizer.
+#
+# Statically verifies structural parity between a declarative
+# binary decoder (`blob-compile-rule`) and its paired binary
+# encoder (`lace-declaration` in `mark bytes` mode):
+#
+# - encoder mode (`mark bytes`) and fail-closed bitfield hygiene
+# - field count and ordered field kind alignment
+# - fixed vs variable width parity
+# - multi-byte endianness parity (`u16-be` vs `u16-le`, `u32-be`
+#   vs `u32-le`, `u64-be` vs `u64-le`)
+# - exact bitfield layout parity (container width, byte order,
+#   offset, bit count, and flag polarity)
+#
+# Fails closed on any mismatch and synthesizes parseable pure-Fate
+# `rule` / `hold` / `show linear` bounds and round-trip proof
+# obligations whenever parity succeeds.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/feed/blob-compile
+  find blob-compile-bit-field
+  find blob-compile-rule
+  find blob-compile-step
+  find compile-binary-grammar-zero-copy
+
+load @fate/compiler/compile/lace/form
+  find lace-bit-field
+  find lace-declaration
+  find lace-integer-kind
+  find lace-mode
+  find lace-step
+
+load @fate/compiler/compile/lace/lower
+  find lower-lace-declaration
+
+load @fate/grammar/verify/binary-codec-proofs
+  find codec-proof-bit-slot
+  find codec-proof-bundle
+  find codec-proof-field
+  find codec-proof-obligation
+  find synthesize-binary-codec-proofs
+
+# ---- Public Paired Binary Codec Forms ----
+
+# Paired binary decoder (`mine`) and binary encoder (`lace mark bytes`).
+form paired-binary-codec
+  link name, like text
+  link decoder, like blob-compile-rule
+  link encoder, like lace-declaration
+
+# Canonical bitfield slot extracted from either decoder or encoder.
+form paired-codec-bit-slot
+  link offset, like number
+  link count, like number
+  link is-flag, like boolean
+
+# Canonical ordered field signature extracted from a decoder or encoder.
+form paired-codec-field
+  link index, like number
+  link name, like text
+  link kind, like text
+  link byte-width, like number
+  link order, like text
+  link bits, like list, like paired-codec-bit-slot
+
+# One fail-closed parity or layout mismatch finding.
+form paired-codec-finding
+  link code, like text
+  link field-index, like number
+  link message, like text
+  link decoder-detail, like text
+  link encoder-detail, like text
+
+# Full outcome of verifying a paired binary `mine` + `lace` codec.
+form paired-codec-verification
+  link okay, like boolean
+  link codec-name, like text
+  link fixed-header-bytes, like number
+  link field-count, like number
+  link decoder-fields, like list, like paired-codec-field
+  link encoder-fields, like list, like paired-codec-field
+  link findings, like list, like paired-codec-finding
+  link proof-bundle, like codec-proof-bundle
+  link proofs-parsed-okay, like boolean
+
+# ---- Helpers ----
+
+task empty-proof-bundle, mark private
+  take codec-name, like text
+  like codec-proof-bundle
+
+  flex empty-obligations, like list, like codec-proof-obligation
+    make list
+
+  back
+    make codec-proof-bundle
+      bind codec-name, codec-name
+      bind fixed-header-bytes, 0
+      bind obligations, empty-obligations
+      bind source-text, ''
+
+task push-finding, mark private
+  take findings, like list, like paired-codec-finding
+  take code, like text
+  take field-index, like number
+  take message, like text
+  take decoder-detail, like text
+  take encoder-detail, like text
+
+  findings.push
+    make paired-codec-finding
+      bind code, code
+      bind field-index, field-index
+      bind message, message
+      bind decoder-detail, decoder-detail
+      bind encoder-detail, encoder-detail
+
+task normalize-order, mark private
+  take byte-width, like number
+  take raw-order, like text
+  like text
+
+  case is-maximum(byte-width, 1)
+    back 'none'
+
+  case is-equal(raw-order, 'little')
+    back 'little'
+
+  back 'big'
+
+task sort-bit-slots, mark private
+  take slots, like list, like paired-codec-bit-slot
+  like list, like paired-codec-bit-slot
+
+  flex sorted, like list, like paired-codec-bit-slot
+    make list
+
+  walk slots
+    take item
+    sorted.push(item)
+
+  firm total, sorted.length
+  flex outer, 0
+
+  walk case, is-below(outer, total)
+    flex inner, add(outer, 1)
+
+    walk case, is-below(inner, total)
+      firm left, sorted.get(outer)
+      firm right, sorted.get(inner)
+
+      case
+        or
+          is-below(right.offset, left.offset)
+          and
+            is-equal(right.offset, left.offset)
+            is-below(right.count, left.count)
+
+        flex rebuilt, like list, like paired-codec-bit-slot
+          make list
+        flex rebuild-index, 0
+
+        walk case, is-below(rebuild-index, total)
+          fork
+            case is-equal(rebuild-index, outer)
+              rebuilt.push(right)
+            case is-equal(rebuild-index, inner)
+              rebuilt.push(left)
+            miss
+              rebuilt.push(sorted.get(rebuild-index))
+
+          save rebuild-index, add(rebuild-index, 1)
+
+        save sorted, rebuilt
+
+      save inner, add(inner, 1)
+
+    save outer, add(outer, 1)
+
+  back sorted
+
+task maybe-slot-name, mark private
+  take send, like maybe, like text
+  take fallback, like text
+  like text
+
+  sift send
+    case some
+      take named
+      case is-present(named)
+        back named
+      back fallback
+    case none
+      back fallback
+
+# ---- Decoder Field Extraction (`blob-compile-rule`) ----
+
+task extract-decoder-fields, mark private
+  take rule, like blob-compile-rule
+  take findings, like list, like paired-codec-finding
+  like list, like paired-codec-field
+
+  flex fields, like list, like paired-codec-field
+    make list
+
+  walk rule.steps
+    take step
+    firm next-index, fields.length
+
+    sift step
+      case compile-byte
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'field-{next-index}')
+            bind kind, 'int'
+            bind byte-width, 1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case compile-int
+        take width
+        take order
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'field-{next-index}')
+            bind kind, 'int'
+            bind byte-width, width
+            bind order, normalize-order(width, order)
+            bind bits, no-bits
+
+      case compile-bits
+        take width
+        take order
+        take fields, name bit-fields
+        take send
+        flex slots, like list, like paired-codec-bit-slot
+          make list
+        firm container-bits, multiply(width, 8)
+        firm slot-count, bit-fields.length
+        flex left-index, 0
+
+        walk case, is-below(left-index, slot-count)
+          firm left-bit, bit-fields.get(left-index)
+          firm left-end, add(left-bit.bit-offset, left-bit.bit-width)
+
+          case
+            or
+              is-below(left-bit.bit-offset, 0)
+              is-maximum(left-bit.bit-width, 0)
+              is-above(left-end, container-bits)
+
+            push-finding
+              bind findings, findings
+              bind code, 'codec/bitfield-out-of-range'
+              bind field-index, next-index
+              bind message, 'decoder bitfield {left-bit.name} exceeds {container-bits}-bit container'
+              bind decoder-detail, '[{left-bit.bit-offset}..{left-end})'
+              bind encoder-detail, ''
+
+          flex right-index, add(left-index, 1)
+
+          walk case, is-below(right-index, slot-count)
+            firm right-bit, bit-fields.get(right-index)
+            firm right-end, add(right-bit.bit-offset, right-bit.bit-width)
+
+            case
+              and
+                is-below(left-bit.bit-offset, right-end)
+                is-below(right-bit.bit-offset, left-end)
+
+              push-finding
+                bind findings, findings
+                bind code, 'codec/bit-overlap'
+                bind field-index, next-index
+                bind message, 'decoder bitfields {left-bit.name} and {right-bit.name} overlap'
+                bind decoder-detail, '[{left-bit.bit-offset}..{left-end}) vs [{right-bit.bit-offset}..{right-end})'
+                bind encoder-detail, ''
+
+            save right-index, add(right-index, 1)
+
+          slots.push
+            make paired-codec-bit-slot
+              bind offset, left-bit.bit-offset
+              bind count, left-bit.bit-width
+              bind is-flag, left-bit.is-flag
+
+          save left-index, add(left-index, 1)
+
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'bits-{next-index}')
+            bind kind, 'bits'
+            bind byte-width, width
+            bind order, normalize-order(width, order)
+            bind bits, sort-bit-slots(slots)
+
+      case compile-bytes
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'payload-{next-index}')
+            bind kind, 'slice'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case compile-tag
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'tag-{next-index}')
+            bind kind, 'tag'
+            bind byte-width, 4
+            bind order, 'none'
+            bind bits, no-bits
+
+      case compile-fixed
+        take format
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        firm fixed-width
+          fork
+            case is-equal(format, 'f2dot14')
+              2
+            miss
+              4
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'fixed-{next-index}')
+            bind kind, 'fixed'
+            bind byte-width, fixed-width
+            bind order, 'big'
+            bind bits, no-bits
+
+      case compile-text
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'text-{next-index}')
+            bind kind, 'text'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case compile-skip
+        take width-number
+        flex skip-width, -1
+
+        sift width-number
+          case some
+            take whole
+            save skip-width, whole
+          case none
+            save skip-width, -1
+
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'skip-{next-index}'
+            bind kind, 'slice'
+            bind byte-width, skip-width
+            bind order, 'none'
+            bind bits, no-bits
+
+      case compile-mark
+        turn next
+      case compile-let
+        turn next
+      case compile-check
+        turn next
+      case compile-until
+        take send
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, maybe-slot-name(send, 'until-{next-index}')
+            bind kind, 'slice'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+      case compile-at
+        turn next
+      case compile-maybe
+        turn next
+      case compile-case
+        turn next
+      case compile-list
+        turn next
+      case compile-form
+        turn next
+
+  back fields
+
+# ---- Encoder Field Extraction (`lace-declaration`) ----
+
+task extract-encoder-fields, mark private
+  take steps, like list, like lace-step
+  like list, like paired-codec-field
+
+  flex fields, like list, like paired-codec-field
+    make list
+
+  walk steps
+    take step
+    firm next-index, fields.length
+
+    sift step
+      case emit-integer
+        take kind, name integer-kind
+        flex width, 4
+        flex order, 'big'
+
+        sift integer-kind
+          case unsigned-8
+            save width, 1
+            save order, 'none'
+          case unsigned-16-big
+            save width, 2
+            save order, 'big'
+          case unsigned-16-little
+            save width, 2
+            save order, 'little'
+          case unsigned-32-big
+            save width, 4
+            save order, 'big'
+          case unsigned-32-little
+            save width, 4
+            save order, 'little'
+          case unsigned-64-big
+            save width, 8
+            save order, 'big'
+          case unsigned-64-little
+            save width, 8
+            save order, 'little'
+          case float-32-big
+            save width, 4
+            save order, 'big'
+          case float-32-little
+            save width, 4
+            save order, 'little'
+          case float-64-big
+            save width, 8
+            save order, 'big'
+          case float-64-little
+            save width, 8
+            save order, 'little'
+          case variable-integer
+            save width, -1
+            save order, 'none'
+          case signed-variable-integer
+            save width, -1
+            save order, 'none'
+
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'field-{next-index}'
+            bind kind, 'int'
+            bind byte-width, width
+            bind order, order
+            bind bits, no-bits
+
+      case emit-bits
+        take width, name bit-width
+        take order, name bit-order
+        take fields, name bit-fields
+        firm byte-width, divide(bit-width, 8)
+        flex slots, like list, like paired-codec-bit-slot
+          make list
+
+        walk bit-fields
+          take bit-field
+          slots.push
+            make paired-codec-bit-slot
+              bind offset, bit-field.offset
+              bind count, bit-field.count
+              bind is-flag, bit-field.is-flag
+
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'bits-{next-index}'
+            bind kind, 'bits'
+            bind byte-width, byte-width
+            bind order, normalize-order(byte-width, bit-order)
+            bind bits, sort-bit-slots(slots)
+
+      case emit-bytes
+        take octets
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        firm literal-kind
+          fork
+            case is-equal(octets.length, 1)
+              'int'
+            miss
+              'slice'
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'bytes-{next-index}'
+            bind kind, literal-kind
+            bind byte-width, octets.length
+            bind order, 'none'
+            bind bits, no-bits
+
+      case emit-bytes-expression
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'payload-{next-index}'
+            bind kind, 'slice'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case emit-expression
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'payload-{next-index}'
+            bind kind, 'slice'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case emit-utf8
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'text-{next-index}'
+            bind kind, 'text'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case emit-literal
+        flex no-bits, like list, like paired-codec-bit-slot
+          make list
+        fields.push
+          make paired-codec-field
+            bind index, next-index
+            bind name, 'literal-{next-index}'
+            bind kind, 'text'
+            bind byte-width, -1
+            bind order, 'none'
+            bind bits, no-bits
+
+      case emit-align
+        turn next
+      case emit-span
+        turn next
+      case emit-template
+        turn next
+      case emit-line
+        turn next
+      case emit-soft
+        turn next
+      case emit-indent
+        turn next
+      case emit-group
+        turn next
+      case emit-pad
+        turn next
+      case emit-call
+        turn next
+      case walk-step
+        turn next
+      case fork-step
+        turn next
+      case sift-step
+        turn next
+      case meet-step
+        turn next
+      case bind-local
+        turn next
+      case save-local
+        turn next
+      case call-void
+        turn next
+      case capture-offset
+        turn next
+      case halt-step
+        turn next
+      case continue-step
+        turn next
+      case return-step
+        turn next
+
+  back fields
+
+# ---- Parity Verification and Proof Synthesis ----
+
+task kinds-are-compatible, mark private
+  take decoder-field, like paired-codec-field
+  take encoder-field, like paired-codec-field
+  like boolean
+
+  case is-equal(decoder-field.kind, encoder-field.kind)
+    back true
+
+  case
+    and
+      is-equal(decoder-field.kind, 'tag')
+      or(is-equal(encoder-field.kind, 'slice'), is-equal(encoder-field.kind, 'text'))
+
+    back true
+
+  case
+    and
+      is-equal(decoder-field.kind, 'fixed')
+      is-equal(encoder-field.kind, 'int')
+
+    back true
+
+  back false
+
+task compare-bit-layouts, mark private
+  take field-index, like number
+  take decoder-field, like paired-codec-field
+  take encoder-field, like paired-codec-field
+  take findings, like list, like paired-codec-finding
+
+  case is-unequal(decoder-field.bits.length, encoder-field.bits.length)
+    push-finding
+      bind findings, findings
+      bind code, 'codec/bitfield-mismatch'
+      bind field-index, field-index
+      bind message
+        'bitfield slot count mismatch at field {field-index}: decoder has {decoder-field.bits.length}, encoder has {encoder-field.bits.length}'
+      bind decoder-detail, '{decoder-field.bits.length} slots'
+      bind encoder-detail, '{encoder-field.bits.length} slots'
+    back
+
+  flex slot-index, 0
+  firm slot-count, decoder-field.bits.length
+
+  walk case, is-below(slot-index, slot-count)
+    firm dec-slot, decoder-field.bits.get(slot-index)
+    firm enc-slot, encoder-field.bits.get(slot-index)
+
+    case
+      or
+        is-unequal(dec-slot.offset, enc-slot.offset)
+        is-unequal(dec-slot.count, enc-slot.count)
+        is-unequal(dec-slot.is-flag, enc-slot.is-flag)
+
+      push-finding
+        bind findings, findings
+        bind code, 'codec/bitfield-mismatch'
+        bind field-index, field-index
+        bind message
+          'bitfield layout mismatch at field {field-index} slot {slot-index}'
+        bind decoder-detail, 'offset={dec-slot.offset}, width={dec-slot.count}'
+        bind encoder-detail, 'offset={enc-slot.offset}, width={enc-slot.count}'
+
+    save slot-index, add(slot-index, 1)
+
+task to-proof-fields, mark private
+  take fields, like list, like paired-codec-field
+  like list, like codec-proof-field
+
+  flex out, like list, like codec-proof-field
+    make list
+
+  walk fields
+    take field
+    flex slots, like list, like codec-proof-bit-slot
+      make list
+
+    walk field.bits
+      take slot
+      slots.push
+        make codec-proof-bit-slot
+          bind offset, slot.offset
+          bind count, slot.count
+
+    out.push
+      make codec-proof-field
+        bind name, field.name
+        bind kind, field.kind
+        bind byte-width, field.byte-width
+        bind order, field.order
+        bind bit-slots, slots
+
+  back out
+
+# Verify structural, width, endianness, and bitfield parity between
+# a paired binary `mine` decoder rule and `lace mark bytes` encoder
+# declaration, synthesizing pure-Fate `rule`/`hold`/`show linear`
+# proofs on clean verification.
+task verify-paired-binary-codec, mark roam
+  take codec, like paired-binary-codec
+  like paired-codec-verification
+
+  flex findings, like list, like paired-codec-finding
+    make list
+
+  firm encoder-mode, codec.encoder.mode
+
+  sift encoder-mode
+    case text
+      push-finding
+        bind findings, findings
+        bind code, 'codec/mode-mismatch'
+        bind field-index, -1
+        bind message, 'paired binary codec encoder must use mark bytes mode'
+        bind decoder-detail, 'binary mine'
+        bind encoder-detail, 'lace text mode'
+    case bytes
+      firm bytes-mode-verified, 0
+
+  firm lowered, lower-lace-declaration(codec.encoder)
+
+  case not(lowered.okay)
+    walk lowered.diagnostics
+      take diagnostic
+      firm mapped-code
+        fork
+          case is-equal(diagnostic.code, 'bit-overlap')
+            'codec/bit-overlap'
+          case is-equal(diagnostic.code, 'bit-out-of-range')
+            'codec/bitfield-out-of-range'
+          case is-equal(diagnostic.code, 'bit-width-invalid')
+            'codec/width-mismatch'
+          miss
+            'codec/encoder-invalid'
+
+      push-finding
+        bind findings, findings
+        bind code, mapped-code
+        bind field-index, -1
+        bind message, diagnostic.message
+        bind decoder-detail, ''
+        bind encoder-detail, diagnostic.code
+
+  firm decoder-fields, extract-decoder-fields(codec.decoder, findings)
+  firm encoder-fields, extract-encoder-fields(lowered.declaration.body)
+
+  case is-unequal(decoder-fields.length, encoder-fields.length)
+    push-finding
+      bind findings, findings
+      bind code, 'codec/field-count-mismatch'
+      bind field-index, -1
+      bind message
+        'field count mismatch: decoder reads {decoder-fields.length} fields, encoder writes {encoder-fields.length}'
+      bind decoder-detail, '{decoder-fields.length} fields'
+      bind encoder-detail, '{encoder-fields.length} fields'
+
+  firm shared-count
+    fork
+      case is-below(decoder-fields.length, encoder-fields.length)
+        decoder-fields.length
+      miss
+        encoder-fields.length
+
+  flex index, 0
+  flex fixed-bytes, 0
+
+  walk case, is-below(index, shared-count)
+    firm dec-field, decoder-fields.get(index)
+    firm enc-field, encoder-fields.get(index)
+
+    case is-above(dec-field.byte-width, 0)
+      save fixed-bytes, add(fixed-bytes, dec-field.byte-width)
+
+    fork
+      case not(kinds-are-compatible(dec-field, enc-field))
+        push-finding
+          bind findings, findings
+          bind code, 'codec/kind-mismatch'
+          bind field-index, index
+          bind message, 'field {index} kind mismatch ({dec-field.kind} vs {enc-field.kind})'
+          bind decoder-detail, dec-field.kind
+          bind encoder-detail, enc-field.kind
+      miss
+        case
+          and
+            is-above(dec-field.byte-width, 0)
+            is-above(enc-field.byte-width, 0)
+            is-unequal(dec-field.byte-width, enc-field.byte-width)
+
+          push-finding
+            bind findings, findings
+            bind code, 'codec/width-mismatch'
+            bind field-index, index
+            bind message
+              'field {index} byte width mismatch: decoder {dec-field.byte-width} vs encoder {enc-field.byte-width}'
+            bind decoder-detail, '{dec-field.byte-width} bytes'
+            bind encoder-detail, '{enc-field.byte-width} bytes'
+
+        case
+          and
+            is-equal(dec-field.kind, 'int')
+            is-unequal(dec-field.byte-width, enc-field.byte-width)
+            or(is-below(dec-field.byte-width, 0), is-below(enc-field.byte-width, 0))
+
+          push-finding
+            bind findings, findings
+            bind code, 'codec/width-mismatch'
+            bind field-index, index
+            bind message, 'field {index} fixed vs variable integer width mismatch'
+            bind decoder-detail, '{dec-field.byte-width} bytes'
+            bind encoder-detail, '{enc-field.byte-width} bytes'
+
+        case is-unequal(dec-field.order, enc-field.order)
+          push-finding
+            bind findings, findings
+            bind code, 'codec/endian-mismatch'
+            bind field-index, index
+            bind message
+              'field {index} endianness mismatch: decoder uses {dec-field.order}-endian, encoder uses {enc-field.order}-endian'
+            bind decoder-detail, '{dec-field.order}-endian'
+            bind encoder-detail, '{enc-field.order}-endian'
+
+        case and(is-equal(dec-field.kind, 'bits'), is-equal(enc-field.kind, 'bits'))
+          compare-bit-layouts
+            bind field-index, index
+            bind decoder-field, dec-field
+            bind encoder-field, enc-field
+            bind findings, findings
+
+    save index, add(index, 1)
+
+  case is-above(findings.length, 0)
+    back
+      make paired-codec-verification
+        bind okay, false
+        bind codec-name, codec.name
+        bind fixed-header-bytes, fixed-bytes
+        bind field-count, shared-count
+        bind decoder-fields, decoder-fields
+        bind encoder-fields, encoder-fields
+        bind findings, findings
+        bind proof-bundle, empty-proof-bundle(codec.name)
+        bind proofs-parsed-okay, false
+
+  firm bundle, synthesize-binary-codec-proofs(codec.name, to-proof-fields(decoder-fields))
+  firm parsed-proofs
+    parse
+      make token-source
+        bind file, '{codec.name}-proofs.fate'
+        bind text, bundle.source-text
+
+  back
+    make paired-codec-verification
+      bind okay, parsed-proofs.ok
+      bind codec-name, codec.name
+      bind fixed-header-bytes, bundle.fixed-header-bytes
+      bind field-count, decoder-fields.length
+      bind decoder-fields, decoder-fields
+      bind encoder-fields, encoder-fields
+      bind findings, findings
+      bind proof-bundle, bundle
+      bind proofs-parsed-okay, parsed-proofs.ok
+
+# Compile a binary `mine` grammar source string in zero-copy mode
+# and verify it against its paired `lace mark bytes` declaration.
+task verify-paired-binary-codec-source, mark roam
+  take codec-name, like text
+  take mine-source, like text
+  take encoder, like lace-declaration
+  like paired-codec-verification
+
+  firm compiled
+    compile-binary-grammar-zero-copy
+      bind module-name, codec-name
+      bind mine-source, mine-source
+      bind mint-source, ''
+
+  case or(not(compiled.okay), is-equal(compiled.module.rules.length, 0))
+    flex compile-findings, like list, like paired-codec-finding
+      make list
+
+    walk compiled.diagnostics
+      take diagnostic
+      push-finding
+        bind findings, compile-findings
+        bind code, 'codec/decoder-invalid'
+        bind field-index, -1
+        bind message, diagnostic.message
+        bind decoder-detail, diagnostic.code
+        bind encoder-detail, ''
+
+    case is-equal(compile-findings.length, 0)
+      push-finding
+        bind findings, compile-findings
+        bind code, 'codec/decoder-missing'
+        bind field-index, -1
+        bind message, 'binary mine source contains no decoder rules'
+        bind decoder-detail, '0 rules'
+        bind encoder-detail, ''
+
+    flex empty-fields, like list, like paired-codec-field
+      make list
+
+    back
+      make paired-codec-verification
+        bind okay, false
+        bind codec-name, codec-name
+        bind fixed-header-bytes, 0
+        bind field-count, 0
+        bind decoder-fields, empty-fields
+        bind encoder-fields, empty-fields
+        bind findings, compile-findings
+        bind proof-bundle, empty-proof-bundle(codec-name)
+        bind proofs-parsed-okay, false
+
+  firm entry-rule, compiled.module.rules.get(0)
+
+  back
+    verify-paired-binary-codec
+      make paired-binary-codec
+        bind name, codec-name
+        bind decoder, entry-rule
+        bind encoder, encoder

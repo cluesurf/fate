@@ -1,0 +1,711 @@
+# Interactive `hole` refinement for `show` proof blocks.
+#
+# Captures structured proof-state reports (`show-hole-report`)
+# whenever an author leaves a `hole` inside a `show` script, ranks
+# candidate lemmas and local hypotheses using alpha-normalized
+# signatures plus head-symbol and token overlap, serializes
+# deterministic canonical JSON, and produces compiler diagnostics
+# carrying machine-applicable `cite <lemma>` quick-fix edits.
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name hole-json-format
+  find from-number
+  find from-text
+  find make-array
+  find make-object
+  find push-item
+  find set-field
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+  find ordering
+
+load @fate/base/text
+  find contains
+  find replace-all
+  find rune-count
+  find split
+  find to-lower-case
+  find trim
+
+load @fate/compiler/check/prove/cli-discovery
+  find alpha-normalize-signature
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find edit
+  find fix
+  find marker
+  find severity
+  find span
+  find zero-span
+
+# ---- 1. Public hole refinement forms ----
+
+form hole-hypothesis-snapshot
+  link name, like text
+  link proposition-text, like text
+
+form hole-lemma-input
+  link name, like text
+  link signature-text, like text
+
+form hole-candidate-lemma
+  link lemma-name, like text
+  link signature-text, like text
+  link alpha-signature, like text
+  link score, like number
+  link match-reason, like text
+  link suggested-tactic, like text
+
+form show-hole-report
+  link hole-name, like text
+  link file, like text
+  link span, like span
+  link goal-tag, like text
+  link goal-text, like text
+  link alpha-goal, like text
+  link locals, like list, like text
+  link hypotheses, like list, like hole-hypothesis-snapshot
+  link candidate-lemmas, like list, like hole-candidate-lemma
+
+# ---- 2. Tokenization and head-symbol extraction ----
+
+task is-hole-stop-word
+  mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case ''
+      back true
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'not'
+      back true
+    case 'true'
+      back true
+    case 'false'
+      back true
+    case 'forall'
+      back true
+    case 'exists'
+      back true
+    miss
+      back false
+
+task normalize-formula-tokens
+  mark private
+  take raw-text, like text
+  like list, like text
+
+  flex cleaned, to-lower-case(raw-text)
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '('
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, ')'
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, ','
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, ':'
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '='
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '<'
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '>'
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '+'
+      bind replacement, ' + '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '*'
+      bind replacement, ' * '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '\t'
+      bind replacement, ' '
+
+  save cleaned
+    replace-all
+      bind value, cleaned
+      bind search, '\n'
+      bind replacement, ' '
+
+  firm pieces, split(cleaned, ' ')
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex output, like list, like text
+    make list
+
+  walk pieces
+    take piece
+    firm token, trim(piece)
+
+    case and(is-present(token), not(is-hole-stop-word(token)))
+      case not(seen.has(token))
+        seen.set(token, true)
+        output.push(token)
+
+      firm sub-parts, split(token, '-')
+
+      case is-above(sub-parts.length, 1)
+        walk sub-parts
+          take segment
+
+          case and(is-above(rune-count(segment), 1), not(is-hole-stop-word(segment)), not(seen.has(segment)))
+            seen.set(segment, true)
+            output.push(segment)
+
+  back output
+
+task extract-formula-head-symbol
+  mark private
+  take raw-text, like text
+  like text
+
+  firm tokens, normalize-formula-tokens(raw-text)
+
+  case is-above(tokens.length, 0)
+    back tokens.get(0)
+
+  back ''
+
+task candidate-outranks
+  mark private
+  take first, like hole-candidate-lemma
+  take second, like hole-candidate-lemma
+  like boolean
+
+  case is-above(first.score, second.score)
+    back true
+
+  case is-below(first.score, second.score)
+    back false
+
+  sift from-texts(first.lemma-name, second.lemma-name)
+    case less
+      back true
+    miss
+      back false
+
+task insert-ranked-candidate
+  mark private
+  take current, like list, like hole-candidate-lemma
+  take candidate, like hole-candidate-lemma
+  take limit, like number
+  like list, like hole-candidate-lemma
+
+  flex next-list, like list, like hole-candidate-lemma
+    make list
+  flex inserted, false
+
+  walk current
+    take existing
+
+    case and(not(inserted), candidate-outranks(candidate, existing))
+      next-list.push(candidate)
+      save inserted, true
+
+    case is-below(next-list.length, limit)
+      next-list.push(existing)
+
+  case and(not(inserted), is-below(next-list.length, limit))
+    next-list.push(candidate)
+
+  back next-list
+
+# ---- 3. Candidate ranking using alpha-normalization + head/token overlap ----
+
+task score-candidate-against-goal
+  mark private
+  take candidate-name, like text
+  take candidate-signature, like text
+  take is-local-hypothesis, like boolean
+  take goal-text, like text
+  take alpha-goal, like text
+  take goal-head, like text
+  take goal-token-set
+    like hash
+      like text
+      like boolean
+  like hole-candidate-lemma
+
+  firm alpha-candidate, alpha-normalize-signature(candidate-signature)
+  firm candidate-head, extract-formula-head-symbol(candidate-signature)
+  firm candidate-tokens, normalize-formula-tokens('{candidate-name} {candidate-signature}')
+
+  flex score, 0
+  flex reason, 'token-overlap'
+
+  case is-same(trim(candidate-signature), trim(goal-text))
+    save score, add(score, 100)
+    save reason, 'exact-match'
+
+  case and(is-present(alpha-goal), is-same(alpha-candidate, alpha-goal))
+    save score, add(score, 90)
+
+    case is-different(reason, 'exact-match')
+      save reason, 'alpha-exact'
+
+  case and(is-present(alpha-goal), is-different(alpha-candidate, alpha-goal), or(contains(alpha-candidate, alpha-goal), contains(alpha-goal, alpha-candidate)))
+    save score, add(score, 45)
+
+    case is-same(reason, 'token-overlap')
+      save reason, 'alpha-substring'
+
+  case and(is-present(goal-head), is-present(candidate-head), is-same(goal-head, candidate-head))
+    save score, add(score, 20)
+
+    case is-same(reason, 'token-overlap')
+      save reason, 'head-match'
+
+  flex overlap-count, 0
+
+  walk candidate-tokens
+    take token
+
+    case goal-token-set.has(token)
+      save overlap-count, add(overlap-count, 1)
+
+  save score, add(score, multiply(overlap-count, 5))
+
+  case goal-token-set.has(to-lower-case(candidate-name))
+    save score, add(score, 10)
+
+  case and(is-local-hypothesis, is-above(score, 0))
+    save score, add(score, 15)
+
+  back
+    make hole-candidate-lemma
+      bind lemma-name, candidate-name
+      bind signature-text, candidate-signature
+      bind alpha-signature, alpha-candidate
+      bind score, score
+      bind match-reason, reason
+      bind suggested-tactic, 'cite {candidate-name}'
+
+task rank-hole-candidates
+  take goal-text, like text
+  take hypotheses, like list, like hole-hypothesis-snapshot
+  take lemmas, like list, like hole-lemma-input
+  take top-k, like number
+    fall 5
+  like list, like hole-candidate-lemma
+
+  flex ranked, like list, like hole-candidate-lemma
+    make list
+
+  case is-maximum(top-k, 0)
+    back ranked
+
+  firm alpha-goal, alpha-normalize-signature(goal-text)
+  firm goal-head, extract-formula-head-symbol(goal-text)
+  firm goal-tokens, normalize-formula-tokens(goal-text)
+
+  flex goal-token-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk goal-tokens
+    take token
+    goal-token-set.set(token, true)
+
+  walk hypotheses
+    take hypothesis
+    firm scored
+      score-candidate-against-goal
+        bind candidate-name, hypothesis.name
+        bind candidate-signature, hypothesis.proposition-text
+        bind is-local-hypothesis, true
+        bind goal-text, goal-text
+        bind alpha-goal, alpha-goal
+        bind goal-head, goal-head
+        bind goal-token-set, goal-token-set
+
+    case is-above(scored.score, 0)
+      save ranked
+        insert-ranked-candidate
+          bind current, ranked
+          bind candidate, scored
+          bind limit, top-k
+
+  walk lemmas
+    take lemma
+    firm scored
+      score-candidate-against-goal
+        bind candidate-name, lemma.name
+        bind candidate-signature, lemma.signature-text
+        bind is-local-hypothesis, false
+        bind goal-text, goal-text
+        bind alpha-goal, alpha-goal
+        bind goal-head, goal-head
+        bind goal-token-set, goal-token-set
+
+    case is-above(scored.score, 0)
+      save ranked
+        insert-ranked-candidate
+          bind current, ranked
+          bind candidate, scored
+          bind limit, top-k
+
+  back ranked
+
+task build-show-hole-report
+  take hole-name, like text
+  take file, like text
+  take hole-span, like span
+  take goal-tag, like text
+  take goal-text, like text
+  take locals, like list, like text
+  take hypotheses, like list, like hole-hypothesis-snapshot
+  take lemmas, like list, like hole-lemma-input
+  take top-k, like number
+    fall 5
+  like show-hole-report
+
+  flex resolved-name, trim(hole-name)
+
+  case is-absent(resolved-name)
+    save resolved-name, '_hole'
+
+  firm alpha-goal, alpha-normalize-signature(goal-text)
+  firm candidates
+    rank-hole-candidates
+      bind goal-text, goal-text
+      bind hypotheses, hypotheses
+      bind lemmas, lemmas
+      bind top-k, top-k
+
+  back
+    make show-hole-report
+      bind hole-name, resolved-name
+      bind file, file
+      bind span, hole-span
+      bind goal-tag, goal-tag
+      bind goal-text, goal-text
+      bind alpha-goal, alpha-goal
+      bind locals, locals
+      bind hypotheses, hypotheses
+      bind candidate-lemmas, candidates
+
+# ---- 4. Deterministic canonical JSON encoding ----
+
+task encode-span-object
+  mark private
+  take source-span, like span
+  like unknown
+
+  flex start-object, make-object()
+
+  save start-object
+    set-field
+      bind value, start-object
+      bind key, 'column'
+      bind field, from-number(to-decimal(source-span.start.column))
+
+  save start-object
+    set-field
+      bind value, start-object
+      bind key, 'line'
+      bind field, from-number(to-decimal(source-span.start.line))
+
+  flex end-object, make-object()
+
+  save end-object
+    set-field
+      bind value, end-object
+      bind key, 'column'
+      bind field, from-number(to-decimal(source-span.end.column))
+
+  save end-object
+    set-field
+      bind value, end-object
+      bind key, 'line'
+      bind field, from-number(to-decimal(source-span.end.line))
+
+  flex out, make-object()
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'end'
+      bind field, end-object
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'start'
+      bind field, start-object
+
+  back out
+
+task encode-show-hole-object
+  take report, like show-hole-report
+  like unknown
+
+  flex locals-array, make-array()
+
+  walk report.locals
+    take local-name
+    save locals-array, push-item(locals-array, from-text(local-name))
+
+  flex hypotheses-array, make-array()
+
+  walk report.hypotheses
+    take hypothesis
+    flex item, make-object()
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'name'
+        bind field, from-text(hypothesis.name)
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'proposition'
+        bind field, from-text(hypothesis.proposition-text)
+
+    save hypotheses-array, push-item(hypotheses-array, item)
+
+  flex candidates-array, make-array()
+
+  walk report.candidate-lemmas
+    take candidate
+    flex item, make-object()
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'alphaSignature'
+        bind field, from-text(candidate.alpha-signature)
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'lemmaName'
+        bind field, from-text(candidate.lemma-name)
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'matchReason'
+        bind field, from-text(candidate.match-reason)
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'score'
+        bind field, from-number(to-decimal(candidate.score))
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'signature'
+        bind field, from-text(candidate.signature-text)
+
+    save item
+      set-field
+        bind value, item
+        bind key, 'suggestedTactic'
+        bind field, from-text(candidate.suggested-tactic)
+
+    save candidates-array, push-item(candidates-array, item)
+
+  # Strict alphabetical key ordering for deterministic JSON output.
+  flex out, make-object()
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'alphaGoal'
+      bind field, from-text(report.alpha-goal)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'candidateLemmas'
+      bind field, candidates-array
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'file'
+      bind field, from-text(report.file)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'goalTag'
+      bind field, from-text(report.goal-tag)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'goalText'
+      bind field, from-text(report.goal-text)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'holeName'
+      bind field, from-text(report.hole-name)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'hypotheses'
+      bind field, hypotheses-array
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'locals'
+      bind field, locals-array
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'span'
+      bind field, encode-span-object(report.span)
+
+  back out
+
+task encode-show-hole-json
+  take report, like show-hole-report
+  like text
+
+  firm encoded-object, encode-show-hole-object(report)
+  back hole-json-format(encoded-object)
+
+task encode-show-hole-list-json
+  take reports, like list, like show-hole-report
+  like text
+
+  flex items, make-array()
+
+  walk reports
+    take report
+    save items, push-item(items, encode-show-hole-object(report))
+
+  back hole-json-format(items)
+
+# ---- 5. Machine-applicable `diagnostic` with `cite <lemma>` `fix` edits ----
+
+task make-hole-diagnostic
+  take report, like show-hole-report
+  take hole-source-text, like text
+    fall 'hole'
+  like diagnostic
+
+  flex markers, like list, like marker
+    make list
+
+  markers.push
+    make marker
+      bind span, report.span
+      bind label, 'goal: {report.goal-text}'
+
+  flex fixes, like list, like fix
+    make list
+
+  walk report.candidate-lemmas
+    take candidate
+    flex replacement-edits, like list, like edit
+      make list
+
+    replacement-edits.push
+      make edit
+        bind span, report.span
+        bind text, candidate.suggested-tactic
+        bind was, hole-source-text
+
+    fixes.push
+      make fix
+        bind title, 'Fill hole "{report.hole-name}" with `{candidate.suggested-tactic}`'
+        bind sure, false
+        bind edits, replacement-edits
+
+  flex hint-text, 'Replace `hole` with a closing proof tactic.'
+
+  case is-above(report.candidate-lemmas.length, 0)
+    firm top-candidate, report.candidate-lemmas.get(0)
+    save hint-text, 'Try `{top-candidate.suggested-tactic}` (score {top-candidate.score}, {top-candidate.match-reason})'
+
+  flex resolved-file, report.file
+
+  case is-absent(resolved-file)
+    save resolved-file, '<show>'
+
+  firm no-rule, like maybe, like text
+    make none
+
+  back
+    make diagnostic
+      bind code, 0
+      bind rule, no-rule
+      bind name, 'proof-hole'
+      bind message, 'Unfilled proof hole "{report.hole-name}" requires goal: {report.goal-text}'
+      bind file, resolved-file
+      bind span, report.span
+      bind markers, markers
+      bind hint, hint-text
+      bind severity, make severity.error
+      bind fixes, make some, fixes

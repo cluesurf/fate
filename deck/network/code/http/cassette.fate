@@ -1,0 +1,1048 @@
+# Content-hashed deterministic HTTP cassette replay middleware and
+# outbound client built on `@fate/base/capability/cassette`
+# tamper-evident SHA-256 hash chains.
+#
+# Computes canonical SHA-256 digests over `(method, path, sorted
+# query pairs, allowlisted lowercase headers with automatic secret
+# scrubbing, raw body bytes)`, scrubs sensitive headers
+# (`authorization`, `cookie`, `set-cookie`, `x-api-key`) prior to
+# hashing and persistence, supports `record`, `replay`, `auto`, and
+# `strict-replay` modes, and fails closed on `cassette-miss` or
+# `cassette-tampered`.
+mark stable
+
+load @fate/base/bytes
+  find from-base64
+  find from-text, name bytes-from-text
+  find to-base64
+
+load @fate/base/capability/cassette
+  find cassette-entry
+  find cassette-genesis-hash
+  find cassette-verdict
+  find decode-cassette-jsonl
+  find encode-cassette-jsonl
+  find make-cassette-entry
+  find verify-cassette-chain
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name stringify-http-cassette-json
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-object
+  find is-text
+  find json-kind
+  find make-array
+  find make-object
+  find object-keys
+  find parse, name parse-http-cassette-json
+  find push-item
+  find set-field
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+  find ordering
+
+load @fate/base/text
+  find index-of
+  find rune-count
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load ./http
+  find header-pair
+  find parse-query-pairs
+  find request
+  find request-body-bytes
+  find response
+  find set-header
+
+load ./middleware
+  find http-middleware
+
+# Operating mode for HTTP cassette middleware and client.
+form http-cassette-mode
+  case http-cassette-record
+  case http-cassette-replay
+  case http-cassette-auto
+  case http-cassette-strict-replay
+
+# Fail-closed cassette error details.
+form http-cassette-error
+  case cassette-miss
+    link digest, like text
+    link method, like text
+    link path, like text
+    link message, like text
+  case cassette-tampered
+    link errors, like list, like text
+    link message, like text
+
+# Typed outcome returned by outbound `http-cassette-client`.
+form http-cassette-outcome
+  case cassette-response
+    link response, like response
+    link from-cassette, like boolean
+    link digest, like text
+  case cassette-outcome-miss
+    link digest, like text
+    link method, like text
+    link path, like text
+    link message, like text
+  case cassette-outcome-tampered
+    link errors, like list, like text
+    link message, like text
+
+# Configuration controlling header allowlisting and secret scrubbing.
+form http-cassette-options
+  link mode, like http-cassette-mode
+  link allowlisted-headers, like list, like text
+  link extra-scrubbed-headers, like list, like text
+
+# Shared in-memory HTTP cassette store holding a hash-chained journal.
+form http-cassette-store
+  mark shared
+  link options, like http-cassette-options
+  link entries, like list, like cassette-entry
+  link entries-by-digest
+    like hash
+      like text
+      like list, like cassette-entry
+  link cursors-by-digest
+    like hash
+      like text
+      like number
+  link last-hash, like text
+  link tampered, like boolean
+  link tamper-errors, like list, like text
+  link last-error, like maybe, like http-cassette-error
+
+# Outbound HTTP client wrapper combining `http-cassette-store` with a
+# downstream async transport task.
+form http-cassette-client
+  link store, like http-cassette-store
+  link transport
+    like task
+      mark async
+      take outgoing, like request
+      like response
+
+# Default allowlisted headers safe to commit into request digests.
+task default-http-cassette-options
+  take mode, like http-cassette-mode
+  like http-cassette-options
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('accept')
+  allowed.push('content-type')
+  allowed.push('x-idempotency-key')
+
+  flex extra-scrubbed, like list, like text
+    make list
+
+  back
+    make http-cassette-options
+      bind mode, mode
+      bind allowlisted-headers, allowed
+      bind extra-scrubbed-headers, extra-scrubbed
+
+# Returns `true` for sensitive credential/session headers that must
+# ALWAYS be scrubbed before hashing or persistence.
+task is-scrubbed-http-header
+  take header-name, like text
+  take extra-scrubbed, like list, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(header-name))
+
+  case
+    or
+      is-equal(lowered, 'authorization')
+      is-equal(lowered, 'proxy-authorization')
+      is-equal(lowered, 'cookie')
+      is-equal(lowered, 'set-cookie')
+      is-equal(lowered, 'x-api-key')
+      is-equal(lowered, 'api-key')
+      is-equal(lowered, 'x-auth-token')
+
+    back true
+
+  walk extra-scrubbed
+    take candidate
+
+    case is-equal(lowered, to-lower-case(trim(candidate)))
+      back true
+
+  back false
+
+task compare-header-pairs
+  mark private
+  take left, like header-pair
+  take right, like header-pair
+  like ordering
+
+  firm name-order, from-texts(left.name, right.name)
+
+  sift name-order
+    case equal
+      back from-texts(left.value, right.value)
+    case less
+      back make less
+    case greater
+      back make greater
+
+# Extract the path portion without query string from a request.
+task canonical-http-path
+  take req, like request
+  like text
+
+  firm query-at, index-of(req.path, '?')
+
+  case is-minimum(query-at, 0)
+    back
+      substring
+        bind value, req.path
+        bind start-index, 0
+        bind end-index, query-at
+
+  back req.path
+
+# Extract and sort query pairs lexicographically by `(name, value)` so
+# `?b=2&a=1` and `?a=1&b=2` canonicalize identically.
+task canonical-http-query-pairs
+  take req, like request
+  like list, like header-pair
+
+  flex pairs, like list, like header-pair
+    make list
+  firm query-at, index-of(req.path, '?')
+
+  fork
+    case is-minimum(query-at, 0)
+      firm raw-query
+        substring
+          bind value, req.path
+          bind start-index, add(query-at, 1)
+          bind end-index, rune-count(req.path)
+
+      walk parse-query-pairs(raw-query)
+        take pair
+        pairs.push(pair)
+    miss
+      fork
+        case is-above(req.query-pairs.length, 0)
+          walk req.query-pairs
+            take pair
+            pairs.push(pair)
+        miss
+          fork
+            case is-above(req.query.size, 0)
+              walk req.query.keys()
+                take key
+                pairs.push
+                  make header-pair
+                    bind name, key
+                    bind value, req.query.get-or(key, '')
+            miss
+              firm raw-query-at, index-of(req.raw-url, '?')
+
+              case is-minimum(raw-query-at, 0)
+                firm raw-query
+                  substring
+                    bind value, req.raw-url
+                    bind start-index, add(raw-query-at, 1)
+                    bind end-index, rune-count(req.raw-url)
+
+                walk parse-query-pairs(raw-query)
+                  take pair
+                  pairs.push(pair)
+
+  back sort(pairs, compare-header-pairs)
+
+# Collect allowlisted, non-scrubbed request headers normalized to
+# lowercase and sorted by `(name, value)`.
+task canonical-http-headers
+  take req, like request
+  take options, like http-cassette-options
+  like list, like header-pair
+
+  flex allow-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk options.allowlisted-headers
+    take name
+    firm lowered, to-lower-case(trim(name))
+
+    case and(is-present(lowered), not(is-scrubbed-http-header(lowered, options.extra-scrubbed-headers)))
+      allow-set.set(lowered, true)
+
+  flex kept, like list, like header-pair
+    make list
+
+  walk req.headers.keys()
+    take raw-name
+    firm lowered, to-lower-case(trim(raw-name))
+
+    case and(allow-set.has(lowered), not(is-scrubbed-http-header(lowered, options.extra-scrubbed-headers)))
+      kept.push
+        make header-pair
+          bind name, lowered
+          bind value, trim(req.headers.get-or(raw-name, ''))
+
+  back sort(kept, compare-header-pairs)
+
+# Compute the deterministic SHA-256 request digest covering
+# `(method, path, sorted query pairs, allowlisted non-scrubbed
+# lowercase headers, raw body bytes)`.
+task canonical-http-request-digest
+  take req, like request
+  take options, like http-cassette-options
+  like text
+
+  firm method-upper, to-upper-case(trim(req.method))
+  firm clean-path, canonical-http-path(req)
+  firm sorted-query, canonical-http-query-pairs(req)
+  firm sorted-headers, canonical-http-headers(req, options)
+  firm body-sha256, digest-sha256-bytes-text(request-body-bytes(req))
+
+  flex query-json, make-array()
+
+  walk sorted-query
+    take pair
+    flex item, make-array()
+    save item, push-item(item, from-text(pair.name))
+    save item, push-item(item, from-text(pair.value))
+    save query-json, push-item(query-json, item)
+
+  flex headers-json, make-array()
+
+  walk sorted-headers
+    take pair
+    flex item, make-array()
+    save item, push-item(item, from-text(pair.name))
+    save item, push-item(item, from-text(pair.value))
+    save headers-json, push-item(headers-json, item)
+
+  flex payload, make-object()
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'method'
+      bind field, from-text(method-upper)
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'path'
+      bind field, from-text(clean-path)
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'query'
+      bind field, query-json
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'headers'
+      bind field, headers-json
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'body_sha256'
+      bind field, from-text(body-sha256)
+
+  back digest-sha256-text(stringify-http-cassette-json(payload))
+
+# Serialize an HTTP response to JSON while automatically scrubbing
+# secret headers (`authorization`, `cookie`, `set-cookie`, `x-api-key`).
+task encode-http-cassette-response
+  mark private
+  take res, like response
+  take extra-scrubbed, like list, like text
+  like text
+
+  flex header-pairs, like list, like header-pair
+    make list
+
+  walk res.headers.keys()
+    take raw-name
+
+    case not(is-scrubbed-http-header(raw-name, extra-scrubbed))
+      header-pairs.push
+        make header-pair
+          bind name, raw-name
+          bind value, res.headers.get-or(raw-name, '')
+
+  firm sorted-headers, sort(header-pairs, compare-header-pairs)
+  flex headers-object, make-object()
+
+  walk sorted-headers
+    take pair
+    save headers-object
+      set-field
+        bind value, headers-object
+        bind key, pair.name
+        bind field, from-text(pair.value)
+
+  flex extra-json, make-array()
+
+  walk res.extra-headers
+    take pair
+
+    case not(is-scrubbed-http-header(pair.name, extra-scrubbed))
+      flex pair-obj, make-object()
+      save pair-obj
+        set-field
+          bind value, pair-obj
+          bind key, 'name'
+          bind field, from-text(pair.name)
+      save pair-obj
+        set-field
+          bind value, pair-obj
+          bind key, 'value'
+          bind field, from-text(pair.value)
+      save extra-json, push-item(extra-json, pair-obj)
+
+  flex has-body-bytes, false
+  flex body-base64, ''
+
+  sift res.body-bytes
+    case some
+      take raw-bytes
+      save has-body-bytes, true
+      save body-base64, to-base64(raw-bytes)
+    case none
+      code 0
+
+  flex payload, make-object()
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'status'
+      bind field, from-number(to-decimal(res.status))
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'body'
+      bind field, from-text(res.body)
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'has_body_bytes'
+      bind field, from-boolean(has-body-bytes)
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'body_base64'
+      bind field, from-text(body-base64)
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'headers'
+      bind field, headers-object
+  save payload
+    set-field
+      bind value, payload
+      bind key, 'extra_headers'
+      bind field, extra-json
+
+  back stringify-http-cassette-json(payload)
+
+task decode-http-cassette-response-unsafe
+  mark private
+  take output-json, like text
+  like response
+
+  firm parsed, parse-http-cassette-json(output-json)
+  flex status-code, 200
+  firm status-field, get-field(parsed, 'status')
+
+  case is-equal(json-kind(status-field), 'number')
+    save status-code, to-number(as-number(status-field))
+
+  flex body-text, ''
+  firm body-field, get-field(parsed, 'body')
+
+  case is-text(body-field)
+    save body-text, as-text(body-field)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+  firm headers-field, get-field(parsed, 'headers')
+
+  case is-object(headers-field)
+    walk object-keys(headers-field)
+      take header-name
+      firm header-val, get-field(headers-field, header-name)
+
+      case is-text(header-val)
+        headers.set(header-name, as-text(header-val))
+
+  flex extra-headers, like list, like header-pair
+    make list
+  firm extra-field, get-field(parsed, 'extra_headers')
+
+  case is-array(extra-field)
+    firm count, array-size(extra-field)
+    flex index, 0
+
+    walk case, is-below(index, count)
+      firm pair-obj, array-item(extra-field, index)
+
+      case is-object(pair-obj)
+        firm name-val, get-field(pair-obj, 'name')
+        firm value-val, get-field(pair-obj, 'value')
+
+        case and(is-text(name-val), is-text(value-val))
+          extra-headers.push
+            make header-pair
+              bind name, as-text(name-val)
+              bind value, as-text(value-val)
+
+      save index, add(index, 1)
+
+  flex body-bytes-maybe, like maybe, like bytes
+    make none
+  firm has-bytes-field, get-field(parsed, 'has_body_bytes')
+  firm base64-field, get-field(parsed, 'body_base64')
+
+  case and(is-boolean(has-bytes-field), as-boolean(has-bytes-field))
+    case is-text(base64-field)
+      save body-bytes-maybe
+        make some
+          bind value, from-base64(as-text(base64-field))
+
+  back
+    make response
+      bind status, status-code
+      bind body, body-text
+      bind headers, headers
+      bind extra-headers, extra-headers
+      bind body-bytes, body-bytes-maybe
+
+task decode-http-cassette-response
+  mark private
+  take output-json, like text
+  like maybe, like response
+
+  flex decoded, like maybe, like response
+    make none
+
+  fork
+    mark unsafe
+    firm answered, decode-http-cassette-response-unsafe(output-json)
+    save decoded
+      make some
+        bind value, answered
+
+  halt take
+    take problem
+    read problem
+    save decoded, make none
+
+  back decoded
+
+task index-http-cassette-entry
+  mark private
+  take store, like http-cassette-store
+  take entry, like cassette-entry
+
+  case not(store.entries-by-digest.has(entry.input-hash))
+    flex bucket, like list, like cassette-entry
+      make list
+    store.entries-by-digest.set(entry.input-hash, bucket)
+
+  firm bucket, store.entries-by-digest.get(entry.input-hash)
+  bucket.push(entry)
+
+# Create an empty `http-cassette-store`.
+task make-http-cassette-store
+  take options, like http-cassette-options
+  like http-cassette-store
+
+  flex entries, like list, like cassette-entry
+    make list
+  flex entries-by-digest
+    like hash
+      like text
+      like list, like cassette-entry
+    make hash
+  flex cursors-by-digest
+    like hash
+      like text
+      like number
+    make hash
+  flex tamper-errors, like list, like text
+    make list
+
+  back
+    make http-cassette-store
+      bind options, options
+      bind entries, entries
+      bind entries-by-digest, entries-by-digest
+      bind cursors-by-digest, cursors-by-digest
+      bind last-hash, cassette-genesis-hash()
+      bind tampered, false
+      bind tamper-errors, tamper-errors
+      bind last-error, make none
+
+# Export all recorded HTTP exchanges as tamper-evident JSONL.
+task export-http-cassette-jsonl
+  take store, like http-cassette-store
+  like text
+
+  back encode-cassette-jsonl(store.entries)
+
+# Verify hash-chain integrity across every recorded entry in `store`.
+task verify-http-cassette-store
+  take store, like http-cassette-store
+  like cassette-verdict
+
+  case store.tampered
+    back
+      make cassette-verdict
+        bind ok, false
+        bind entry-count, store.entries.length
+        bind errors, store.tamper-errors
+
+  back verify-cassette-chain(store.entries)
+
+# Load an HTTP cassette from JSONL and verify its SHA-256 hash chain.
+# Fails closed (`store.tampered = true`) on any JSON corruption or
+# 1-byte tamper so offline replay refuses tampered cassettes.
+task load-http-cassette-jsonl
+  take jsonl-text, like text
+  take options, like http-cassette-options
+  like http-cassette-store
+
+  firm store, make-http-cassette-store(options)
+  flex decoded, like list, like cassette-entry
+    make list
+  flex parse-failed, false
+  flex parse-error, ''
+
+  fork
+    mark unsafe
+    save decoded, decode-cassette-jsonl(jsonl-text)
+
+  halt take
+    take problem
+    save parse-failed, true
+    save parse-error, 'cassette jsonl decode failed: {problem.note}'
+
+  case parse-failed
+    save store.tampered, true
+    store.tamper-errors.push(parse-error)
+    save store.last-error
+      make some
+        bind value
+          make cassette-tampered
+            bind errors, store.tamper-errors
+            bind message, parse-error
+    back store
+
+  firm verdict, verify-cassette-chain(decoded)
+
+  case not(verdict.ok)
+    save store.tampered, true
+
+    walk verdict.errors
+      take error-item
+      store.tamper-errors.push(error-item)
+
+    save store.last-error
+      make some
+        bind value
+          make cassette-tampered
+            bind errors, store.tamper-errors
+            bind message, 'cassette hash-chain verification failed'
+    back store
+
+  walk decoded
+    take entry
+    store.entries.push(entry)
+    index-http-cassette-entry(store, entry)
+    save store.last-hash, entry.hash
+
+  back store
+
+task pop-http-cassette-entry
+  mark private
+  take store, like http-cassette-store
+  take digest, like text
+  like number
+
+  case not(store.entries-by-digest.has(digest))
+    back -1
+
+  firm bucket, store.entries-by-digest.get(digest)
+  firm cursor, store.cursors-by-digest.get-or(digest, 0)
+
+  case is-below(cursor, bucket.length)
+    store.cursors-by-digest.set(digest, add(cursor, 1))
+    back cursor
+
+  back -1
+
+task record-http-cassette-exchange
+  mark private
+  take store, like http-cassette-store
+  take req, like request
+  take digest, like text
+  take res, like response
+
+  firm method-upper, to-upper-case(trim(req.method))
+  firm clean-path, canonical-http-path(req)
+  firm output-json
+    encode-http-cassette-response(res, store.options.extra-scrubbed-headers)
+  firm entry
+    make-cassette-entry
+      bind sequence, store.entries.length
+      bind capability, 'http'
+      bind operation, '{method-upper} {clean-path}'
+      bind input-hash, digest
+      bind output-json, output-json
+      bind previous-hash, store.last-hash
+
+  store.entries.push(entry)
+  index-http-cassette-entry(store, entry)
+  save store.last-hash, entry.hash
+
+task execute-http-cassette-step
+  mark private
+  mark async
+  take store, like http-cassette-store
+  take req, like request
+  take next
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like http-cassette-outcome
+
+  case store.tampered
+    firm tampered-err
+      make cassette-tampered
+        bind errors, store.tamper-errors
+        bind message, 'cassette hash-chain verification failed'
+    save store.last-error
+      make some
+        bind value, tampered-err
+    back
+      make cassette-outcome-tampered
+        bind errors, store.tamper-errors
+        bind message, 'cassette hash-chain verification failed'
+
+  firm digest, canonical-http-request-digest(req, store.options)
+  firm method-upper, to-upper-case(trim(req.method))
+  firm clean-path, canonical-http-path(req)
+
+  sift store.options.mode
+    case http-cassette-record
+      firm answered, next(req, wait true)
+      record-http-cassette-exchange
+        bind store, store
+        bind req, req
+        bind digest, digest
+        bind res, answered
+      save store.last-error, make none
+
+      back
+        make cassette-response
+          bind response, answered
+          bind from-cassette, false
+          bind digest, digest
+
+    case http-cassette-strict-replay
+      firm verdict, verify-cassette-chain(store.entries)
+
+      case not(verdict.ok)
+        save store.tampered, true
+
+        walk verdict.errors
+          take error-item
+          store.tamper-errors.push(error-item)
+
+        save store.last-error
+          make some
+            bind value
+              make cassette-tampered
+                bind errors, verdict.errors
+                bind message, 'cassette hash-chain verification failed'
+
+        back
+          make cassette-outcome-tampered
+            bind errors, verdict.errors
+            bind message, 'cassette hash-chain verification failed'
+
+      firm matched-index, pop-http-cassette-entry(store, digest)
+
+      case is-minimum(matched-index, 0)
+        firm bucket, store.entries-by-digest.get(digest)
+        firm entry, bucket.get(matched-index)
+
+        sift decode-http-cassette-response(entry.output-json)
+          case some
+            take value, name replayed-response
+            save store.last-error, make none
+
+            back
+              make cassette-response
+                bind response, replayed-response
+                bind from-cassette, true
+                bind digest, digest
+          case none
+            save store.tampered, true
+            store.tamper-errors.push('corrupt cassette response payload')
+            save store.last-error
+              make some
+                bind value
+                  make cassette-tampered
+                    bind errors, store.tamper-errors
+                    bind message, 'corrupt cassette response payload'
+
+            back
+              make cassette-outcome-tampered
+                bind errors, store.tamper-errors
+                bind message, 'corrupt cassette response payload'
+
+      firm miss-message, 'cassette-miss: {method-upper} {clean-path} ({digest})'
+      save store.last-error
+        make some
+          bind value
+            make cassette-miss
+              bind digest, digest
+              bind method, method-upper
+              bind path, clean-path
+              bind message, miss-message
+
+      back
+        make cassette-outcome-miss
+          bind digest, digest
+          bind method, method-upper
+          bind path, clean-path
+          bind message, miss-message
+
+    case http-cassette-auto
+      firm matched-index, pop-http-cassette-entry(store, digest)
+
+      case is-minimum(matched-index, 0)
+        firm bucket, store.entries-by-digest.get(digest)
+        firm entry, bucket.get(matched-index)
+
+        sift decode-http-cassette-response(entry.output-json)
+          case some
+            take value, name replayed-response
+            save store.last-error, make none
+
+            back
+              make cassette-response
+                bind response, replayed-response
+                bind from-cassette, true
+                bind digest, digest
+          case none
+            save store.tampered, true
+            store.tamper-errors.push('corrupt cassette response payload')
+            back
+              make cassette-outcome-tampered
+                bind errors, store.tamper-errors
+                bind message, 'corrupt cassette response payload'
+
+      firm answered, next(req, wait true)
+      record-http-cassette-exchange
+        bind store, store
+        bind req, req
+        bind digest, digest
+        bind res, answered
+      save store.last-error, make none
+
+      back
+        make cassette-response
+          bind response, answered
+          bind from-cassette, false
+          bind digest, digest
+
+    case http-cassette-replay
+      firm matched-index, pop-http-cassette-entry(store, digest)
+
+      case is-minimum(matched-index, 0)
+        firm bucket, store.entries-by-digest.get(digest)
+        firm entry, bucket.get(matched-index)
+
+        sift decode-http-cassette-response(entry.output-json)
+          case some
+            take value, name replayed-response
+            save store.last-error, make none
+
+            back
+              make cassette-response
+                bind response, replayed-response
+                bind from-cassette, true
+                bind digest, digest
+          case none
+            save store.tampered, true
+            store.tamper-errors.push('corrupt cassette response payload')
+            back
+              make cassette-outcome-tampered
+                bind errors, store.tamper-errors
+                bind message, 'corrupt cassette response payload'
+
+      firm answered, next(req, wait true)
+      save store.last-error, make none
+
+      back
+        make cassette-response
+          bind response, answered
+          bind from-cassette, false
+          bind digest, digest
+
+# Inbound HTTP cassette middleware wrapping `next`. Fails closed
+# without invoking `next` on `cassette-miss` (status 503,
+# `X-Cassette-Error: cassette-miss`) or `cassette-tampered` (status
+# 500, `X-Cassette-Error: cassette-tampered`).
+task http-cassette-middleware
+  take store, like http-cassette-store
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-http-cassette
+          mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          firm outcome
+            execute-http-cassette-step
+              bind store, store
+              bind req, req
+              bind next, next
+              wait true
+
+          sift outcome
+            case cassette-response
+              take response, name answered
+              back answered
+            case cassette-outcome-miss
+              take message
+              firm failed
+                make response
+                  bind status, 503
+                  bind body, message
+              back
+                set-header
+                  bind res, failed
+                  bind name, 'X-Cassette-Error'
+                  bind value, 'cassette-miss'
+            case cassette-outcome-tampered
+              take message
+              firm failed
+                make response
+                  bind status, 500
+                  bind body, message
+              back
+                set-header
+                  bind res, failed
+                  bind name, 'X-Cassette-Error'
+                  bind value, 'cassette-tampered'
+
+# Bind `http-cassette-middleware(store)` directly around a downstream
+# async HTTP handler without mutating any loop capture variable.
+task wrap-http-cassette-handler
+  take store, like http-cassette-store
+  take handler
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+
+  firm layer, http-cassette-middleware(store)
+  firm run-layer, layer.run
+  firm downstream, handler
+
+  back
+    task dispatch-with-cassette
+      mark async
+      take incoming, like request
+      like response
+
+      back
+        run-layer
+          bind req, incoming
+          bind next, downstream
+          wait true
+
+# Construct an outbound HTTP cassette client wrapping `transport`.
+task make-http-cassette-client
+  take store, like http-cassette-store
+  take transport
+    like task
+      mark async
+      take outgoing, like request
+      like response
+  like http-cassette-client
+
+  back
+    make http-cassette-client
+      bind store, store
+      bind transport, transport
+
+# Send one outbound HTTP request through `client`, returning a typed
+# `http-cassette-outcome` (`cassette-response`,
+# `cassette-outcome-miss`, or `cassette-outcome-tampered`).
+task send-http-cassette-request
+  mark async
+  take client, like http-cassette-client
+  take req, like request
+  like http-cassette-outcome
+
+  back
+    execute-http-cassette-step
+      bind store, client.store
+      bind req, req
+      bind next, client.transport
+      wait true

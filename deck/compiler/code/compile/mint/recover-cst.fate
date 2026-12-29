@@ -1,0 +1,1915 @@
+# Incremental error-recovering lossless CST parser compiler (`mark recover`)
+# and persistent per-URI CST cache for declarative `mine` grammars and the
+# Fate language server.
+#
+# Compiles any declarative `mine` grammar into a synchronization-set
+# error-recovering parser producing immutable content-hashed green CSTs
+# (`@fate/grammar/cst/green`):
+#
+# - 100% lossless trivia, comment, and newline preservation:
+#   `render(cst) == source` holds unconditionally, even on broken input
+# - Synchronization-set error isolation: malformed spans are wrapped in
+#   `node-error` / `token-error` while subsequent valid declarations parse
+#   cleanly as healthy `node-block` / `node-statement` subtrees
+# - Fail-closed diagnostic reporting: malformed input always yields
+#   non-empty `recover-diagnostic` items and `ok == false`
+# - Incremental subtree reuse on edits: unchanged prefix and suffix sibling
+#   subtrees are copied verbatim via `copy-subtree` (`reused-node-count > 0`)
+#   while preserving exact structural equality with a full reparse
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find length
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/base/text/unicode
+  find from-runes
+  find to-runes
+
+load @fate/grammar/cst/green
+  find build-tree
+  find copy-subtree
+  find element-at
+  find element-kind
+  find element-width
+  find green-builder
+  find green-tree
+  find is-equal-tree
+  find is-same-kind
+  find make-builder
+  find make-token
+  find node-blank-line
+  find node-block
+  find node-comment-line
+  find node-document
+  find node-error
+  find node-statement
+  find push-node
+  find push-token
+  find render
+  find subtree-count
+  find syntax-kind
+  find token-error
+  find token-identifier
+  find token-number
+  find token-punctuation
+  find token-string
+  find trivia-comment
+  find trivia-newline
+  find trivia-whitespace
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+  find root-node
+
+load @fate/compiler/compile/mill/running
+  find mine-rule
+  find read-mine-grammar
+
+# ---- Public Forms ----
+
+# Compiled recovery specification extracted from a declarative `mine` grammar.
+form recover-grammar
+  link module-name, like text
+  link entry-rule, like text
+  link rule-names, like list, like text
+  link sync-keywords, like list, like text
+  link strict-top-level-keywords, like boolean
+
+# Structured syntax recovery diagnostic emitted on any malformed span.
+form recover-diagnostic
+  link code, like text
+  link message, like text
+  link start-offset, like number
+  link end-offset, like number
+  link line, like number
+  link recovered-with, like text
+
+# Full lossless recovering CST parse outcome.
+form recover-parse-result
+  link ok, like boolean
+  link tree, like green-tree
+  link diagnostics, like list, like recover-diagnostic
+  link error-node-count, like number
+  link valid-block-count, like number
+
+# Incremental recovering CST edit outcome with reuse telemetry.
+form recover-edit-result
+  link ok, like boolean
+  link tree, like green-tree
+  link diagnostics, like list, like recover-diagnostic
+  link error-node-count, like number
+  link valid-block-count, like number
+  link reused-node-count, like number
+  link reparsed-node-count, like number
+
+# Standalone code-generation outcome for `mark recover` mode.
+form recover-compile-result
+  link okay, like boolean
+  link grammar, like recover-grammar
+  link source-text, like text
+  link diagnostics, like list, like text
+
+# Persistent per-URI incremental lossless green CST entry kept in
+# lockstep with editor opens and edits.
+form cst-cache-entry
+  link uri, like text
+  link version, like text
+  link source-text, like text
+  link tree, like green-tree
+  link ok, like boolean
+  link diagnostics, like list, like recover-diagnostic
+  link error-node-count, like number
+  link valid-block-count, like number
+  link last-reused-nodes, like number
+  link last-reparsed-nodes, like number
+  link total-reused-nodes, like number
+  link total-reparsed-nodes, like number
+  link edit-count, like number
+
+# Observability counters for per-URI incremental CST subtree reuse.
+form cst-cache-metrics, mark shared
+  link hits, like number
+  link incremental-edits, like number
+  link reused-nodes, like number
+
+# Reusable per-URI persistent incremental green CST cache shared
+# with the Fate language server.
+form document-cst-cache, mark shared
+  link entries
+    like hash
+      like text
+      like cst-cache-entry
+  link metrics, like cst-cache-metrics
+
+# ---- Internal Line and Block Descriptor Forms ----
+
+form source-line-span
+  link start, like number
+  link end, like number
+  link content-end, like number
+  link indent, like number
+  link line-number, like number
+  link is-blank, like boolean
+  link is-comment, like boolean
+
+form line-lex-result
+  link token-indices, like list, like number
+  link first-word, like text
+  link first-kind, like text
+  link second-word, like text
+  link has-lexical-error, like boolean
+  link open-paren-delta, like number
+  link open-bracket-delta, like number
+  link open-brace-delta, like number
+  link negative-balance, like boolean
+
+form child-span-range
+  link arena-index, like number
+  link start, like number
+  link end, like number
+  link is-error, like boolean
+
+form block-parse-counters, mark shared
+  link error-node-count, like number
+  link valid-block-count, like number
+
+# ---- Character Classification Helpers ----
+
+task is-ascii-letter, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+
+task is-ascii-digit, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-identifier-start, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ascii-letter(code), is-equal(code, 95))
+
+task is-identifier-part, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-letter(code)
+      is-ascii-digit(code)
+      is-equal(code, 45)
+      is-equal(code, 95)
+
+task is-horizontal-space, mark private
+  take code, like number
+  like boolean
+
+  back or(is-equal(code, 32), is-equal(code, 9))
+
+task is-known-punctuation, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 40)
+      is-equal(code, 41)
+      is-equal(code, 91)
+      is-equal(code, 93)
+      is-equal(code, 123)
+      is-equal(code, 125)
+      is-equal(code, 44)
+      is-equal(code, 46)
+      is-equal(code, 58)
+      is-equal(code, 61)
+      is-equal(code, 43)
+      is-equal(code, 45)
+      is-equal(code, 42)
+      is-equal(code, 47)
+      is-equal(code, 60)
+      is-equal(code, 62)
+      is-equal(code, 33)
+
+task is-word-text, mark private
+  take candidate, like text
+  like boolean
+
+  firm codes, to-runes(candidate)
+
+  case is-equal(codes.length, 0)
+    back false
+
+  case not(is-identifier-start(codes.get(0)))
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, codes.length)
+    fall subtract(codes.length, index)
+
+    case not(is-identifier-part(codes.get(index)))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task slice-runes-text, mark private
+  take runes, like list, like number
+  take start, like number
+  take end, like number
+  like text
+
+  case is-minimum(start, end)
+    back ''
+
+  flex chunk, like list, like number
+    make list
+  flex index, start
+
+  walk case, is-below(index, end)
+    fall subtract(end, index)
+    chunk.push(get(runes, index))
+    save index, add(index, 1)
+
+  back from-runes(chunk)
+
+# ---- Grammar Compilation via `read-mine-grammar` ----
+
+task add-unique-word, mark private
+  take target, like list, like text
+  take seen, like hash text, boolean
+  take word, like text
+
+  case and(is-present(word), not(seen.has(word)))
+    seen.set(word, true)
+    target.push(word)
+
+# roam-reason: structural recursion over finite mine-rule grammar AST
+task collect-mine-rule-keywords, mark private
+  mark roam
+  take rule, like mine-rule
+  take keywords, like list, like text
+  take seen, like hash text, boolean
+
+  sift rule
+    case term
+      take word
+      take children
+
+      sift word
+        case some
+          take literal
+          case is-word-text(literal)
+            add-unique-word
+              bind target, keywords
+              bind seen, seen
+              bind word, literal
+        case none
+          firm anonymous-term, 0
+
+      walk children
+        take child
+        collect-mine-rule-keywords
+          bind rule, child
+          bind keywords, keywords
+          bind seen, seen
+    case open
+      take children
+
+      walk children
+        take child
+        collect-mine-rule-keywords
+          bind rule, child
+          bind keywords, keywords
+          bind seen, seen
+    case maybe
+      take children
+
+      walk children
+        take child
+        collect-mine-rule-keywords
+          bind rule, child
+          bind keywords, keywords
+          bind seen, seen
+    case list
+      take children
+
+      walk children
+        take child
+        collect-mine-rule-keywords
+          bind rule, child
+          bind keywords, keywords
+          bind seen, seen
+    case any
+      take children
+
+      walk children
+        take child
+        collect-mine-rule-keywords
+          bind rule, child
+          bind keywords, keywords
+          bind seen, seen
+    case text
+      firm ignored-text-rule, 0
+    case code
+      firm ignored-code-rule, 0
+    case path
+      firm ignored-path-rule, 0
+    case node
+      firm ignored-node-rule, 0
+    case word
+      firm ignored-word-rule, 0
+    case form
+      firm ignored-form-rule, 0
+
+# Default synchronization keywords for Fate source documents in the LSP.
+task default-fate-recover-grammar
+  like recover-grammar
+
+  flex rules, like list, like text
+    make list
+  rules.push('program')
+
+  flex keywords, like list, like text
+    make list
+  keywords.push('load')
+  keywords.push('form')
+  keywords.push('task')
+  keywords.push('lace')
+  keywords.push('mine')
+  keywords.push('mint')
+  keywords.push('rule')
+  keywords.push('test')
+  keywords.push('mold')
+  keywords.push('mask')
+  keywords.push('suit')
+  keywords.push('tree')
+  keywords.push('fuse')
+  keywords.push('view')
+  keywords.push('look')
+  keywords.push('hook')
+  keywords.push('tool')
+  keywords.push('deck')
+  keywords.push('firm')
+  keywords.push('flex')
+  keywords.push('mark')
+  keywords.push('zone')
+  keywords.push('read')
+  keywords.push('work')
+
+  back
+    make recover-grammar
+      bind module-name, 'fate'
+      bind entry-rule, 'program'
+      bind rule-names, rules
+      bind sync-keywords, keywords
+      bind strict-top-level-keywords, true
+
+# Check whether raw `mine` grammar source declares `mark recover`.
+task has-recover-directive
+  take mine-source, like text
+  like boolean
+
+  back contains(mine-source, 'mark recover')
+
+# Compile a declarative `mine` grammar CST into a `recover-grammar`
+# using the compiler's canonical `read-mine-grammar` mill reader.
+task compile-recover-grammar-tree
+  take module-name, like text
+  take tree, like root-node
+  like recover-grammar
+
+  firm table, read-mine-grammar(tree)
+  flex rule-names, like list, like text
+    make list
+  flex seen-rules, like hash text, boolean
+    make hash
+  flex sync-keywords, like list, like text
+    make list
+  flex seen-keywords, like hash text, boolean
+    make hash
+
+  walk table.keys()
+    take rule-name
+    add-unique-word
+      bind target, rule-names
+      bind seen, seen-rules
+      bind word, rule-name
+    firm entries, table.get(rule-name)
+
+    walk entries
+      take rule-item
+      collect-mine-rule-keywords
+        bind rule, rule-item
+        bind keywords, sync-keywords
+        bind seen, seen-keywords
+
+  flex entry-rule, module-name
+
+  case is-above(rule-names.length, 0)
+    save entry-rule, rule-names.get(0)
+
+  back
+    make recover-grammar
+      bind module-name, module-name
+      bind entry-rule, entry-rule
+      bind rule-names, rule-names
+      bind sync-keywords, sync-keywords
+      bind strict-top-level-keywords, is-above(sync-keywords.length, 0)
+
+# Compile a declarative `mine` grammar source string into a `recover-grammar`.
+task compile-recover-grammar
+  take module-name, like text
+  take mine-source, like text
+  like recover-grammar
+
+  firm parsed
+    parse
+      make token-source
+        bind file, '{module-name}/mine.fate'
+        bind text, mine-source
+
+  case not(parsed.ok)
+    flex empty-rules, like list, like text
+      make list
+    flex empty-keywords, like list, like text
+      make list
+
+    back
+      make recover-grammar
+        bind module-name, module-name
+        bind entry-rule, module-name
+        bind rule-names, empty-rules
+        bind sync-keywords, empty-keywords
+        bind strict-top-level-keywords, false
+
+  back compile-recover-grammar-tree(module-name, parsed.tree)
+
+# ---- Lossless Line Splitting & Tokenization ----
+
+task split-source-lines, mark private
+  take runes, like list, like number
+  take range-start, like number
+  take range-end, like number
+  take initial-line-number, like number
+  like list, like source-line-span
+
+  flex lines, like list, like source-line-span
+    make list
+  flex cursor, range-start
+  flex line-number, initial-line-number
+
+  walk case, is-below(cursor, range-end)
+    fall subtract(range-end, cursor)
+    firm line-start, cursor
+    flex indent-count, 0
+    flex scan-indent, cursor
+
+    walk case
+      fall subtract(range-end, scan-indent)
+      and(is-below(scan-indent, range-end), is-horizontal-space(get(runes, scan-indent)))
+
+      save indent-count, add(indent-count, 1)
+      save scan-indent, add(scan-indent, 1)
+
+    flex scan-end, scan-indent
+
+    walk case
+      fall subtract(range-end, scan-end)
+      and
+        is-below(scan-end, range-end)
+        is-unequal(get(runes, scan-end), 10)
+        is-unequal(get(runes, scan-end), 13)
+
+      save scan-end, add(scan-end, 1)
+
+    firm content-end, scan-end
+    flex line-end, content-end
+
+    case is-below(line-end, range-end)
+      firm term-code, get(runes, line-end)
+
+      fork
+        case is-equal(term-code, 13)
+          save line-end, add(line-end, 1)
+
+          case and(is-below(line-end, range-end), is-equal(get(runes, line-end), 10))
+            save line-end, add(line-end, 1)
+        case is-equal(term-code, 10)
+          save line-end, add(line-end, 1)
+        miss
+          firm no-newline, 0
+
+    firm is-blank, is-equal(scan-indent, content-end)
+    firm is-comment
+      and
+        not(is-blank)
+        is-equal(get(runes, scan-indent), 35)
+
+    lines.push
+      make source-line-span
+        bind start, line-start
+        bind end, line-end
+        bind content-end, content-end
+        bind indent, indent-count
+        bind line-number, line-number
+        bind is-blank, is-blank
+        bind is-comment, is-comment
+
+    save cursor, line-end
+    save line-number, add(line-number, 1)
+
+  back lines
+
+task emit-token, mark private
+  take builder, like green-builder
+  take kind, like syntax-kind
+  take content, like text
+  like number
+
+  firm token
+    make-token
+      bind kind, kind
+      bind text, content
+
+  back push-token(builder, token)
+
+task lex-line-lossless, mark private
+  take builder, like green-builder
+  take runes, like list, like number
+  take line, like source-line-span
+  take diagnostics, like list, like recover-diagnostic
+  like line-lex-result
+
+  flex token-indices, like list, like number
+    make list
+  flex first-word, ''
+  flex first-kind, ''
+  flex second-word, ''
+  flex has-lexical-error, false
+  flex paren-delta, 0
+  flex bracket-delta, 0
+  flex brace-delta, 0
+  flex negative-balance, false
+  flex cursor, line.start
+
+  walk case, is-below(cursor, line.content-end)
+    fall subtract(line.content-end, cursor)
+    firm code, get(runes, cursor)
+
+    fork
+      case is-horizontal-space(code)
+        firm start-ws, cursor
+
+        walk case
+          fall subtract(line.content-end, cursor)
+          and(is-below(cursor, line.content-end), is-horizontal-space(get(runes, cursor)))
+
+          save cursor, add(cursor, 1)
+
+        firm ws-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-ws
+            bind end, cursor
+        token-indices.push
+          emit-token
+            bind builder, builder
+            bind kind, make trivia-whitespace
+            bind content, ws-text
+
+      case is-equal(code, 35)
+        firm start-comment, cursor
+        save cursor, line.content-end
+        firm comment-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-comment
+            bind end, cursor
+        token-indices.push
+          emit-token
+            bind builder, builder
+            bind kind, make trivia-comment
+            bind content, comment-text
+
+      case or(is-equal(code, 39), is-equal(code, 34))
+        firm quote-code, code
+        firm start-str, cursor
+        save cursor, add(cursor, 1)
+        flex closed, false
+
+        walk case, is-below(cursor, line.content-end)
+          fall subtract(line.content-end, cursor)
+          firm inner-code, get(runes, cursor)
+
+          fork
+            case and(is-equal(inner-code, 92), is-below(add(cursor, 1), line.content-end))
+              save cursor, add(cursor, 2)
+            case is-equal(inner-code, quote-code)
+              save cursor, add(cursor, 1)
+              save closed, true
+              halt
+            miss
+              save cursor, add(cursor, 1)
+
+        firm literal-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-str
+            bind end, cursor
+
+        fork
+          case closed
+            token-indices.push
+              emit-token
+                bind builder, builder
+                bind kind, make token-string
+                bind content, literal-text
+
+            case is-absent(first-kind)
+              save first-kind, 'string'
+              save first-word, literal-text
+          miss
+            save has-lexical-error, true
+            token-indices.push
+              emit-token
+                bind builder, builder
+                bind kind, make token-error
+                bind content, literal-text
+            diagnostics.push
+              make recover-diagnostic
+                bind code, 'recover/unclosed-string'
+                bind message, 'unclosed string literal on line {line.line-number}'
+                bind start-offset, start-str
+                bind end-offset, cursor
+                bind line, line.line-number
+                bind recovered-with, 'node-error'
+
+            case is-absent(first-kind)
+              save first-kind, 'error'
+              save first-word, literal-text
+
+      case is-identifier-start(code)
+        firm start-ident, cursor
+        save cursor, add(cursor, 1)
+
+        walk case
+          fall subtract(line.content-end, cursor)
+          and(is-below(cursor, line.content-end), is-identifier-part(get(runes, cursor)))
+
+          save cursor, add(cursor, 1)
+
+        firm word-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-ident
+            bind end, cursor
+        token-indices.push
+          emit-token
+            bind builder, builder
+            bind kind, make token-identifier
+            bind content, word-text
+
+        fork
+          case is-absent(first-kind)
+            save first-kind, 'identifier'
+            save first-word, word-text
+          case is-absent(second-word)
+            save second-word, word-text
+          miss
+            firm already-captured, 0
+
+      case is-ascii-digit(code)
+        firm start-num, cursor
+        save cursor, add(cursor, 1)
+
+        walk case
+          fall subtract(line.content-end, cursor)
+          and
+            is-below(cursor, line.content-end)
+            or(is-ascii-digit(get(runes, cursor)), is-equal(get(runes, cursor), 46))
+
+          save cursor, add(cursor, 1)
+
+        firm number-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-num
+            bind end, cursor
+        token-indices.push
+          emit-token
+            bind builder, builder
+            bind kind, make token-number
+            bind content, number-text
+
+        case is-absent(first-kind)
+          save first-kind, 'number'
+          save first-word, number-text
+
+      case is-known-punctuation(code)
+        firm start-punct, cursor
+        save cursor, add(cursor, 1)
+        firm punct-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-punct
+            bind end, cursor
+        token-indices.push
+          emit-token
+            bind builder, builder
+            bind kind, make token-punctuation
+            bind content, punct-text
+
+        sift code
+          case 40
+            save paren-delta, add(paren-delta, 1)
+          case 41
+            save paren-delta, subtract(paren-delta, 1)
+            case is-below(paren-delta, 0)
+              save negative-balance, true
+          case 91
+            save bracket-delta, add(bracket-delta, 1)
+          case 93
+            save bracket-delta, subtract(bracket-delta, 1)
+            case is-below(bracket-delta, 0)
+              save negative-balance, true
+          case 123
+            save brace-delta, add(brace-delta, 1)
+          case 125
+            save brace-delta, subtract(brace-delta, 1)
+            case is-below(brace-delta, 0)
+              save negative-balance, true
+          miss
+            firm neutral-punct, 0
+
+        case is-absent(first-kind)
+          save first-kind, 'punctuation'
+          save first-word, punct-text
+
+      miss
+        firm start-bad, cursor
+        save cursor, add(cursor, 1)
+
+        walk case
+          fall subtract(line.content-end, cursor)
+          and
+            is-below(cursor, line.content-end)
+            not(is-horizontal-space(get(runes, cursor)))
+            not(is-identifier-start(get(runes, cursor)))
+            not(is-ascii-digit(get(runes, cursor)))
+            not(is-known-punctuation(get(runes, cursor)))
+            is-unequal(get(runes, cursor), 35)
+            is-unequal(get(runes, cursor), 39)
+            is-unequal(get(runes, cursor), 34)
+
+          save cursor, add(cursor, 1)
+
+        firm bad-text
+          slice-runes-text
+            bind runes, runes
+            bind start, start-bad
+            bind end, cursor
+        save has-lexical-error, true
+        token-indices.push
+          emit-token
+            bind builder, builder
+            bind kind, make token-error
+            bind content, bad-text
+        diagnostics.push
+          make recover-diagnostic
+            bind code, 'recover/invalid-token'
+            bind message, 'unexpected token `{bad-text}` on line {line.line-number}'
+            bind start-offset, start-bad
+            bind end-offset, cursor
+            bind line, line.line-number
+            bind recovered-with, 'node-error'
+
+        case is-absent(first-kind)
+          save first-kind, 'error'
+          save first-word, bad-text
+
+  case is-below(line.content-end, line.end)
+    firm newline-text
+      slice-runes-text
+        bind runes, runes
+        bind start, line.content-end
+        bind end, line.end
+    token-indices.push
+      emit-token
+        bind builder, builder
+        bind kind, make trivia-newline
+        bind content, newline-text
+
+  back
+    make line-lex-result
+      bind token-indices, token-indices
+      bind first-word, first-word
+      bind first-kind, first-kind
+      bind second-word, second-word
+      bind has-lexical-error, has-lexical-error
+      bind open-paren-delta, paren-delta
+      bind open-bracket-delta, bracket-delta
+      bind open-brace-delta, brace-delta
+      bind negative-balance, negative-balance
+
+task keyword-in-sync-set, mark private
+  take grammar, like recover-grammar
+  take word, like text
+  like boolean
+
+  case is-absent(word)
+    back false
+
+  walk grammar.sync-keywords
+    take candidate
+
+    case is-equal(candidate, word)
+      back true
+
+  back false
+
+task line-starts-sync-declaration, mark private
+  take grammar, like recover-grammar
+  take runes, like list, like number
+  take line, like source-line-span
+  like boolean
+
+  case or(line.is-blank, line.is-comment)
+    back false
+
+  case is-above(line.indent, 0)
+    back false
+
+  firm start, add(line.start, line.indent)
+
+  case not(is-below(start, line.content-end))
+    back false
+
+  case not(is-identifier-start(get(runes, start)))
+    back false
+
+  flex end-word, add(start, 1)
+
+  walk case
+    fall subtract(line.content-end, end-word)
+    and(is-below(end-word, line.content-end), is-identifier-part(get(runes, end-word)))
+
+    save end-word, add(end-word, 1)
+
+  firm head-word
+    slice-runes-text
+      bind runes, runes
+      bind start, start
+      bind end, end-word
+
+  case not(grammar.strict-top-level-keywords)
+    back true
+
+  back keyword-in-sync-set(grammar, head-word)
+
+# ---- Block-Level Lossless Recovering Parser ----
+
+task parse-lines-recovering, mark private
+  take builder, like green-builder
+  take grammar, like recover-grammar
+  take runes, like list, like number
+  take range-start, like number
+  take range-end, like number
+  take initial-line-number, like number
+  take diagnostics, like list, like recover-diagnostic
+  take counters, like block-parse-counters
+  like list, like number
+
+  firm lines
+    split-source-lines
+      bind runes, runes
+      bind range-start, range-start
+      bind range-end, range-end
+      bind initial-line-number, initial-line-number
+  flex doc-children, like list, like number
+    make list
+  firm total-lines, lines.length
+  flex index, 0
+
+  walk case, is-below(index, total-lines)
+    fall subtract(total-lines, index)
+    firm current-line, lines.get(index)
+
+    fork
+      case current-line.is-blank
+        firm lexed
+          lex-line-lossless
+            bind builder, builder
+            bind runes, runes
+            bind line, current-line
+            bind diagnostics, diagnostics
+        doc-children.push
+          push-node
+            bind builder, builder
+            bind kind, make node-blank-line
+            bind children, lexed.token-indices
+        save index, add(index, 1)
+
+      case current-line.is-comment
+        firm lexed
+          lex-line-lossless
+            bind builder, builder
+            bind runes, runes
+            bind line, current-line
+            bind diagnostics, diagnostics
+        doc-children.push
+          push-node
+            bind builder, builder
+            bind kind, make node-comment-line
+            bind children, lexed.token-indices
+        save index, add(index, 1)
+
+      miss
+        firm block-start-index, index
+        firm header-lex
+          lex-line-lossless
+            bind builder, builder
+            bind runes, runes
+            bind line, current-line
+            bind diagnostics, diagnostics
+        flex block-has-error, header-lex.has-lexical-error
+        flex paren-balance, header-lex.open-paren-delta
+        flex bracket-balance, header-lex.open-bracket-delta
+        flex brace-balance, header-lex.open-brace-delta
+
+        case header-lex.negative-balance
+          save block-has-error, true
+
+        fork
+          case is-unequal(header-lex.first-kind, 'identifier')
+            save block-has-error, true
+
+            case not(header-lex.has-lexical-error)
+              diagnostics.push
+                make recover-diagnostic
+                  bind code, 'recover/unexpected-head'
+                  bind message
+                    'expected declaration keyword on line {current-line.line-number}, found `{header-lex.first-word}`'
+                  bind start-offset, current-line.start
+                  bind end-offset, current-line.content-end
+                  bind line, current-line.line-number
+                  bind recovered-with, 'node-error'
+          case and(grammar.strict-top-level-keywords, not(keyword-in-sync-set(grammar, header-lex.first-word)))
+            save block-has-error, true
+            diagnostics.push
+              make recover-diagnostic
+                bind code, 'recover/unexpected-head'
+                bind message
+                  'unrecognized declaration `{header-lex.first-word}` on line {current-line.line-number}'
+                bind start-offset, current-line.start
+                bind end-offset, current-line.content-end
+                bind line, current-line.line-number
+                bind recovered-with, 'node-error'
+          miss
+            firm valid-header-head, 0
+
+        flex block-children, like list, like number
+          make list
+        firm header-stmt
+          push-node
+            bind builder, builder
+            bind kind, make node-statement
+            bind children, header-lex.token-indices
+        block-children.push(header-stmt)
+        save index, add(index, 1)
+
+        walk case, is-below(index, total-lines)
+          fall subtract(total-lines, index)
+          firm next-line, lines.get(index)
+
+          case or(next-line.is-blank, next-line.is-comment)
+            halt
+
+          firm belongs-by-indent, is-above(next-line.indent, current-line.indent)
+          firm starts-sync
+            line-starts-sync-declaration
+              bind grammar, grammar
+              bind runes, runes
+              bind line, next-line
+          firm belongs-by-sync-recovery, and(block-has-error, not(starts-sync))
+
+          case not(or(belongs-by-indent, belongs-by-sync-recovery))
+            halt
+
+          firm child-lex
+            lex-line-lossless
+              bind builder, builder
+              bind runes, runes
+              bind line, next-line
+              bind diagnostics, diagnostics
+
+          case or(child-lex.has-lexical-error, child-lex.negative-balance)
+            save block-has-error, true
+
+          save paren-balance, add(paren-balance, child-lex.open-paren-delta)
+          save bracket-balance, add(bracket-balance, child-lex.open-bracket-delta)
+          save brace-balance, add(brace-balance, child-lex.open-brace-delta)
+
+          case or(is-below(paren-balance, 0), is-below(bracket-balance, 0), is-below(brace-balance, 0))
+            save block-has-error, true
+
+          firm child-kind
+            fork
+              case child-lex.has-lexical-error
+                make node-error
+              miss
+                make node-statement
+          block-children.push
+            push-node
+              bind builder, builder
+              bind kind, child-kind
+              bind children, child-lex.token-indices
+          save index, add(index, 1)
+
+        firm last-line, lines.get(subtract(index, 1))
+
+        case
+          or
+            is-unequal(paren-balance, 0)
+            is-unequal(bracket-balance, 0)
+            is-unequal(brace-balance, 0)
+
+          save block-has-error, true
+          diagnostics.push
+            make recover-diagnostic
+              bind code, 'recover/unbalanced-delimiter'
+              bind message
+                'unbalanced delimiter in block starting on line {current-line.line-number}'
+              bind start-offset, current-line.start
+              bind end-offset, last-line.content-end
+              bind line, current-line.line-number
+              bind recovered-with, 'node-error'
+
+        fork
+          case block-has-error
+            save counters.error-node-count, add(counters.error-node-count, 1)
+            doc-children.push
+              push-node
+                bind builder, builder
+                bind kind, make node-error
+                bind children, block-children
+          miss
+            save counters.valid-block-count, add(counters.valid-block-count, 1)
+
+            fork
+              case is-equal(subtract(index, block-start-index), 1)
+                doc-children.push(header-stmt)
+              miss
+                doc-children.push
+                  push-node
+                    bind builder, builder
+                    bind kind, make node-block
+                    bind children, block-children
+
+  back doc-children
+
+# ---- Public Lossless Recovering Parse & Incremental Edit API ----
+
+# Parse `source` losslessly under `grammar`, isolating malformed
+# spans in `node-error` while preserving 100% of trivia and bytes.
+task parse-recovering-cst
+  take grammar, like recover-grammar
+  take source, like text
+  like recover-parse-result
+
+  firm runes, to-runes(source)
+  firm builder, make-builder()
+  flex diagnostics, like list, like recover-diagnostic
+    make list
+  firm counters
+    make block-parse-counters
+      bind error-node-count, 0
+      bind valid-block-count, 0
+  firm doc-children
+    parse-lines-recovering
+      bind builder, builder
+      bind grammar, grammar
+      bind runes, runes
+      bind range-start, 0
+      bind range-end, runes.length
+      bind initial-line-number, 1
+      bind diagnostics, diagnostics
+      bind counters, counters
+  firm root-index
+    push-node
+      bind builder, builder
+      bind kind, make node-document
+      bind children, doc-children
+  firm tree, build-tree(builder, root-index)
+  firm is-clean, and(is-equal(diagnostics.length, 0), is-equal(counters.error-node-count, 0))
+
+  back
+    make recover-parse-result
+      bind ok, is-clean
+      bind tree, tree
+      bind diagnostics, diagnostics
+      bind error-node-count, counters.error-node-count
+      bind valid-block-count, counters.valid-block-count
+
+task collect-document-child-ranges, mark private
+  take tree, like green-tree
+  like list, like child-span-range
+
+  flex ranges, like list, like child-span-range
+    make list
+
+  sift element-at(tree, tree.root-index)
+    case some
+      take root-element
+
+      sift root-element
+        case element-node
+          take root-node
+          flex offset, 0
+
+          walk root-node.children
+            take child-index
+
+            sift element-at(tree, child-index)
+              case some
+                take child-element
+                firm width, element-width(child-element)
+                firm is-err, is-same-kind(element-kind(child-element), make node-error)
+                ranges.push
+                  make child-span-range
+                    bind arena-index, child-index
+                    bind start, offset
+                    bind end, add(offset, width)
+                    bind is-error, is-err
+                save offset, add(offset, width)
+              case none
+                firm missing-child, 0
+        case element-token
+          firm unexpected-token-root, 0
+    case none
+      firm empty-root, 0
+
+  back ranges
+
+task splice-runes, mark private
+  take old-runes, like list, like number
+  take start, like number
+  take end, like number
+  take replacement-runes, like list, like number
+  like list, like number
+
+  flex out, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, start)
+    fall subtract(start, index)
+    out.push(get(old-runes, index))
+    save index, add(index, 1)
+
+  walk replacement-runes
+    take code
+    out.push(code)
+
+  save index, end
+
+  walk case, is-below(index, old-runes.length)
+    fall subtract(old-runes.length, index)
+    out.push(get(old-runes, index))
+    save index, add(index, 1)
+
+  back out
+
+task count-newlines-in-range, mark private
+  take runes, like list, like number
+  take start, like number
+  take end, like number
+  like number
+
+  flex count, 0
+  flex index, start
+
+  walk case, is-below(index, end)
+    fall subtract(end, index)
+
+    case is-equal(get(runes, index), 10)
+      save count, add(count, 1)
+
+    save index, add(index, 1)
+
+  back count
+
+task range-contains-newline, mark private
+  take runes, like list, like number
+  take start, like number
+  take end, like number
+  like boolean
+
+  flex index, start
+
+  walk case, is-below(index, end)
+    fall subtract(end, index)
+    firm code, get(runes, index)
+
+    case or(is-equal(code, 10), is-equal(code, 13))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Incrementally apply a rune edit `[start, end) -> replacement` to
+# `prior-tree`, reusing unchanged prefix and suffix green subtrees
+# while preserving exact structural equivalence to a full reparse.
+task edit-recovering-cst
+  take grammar, like recover-grammar
+  take prior-tree, like green-tree
+  take start, like number
+  take end, like number
+  take replacement, like text
+  like recover-edit-result
+
+  firm old-source, render(prior-tree)
+  firm old-runes, to-runes(old-source)
+  firm old-length, old-runes.length
+  flex clamped-start, start
+
+  case is-below(clamped-start, 0)
+    save clamped-start, 0
+  case is-above(clamped-start, old-length)
+    save clamped-start, old-length
+
+  flex clamped-end, end
+
+  case is-below(clamped-end, clamped-start)
+    save clamped-end, clamped-start
+  case is-above(clamped-end, old-length)
+    save clamped-end, old-length
+
+  firm replacement-runes, to-runes(replacement)
+  firm new-runes
+    splice-runes
+      bind old-runes, old-runes
+      bind start, clamped-start
+      bind end, clamped-end
+      bind replacement-runes, replacement-runes
+  firm delta, subtract(replacement-runes.length, subtract(clamped-end, clamped-start))
+  firm ranges, collect-document-child-ranges(prior-tree)
+  firm total-children, ranges.length
+
+  case is-equal(total-children, 0)
+    firm fresh, parse-recovering-cst(grammar, from-runes(new-runes))
+
+    back
+      make recover-edit-result
+        bind ok, fresh.ok
+        bind tree, fresh.tree
+        bind diagnostics, fresh.diagnostics
+        bind error-node-count, fresh.error-node-count
+        bind valid-block-count, fresh.valid-block-count
+        bind reused-node-count, 0
+        bind reparsed-node-count, subtree-count(fresh.tree, fresh.tree.root-index)
+
+  flex left-bound, 0
+
+  walk case, is-below(left-bound, total-children)
+    fall subtract(total-children, left-bound)
+    firm item, ranges.get(left-bound)
+
+    case is-below(item.end, clamped-start)
+      save left-bound, add(left-bound, 1)
+    case not(is-below(item.end, clamped-start))
+      halt
+
+  flex right-bound, left-bound
+
+  walk case, is-below(right-bound, total-children)
+    fall subtract(total-children, right-bound)
+    firm item, ranges.get(right-bound)
+
+    case is-above(item.start, clamped-end)
+      halt
+
+    save right-bound, add(right-bound, 1)
+
+  firm old-has-newline
+    range-contains-newline
+      bind runes, old-runes
+      bind start, clamped-start
+      bind end, clamped-end
+  firm rep-has-newline
+    range-contains-newline
+      bind runes, replacement-runes
+      bind start, 0
+      bind end, replacement-runes.length
+  firm touches-newline, or(old-has-newline, rep-has-newline)
+
+  case and(is-above(left-bound, 0), or(touches-newline, is-equal(left-bound, right-bound)))
+    save left-bound, subtract(left-bound, 1)
+
+  case is-above(left-bound, 0)
+    firm prior-sibling, ranges.get(subtract(left-bound, 1))
+
+    case or(prior-sibling.is-error, is-equal(prior-sibling.end, clamped-start))
+      save left-bound, subtract(left-bound, 1)
+
+  case and(is-below(right-bound, total-children), or(touches-newline, is-equal(left-bound, right-bound)))
+    save right-bound, add(right-bound, 1)
+
+  case is-below(right-bound, total-children)
+    firm next-sibling, ranges.get(right-bound)
+
+    case or(next-sibling.is-error, is-equal(next-sibling.start, clamped-end))
+      save right-bound, add(right-bound, 1)
+
+  firm builder, make-builder()
+  flex out-children, like list, like number
+    make list
+  flex diagnostics, like list, like recover-diagnostic
+    make list
+  firm counters
+    make block-parse-counters
+      bind error-node-count, 0
+      bind valid-block-count, 0
+  flex reused-count, 0
+  flex reparsed-count, 0
+
+  flex prefix-index, 0
+
+  walk case, is-below(prefix-index, left-bound)
+    fall subtract(left-bound, prefix-index)
+    firm item, ranges.get(prefix-index)
+    firm copied
+      copy-subtree
+        bind builder, builder
+        bind source-tree, prior-tree
+        bind source-index, item.arena-index
+    out-children.push(copied)
+    save reused-count, add(reused-count, subtree-count(prior-tree, item.arena-index))
+
+    sift element-at(prior-tree, item.arena-index)
+      case some
+        take element
+        firm kind, element-kind(element)
+
+        fork
+          case is-same-kind(kind, make node-error)
+            save counters.error-node-count, add(counters.error-node-count, 1)
+            firm before-newlines
+              count-newlines-in-range
+                bind runes, new-runes
+                bind start, 0
+                bind end, item.start
+            firm line-num, add(before-newlines, 1)
+            diagnostics.push
+              make recover-diagnostic
+                bind code, 'recover/error-node'
+                bind message, 'preserved error span on line {line-num}'
+                bind start-offset, item.start
+                bind end-offset, item.end
+                bind line, line-num
+                bind recovered-with, 'node-error'
+          case or(is-same-kind(kind, make node-block), is-same-kind(kind, make node-statement))
+            save counters.valid-block-count, add(counters.valid-block-count, 1)
+          miss
+            firm trivia-line, 0
+      case none
+        firm missing-prefix, 0
+
+    save prefix-index, add(prefix-index, 1)
+
+  firm region-start
+    fork
+      case is-below(left-bound, total-children)
+        ranges.get(left-bound).start
+      miss
+        old-length
+  firm region-old-end
+    fork
+      case is-above(right-bound, 0)
+        ranges.get(subtract(right-bound, 1)).end
+      miss
+        0
+  firm region-new-end, add(region-old-end, delta)
+  firm region-newlines
+    count-newlines-in-range
+      bind runes, new-runes
+      bind start, 0
+      bind end, region-start
+  firm region-line, add(region-newlines, 1)
+  firm before-elements, length(builder.elements)
+  firm reparsed-children
+    parse-lines-recovering
+      bind builder, builder
+      bind grammar, grammar
+      bind runes, new-runes
+      bind range-start, region-start
+      bind range-end, region-new-end
+      bind initial-line-number, region-line
+      bind diagnostics, diagnostics
+      bind counters, counters
+  save reparsed-count, subtract(length(builder.elements), before-elements)
+
+  walk reparsed-children
+    take child-index
+    out-children.push(child-index)
+
+  flex suffix-index, right-bound
+
+  walk case, is-below(suffix-index, total-children)
+    fall subtract(total-children, suffix-index)
+    firm item, ranges.get(suffix-index)
+    firm copied
+      copy-subtree
+        bind builder, builder
+        bind source-tree, prior-tree
+        bind source-index, item.arena-index
+    out-children.push(copied)
+    save reused-count, add(reused-count, subtree-count(prior-tree, item.arena-index))
+
+    sift element-at(prior-tree, item.arena-index)
+      case some
+        take element
+        firm kind, element-kind(element)
+
+        fork
+          case is-same-kind(kind, make node-error)
+            save counters.error-node-count, add(counters.error-node-count, 1)
+            firm shifted-start, add(item.start, delta)
+            firm shifted-end, add(item.end, delta)
+            firm suffix-newlines
+              count-newlines-in-range
+                bind runes, new-runes
+                bind start, 0
+                bind end, shifted-start
+            firm line-num, add(suffix-newlines, 1)
+            diagnostics.push
+              make recover-diagnostic
+                bind code, 'recover/error-node'
+                bind message, 'preserved error span on line {line-num}'
+                bind start-offset, shifted-start
+                bind end-offset, shifted-end
+                bind line, line-num
+                bind recovered-with, 'node-error'
+          case or(is-same-kind(kind, make node-block), is-same-kind(kind, make node-statement))
+            save counters.valid-block-count, add(counters.valid-block-count, 1)
+          miss
+            firm trivia-line, 0
+      case none
+        firm missing-suffix, 0
+
+    save suffix-index, add(suffix-index, 1)
+
+  firm new-root
+    push-node
+      bind builder, builder
+      bind kind, make node-document
+      bind children, out-children
+  save reparsed-count, add(reparsed-count, 1)
+  firm updated-tree, build-tree(builder, new-root)
+  firm is-clean, and(is-equal(diagnostics.length, 0), is-equal(counters.error-node-count, 0))
+
+  back
+    make recover-edit-result
+      bind ok, is-clean
+      bind tree, updated-tree
+      bind diagnostics, diagnostics
+      bind error-node-count, counters.error-node-count
+      bind valid-block-count, counters.valid-block-count
+      bind reused-node-count, reused-count
+      bind reparsed-node-count, reparsed-count
+
+# ---- Persistent Per-URI Incremental Green CST Cache ----
+
+task make-document-cst-cache
+  like document-cst-cache
+
+  firm metrics
+    make cst-cache-metrics
+      bind hits, 0
+      bind incremental-edits, 0
+      bind reused-nodes, 0
+
+  back
+    make document-cst-cache
+      bind entries, make hash
+      bind metrics, metrics
+
+task open-cached-cst
+  take cache, like document-cst-cache
+  take uri, like text
+  take version-text, like text
+  take source-text, like text
+  take grammar, like recover-grammar
+    fall default-fate-recover-grammar()
+  like cst-cache-entry
+
+  firm parsed, parse-recovering-cst(grammar, source-text)
+  firm node-total, subtree-count(parsed.tree, parsed.tree.root-index)
+  firm entry
+    make cst-cache-entry
+      bind uri, uri
+      bind version, version-text
+      bind source-text, source-text
+      bind tree, parsed.tree
+      bind ok, parsed.ok
+      bind diagnostics, parsed.diagnostics
+      bind error-node-count, parsed.error-node-count
+      bind valid-block-count, parsed.valid-block-count
+      bind last-reused-nodes, 0
+      bind last-reparsed-nodes, node-total
+      bind total-reused-nodes, 0
+      bind total-reparsed-nodes, node-total
+      bind edit-count, 0
+
+  cache.entries.set(uri, entry)
+  back entry
+
+task edit-cached-cst
+  take cache, like document-cst-cache
+  take uri, like text
+  take version-text, like text
+  take start, like number
+  take end, like number
+  take replacement, like text
+  take grammar, like recover-grammar
+    fall default-fate-recover-grammar()
+  like cst-cache-entry
+
+  case not(cache.entries.has(uri))
+    back
+      open-cached-cst
+        bind cache, cache
+        bind uri, uri
+        bind version-text, version-text
+        bind source-text, replacement
+        bind grammar, grammar
+
+  firm prior, cache.entries.get(uri)
+  firm edited
+    edit-recovering-cst
+      bind grammar, grammar
+      bind prior-tree, prior.tree
+      bind start, start
+      bind end, end
+      bind replacement, replacement
+  firm next-source, render(edited.tree)
+  firm entry
+    make cst-cache-entry
+      bind uri, uri
+      bind version, version-text
+      bind source-text, next-source
+      bind tree, edited.tree
+      bind ok, edited.ok
+      bind diagnostics, edited.diagnostics
+      bind error-node-count, edited.error-node-count
+      bind valid-block-count, edited.valid-block-count
+      bind last-reused-nodes, edited.reused-node-count
+      bind last-reparsed-nodes, edited.reparsed-node-count
+      bind total-reused-nodes, add(prior.total-reused-nodes, edited.reused-node-count)
+      bind total-reparsed-nodes, add(prior.total-reparsed-nodes, edited.reparsed-node-count)
+      bind edit-count, add(prior.edit-count, 1)
+
+  cache.entries.set(uri, entry)
+  save cache.metrics.hits, add(cache.metrics.hits, 1)
+  save cache.metrics.incremental-edits, add(cache.metrics.incremental-edits, 1)
+  save cache.metrics.reused-nodes, add(cache.metrics.reused-nodes, edited.reused-node-count)
+
+  back entry
+
+task sync-cached-cst-text
+  take cache, like document-cst-cache
+  take uri, like text
+  take version-text, like text
+  take next-text, like text
+  take grammar, like recover-grammar
+    fall default-fate-recover-grammar()
+  like cst-cache-entry
+
+  case not(cache.entries.has(uri))
+    back
+      open-cached-cst
+        bind cache, cache
+        bind uri, uri
+        bind version-text, version-text
+        bind source-text, next-text
+        bind grammar, grammar
+
+  firm prior, cache.entries.get(uri)
+
+  case is-equal(prior.source-text, next-text)
+    save cache.metrics.hits, add(cache.metrics.hits, 1)
+    firm unchanged
+      make cst-cache-entry
+        bind uri, uri
+        bind version, version-text
+        bind source-text, prior.source-text
+        bind tree, prior.tree
+        bind ok, prior.ok
+        bind diagnostics, prior.diagnostics
+        bind error-node-count, prior.error-node-count
+        bind valid-block-count, prior.valid-block-count
+        bind last-reused-nodes, subtree-count(prior.tree, prior.tree.root-index)
+        bind last-reparsed-nodes, 0
+        bind total-reused-nodes, prior.total-reused-nodes
+        bind total-reparsed-nodes, prior.total-reparsed-nodes
+        bind edit-count, prior.edit-count
+    cache.entries.set(uri, unchanged)
+    back unchanged
+
+  firm old-runes, to-runes(prior.source-text)
+  firm new-runes, to-runes(next-text)
+  firm old-length, old-runes.length
+  firm new-length, new-runes.length
+  flex prefix, 0
+
+  walk case
+    fall subtract(old-length, prefix)
+    and
+      is-below(prefix, old-length)
+      is-below(prefix, new-length)
+      is-equal(get(old-runes, prefix), get(new-runes, prefix))
+
+    save prefix, add(prefix, 1)
+
+  flex suffix, 0
+
+  walk case
+    fall subtract(old-length, add(prefix, suffix))
+    and
+      is-below(add(prefix, suffix), old-length)
+      is-below(add(prefix, suffix), new-length)
+      is-equal(get(old-runes, subtract(subtract(old-length, 1), suffix)), get(new-runes, subtract(subtract(new-length, 1), suffix)))
+
+    save suffix, add(suffix, 1)
+
+  firm edit-end, subtract(old-length, suffix)
+  firm replace-end, subtract(new-length, suffix)
+  firm replacement
+    slice-runes-text
+      bind runes, new-runes
+      bind start, prefix
+      bind end, replace-end
+
+  back
+    edit-cached-cst
+      bind cache, cache
+      bind uri, uri
+      bind version-text, version-text
+      bind start, prefix
+      bind end, edit-end
+      bind replacement, replacement
+      bind grammar, grammar
+
+task lookup-cached-cst
+  take cache, like document-cst-cache
+  take uri, like text
+  like maybe, like cst-cache-entry
+
+  case cache.entries.has(uri)
+    back make some, cache.entries.get(uri)
+
+  back make none
+
+task forget-cached-cst
+  take cache, like document-cst-cache
+  take uri, like text
+
+  cache.entries.remove(uri)
+
+task read-cst-cache-metrics
+  take cache, like document-cst-cache
+  like cst-cache-metrics
+
+  back cache.metrics
+
+# ---- Declarative `lace` Standalone Module Emitter ----
+
+lace render-recover-module, mark private
+  take grammar, like recover-grammar
+  take strict-literal, like text
+  '# Generated incremental error-recovering CST parser for {grammar.module-name}'
+  line
+  'load @fate/base/list'
+  line
+  indent
+    'find list'
+  line
+  line
+  'load @fate/grammar/cst/green'
+  line
+  indent
+    'find green-tree'
+  line
+  line
+  'load @fate/compiler/compile/mint/recover-cst'
+  line
+  indent
+    'find edit-recovering-cst'
+    line
+    'find parse-recovering-cst'
+    line
+    'find recover-edit-result'
+    line
+    'find recover-grammar'
+    line
+    'find recover-parse-result'
+  line
+  line
+  'task build-{grammar.entry-rule}-recover-grammar'
+  line
+  indent
+    'like recover-grammar'
+    line
+    line
+    'flex rules, like list, like text'
+    line
+    indent
+      'make list'
+    line
+    walk grammar.rule-names
+      take rule-name
+      'rules.push(\'{rule-name}\')'
+      line
+    'flex sync-keywords, like list, like text'
+    line
+    indent
+      'make list'
+    line
+    walk grammar.sync-keywords
+      take keyword
+      'sync-keywords.push(\'{keyword}\')'
+      line
+    line
+    'back'
+    line
+    indent
+      'make recover-grammar'
+      line
+      indent
+        'bind module-name, \'{grammar.module-name}\''
+        line
+        'bind entry-rule, \'{grammar.entry-rule}\''
+        line
+        'bind rule-names, rules'
+        line
+        'bind sync-keywords, sync-keywords'
+        line
+        'bind strict-top-level-keywords, {strict-literal}'
+  line
+  line
+  'task parse-{grammar.entry-rule}-recover'
+  line
+  indent
+    'take source, like text'
+    line
+    'like recover-parse-result'
+    line
+    line
+    'back parse-recovering-cst(build-{grammar.entry-rule}-recover-grammar(), source)'
+  line
+  line
+  'task edit-{grammar.entry-rule}-recover'
+  line
+  indent
+    'take prior-tree, like green-tree'
+    line
+    'take start, like number'
+    line
+    'take end, like number'
+    line
+    'take replacement, like text'
+    line
+    'like recover-edit-result'
+    line
+    line
+    'back'
+    line
+    indent
+      'edit-recovering-cst'
+      line
+      indent
+        'bind grammar, build-{grammar.entry-rule}-recover-grammar()'
+        line
+        'bind prior-tree, prior-tree'
+        line
+        'bind start, start'
+        line
+        'bind end, end'
+        line
+        'bind replacement, replacement'
+
+# Compile a declarative `mine` grammar into a standalone Fate module
+# exposing lossless error-recovering CST parsing and incremental edit
+# entrypoints.
+task compile-recovering-cst-source
+  take module-name, like text
+  take mine-source, like text
+  like recover-compile-result
+
+  firm parsed
+    parse
+      make token-source
+        bind file, '{module-name}/mine.fate'
+        bind text, mine-source
+
+  case not(parsed.ok)
+    flex empty-rules, like list, like text
+      make list
+    flex empty-keywords, like list, like text
+      make list
+    flex errors, like list, like text
+      make list
+    errors.push('failed to parse mine grammar for mark recover mode')
+
+    back
+      make recover-compile-result
+        bind okay, false
+        bind grammar
+          make recover-grammar
+            bind module-name, module-name
+            bind entry-rule, module-name
+            bind rule-names, empty-rules
+            bind sync-keywords, empty-keywords
+            bind strict-top-level-keywords, false
+        bind source-text, ''
+        bind diagnostics, errors
+
+  firm grammar, compile-recover-grammar-tree(module-name, parsed.tree)
+  firm strict-literal
+    fork
+      case grammar.strict-top-level-keywords
+        'true'
+      miss
+        'false'
+  flex no-errors, like list, like text
+    make list
+
+  back
+    make recover-compile-result
+      bind okay, true
+      bind grammar, grammar
+      bind source-text, render-recover-module(grammar, strict-literal)
+      bind diagnostics, no-errors

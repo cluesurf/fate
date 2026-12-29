@@ -1,0 +1,223 @@
+# Live positive and negative-control tests for `@fate/cluster`
+# deterministic simulation bridge: byte-identical replay under
+# `(seed, fault-mask)`, fenced lease mutual exclusion, crash-recovery
+# step memoization, LIFO compensation completeness, and 1-minimal
+# fault-mask shrinking.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/cluster/sim-harness
+  find cluster-step-specification
+  find run-cluster-workflow-simulation
+  find shrink-cluster-fault-mask
+
+load @fate/test/simulate/base
+  find fault-bit-index
+  find fault-network-drop
+  find fault-network-partition
+  find fault-node-crash
+  find make-empty-fault-mask
+  find set-fault-bit
+
+task build-three-step-saga
+  mark private
+  like list, like cluster-step-specification
+
+  flex steps, like list, like cluster-step-specification
+    make list
+  steps.push
+    make cluster-step-specification
+      bind step-name, 'reserve-inventory'
+      bind compensation-action, 'release-inventory'
+      bind payload-json, '{"sku":"book-1"}'
+      bind output-json, '{"reserved":true}'
+  steps.push
+    make cluster-step-specification
+      bind step-name, 'charge-payment'
+      bind compensation-action, 'refund-payment'
+      bind payload-json, '{"amount":4200}'
+      bind output-json, '{"charged":true}'
+  steps.push
+    make cluster-step-specification
+      bind step-name, 'ship-order'
+      bind compensation-action, 'cancel-shipment'
+      bind payload-json, '{"carrier":"post"}'
+      bind output-json, '{"shipped":true}'
+
+  back steps
+
+test 'cluster workflow + lease replay identically under drop, partition, and crash with exact step memoization'
+  firm steps, build-three-step-saga()
+  firm mask-one, make-empty-fault-mask()
+  set-fault-bit
+    bind mask, mask-one
+    bind bit-index, fault-bit-index(fault-network-drop, 1)
+    bind enabled, true
+  set-fault-bit
+    bind mask, mask-one
+    bind bit-index, fault-bit-index(fault-network-partition, 2)
+    bind enabled, true
+  set-fault-bit
+    bind mask, mask-one
+    bind bit-index, fault-bit-index(fault-node-crash, 0)
+    bind enabled, true
+
+  firm mask-two, make-empty-fault-mask()
+  set-fault-bit
+    bind mask, mask-two
+    bind bit-index, fault-bit-index(fault-network-drop, 1)
+    bind enabled, true
+  set-fault-bit
+    bind mask, mask-two
+    bind bit-index, fault-bit-index(fault-network-partition, 2)
+    bind enabled, true
+  set-fault-bit
+    bind mask, mask-two
+    bind bit-index, fault-bit-index(fault-node-crash, 0)
+    bind enabled, true
+
+  firm report-one
+    run-cluster-workflow-simulation
+      bind seed, 4242
+      bind mask, mask-one
+      bind steps, steps
+      bind fail-step-name, ''
+      bind fail-on-unrecoverable-rpc, false
+  firm report-two
+    run-cluster-workflow-simulation
+      bind seed, 4242
+      bind mask, mask-two
+      bind steps, steps
+      bind fail-step-name, ''
+      bind fail-on-unrecoverable-rpc, false
+
+  # Byte-identical replay: workflow ID, trace digest, and trace length match exactly
+  want is-same(report-one.workflow-identifier, report-two.workflow-identifier)
+  want is-same(report-one.trace-digest, report-two.trace-digest)
+  want is-equal(report-one.trace-lines.length, report-two.trace-lines.length)
+
+  # All injected faults actually fired and recovered cleanly
+  want report-one.completed
+  want is-minimum(report-one.crashes-injected, 1)
+  want is-minimum(report-one.packets-dropped, 1)
+  want is-minimum(report-one.partitions-hit, 1)
+  want is-minimum(report-one.stale-fencing-rejections, 1)
+  want is-equal(report-one.jobs-completed, 1)
+
+  # All Quint invariants held: single active lease owner + zero duplicate step executions
+  want report-one.invariants.all-held
+  want report-one.invariants.single-active-lease-owner
+  want report-one.invariants.idempotent-step-memoization
+  want is-equal(report-one.step-execution-counts.get-or('reserve-inventory', 0), 1)
+  want is-equal(report-one.step-execution-counts.get-or('charge-payment', 0), 1)
+  want is-equal(report-one.step-execution-counts.get-or('ship-order', 0), 1)
+
+test 'cluster workflow failure executes strict reverse LIFO compensations after crash recovery'
+  firm steps, build-three-step-saga()
+  firm mask, make-empty-fault-mask()
+  set-fault-bit
+    bind mask, mask
+    bind bit-index, fault-bit-index(fault-node-crash, 0)
+    bind enabled, true
+
+  firm report
+    run-cluster-workflow-simulation
+      bind seed, 7711
+      bind mask, mask
+      bind steps, steps
+      bind fail-step-name, 'ship-order'
+      bind fail-on-unrecoverable-rpc, false
+
+  want not(report.completed)
+  want report.compensated
+  want report.invariants.all-held
+  want report.invariants.single-active-lease-owner
+  want report.invariants.idempotent-step-memoization
+  want report.invariants.lifo-compensation-complete
+
+  # Completed steps 1 and 2 compensated in exact reverse LIFO order
+  want is-equal(report.executed-compensations.length, 2)
+  want is-same(report.executed-compensations.get(0), 'refund-payment')
+  want is-same(report.executed-compensations.get(1), 'release-inventory')
+  want is-equal(report.step-execution-counts.get-or('reserve-inventory', 0), 1)
+  want is-equal(report.step-execution-counts.get-or('charge-payment', 0), 1)
+  want is-equal(report.step-execution-counts.get-or('ship-order', 0), 0)
+
+test '1-minimal fault-mask shrinker reduces multi-fault cluster failure to single causal bit'
+  firm steps, build-three-step-saga()
+  firm noisy-mask, make-empty-fault-mask()
+
+  # Causal bit: dropping the first coordinator step RPC (network-drop step 1) fails
+  # when fail-on-unrecoverable-rpc is enabled.
+  firm causal-bit, fault-bit-index(fault-network-drop, 1)
+  set-fault-bit
+    bind mask, noisy-mask
+    bind bit-index, causal-bit
+    bind enabled, true
+
+  # Add 5 irrelevant noise bits across distant steps and categories
+  set-fault-bit
+    bind mask, noisy-mask
+    bind bit-index, fault-bit-index(fault-network-drop, 50)
+    bind enabled, true
+  set-fault-bit
+    bind mask, noisy-mask
+    bind bit-index, fault-bit-index(fault-network-drop, 75)
+    bind enabled, true
+  set-fault-bit
+    bind mask, noisy-mask
+    bind bit-index, fault-bit-index(fault-network-partition, 60)
+    bind enabled, true
+  set-fault-bit
+    bind mask, noisy-mask
+    bind bit-index, fault-bit-index(fault-node-crash, 40)
+    bind enabled, true
+  set-fault-bit
+    bind mask, noisy-mask
+    bind bit-index, fault-bit-index(fault-node-crash, 80)
+    bind enabled, true
+
+  # Negative control: multi-fault mask fails as expected
+  firm initial
+    run-cluster-workflow-simulation
+      bind seed, 5150
+      bind mask, noisy-mask
+      bind steps, steps
+      bind fail-step-name, ''
+      bind fail-on-unrecoverable-rpc, true
+  want not(initial.completed)
+
+  firm shrunk
+    shrink-cluster-fault-mask
+      bind seed, 5150
+      bind failing-mask, noisy-mask
+      bind steps, steps
+      bind fail-on-unrecoverable-rpc, true
+
+  want is-equal(shrunk.original-fault-count, 6)
+  want is-equal(shrunk.shrunk-fault-count, 1)
+  want shrunk.verified-minimal
+  want is-equal(shrunk.active-fault-indices.length, 1)
+  want is-equal(shrunk.active-fault-indices.get(0), causal-bit)
+
+  # Minimal mask reproduces failure; empty mask succeeds
+  firm replayed-fail
+    run-cluster-workflow-simulation
+      bind seed, 5150
+      bind mask, shrunk.minimal-mask
+      bind steps, steps
+      bind fail-step-name, ''
+      bind fail-on-unrecoverable-rpc, true
+  want not(replayed-fail.completed)
+
+  firm healthy
+    run-cluster-workflow-simulation
+      bind seed, 5150
+      bind mask, make-empty-fault-mask()
+      bind steps, steps
+      bind fail-step-name, ''
+      bind fail-on-unrecoverable-rpc, true
+  want healthy.completed
+  want healthy.invariants.all-held

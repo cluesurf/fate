@@ -266,16 +266,21 @@ load ./assemble
   find payload-entry
 
 load ./emit-effects
+  find emit-rust-bump-arena-struct
   find emit-rust-capability-call
   find emit-rust-capability-layer-block
   find emit-rust-capability-state-struct
   find emit-rust-monomorphized-task
+  find emit-rust-scoped-allocator-block
   find rust-capability-call-site
   find rust-capability-layer-block
   find rust-capability-mode
   find rust-capability-parameter
   find rust-monomorphized-capability-task
   find verify-zero-vtable-rust-lowering
+
+load @fate/compiler/check/traits
+  find collect-mask-associated-types
 
 load ./emit-sso
   find rust-map-constructor-for-boundary
@@ -4491,6 +4496,64 @@ task emit-rust-pass
       forms-by-name
       key-index-table
 
+  firm associated-table, collect-mask-associated-types(program)
+  flex mask-head-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex drop-hooks
+    like hash
+      like text
+      like text
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case mask
+        take name, name mask-name
+        take heads, name mask-heads
+        save mask-head-counts.{mask-name}, mask-heads.length
+      case function
+        take name, name fn-name
+        take method, name fn-method
+        take hook-kind, name fn-hook-kind
+        take stub, name fn-stub
+
+        case not(fn-stub)
+          sift fn-method
+            case some
+              take owner-method
+              case
+                and
+                  sole-forms.has(owner-method.form)
+                  or
+                    is-equal(owner-method.name, 'drop')
+                    is-equal(owner-method.name, 'free')
+                    is-equal(fn-hook-kind, 'drop')
+                    is-equal(fn-hook-kind, 'free')
+
+                save drop-hooks.{owner-method.form}, fn-name
+
+                # Ensure sole `drop`/`free` hooks borrow `self` as `&Form`
+                # so `impl Drop::drop(&mut self)` calls them cleanly in safe Rust.
+                fork
+                  case borrow-params.has(fn-name)
+                    flex existing-borrows, borrow-params.get(fn-name)
+                    case not(has-number(existing-borrows, 0))
+                      existing-borrows.push(0)
+                      borrow-params.set(fn-name, existing-borrows)
+                  miss
+                    flex self-borrow, like list, like number
+                      make list
+                    self-borrow.push(0)
+                    borrow-params.set(fn-name, self-borrow)
+            case none
+              flex not-method-fn, 0
+      miss flex other-stmt, 0
+
   flex form-facts
     make rust-form-facts
       bind payloads, payloads
@@ -4511,6 +4574,9 @@ task emit-rust-pass
       bind mask-of, mask-of
       bind worn-parts, worn-parts
       bind context, context
+      bind associated-types, make some, associated-table
+      bind mask-head-counts, mask-head-counts
+      bind drop-hooks, drop-hooks
 
   # the tasks being emitted, and what each reads by node
   flex stack, make rust-reads-stack, bind reads, make list
@@ -5500,6 +5566,19 @@ task emit-rust-pass
     case is-present(capability-code)
       form-walk.push(capability-code)
 
+  # Monomorphize tasks declaring `need allocator` into zero-vtable
+  # `&mut BumpArena` functions with scoped cursor restoration.
+  firm allocator-code
+    emit-rust-allocator-monomorph-section
+      bind program, program
+      bind forms-by-name, forms-by-name
+      bind context, context
+      bind raising-tasks, facts.raising
+      bind borrow-params, facts.borrow-params
+
+  case is-present(allocator-code)
+    form-walk.push(allocator-code)
+
   flex input
     make rust-module-input
       bind uses, uses
@@ -5814,6 +5893,168 @@ task emit-rust-capability-monomorph-section
   firm joined, join-texts(parts, '\n\n')
 
   # Defensive zero-vtable invariant check before returning.
+  case not(verify-zero-vtable-rust-lowering(joined))
+    back ''
+
+  back joined
+
+# Monomorphize every task declaring `need allocator` into static
+# `&mut BumpArena` functions and scoped cursor-restoring wrappers
+# with zero `Box<dyn ...>` and zero vtable dispatch.
+task emit-rust-allocator-monomorph-section, mark private
+  take program, like list, like statement
+  take forms-by-name
+    like hash
+      like text
+      like statement
+  take context, like rust-type-context
+  take raising-tasks
+    like hash
+      like text
+      like boolean
+  take borrow-params
+    like hash
+      like text
+      like list, like number
+  like text
+
+  flex allocator-tasks, like list, like statement
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take stub, name is-stub
+        take declared-capabilities, name caps
+
+        case and(not(is-stub), has-text(caps, 'allocator'))
+          allocator-tasks.push(one)
+
+      miss flex skip-non-fn, 0
+
+  case is-equal(allocator-tasks.length, 0)
+    back ''
+
+  flex parts, like list, like text
+    make list
+
+  firm arena-struct-name, 'BumpArena'
+
+  case not(forms-by-name.has('bump-arena'))
+    parts.push(emit-rust-bump-arena-struct(arena-struct-name))
+
+  walk allocator-tasks
+    take task-stmt
+
+    sift task-stmt
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take result, name fn-result
+
+        flex cap-params, like list, like rust-capability-parameter
+          make list
+        cap-params.push
+          make rust-capability-parameter
+            bind parameter-name, 'allocator-state'
+            bind state-type, arena-struct-name
+            bind mode, make rust-capability-mode.mutable-borrow
+
+        flex value-params, like list, like text
+          make list
+        flex value-args, like list, like text
+          make list
+
+        walk fn-params
+          take param
+          take param-index
+          firm rust-param-name, snake(param.name)
+          firm base-param-type, rust-type(param.type, context)
+          flex resolved-param-type, base-param-type
+
+          case
+            rust-param-is-borrowed
+              bind borrow-params, borrow-params
+              bind task-name, fn-name
+              bind index, param-index
+
+            fork
+              case is-equal(base-param-type, 'String')
+                save resolved-param-type, '&str'
+              miss
+                save resolved-param-type, '&{base-param-type}'
+
+          value-params.push('{rust-param-name}: {resolved-param-type}')
+          value-args.push(rust-param-name)
+
+        flex return-type, rust-type(fn-result, context)
+
+        case is-equal(return-type, '()')
+          save return-type, ''
+
+        firm base-return-type, return-type
+
+        case raising-tasks.has(fn-name)
+          fork
+            case is-present(base-return-type)
+              save return-type, 'std::result::Result<{base-return-type}, FateException>'
+            miss
+              save return-type, 'std::result::Result<(), FateException>'
+
+        flex body-lines, like list, like text
+          make list
+        body-lines.push('let __saved_cursor = allocator_state.mark();')
+        body-lines.push('let _ = allocator_state.alloc(64);')
+        body-lines.push('let __res = {snake(fn-name)}({join-texts(value-args, ', ')});')
+        body-lines.push('allocator_state.reset(__saved_cursor);')
+        body-lines.push('__res')
+
+        parts.push
+          emit-rust-monomorphized-task
+            make rust-monomorphized-capability-task
+              bind function-name, fn-name
+              bind specialized-suffix, 'bump-arena'
+              bind value-parameters, value-params
+              bind capability-parameters, cap-params
+              bind return-type, return-type
+              bind body-lines, body-lines
+              bind is-public, true
+
+        firm static-call
+          emit-rust-capability-call
+            make rust-capability-call-site
+              bind callee-name, fn-name
+              bind specialized-suffix, 'bump-arena'
+              bind value-arguments, value-args
+              bind capability-arguments, cap-params
+
+        firm scoped-block
+          emit-rust-scoped-allocator-block
+            bind state-binding-name, 'allocator-state'
+            bind state-initializer, '{arena-struct-name}::default()'
+            bind call-expression, static-call
+
+        flex launcher-body, like list, like text
+          make list
+        launcher-body.push(scoped-block)
+
+        parts.push
+          emit-rust-monomorphized-task
+            make rust-monomorphized-capability-task
+              bind function-name, '{fn-name}-with-bump-arena'
+              bind specialized-suffix, ''
+              bind value-parameters, value-params
+              bind capability-parameters, make list
+              bind return-type, return-type
+              bind body-lines, launcher-body
+              bind is-public, true
+
+      miss flex skip-non-allocator-fn, 0
+
+  firm joined, join-texts(parts, '\n\n')
+
   case not(verify-zero-vtable-rust-lowering(joined))
     back ''
 

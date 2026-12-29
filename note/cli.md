@@ -38,7 +38,7 @@ deck @alice/tools
 | `deck ./sub` | Workspace member directory | Discovered by `fate test`, `fate build`, `fate install` |
 | `case work` | Dev-only dependency group | Installs `host` groups inside `case work` |
 
-Never declare `test ./test` in `deck.fate` (`fate test` auto-discovers `test/`, and `fate lint` warns `L055` on redundant manifest fields). `fate install`, `remove`, `bump`, and `use` rewrite `deck.fate` in canonical order and drop comments. Standalone scripts also run directly with `fate run ./script.fate` without any `deck.fate`.
+Never declare `test ./test` in `deck.fate` (`fate test` auto-discovers `test/`, and `fate lint` warns `L055` on redundant manifest fields). `fate install`, `remove`, `bump`, and `use` (`pin`/`unpin`) apply CST-preserving in-place edits via `@fate/package/manifest/edit`, preserving comments, blank lines, quote styles, CRLF/LF endings, `case work` dev-dependency groups, and child capability grants (`allow`, `allow-ffi`), and validate every updated manifest through `parse-manifest` before writing. Standalone scripts also run directly with `fate run ./script.fate` without any `deck.fate`.
 
 ### `base/role.fate` (dialect mapping)
 
@@ -125,7 +125,7 @@ The canonical CLI verb list below is pinned 1-to-1 to `deck/command/code/line/ba
 | `fate replay` | Replay a recorded execution cassette (`--diff` to compare against a fresh run) |
 | `fate develop` | Long-lived compiler worker or hot-reloading dev loop (`--target`, `--page`, `--entry`, `--port`) |
 | `fate stop` | Stop running `fate run` or `fate develop` processes (`--port`/`-p`, else all) |
-| `fate serve mcp` | Start the 11-tool Model Context Protocol (MCP) server over stdio for coding agents |
+| `fate serve mcp` | Start the Model Context Protocol (MCP) server over stdio for coding agents (including persistent declaration hashes in `.base/@fate/code/mcp/revisions.json`, fail-closed `expected_revision` guards, confidence-graded `fixes[]`, and cursor-paginated `fate_read_window`) |
 | `fate serve language` | Start the Language Server Protocol (LSP) server over stdio for editor diagnostics, hover, completion, and formatting |
 | `fate interact` | Open the interactive REPL (`help`, `defs`, `clear`, `exit`/`quit`) |
 | `fate build [file]` | Compile project (`--merged`, `--watch`/`-w`, `--source-map`, `--explain`, `--trees`, `--emit <node\|rust\|swift\|kotlin\|machine\|asm\|wat\|wasm\|llvm-ir\|llvm\|wgsl\|glsl\|hvm\|swiftui\|compose>`, `--output`/`-o`, `--units`, `--environment`/`-e`, `--compile`, `--run`, `--main`, `--target`) |
@@ -138,13 +138,13 @@ The canonical CLI verb list below is pinned 1-to-1 to `deck/command/code/line/ba
 
 | Command | Key flags and purpose |
 | --- | --- |
-| `fate check <file>` | Type, effect, and sandbox check (`--fix`, `--sandbox <pure\|script\|plugin\|local>`, `--allow <cap>`, `--audit-capabilities`, `--format json`, `fate check view [path]`) |
-| `fate fix [paths...]` | Apply verified safe compiler fixes |
+| `fate check <file>` | Type, effect, and sandbox check (`--fix`, `--exact-effects`, `--sandbox <pure\|script\|plugin\|local>`, `--allow <cap>`, `--audit-capabilities`, `--format json`, `fate check view [path]`) |
+| `fate fix [paths...]` | Apply verified safe compiler fixes (`--safety-max <tier>`, `--min-confidence <0..100>`, `--dry-run`, `--all`, `--agent`) |
 | `fate status` | Print project diagnostics summary |
 | `fate format [paths...]` | Format `.fate` files in place (`--check`, `--list`) |
 | `fate lint [paths...]` | Style, unused bindings, structural, and manifest lints (`--fix` applies safe edits) |
 | `fate refactor` | Semantic refactoring across project modules |
-| `fate test [filter]` | Run tests and proof laws natively by default (`--case <phrase>`, `--update`, `--deterministic`, `--environment`/`-e <rust\|node\|swift\|kotlin>`, `--watch`/`-w`, `--merged`, `--timeout <s>`, `--jobs`/`-j <n>`) |
+| `fate test [filter]` | Run tests, doc-tests, coverage, and proof laws (`--case <phrase>`, `--doc`, `--doc-only`, `--coverage`, `--coverage-format <text\|json\|lcov>`, `--update`, `--deterministic`, `--environment`/`-e <rust\|node\|swift\|kotlin>`, `--watch`/`-w`, `--merged`, `--timeout <s>`, `--jobs`/`-j <n>`) |
 | `fate prove [paths...]` | Proof gate (`--write` updates `hold.json`, `--lean`, `--emit-proof`, `--lock-specs`, `--cross`, `--report` via `laws.fate`, `--no-strict-termination`, `--no-cache`, `--force`/`-f`, `--json`) |
 | `fate fuzz [glob]` | Differential compiler fuzzing and oracles (`--runs`, `--seeds`, `--timeout`, `--budget <ms>`, `--json`) |
 | `fate synthesize [spec...]` | Spec-driven verified synthesis until `fate prove` passes |
@@ -178,6 +178,7 @@ The canonical CLI verb list below is pinned 1-to-1 to `deck/command/code/line/ba
 | Command | Key flags and purpose |
 | --- | --- |
 | `fate inspect [target]` | Inspect module exports and semantic maps (`--map`, `--signatures`, `--dependencies`, `--effects`, `--callers`, `--outline`, `--kind form\|task`, `--all`, `--json`, `--csv`) |
+| `fate context pack <query>` | Rank workspace declarations and pack focus definitions, referenced forms, and 1-hop callees/callers strictly within `--budget <tokens>` (`--json`, `--agent`) |
 | `fate list [kind]` | Inspect project entities (`deck`, `exception`, `task`, `dock`, `tell`, `kind`, `--private`, `--host <pkg>`, `--path`, `--diff <file\|git-ref> --strict`) |
 | `fate compare` | Diff module APIs |
 | `fate document` | Generate docs and offline guides (`--guide`, `--api-reference`, `--json`) |

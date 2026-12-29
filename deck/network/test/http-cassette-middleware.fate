@@ -1,0 +1,501 @@
+# Live positive and negative-control tests for content-hashed HTTP
+# cassette replay middleware, outbound client, secret header scrubbing,
+# canonical query sorting, fail-closed strict-replay misses, 1-byte
+# tamper rejection, and generic effect-boundary cassette replay.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find unwrap-or
+
+load @fate/base/text
+  find contains
+  find replace
+  find to-lower-case
+
+load @fate/network/http/cassette
+  find canonical-http-request-digest
+  find default-http-cassette-options
+  find export-http-cassette-jsonl
+  find http-cassette-client
+  find http-cassette-middleware
+  find http-cassette-mode
+  find http-cassette-outcome
+  find load-http-cassette-jsonl
+  find make-http-cassette-client
+  find make-http-cassette-store
+  find send-http-cassette-request
+  find verify-http-cassette-store
+  find wrap-http-cassette-handler
+
+load @fate/network/http/http
+  find request
+  find response
+  find set-header
+
+load @fate/test/cassette-replay
+  find cassette-effect-outcome
+  find cassette-replay-mode
+  find export-effect-cassette-jsonl
+  find import-effect-cassette-jsonl
+  find make-effect-cassette
+  find run-cassette-effect
+  find verify-effect-cassette
+
+form call-counter
+  mark shared
+  link count, like number
+
+test 'http cassette records, scrubs Authorization/Set-Cookie, canonicalizes query order, and replays strictly offline'
+  firm record-options, default-http-cassette-options(make http-cassette-record)
+  firm record-store, make-http-cassette-store(record-options)
+  firm live-calls
+    make call-counter
+      bind count, 0
+
+  firm recorded-app
+    wrap-http-cassette-handler
+      bind store, record-store
+      bind handler
+        task live-backend
+          mark async
+          take req, like request
+          like response
+
+          save live-calls.count, add(live-calls.count, 1)
+
+          fork
+            case is-same(req.method, 'GET')
+              firm ok-res
+                make response
+                  bind status, 200
+                  bind body, '{"items":["alpha","beta"]}'
+              firm with-ct
+                set-header
+                  bind res, ok-res
+                  bind name, 'Content-Type'
+                  bind value, 'application/json'
+              back
+                set-header
+                  bind res, with-ct
+                  bind name, 'Set-Cookie'
+                  bind value, 'session=topsecret-cookie'
+            miss
+              firm created-res
+                make response
+                  bind status, 201
+                  bind body, '\{"order_id":"ord-77","payload":{req.body}\}'
+              back
+                set-header
+                  bind res, created-res
+                  bind name, 'Content-Type'
+                  bind value, 'application/json'
+
+  # Request 1: GET /items?b=2&a=1
+  flex get-headers
+    like hash
+      like text
+      like text
+    make hash
+  get-headers.set('Accept', 'application/json')
+
+  firm get-req
+    make request
+      bind method, 'GET'
+      bind path, '/items?b=2&a=1'
+      bind body, ''
+      bind headers, get-headers
+
+  firm res-get, recorded-app(get-req, wait true)
+  want is-equal(res-get.status, 200)
+  want is-same(res-get.body, '{"items":["alpha","beta"]}')
+
+  # Request 2: POST /orders with Authorization: Bearer secret
+  flex post-headers
+    like hash
+      like text
+      like text
+    make hash
+  post-headers.set('Content-Type', 'application/json')
+  post-headers.set('Authorization', 'Bearer super-secret-token')
+  post-headers.set('X-Api-Key', 'sk-live-secret')
+
+  firm post-req
+    make request
+      bind method, 'POST'
+      bind path, '/orders'
+      bind body, '{"sku":"tea","qty":2}'
+      bind headers, post-headers
+
+  firm res-post, recorded-app(post-req, wait true)
+  want is-equal(res-post.status, 201)
+  want is-equal(live-calls.count, 2)
+
+  # Verify hash-chain integrity and secret scrubbing in persisted JSONL
+  firm chain-verdict, verify-http-cassette-store(record-store)
+  want chain-verdict.ok
+  want is-equal(chain-verdict.entry-count, 2)
+
+  firm cassette-jsonl, export-http-cassette-jsonl(record-store)
+  firm lowered-jsonl, to-lower-case(cassette-jsonl)
+  want not(contains(lowered-jsonl, 'super-secret-token'))
+  want not(contains(lowered-jsonl, 'sk-live-secret'))
+  want not(contains(lowered-jsonl, 'authorization'))
+  want not(contains(lowered-jsonl, 'topsecret-cookie'))
+
+  # Canonical query-order invariance: ?b=2&a=1 == ?a=1&b=2
+  firm reordered-get-req
+    make request
+      bind method, 'GET'
+      bind path, '/items?a=1&b=2'
+      bind body, ''
+      bind headers, get-headers
+
+  firm digest-original, canonical-http-request-digest(get-req, record-options)
+  firm digest-reordered, canonical-http-request-digest(reordered-get-req, record-options)
+  want is-same(digest-original, digest-reordered)
+
+  # Offline strict-replay serves exact responses WITHOUT invoking downstream handler
+  firm replay-options, default-http-cassette-options(make http-cassette-strict-replay)
+  firm replay-store, load-http-cassette-jsonl(cassette-jsonl, replay-options)
+  want not(replay-store.tampered)
+
+  firm replay-calls
+    make call-counter
+      bind count, 0
+
+  firm offline-app
+    wrap-http-cassette-handler
+      bind store, replay-store
+      bind handler
+        task forbidden-downstream
+          mark async
+          take req, like request
+          like response
+
+          read req
+          save replay-calls.count, add(replay-calls.count, 1)
+          back
+            make response
+              bind status, 500
+              bind body, 'downstream should never run'
+
+  firm replayed-get, offline-app(reordered-get-req, wait true)
+  want is-equal(replayed-get.status, 200)
+  want is-same(replayed-get.body, '{"items":["alpha","beta"]}')
+  want is-equal(replay-calls.count, 0)
+
+  # POST /orders replays even without the scrubbed Authorization header
+  flex scrubbed-post-headers
+    like hash
+      like text
+      like text
+    make hash
+  scrubbed-post-headers.set('Content-Type', 'application/json')
+
+  firm replay-post-req
+    make request
+      bind method, 'POST'
+      bind path, '/orders'
+      bind body, '{"sku":"tea","qty":2}'
+      bind headers, scrubbed-post-headers
+
+  firm replayed-post, offline-app(replay-post-req, wait true)
+  want is-equal(replayed-post.status, 201)
+  want contains(replayed-post.body, '"ord-77"')
+  want is-equal(replay-calls.count, 0)
+
+  # Outbound http-cassette-client also replays offline with zero transport calls
+  firm client-store, load-http-cassette-jsonl(cassette-jsonl, replay-options)
+  firm client-calls
+    make call-counter
+      bind count, 0
+  firm client
+    make-http-cassette-client
+      bind store, client-store
+      bind transport
+        task forbidden-transport
+          mark async
+          take req, like request
+          like response
+
+          read req
+          save client-calls.count, add(client-calls.count, 1)
+          back
+            make response
+              bind status, 500
+              bind body, 'transport should never run'
+
+  firm client-outcome
+    send-http-cassette-request
+      bind client, client
+      bind req, reordered-get-req
+      wait true
+
+  sift client-outcome
+    case cassette-response
+      take response, name answered
+      take from-cassette
+      want from-cassette
+      want is-equal(answered.status, 200)
+      want is-same(answered.body, '{"items":["alpha","beta"]}')
+    case cassette-outcome-miss
+      want false
+    case cassette-outcome-tampered
+      want false
+
+  want is-equal(client-calls.count, 0)
+
+test 'http cassette strict-replay fails closed on mutated body, unknown route, and 1-byte tamper'
+  firm record-options, default-http-cassette-options(make http-cassette-record)
+  firm record-store, make-http-cassette-store(record-options)
+
+  firm app
+    wrap-http-cassette-handler
+      bind store, record-store
+      bind handler
+        task echo-backend
+          mark async
+          take req, like request
+          like response
+
+          back
+            make response
+              bind status, 200
+              bind body, 'ok:{req.body}'
+
+  firm original-req
+    make request
+      bind method, 'POST'
+      bind path, '/orders'
+      bind body, '{"sku":"tea","qty":1}'
+
+  app(original-req, wait true)
+  firm cassette-jsonl, export-http-cassette-jsonl(record-store)
+
+  firm strict-options, default-http-cassette-options(make http-cassette-strict-replay)
+  firm strict-store, load-http-cassette-jsonl(cassette-jsonl, strict-options)
+  firm downstream-calls
+    make call-counter
+      bind count, 0
+
+  firm strict-app
+    wrap-http-cassette-handler
+      bind store, strict-store
+      bind handler
+        task never-run
+          mark async
+          take req, like request
+          like response
+
+          read req
+          save downstream-calls.count, add(downstream-calls.count, 1)
+          back
+            make response
+              bind status, 200
+              bind body, 'unexpected'
+
+  # Negative control 1: mutated request body fails closed with cassette-miss
+  firm mutated-req
+    make request
+      bind method, 'POST'
+      bind path, '/orders'
+      bind body, '{"sku":"tea","qty":9}'
+
+  firm miss-body-res, strict-app(mutated-req, wait true)
+  want is-equal(miss-body-res.status, 503)
+  want is-same(unwrap-or(miss-body-res.header('x-cassette-error'), ''), 'cassette-miss')
+  want is-equal(downstream-calls.count, 0)
+
+  # Negative control 2: unknown route fails closed with cassette-miss
+  firm unknown-req
+    make request
+      bind method, 'GET'
+      bind path, '/unrecorded'
+      bind body, ''
+
+  firm miss-route-res, strict-app(unknown-req, wait true)
+  want is-equal(miss-route-res.status, 503)
+  want is-same(unwrap-or(miss-route-res.header('x-cassette-error'), ''), 'cassette-miss')
+  want is-equal(downstream-calls.count, 0)
+
+  # Negative control 3: 1-byte tamper in cassette.jsonl fails closed with cassette-tampered
+  firm tampered-jsonl
+    replace
+      bind value, cassette-jsonl
+      bind search, 'qty'
+      bind replacement, 'qtz'
+  firm tampered-store, load-http-cassette-jsonl(tampered-jsonl, strict-options)
+  want tampered-store.tampered
+  want not(verify-http-cassette-store(tampered-store).ok)
+
+  firm tampered-app
+    wrap-http-cassette-handler
+      bind store, tampered-store
+      bind handler
+        task never-run-tampered
+          mark async
+          take req, like request
+          like response
+
+          read req
+          save downstream-calls.count, add(downstream-calls.count, 1)
+          back
+            make response
+              bind status, 200
+              bind body, 'unexpected'
+
+  firm tampered-res, tampered-app(original-req, wait true)
+  want is-equal(tampered-res.status, 500)
+  want is-same(unwrap-or(tampered-res.header('x-cassette-error'), ''), 'cassette-tampered')
+  want is-equal(downstream-calls.count, 0)
+
+  # Outbound client also reports cassette-outcome-tampered
+  firm tampered-client
+    make-http-cassette-client
+      bind store, tampered-store
+      bind transport
+        task never-send
+          mark async
+          take req, like request
+          like response
+
+          read req
+          back
+            make response
+              bind status, 200
+              bind body, 'unexpected'
+
+  firm client-tampered
+    send-http-cassette-request
+      bind client, tampered-client
+      bind req, original-req
+      wait true
+
+  sift client-tampered
+    case cassette-outcome-tampered
+      take errors
+      want is-above(errors.length, 0)
+    case cassette-response
+      want false
+    case cassette-outcome-miss
+      want false
+
+test 'generic effect-boundary cassette replays deterministically and rejects miss and 1-byte tamper'
+  firm recorder, make-effect-cassette(make cassette-record)
+  firm live-calls
+    make call-counter
+      bind count, 0
+
+  firm first
+    run-cassette-effect
+      bind recorder, recorder
+      bind capability, 'database'
+      bind operation, 'query'
+      bind canonical-input, '{"sql":"select 1"}'
+      bind execute
+        task run-db
+          like text
+
+          save live-calls.count, add(live-calls.count, 1)
+          back '{"rows":[1]}'
+
+  sift first
+    case cassette-effect-ok
+      take output-json
+      take from-cassette
+      want not(from-cassette)
+      want is-same(output-json, '{"rows":[1]}')
+    case cassette-effect-miss
+      want false
+    case cassette-effect-tampered
+      want false
+
+  want is-equal(live-calls.count, 1)
+  want verify-effect-cassette(recorder).ok
+
+  firm exported, export-effect-cassette-jsonl(recorder)
+  firm replayer, import-effect-cassette-jsonl(exported, make cassette-strict-replay)
+  want not(replayer.tampered)
+
+  firm replayed
+    run-cassette-effect
+      bind recorder, replayer
+      bind capability, 'database'
+      bind operation, 'query'
+      bind canonical-input, '{"sql":"select 1"}'
+      bind execute
+        task must-not-execute
+          like text
+
+          save live-calls.count, add(live-calls.count, 1)
+          back '{"rows":[999]}'
+
+  sift replayed
+    case cassette-effect-ok
+      take output-json
+      take from-cassette
+      want from-cassette
+      want is-same(output-json, '{"rows":[1]}')
+    case cassette-effect-miss
+      want false
+    case cassette-effect-tampered
+      want false
+
+  want is-equal(live-calls.count, 1)
+
+  # Negative control: unrecorded input -> cassette-effect-miss
+  firm missed
+    run-cassette-effect
+      bind recorder, replayer
+      bind capability, 'database'
+      bind operation, 'query'
+      bind canonical-input, '{"sql":"select 2"}'
+      bind execute
+        task must-not-execute-miss
+          like text
+
+          save live-calls.count, add(live-calls.count, 1)
+          back '{}'
+
+  sift missed
+    case cassette-effect-miss
+      want true
+    case cassette-effect-ok
+      want false
+    case cassette-effect-tampered
+      want false
+
+  # Negative control: 1-byte tamper in exported JSONL -> cassette-effect-tampered
+  firm broken
+    replace
+      bind value, exported
+      bind search, 'rows'
+      bind replacement, 'rowz'
+  firm tampered-replayer, import-effect-cassette-jsonl(broken, make cassette-strict-replay)
+  want tampered-replayer.tampered
+
+  firm tampered-out
+    run-cassette-effect
+      bind recorder, tampered-replayer
+      bind capability, 'database'
+      bind operation, 'query'
+      bind canonical-input, '{"sql":"select 1"}'
+      bind execute
+        task must-not-execute-tampered
+          like text
+
+          back '{}'
+
+  sift tampered-out
+    case cassette-effect-tampered
+      want true
+    case cassette-effect-ok
+      want false
+    case cassette-effect-miss
+      want false

@@ -1,0 +1,1639 @@
+# Opt-in external proof search hammer (`--search`) with fail-closed
+# certificate replay through the isolated `cert-tcb` verifier.
+#
+# External solvers (`z3`, `cvc5`, `eprover`, `vampire`) NEVER enter
+# the trusted computing base. Every claimed `unsat` proof MUST carry
+# a replayable Farkas or Alethe certificate verified by
+# `cert-tcb.fate`. Raw `unsat` without a replayable certificate is
+# rejected as `unknown` (`hammer/uncertified-oracle`). Tampered or
+# forged certificates are rejected fail-closed. Claimed `sat` models
+# are verified by exact arbitrary-precision BigInt evaluation before
+# returning `refuted`.
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/integer/big
+  find big-add
+  find big-compare
+  find big-from-number
+  find big-integer
+  find big-multiply
+  find big-negate
+  find make-big-integer
+
+load @fate/base/list
+  find join
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/process/run
+  find run-with-input
+
+load @fate/base/process/tool
+  find find-tool
+
+load @fate/base/text
+  find contains
+  find replace-all
+  find split
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/check/cert-tcb
+  find alethe-replay-certificate
+  find alethe-replay-step
+  find alethe-replay-term
+  find certificate-evidence-digest
+  find farkas-multiplier
+  find integer-domain-value
+  find is-integer-domain
+  find parse-exact-big-integer
+  find rational-domain-value
+  find replay-artifact
+  find replay-step
+  find sparse-row
+  find verification-verdict
+  find verified-certificate
+  find verify-certificate-exact
+
+# ---- 1. Public forms ----
+
+form hammer-solver-kind
+  mark tag, name kind
+  case z3
+  case cvc5
+  case eprover
+  case vampire
+
+form hammer-model-binding
+  link variable, like text
+  link value, like big-integer
+
+form hammer-request
+  link solver, like hammer-solver-kind
+  link interface-digest, like text
+  link hypotheses, like list, like sparse-row
+  link goal, like sparse-row
+  link alethe-premises, like list, like alethe-replay-term
+  link formula-annotation, like text
+  link budget-milliseconds, like number
+  link logic, like text
+
+form hammer-outcome
+  link verdict, like verification-verdict
+  link status-label, like text
+  link reason-code, like text
+  link solver-name, like text
+  link solver-binary, like text
+  link elapsed-milliseconds, like number
+  link budget-milliseconds, like number
+  link certificate, like maybe, like verified-certificate
+  link certificate-digest, like text
+  link counterexample, like list, like hammer-model-binding
+  link detail, like text
+
+# ---- 2. Bounded budget and solver metadata ----
+
+firm minimum-proof-budget-milliseconds, 100
+firm default-proof-budget-milliseconds, 5000
+firm maximum-proof-budget-milliseconds, 60000
+
+task hammer-solver-name
+  take solver, like hammer-solver-kind
+  like text
+
+  sift solver
+    case z3
+      back 'z3'
+    case cvc5
+      back 'cvc5'
+    case eprover
+      back 'eprover'
+    case vampire
+      back 'vampire'
+
+task parse-hammer-solver-kind
+  take raw-name, like text
+  like maybe, like hammer-solver-kind
+
+  firm normalized, to-lower-case(trim(raw-name))
+
+  sift normalized
+    case 'z3'
+      back make some, make hammer-solver-kind.z3
+    case 'cvc5'
+      back make some, make hammer-solver-kind.cvc5
+    case 'eprover'
+      back make some, make hammer-solver-kind.eprover
+    case 'vampire'
+      back make some, make hammer-solver-kind.vampire
+    miss
+      back make none
+
+task parse-nonnegative-number-strict
+  mark private
+  take raw-text, like text
+  like maybe, like number
+
+  firm trimmed, trim(raw-text)
+
+  case is-absent(trimmed)
+    back make none
+
+  firm codes, to-runes(trimmed)
+
+  case is-same(codes.length, 0)
+    back make none
+
+  flex total, 0
+
+  walk codes
+    take code
+
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+
+    case not(is-digit)
+      back make none
+
+    firm digit, subtract(code, 48)
+    save total, add(multiply(total, 10), digit)
+
+    case is-above(total, 100000000)
+      back make some, 100000000
+
+  back make some, total
+
+task clamp-proof-budget-milliseconds
+  take requested, like number
+  like number
+
+  case is-maximum(requested, 0)
+    back default-proof-budget-milliseconds
+
+  case is-below(requested, minimum-proof-budget-milliseconds)
+    back minimum-proof-budget-milliseconds
+
+  case is-above(requested, maximum-proof-budget-milliseconds)
+    back maximum-proof-budget-milliseconds
+
+  back requested
+
+task resolve-proof-budget-milliseconds
+  take requested, like number
+  take environment-override, like text
+    fall ''
+  like number
+
+  case is-above(requested, 0)
+    back clamp-proof-budget-milliseconds(requested)
+
+  flex raw-budget, trim(environment-override)
+
+  case and(is-absent(raw-budget), has-variable('FATE_PROOF_BUDGET'))
+    save raw-budget, trim(variable('FATE_PROOF_BUDGET'))
+
+  case is-absent(raw-budget)
+    back default-proof-budget-milliseconds
+
+  sift parse-nonnegative-number-strict(raw-budget)
+    case some
+      take parsed-value
+      back clamp-proof-budget-milliseconds(parsed-value)
+    case none
+      back default-proof-budget-milliseconds
+
+task budget-seconds-ceiling
+  mark private
+  take budget-milliseconds, like number
+  like number
+
+  firm whole, divide(add(budget-milliseconds, 999), 1000)
+
+  case is-below(whole, 1)
+    back 1
+
+  back whole
+
+task solver-command-arguments
+  take solver, like hammer-solver-kind
+  take budget-milliseconds, like number
+  like list, like text
+
+  firm seconds, budget-seconds-ceiling(budget-milliseconds)
+  flex arguments, like list, like text
+    make list
+
+  sift solver
+    case z3
+      arguments.push('-smt2')
+      arguments.push('-in')
+      arguments.push('-T:{seconds}')
+      arguments.push('proof=true')
+    case cvc5
+      arguments.push('--lang=smt2')
+      arguments.push('--produce-proofs')
+      arguments.push('--proof-format-mode=alethe')
+      arguments.push('--tlimit={budget-milliseconds}')
+    case eprover
+      arguments.push('--tstp-format')
+      arguments.push('--proof-object')
+      arguments.push('--cpu-limit={seconds}')
+    case vampire
+      arguments.push('--mode')
+      arguments.push('casc')
+      arguments.push('--proof')
+      arguments.push('tptp')
+      arguments.push('-t')
+      arguments.push('{seconds}')
+
+  back arguments
+
+# ---- 3. Deterministic SMT-LIB2 and TPTP FOF emission ----
+
+task sort-variable-names
+  mark private
+  take names, like list, like text
+  like list, like text
+
+  flex copied, like list, like text
+    make list
+
+  walk names
+    take item
+    copied.push(item)
+
+  back sort(copied, from-texts)
+
+task collect-request-variables
+  mark private
+  take request, like hammer-request
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk request.hypotheses
+    take row
+
+    walk row.terms.keys()
+      take variable-name
+      seen.set(variable-name, true)
+
+  walk request.goal.terms.keys()
+    take variable-name
+    seen.set(variable-name, true)
+
+  back sort-variable-names(seen.keys())
+
+task format-smt-big-integer
+  mark private
+  take value, like big-integer
+  like text
+
+  firm zero, big-from-number(0)
+
+  case is-below(big-compare(value, zero), 0)
+    firm positive, big-negate(value)
+    back '(- {positive.text()})'
+
+  back value.text()
+
+task format-smt-linear-row
+  mark private
+  take row, like sparse-row
+  like text
+
+  firm zero, big-from-number(0)
+  firm one, big-from-number(1)
+  firm sorted-variables, sort-variable-names(row.terms.keys())
+  flex summands, like list, like text
+    make list
+
+  walk sorted-variables
+    take variable-name
+    firm coefficient, row.terms.get(variable-name)
+
+    case is-same(big-compare(coefficient, zero), 0)
+      turn next
+
+    fork
+      case is-same(big-compare(coefficient, one), 0)
+        summands.push(variable-name)
+      miss
+        firm formatted-coeff, format-smt-big-integer(coefficient)
+        summands.push('(* {formatted-coeff} {variable-name})')
+
+  case is-different(big-compare(row.constant, zero), 0)
+    summands.push(format-smt-big-integer(row.constant))
+
+  flex left-hand-side, '0'
+
+  fork
+    case is-same(summands.length, 1)
+      save left-hand-side, summands.get(0)
+    case is-above(summands.length, 1)
+      firm joined-terms, join(summands, ' ')
+      save left-hand-side, '(+ {joined-terms})'
+    miss
+      save left-hand-side, '0'
+
+  case row.strict
+    back '(< {left-hand-side} 0)'
+
+  back '(<= {left-hand-side} 0)'
+
+task format-alethe-term-smt
+  mark private
+  take term, like alethe-replay-term
+  take depth, like number
+  like text
+
+  case is-above(depth, 128)
+    back 'false'
+
+  sift term
+    case alethe-replay-false
+      back 'false'
+    case alethe-replay-atom
+      back name
+    case alethe-replay-equal
+      firm left-text, format-alethe-term-smt(left, add(depth, 1))
+      firm right-text, format-alethe-term-smt(right, add(depth, 1))
+      back '(= {left-text} {right-text})'
+    case alethe-replay-not
+      firm inner-text, format-alethe-term-smt(inner, add(depth, 1))
+      back '(not {inner-text})'
+
+task infer-smt-logic
+  mark private
+  take request, like hammer-request
+  like text
+
+  firm explicit, trim(request.logic)
+
+  case is-present(explicit)
+    back explicit
+
+  case is-above(request.alethe-premises.length, 0)
+    back 'QF_UF'
+
+  flex all-integer, is-integer-domain(request.goal.domain)
+
+  walk request.hypotheses
+    take row
+
+    case not(is-integer-domain(row.domain))
+      save all-integer, false
+
+  case all-integer
+    back 'QF_LIA'
+
+  back 'QF_LRA'
+
+form smtlib2-query-document
+  link logic-name, like text
+  link sort-name, like text
+  link variables, like list, like text
+  link hypothesis-formulas, like list, like text
+  link goal-negation, like text
+  link premise-formulas, like list, like text
+  link annotation, like text
+
+form tptp-fof-document
+  link hypothesis-formulas, like list, like text
+  link premise-formulas, like list, like text
+  link goal-formula, like text
+
+lace render-smtlib2-document
+  mark private
+  take document, like smtlib2-query-document
+  '(set-option :produce-proofs true)'
+  line
+  '(set-option :produce-models true)'
+  line
+  '(set-logic {document.logic-name})'
+  line
+  walk document.variables
+    take variable-name
+    '(declare-const {variable-name} {document.sort-name})'
+    line
+  walk document.hypothesis-formulas
+    take formula
+    '(assert {formula})'
+    line
+  case is-present(document.goal-negation)
+    '(assert (not {document.goal-negation}))'
+    line
+  walk document.premise-formulas
+    take premise-formula
+    '(assert {premise-formula})'
+    line
+  case is-present(document.annotation)
+    '; {document.annotation}'
+    line
+  '(check-sat)'
+  line
+  '(get-proof)'
+  line
+  '(get-model)'
+
+lace render-tptp-fof-document
+  mark private
+  take document, like tptp-fof-document
+  flex hypothesis-index, 0
+  walk document.hypothesis-formulas
+    take formula
+    'fof(hypothesis_{hypothesis-index}, axiom, {formula}).'
+    line
+    save hypothesis-index, add(hypothesis-index, 1)
+  flex premise-index, 0
+  walk document.premise-formulas
+    take premise-text
+    'fof(premise_{premise-index}, axiom, {premise-text}).'
+    line
+    save premise-index, add(premise-index, 1)
+  'fof(goal_target, conjecture, {document.goal-formula}).'
+
+task emit-smtlib2-query
+  take request, like hammer-request
+  like text
+
+  firm logic-name, infer-smt-logic(request)
+  flex sort-name, 'Real'
+
+  case is-same(logic-name, 'QF_LIA')
+    save sort-name, 'Int'
+
+  firm variables, collect-request-variables(request)
+  flex hypothesis-formulas, like list, like text
+    make list
+
+  walk request.hypotheses
+    take row
+    hypothesis-formulas.push(format-smt-linear-row(row))
+
+  flex goal-negation, ''
+
+  case or(is-above(request.hypotheses.length, 0), is-above(variables.length, 0))
+    save goal-negation, format-smt-linear-row(request.goal)
+
+  flex premise-formulas, like list, like text
+    make list
+
+  walk request.alethe-premises
+    take premise
+    premise-formulas.push(format-alethe-term-smt(premise, 0))
+
+  firm document
+    make smtlib2-query-document
+      bind logic-name, logic-name
+      bind sort-name, sort-name
+      bind variables, variables
+      bind hypothesis-formulas, hypothesis-formulas
+      bind goal-negation, goal-negation
+      bind premise-formulas, premise-formulas
+      bind annotation, trim(request.formula-annotation)
+
+  firm rendered, lace render-smtlib2-document(document)
+  back rendered
+
+task format-tptp-linear-row
+  mark private
+  take row, like sparse-row
+  like text
+
+  firm zero, big-from-number(0)
+  firm sorted-variables, sort-variable-names(row.terms.keys())
+  flex terms, like list, like text
+    make list
+
+  walk sorted-variables
+    take variable-name
+    firm coefficient, row.terms.get(variable-name)
+
+    case is-same(big-compare(coefficient, zero), 0)
+      turn next
+
+    terms.push('mul({coefficient.text()}, {variable-name})')
+
+  case is-different(big-compare(row.constant, zero), 0)
+    terms.push(row.constant.text())
+
+  flex combined, '0'
+
+  case is-above(terms.length, 0)
+    save combined, join(terms, ' + ')
+
+  case row.strict
+    back 'lt({combined}, 0)'
+
+  back 'le({combined}, 0)'
+
+task emit-tptp-fof-query
+  take request, like hammer-request
+  like text
+
+  flex hypothesis-formulas, like list, like text
+    make list
+
+  walk request.hypotheses
+    take row
+    hypothesis-formulas.push(format-tptp-linear-row(row))
+
+  flex premise-formulas, like list, like text
+    make list
+
+  walk request.alethe-premises
+    take premise
+    premise-formulas.push(format-alethe-term-smt(premise, 0))
+
+  firm document
+    make tptp-fof-document
+      bind hypothesis-formulas, hypothesis-formulas
+      bind premise-formulas, premise-formulas
+      bind goal-formula, format-tptp-linear-row(request.goal)
+
+  firm rendered, lace render-tptp-fof-document(document)
+  back rendered
+
+# ---- 4. S-expression tokenizer (strictly linear O(N)) ----
+
+task tokenize-sexpr
+  mark private
+  take raw-text, like text
+  like list, like text
+
+  flex spaced
+    replace-all
+      bind value, raw-text
+      bind search, '\r'
+      bind replacement, ' '
+
+  save spaced
+    replace-all
+      bind value, spaced
+      bind search, '\n'
+      bind replacement, ' '
+
+  save spaced
+    replace-all
+      bind value, spaced
+      bind search, '\t'
+      bind replacement, ' '
+
+  save spaced
+    replace-all
+      bind value, spaced
+      bind search, '('
+      bind replacement, ' ( '
+
+  save spaced
+    replace-all
+      bind value, spaced
+      bind search, ')'
+      bind replacement, ' ) '
+
+  firm raw-parts, split(spaced, ' ')
+  flex tokens, like list, like text
+    make list
+
+  walk raw-parts
+    take part
+    firm clean, trim(part)
+
+    case is-present(clean)
+      tokens.push(clean)
+
+  back tokens
+
+# ---- 5. Farkas and Alethe certificate parsers ----
+
+form parsed-alethe-term-result
+  link ok, like boolean
+  link term, like alethe-replay-term
+  link next-index, like number
+
+task parse-alethe-term-at
+  mark private
+  take tokens, like list, like text
+  take start-index, like number
+  take depth, like number
+  like parsed-alethe-term-result
+
+  firm failed-result
+    make parsed-alethe-term-result
+      bind ok, false
+      bind term, make alethe-replay-term.alethe-replay-false
+      bind next-index, start-index
+
+  case or(is-above(depth, 128), is-minimum(start-index, tokens.length))
+    back failed-result
+
+  firm head, tokens.get(start-index)
+
+  case is-same(head, ')')
+    back failed-result
+
+  case is-different(head, '(')
+    case is-same(head, 'false')
+      back
+        make parsed-alethe-term-result
+          bind ok, true
+          bind term, make alethe-replay-term.alethe-replay-false
+          bind next-index, add(start-index, 1)
+
+    back
+      make parsed-alethe-term-result
+        bind ok, true
+        bind term
+          make alethe-replay-term.alethe-replay-atom
+            bind name, head
+        bind next-index, add(start-index, 1)
+
+  # Compound expression: `(= left right)` or `(not inner)`
+  firm operator-index, add(start-index, 1)
+
+  case is-minimum(operator-index, tokens.length)
+    back failed-result
+
+  firm operator, tokens.get(operator-index)
+
+  case is-same(operator, 'not')
+    firm inner-parsed, parse-alethe-term-at(tokens, add(operator-index, 1), add(depth, 1))
+
+    case not(inner-parsed.ok)
+      back failed-result
+
+    case is-minimum(inner-parsed.next-index, tokens.length)
+      back failed-result
+
+    case is-different(tokens.get(inner-parsed.next-index), ')')
+      back failed-result
+
+    back
+      make parsed-alethe-term-result
+        bind ok, true
+        bind term
+          make alethe-replay-term.alethe-replay-not
+            bind inner, inner-parsed.term
+        bind next-index, add(inner-parsed.next-index, 1)
+
+  case is-same(operator, '=')
+    firm left-parsed, parse-alethe-term-at(tokens, add(operator-index, 1), add(depth, 1))
+
+    case not(left-parsed.ok)
+      back failed-result
+
+    firm right-parsed, parse-alethe-term-at(tokens, left-parsed.next-index, add(depth, 1))
+
+    case not(right-parsed.ok)
+      back failed-result
+
+    case is-minimum(right-parsed.next-index, tokens.length)
+      back failed-result
+
+    case is-different(tokens.get(right-parsed.next-index), ')')
+      back failed-result
+
+    back
+      make parsed-alethe-term-result
+        bind ok, true
+        bind term
+          make alethe-replay-term.alethe-replay-equal
+            bind left, left-parsed.term
+            bind right, right-parsed.term
+        bind next-index, add(right-parsed.next-index, 1)
+
+  back failed-result
+
+task parse-alethe-steps
+  mark private
+  take tokens, like list, like text
+  like maybe, like list, like alethe-replay-step
+
+  flex steps, like list, like alethe-replay-step
+    make list
+  flex cursor, 0
+  flex saw-alethe-marker, false
+
+  walk case, is-below(cursor, tokens.length)
+    firm current, tokens.get(cursor)
+
+    case and(is-same(current, '('), is-below(add(cursor, 1), tokens.length))
+      firm command, tokens.get(add(cursor, 1))
+
+      case is-same(command, 'assume')
+        save saw-alethe-marker, true
+        firm identifier-index, add(cursor, 2)
+
+        case is-minimum(identifier-index, tokens.length)
+          back make none
+
+        firm step-identifier, tokens.get(identifier-index)
+        firm parsed-formula, parse-alethe-term-at(tokens, add(identifier-index, 1), 0)
+
+        case not(parsed-formula.ok)
+          back make none
+
+        case is-minimum(parsed-formula.next-index, tokens.length)
+          back make none
+
+        case is-different(tokens.get(parsed-formula.next-index), ')')
+          back make none
+
+        steps.push
+          make alethe-replay-step
+            bind identifier, step-identifier
+            bind rule-name, 'assume'
+            bind conclusion, parsed-formula.term
+            bind premises, make list
+
+        save cursor, add(parsed-formula.next-index, 1)
+        turn next
+
+      case is-same(command, 'step')
+        save saw-alethe-marker, true
+        firm identifier-index, add(cursor, 2)
+
+        case is-minimum(identifier-index, tokens.length)
+          back make none
+
+        firm step-identifier, tokens.get(identifier-index)
+        flex inner-cursor, add(identifier-index, 1)
+
+        # Expect `(cl <formula>)` or `(cl)` for empty contradiction clause
+        case is-minimum(add(inner-cursor, 1), tokens.length)
+          back make none
+
+        case or(is-different(tokens.get(inner-cursor), '('), is-different(tokens.get(add(inner-cursor, 1)), 'cl'))
+          back make none
+
+        save inner-cursor, add(inner-cursor, 2)
+
+        flex conclusion-term, make alethe-replay-term.alethe-replay-false
+
+        fork
+          case and(is-below(inner-cursor, tokens.length), is-same(tokens.get(inner-cursor), ')'))
+            save conclusion-term, make alethe-replay-term.alethe-replay-false
+            save inner-cursor, add(inner-cursor, 1)
+          miss
+            firm parsed-clause
+              parse-alethe-term-at
+                bind tokens, tokens
+                bind start-index, inner-cursor
+                bind depth, 0
+
+            case not(parsed-clause.ok)
+              back make none
+
+            case is-minimum(parsed-clause.next-index, tokens.length)
+              back make none
+
+            case is-different(tokens.get(parsed-clause.next-index), ')')
+              back make none
+
+            save conclusion-term, parsed-clause.term
+            save inner-cursor, add(parsed-clause.next-index, 1)
+
+        flex parsed-rule, ''
+        flex parsed-premises, like list, like text
+          make list
+
+        walk case, and(is-below(inner-cursor, tokens.length), is-different(tokens.get(inner-cursor), ')'))
+          firm keyword, tokens.get(inner-cursor)
+
+          fork
+            case is-same(keyword, ':rule')
+              firm rule-index, add(inner-cursor, 1)
+
+              case is-minimum(rule-index, tokens.length)
+                back make none
+
+              save parsed-rule, tokens.get(rule-index)
+              save inner-cursor, add(rule-index, 1)
+            case is-same(keyword, ':premises')
+              firm list-open-index, add(inner-cursor, 1)
+
+              case is-minimum(list-open-index, tokens.length)
+                back make none
+
+              case is-different(tokens.get(list-open-index), '(')
+                back make none
+
+              save inner-cursor, add(list-open-index, 1)
+
+              walk case, and(is-below(inner-cursor, tokens.length), is-different(tokens.get(inner-cursor), ')'))
+                parsed-premises.push(tokens.get(inner-cursor))
+                save inner-cursor, add(inner-cursor, 1)
+
+              case is-minimum(inner-cursor, tokens.length)
+                back make none
+
+              save inner-cursor, add(inner-cursor, 1)
+            miss
+              back make none
+
+        case is-minimum(inner-cursor, tokens.length)
+          back make none
+
+        case is-different(tokens.get(inner-cursor), ')')
+          back make none
+
+        case is-absent(parsed-rule)
+          back make none
+
+        steps.push
+          make alethe-replay-step
+            bind identifier, step-identifier
+            bind rule-name, parsed-rule
+            bind conclusion, conclusion-term
+            bind premises, parsed-premises
+
+        save cursor, add(inner-cursor, 1)
+        turn next
+
+    save cursor, add(cursor, 1)
+
+  case or(not(saw-alethe-marker), is-same(steps.length, 0))
+    back make none
+
+  back make some, steps
+
+task parse-farkas-steps
+  mark private
+  take tokens, like list, like text
+  like maybe, like list, like replay-step
+
+  flex steps, like list, like replay-step
+    make list
+  flex cursor, 0
+  flex saw-farkas, false
+
+  walk case, is-below(cursor, tokens.length)
+    firm current, tokens.get(cursor)
+
+    case and(is-same(current, '('), is-below(add(cursor, 1), tokens.length))
+      firm command, tokens.get(add(cursor, 1))
+
+      case is-same(command, 'farkas')
+        save saw-farkas, true
+        flex inner-cursor, add(cursor, 2)
+        flex multipliers, like list, like farkas-multiplier
+          make list
+
+        # Accept `(farkas ((row weight) ...))` or `(farkas (row weight) ...)`
+        flex outer-wrapper, false
+
+        case and(is-below(add(inner-cursor, 1), tokens.length), is-same(tokens.get(inner-cursor), '('), is-same(tokens.get(add(inner-cursor, 1)), '('))
+          save outer-wrapper, true
+          save inner-cursor, add(inner-cursor, 1)
+
+        walk case, and(is-below(inner-cursor, tokens.length), is-same(tokens.get(inner-cursor), '('))
+          firm row-index-position, add(inner-cursor, 1)
+          firm weight-position, add(inner-cursor, 2)
+          firm close-position, add(inner-cursor, 3)
+
+          case is-minimum(close-position, tokens.length)
+            back make none
+
+          case is-different(tokens.get(close-position), ')')
+            back make none
+
+          sift parse-nonnegative-number-strict(tokens.get(row-index-position))
+            case none
+              back make none
+            case some
+              take parsed-row-index
+
+              sift parse-exact-big-integer(tokens.get(weight-position))
+                case none
+                  back make none
+                case some
+                  take parsed-weight
+
+                  multipliers.push
+                    make farkas-multiplier
+                      bind row-index, parsed-row-index
+                      bind weight, parsed-weight
+
+          save inner-cursor, add(close-position, 1)
+
+        case outer-wrapper
+          case or(is-minimum(inner-cursor, tokens.length), is-different(tokens.get(inner-cursor), ')'))
+            back make none
+
+          save inner-cursor, add(inner-cursor, 1)
+
+        case or(is-minimum(inner-cursor, tokens.length), is-different(tokens.get(inner-cursor), ')'))
+          back make none
+
+        case is-same(multipliers.length, 0)
+          back make none
+
+        steps.push
+          make replay-step.farkas-combine
+            bind multipliers, multipliers
+
+        save cursor, add(inner-cursor, 1)
+        turn next
+
+      case is-same(command, 'gomory-cut')
+        save saw-farkas, true
+        firm source-position, add(cursor, 2)
+        firm divisor-position, add(cursor, 3)
+        firm close-position, add(cursor, 4)
+
+        case is-minimum(close-position, tokens.length)
+          back make none
+
+        case is-different(tokens.get(close-position), ')')
+          back make none
+
+        sift parse-nonnegative-number-strict(tokens.get(source-position))
+          case none
+            back make none
+          case some
+            take parsed-source
+
+            sift parse-exact-big-integer(tokens.get(divisor-position))
+              case none
+                back make none
+              case some
+                take parsed-divisor
+
+                steps.push
+                  make replay-step.gomory-cut-step
+                    bind source-index, parsed-source
+                    bind divisor, parsed-divisor
+
+        save cursor, add(close-position, 1)
+        turn next
+
+    save cursor, add(cursor, 1)
+
+  case or(not(saw-farkas), is-same(steps.length, 0))
+    back make none
+
+  back make some, steps
+
+# ---- 6. Exact BigInt model parser and counterexample verifier ----
+
+form parsed-big-value-result
+  link ok, like boolean
+  link value, like big-integer
+  link next-index, like number
+
+task parse-smt-big-integer-at
+  mark private
+  take tokens, like list, like text
+  take start-index, like number
+  like parsed-big-value-result
+
+  firm failed
+    make parsed-big-value-result
+      bind ok, false
+      bind value, big-from-number(0)
+      bind next-index, start-index
+
+  case is-minimum(start-index, tokens.length)
+    back failed
+
+  firm token, tokens.get(start-index)
+
+  case is-same(token, '(')
+    # Signed integer `(- N)`
+    case is-minimum(add(start-index, 3), tokens.length)
+      back failed
+
+    case or(is-different(tokens.get(add(start-index, 1)), '-'), is-different(tokens.get(add(start-index, 3)), ')'))
+      back failed
+
+    sift parse-exact-big-integer(tokens.get(add(start-index, 2)))
+      case none
+        back failed
+      case some
+        take magnitude
+        back
+          make parsed-big-value-result
+            bind ok, true
+            bind value, big-negate(magnitude)
+            bind next-index, add(start-index, 4)
+
+  sift parse-exact-big-integer(token)
+    case none
+      back failed
+    case some
+      take parsed-value
+      back
+        make parsed-big-value-result
+          bind ok, true
+          bind value, parsed-value
+          bind next-index, add(start-index, 1)
+
+task parse-smt-model-bindings
+  mark private
+  take tokens, like list, like text
+  like list, like hammer-model-binding
+
+  flex bindings, like list, like hammer-model-binding
+    make list
+  flex cursor, 0
+
+  walk case, is-below(cursor, tokens.length)
+    firm current, tokens.get(cursor)
+
+    case and(is-same(current, '('), is-below(add(cursor, 5), tokens.length))
+      firm head, tokens.get(add(cursor, 1))
+
+      case is-same(head, 'define-fun')
+        firm variable-name, tokens.get(add(cursor, 2))
+        firm params-open, tokens.get(add(cursor, 3))
+        firm params-close, tokens.get(add(cursor, 4))
+        firm value-start, add(cursor, 6)
+
+        case and(is-same(params-open, '('), is-same(params-close, ')'))
+          firm parsed-value, parse-smt-big-integer-at(tokens, value-start)
+
+          case and(parsed-value.ok, is-below(parsed-value.next-index, tokens.length), is-same(tokens.get(parsed-value.next-index), ')'))
+            bindings.push
+              make hammer-model-binding
+                bind variable, variable-name
+                bind value, parsed-value.value
+
+            save cursor, add(parsed-value.next-index, 1)
+            turn next
+
+    save cursor, add(cursor, 1)
+
+  back bindings
+
+task evaluate-sparse-row-exact
+  mark private
+  take row, like sparse-row
+  take assignment
+    like hash
+      like text
+      like big-integer
+  like maybe, like boolean
+
+  flex total, row.constant
+
+  walk row.terms.keys()
+    take variable-name
+
+    case not(assignment.has(variable-name))
+      back make none
+
+    firm coefficient, row.terms.get(variable-name)
+    firm bound-value, assignment.get(variable-name)
+    save total, big-add(total, big-multiply(coefficient, bound-value))
+
+  firm sign, big-compare(total, big-from-number(0))
+
+  case row.strict
+    back make some, is-below(sign, 0)
+
+  back make some, is-maximum(sign, 0)
+
+# Exact arbitrary-precision BigInt counterexample check: returns
+# `true` iff every variable is bound, every hypothesis holds, and
+# the goal is strictly falsified.
+task verify-exact-counterexample-model
+  take hypotheses, like list, like sparse-row
+  take goal, like sparse-row
+  take bindings, like list, like hammer-model-binding
+  like boolean
+
+  flex assignment
+    like hash
+      like text
+      like big-integer
+    make hash
+
+  walk bindings
+    take entry
+    assignment.set(entry.variable, entry.value)
+
+  walk hypotheses
+    take row
+
+    sift evaluate-sparse-row-exact(row, assignment)
+      case none
+        back false
+      case some
+        take holds
+
+        case not(holds)
+          back false
+
+  sift evaluate-sparse-row-exact(goal, assignment)
+    case none
+      back false
+    case some
+      take goal-holds
+      back not(goal-holds)
+
+# ---- 7. Fail-closed verification of external solver output ----
+
+task make-hammer-outcome
+  mark private
+  take verdict, like verification-verdict
+  take status-label, like text
+  take reason-code, like text
+  take solver-name, like text
+  take solver-binary, like text
+  take elapsed-milliseconds, like number
+  take budget-milliseconds, like number
+  take certificate, like maybe, like verified-certificate
+  take certificate-digest, like text
+  take counterexample, like list, like hammer-model-binding
+  take detail, like text
+  like hammer-outcome
+
+  back
+    make hammer-outcome
+      bind verdict, verdict
+      bind status-label, status-label
+      bind reason-code, reason-code
+      bind solver-name, solver-name
+      bind solver-binary, solver-binary
+      bind elapsed-milliseconds, elapsed-milliseconds
+      bind budget-milliseconds, budget-milliseconds
+      bind certificate, certificate
+      bind certificate-digest, certificate-digest
+      bind counterexample, counterexample
+      bind detail, detail
+
+task is-hammer-accepted
+  take outcome, like hammer-outcome
+  like boolean
+
+  sift outcome.verdict
+    case verified
+      sift outcome.certificate
+        case some
+          back true
+        case none
+          back false
+    miss
+      back false
+
+task verify-hammer-certificate-envelope
+  take envelope, like verified-certificate
+  take expected-interface-digest, like text
+  like boolean
+
+  back verify-certificate-exact(envelope, expected-interface-digest)
+
+task detect-solver-status-word
+  mark private
+  take raw-output, like text
+  like text
+
+  firm lines, split(raw-output, '\n')
+
+  walk lines
+    take raw-line
+    firm clean, to-lower-case(trim(raw-line))
+
+    case or(is-same(clean, 'unsat'), contains(clean, 'szs status theorem'), contains(clean, 'szs status unsatisfiable'))
+      back 'unsat'
+
+    case or(is-same(clean, 'sat'), contains(clean, 'szs status countersatisfiable'), contains(clean, 'szs status satisfiable'))
+      back 'sat'
+
+    case or(is-same(clean, 'timeout'), contains(clean, 'resourceout'), contains(clean, 'szs status timeout'))
+      back 'timeout'
+
+    case is-same(clean, 'unknown')
+      back 'unknown'
+
+  back 'unknown'
+
+task verify-hammer-response
+  take request, like hammer-request
+  take raw-output, like text
+  take exit-code, like number
+  take elapsed-milliseconds, like number
+  take solver-binary, like text
+  like hammer-outcome
+
+  firm solver-name, hammer-solver-name(request.solver)
+  firm budget-milliseconds, resolve-proof-budget-milliseconds(request.budget-milliseconds)
+  firm no-certificate, like maybe, like verified-certificate
+    make none
+  flex empty-model, like list, like hammer-model-binding
+    make list
+
+  firm status-word, detect-solver-status-word(raw-output)
+
+  case is-same(status-word, 'timeout')
+    back
+      make-hammer-outcome
+        bind verdict, make verification-verdict.timeout
+        bind status-label, 'timeout'
+        bind reason-code, 'hammer/timeout'
+        bind solver-name, solver-name
+        bind solver-binary, solver-binary
+        bind elapsed-milliseconds, elapsed-milliseconds
+        bind budget-milliseconds, budget-milliseconds
+        bind certificate, no-certificate
+        bind certificate-digest, ''
+        bind counterexample, empty-model
+        bind detail, 'External solver exceeded proof budget ({budget-milliseconds} ms)'
+
+  firm tokens, tokenize-sexpr(raw-output)
+
+  case is-same(status-word, 'sat')
+    firm bindings, parse-smt-model-bindings(tokens)
+
+    case and(is-above(bindings.length, 0), verify-exact-counterexample-model(request.hypotheses, request.goal, bindings))
+      back
+        make-hammer-outcome
+          bind verdict, make verification-verdict.refuted
+          bind status-label, 'refuted'
+          bind reason-code, 'hammer/refuted-exact'
+          bind solver-name, solver-name
+          bind solver-binary, solver-binary
+          bind elapsed-milliseconds, elapsed-milliseconds
+          bind budget-milliseconds, budget-milliseconds
+          bind certificate, no-certificate
+          bind certificate-digest, ''
+          bind counterexample, bindings
+          bind detail, 'External solver counterexample confirmed by exact BigInt evaluation'
+
+    back
+      make-hammer-outcome
+        bind verdict, make verification-verdict.unknown
+        bind status-label, 'invalid-model'
+        bind reason-code, 'hammer/invalid-model'
+        bind solver-name, solver-name
+        bind solver-binary, solver-binary
+        bind elapsed-milliseconds, elapsed-milliseconds
+        bind budget-milliseconds, budget-milliseconds
+        bind certificate, no-certificate
+        bind certificate-digest, ''
+        bind counterexample, empty-model
+        bind detail, 'External solver reported sat without a valid exact BigInt counterexample model'
+
+  case is-same(status-word, 'unsat')
+    # 1. Try Farkas / cutting-plane replay certificate first.
+    firm has-farkas-marker, or(contains(raw-output, '(farkas'), contains(raw-output, '(gomory-cut'))
+
+    case has-farkas-marker
+      sift parse-farkas-steps(tokens)
+        case some
+          take parsed-steps
+
+          firm artifact
+            make replay-artifact
+              bind interface-digest, request.interface-digest
+              bind hypotheses, request.hypotheses
+              bind goal, request.goal
+              bind certificate-steps, parsed-steps
+
+          firm envelope
+            make verified-certificate.linear-replay
+              bind artifact, artifact
+
+          case verify-certificate-exact(envelope, request.interface-digest)
+            firm digest, certificate-evidence-digest(envelope)
+
+            back
+              make-hammer-outcome
+                bind verdict, make verification-verdict.verified
+                bind status-label, 'certified'
+                bind reason-code, 'hammer/certified'
+                bind solver-name, solver-name
+                bind solver-binary, solver-binary
+                bind elapsed-milliseconds, elapsed-milliseconds
+                bind budget-milliseconds, budget-milliseconds
+                bind certificate, make some, envelope
+                bind certificate-digest, digest
+                bind counterexample, empty-model
+                bind detail, 'Farkas certificate replayed and verified by cert-tcb'
+
+          back
+            make-hammer-outcome
+              bind verdict, make verification-verdict.invalid
+              bind status-label, 'forged-certificate'
+              bind reason-code, 'hammer/forged-certificate'
+              bind solver-name, solver-name
+              bind solver-binary, solver-binary
+              bind elapsed-milliseconds, elapsed-milliseconds
+              bind budget-milliseconds, budget-milliseconds
+              bind certificate, no-certificate
+              bind certificate-digest, ''
+              bind counterexample, empty-model
+              bind detail, 'Farkas certificate failed exact cert-tcb replay (rejected fail-closed)'
+
+        case none
+          back
+            make-hammer-outcome
+              bind verdict, make verification-verdict.invalid
+              bind status-label, 'forged-certificate'
+              bind reason-code, 'hammer/forged-certificate'
+              bind solver-name, solver-name
+              bind solver-binary, solver-binary
+              bind elapsed-milliseconds, elapsed-milliseconds
+              bind budget-milliseconds, budget-milliseconds
+              bind certificate, no-certificate
+              bind certificate-digest, ''
+              bind counterexample, empty-model
+              bind detail, 'Malformed Farkas proof certificate rejected fail-closed'
+
+    # 2. Try Alethe refutation certificate (premises bound strictly from request, never solver).
+    firm has-alethe-marker, or(contains(raw-output, '(assume '), contains(raw-output, '(step '))
+
+    case has-alethe-marker
+      sift parse-alethe-steps(tokens)
+        case some
+          take parsed-alethe-steps
+
+          firm alethe-certificate
+            make alethe-replay-certificate
+              bind premises, request.alethe-premises
+              bind steps, parsed-alethe-steps
+
+          firm envelope
+            make verified-certificate.alethe-replay
+              bind certificate, alethe-certificate
+
+          case verify-certificate-exact(envelope, request.interface-digest)
+            firm digest, certificate-evidence-digest(envelope)
+
+            back
+              make-hammer-outcome
+                bind verdict, make verification-verdict.verified
+                bind status-label, 'certified'
+                bind reason-code, 'hammer/certified'
+                bind solver-name, solver-name
+                bind solver-binary, solver-binary
+                bind elapsed-milliseconds, elapsed-milliseconds
+                bind budget-milliseconds, budget-milliseconds
+                bind certificate, make some, envelope
+                bind certificate-digest, digest
+                bind counterexample, empty-model
+                bind detail, 'Alethe certificate replayed and verified by cert-tcb'
+
+          back
+            make-hammer-outcome
+              bind verdict, make verification-verdict.invalid
+              bind status-label, 'forged-certificate'
+              bind reason-code, 'hammer/forged-certificate'
+              bind solver-name, solver-name
+              bind solver-binary, solver-binary
+              bind elapsed-milliseconds, elapsed-milliseconds
+              bind budget-milliseconds, budget-milliseconds
+              bind certificate, no-certificate
+              bind certificate-digest, ''
+              bind counterexample, empty-model
+              bind detail, 'Alethe certificate failed exact cert-tcb replay (rejected fail-closed)'
+
+        case none
+          back
+            make-hammer-outcome
+              bind verdict, make verification-verdict.invalid
+              bind status-label, 'forged-certificate'
+              bind reason-code, 'hammer/forged-certificate'
+              bind solver-name, solver-name
+              bind solver-binary, solver-binary
+              bind elapsed-milliseconds, elapsed-milliseconds
+              bind budget-milliseconds, budget-milliseconds
+              bind certificate, no-certificate
+              bind certificate-digest, ''
+              bind counterexample, empty-model
+              bind detail, 'Malformed Alethe proof certificate rejected fail-closed'
+
+    # 3. Raw unsat without a replayable certificate is NEVER accepted.
+    back
+      make-hammer-outcome
+        bind verdict, make verification-verdict.unknown
+        bind status-label, 'uncertified-oracle'
+        bind reason-code, 'hammer/uncertified-oracle'
+        bind solver-name, solver-name
+        bind solver-binary, solver-binary
+        bind elapsed-milliseconds, elapsed-milliseconds
+        bind budget-milliseconds, budget-milliseconds
+        bind certificate, no-certificate
+        bind certificate-digest, ''
+        bind counterexample, empty-model
+        bind detail, 'External solver returned raw unsat without a replayable Farkas or Alethe certificate'
+
+  back
+    make-hammer-outcome
+      bind verdict, make verification-verdict.unknown
+      bind status-label, 'unknown'
+      bind reason-code, 'hammer/unknown'
+      bind solver-name, solver-name
+      bind solver-binary, solver-binary
+      bind elapsed-milliseconds, elapsed-milliseconds
+      bind budget-milliseconds, budget-milliseconds
+      bind certificate, no-certificate
+      bind certificate-digest, ''
+      bind counterexample, empty-model
+      bind detail, 'External solver exited with code {exit-code} and no verified proof'
+
+# ---- 8. Live solver invocation via @fate/base/process/{tool,run} ----
+
+task discover-hammer-solver
+  mark async
+  take solver, like hammer-solver-kind
+  like text
+
+  firm binary-name, hammer-solver-name(solver)
+  firm found-path, find-tool(binary-name)
+  back found-path
+
+task invoke-static-solver
+  mark async
+  mark private
+  take solver, like hammer-solver-kind
+  take command-arguments, like list, like text
+  take query-payload, like text
+  take budget-milliseconds, like number
+  like text
+
+  sift solver
+    case z3
+      firm executed
+        run-with-input
+          bind command, 'z3'
+          bind argument-list, command-arguments
+          bind input, query-payload
+          bind limit, budget-milliseconds
+          wait true
+
+      back '{executed.output}\n{executed.error}'
+
+    case cvc5
+      firm executed
+        run-with-input
+          bind command, 'cvc5'
+          bind argument-list, command-arguments
+          bind input, query-payload
+          bind limit, budget-milliseconds
+          wait true
+
+      back '{executed.output}\n{executed.error}'
+
+    case eprover
+      firm executed
+        run-with-input
+          bind command, 'eprover'
+          bind argument-list, command-arguments
+          bind input, query-payload
+          bind limit, budget-milliseconds
+          wait true
+
+      back '{executed.output}\n{executed.error}'
+
+    case vampire
+      firm executed
+        run-with-input
+          bind command, 'vampire'
+          bind argument-list, command-arguments
+          bind input, query-payload
+          bind limit, budget-milliseconds
+          wait true
+
+      back '{executed.output}\n{executed.error}'
+
+task run-search-hammer
+  mark async
+  take request, like hammer-request
+  take binary-override, like text
+    fall ''
+  like hammer-outcome
+
+  firm solver-name, hammer-solver-name(request.solver)
+  firm budget-milliseconds, resolve-proof-budget-milliseconds(request.budget-milliseconds)
+  firm no-certificate, like maybe, like verified-certificate
+    make none
+  flex empty-model, like list, like hammer-model-binding
+    make list
+
+  flex binary-path, trim(binary-override)
+
+  case is-absent(binary-path)
+    save binary-path, find-tool(solver-name)
+
+  case is-absent(binary-path)
+    back
+      make-hammer-outcome
+        bind verdict, make verification-verdict.unsupported
+        bind status-label, 'unavailable'
+        bind reason-code, 'hammer/unavailable'
+        bind solver-name, solver-name
+        bind solver-binary, ''
+        bind elapsed-milliseconds, 0
+        bind budget-milliseconds, budget-milliseconds
+        bind certificate, no-certificate
+        bind certificate-digest, ''
+        bind counterexample, empty-model
+        bind detail, 'External solver "{solver-name}" was not found on PATH or TERM_* override'
+
+  flex query-payload, ''
+
+  sift request.solver
+    case z3
+      save query-payload, emit-smtlib2-query(request)
+    case cvc5
+      save query-payload, emit-smtlib2-query(request)
+    case eprover
+      save query-payload, emit-tptp-fof-query(request)
+    case vampire
+      save query-payload, emit-tptp-fof-query(request)
+
+  firm command-arguments, solver-command-arguments(request.solver, budget-milliseconds)
+  firm started-nanoseconds, read-nanoseconds()
+
+  flex raw-output, ''
+  flex exit-code, 0
+  flex timed-out, false
+  flex launch-failed, false
+
+  fork
+    mark unsafe
+    save raw-output
+      invoke-static-solver
+        bind solver, request.solver
+        bind command-arguments, command-arguments
+        bind query-payload, query-payload
+        bind budget-milliseconds, budget-milliseconds
+        wait true
+
+  halt take
+    take problem
+    firm problem-text, '{problem}'
+
+    fork
+      case contains(to-lower-case(problem-text), 'timeout')
+        save timed-out, true
+      miss
+        save launch-failed, true
+
+  firm elapsed-raw, divide(subtract(read-nanoseconds(), started-nanoseconds), 1000000)
+  flex elapsed-milliseconds, 0
+
+  case is-above(elapsed-raw, 0)
+    save elapsed-milliseconds, elapsed-raw
+
+  case timed-out
+    back
+      make-hammer-outcome
+        bind verdict, make verification-verdict.timeout
+        bind status-label, 'timeout'
+        bind reason-code, 'hammer/timeout'
+        bind solver-name, solver-name
+        bind solver-binary, binary-path
+        bind elapsed-milliseconds, elapsed-milliseconds
+        bind budget-milliseconds, budget-milliseconds
+        bind certificate, no-certificate
+        bind certificate-digest, ''
+        bind counterexample, empty-model
+        bind detail, 'External solver "{solver-name}" timed out after {budget-milliseconds} ms'
+
+  case launch-failed
+    back
+      make-hammer-outcome
+        bind verdict, make verification-verdict.unsupported
+        bind status-label, 'unavailable'
+        bind reason-code, 'hammer/unavailable'
+        bind solver-name, solver-name
+        bind solver-binary, binary-path
+        bind elapsed-milliseconds, elapsed-milliseconds
+        bind budget-milliseconds, budget-milliseconds
+        bind certificate, no-certificate
+        bind certificate-digest, ''
+        bind counterexample, empty-model
+        bind detail, 'External solver "{solver-name}" could not be launched at "{binary-path}"'
+
+  back
+    verify-hammer-response
+      bind request, request
+      bind raw-output, raw-output
+      bind exit-code, exit-code
+      bind elapsed-milliseconds, elapsed-milliseconds
+      bind solver-binary, binary-path

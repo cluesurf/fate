@@ -1,0 +1,1182 @@
+# Pure-Fate linear Djot unambiguous markup reader for `@fate/book`.
+#
+# Parses Djot syntax in single-pass O(n) linear time over lines and
+# UTF-8 bytes without quadratic substring rescanning:
+# - Headings (`#`, `##`, `###`) with `{#id .class}` block attributes
+# - Fenced divs (`::: callout`, `::: note`, `::: caution`, `::: theorem`)
+# - Code fences (```` ```lang ```` ... ```` ``` ````)
+# - Display math (``$$`...` ``) and inline math (``$`...` ``)
+# - Inline emphasis (`_em_`), strong (`*strong*`), insert (`{+ins+}`),
+#   delete (`{-del-}`), inline code (`` `code` ``), and links (`[t](u)`)
+# - Unordered (`-`, `*`) and ordered (`1.`) lists, horizontal rules
+# - Fail-closed structured diagnostics (`djot-diagnostic`) on unclosed
+#   fences or malformed attribute blocks (never panics).
+
+load @fate/base/bytes
+  find byte-at-or
+  find decode-utf8-lossy
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find ends-with
+  find split
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @fate/book/form
+  find book-block
+  find book-document
+  find book-profile
+  find callout-tone
+  find code-run
+  find document-metadata
+  find emphasis-run
+  find inline-math-run
+  find inline-run
+  find link-run
+  find list-entry
+  find plain-run
+  find prop-binding
+  find strong-run
+  find theorem-kind
+
+load @fate/book/resolve
+  find slugify-text
+
+# ---- Structured Djot diagnostics and attribute records ----
+
+# Structured fail-closed diagnostic emitted for malformed Djot markup.
+form djot-diagnostic
+  link code, like text
+  link line, like number
+  link message, like text
+
+# Parsed Djot attribute block (`{#identifier .class key=value}`).
+form djot-attribute
+  link identifier, like text
+  link classes, like list, like text
+  link pairs, like list, like prop-binding
+
+# Complete result of parsing Djot source into `@fate/book`'s IR.
+form djot-parse-result
+  link ok, like boolean
+  link document, like book-document
+  link diagnostics, like list, like djot-diagnostic
+  link inserted-spans, like list, like text
+  link deleted-spans, like list, like text
+  link block-attributes, like list, like djot-attribute
+
+form djot-inline-collector, mark shared
+  link inserted-spans, like list, like text
+  link deleted-spans, like list, like text
+
+# ---- Linear byte helpers ----
+
+task djot-byte-at
+  mark private
+  take raw-bytes, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, raw-bytes
+      bind index, index
+      bind fallback, 0
+
+task slice-utf8
+  mark private
+  take raw-bytes, like bytes
+  take start, like number
+  take end, like number
+  like text
+
+  case not(is-below(start, end))
+    back ''
+
+  firm chunk
+    bytes-slice
+      bind value, raw-bytes
+      bind start, start
+      bind end, end
+
+  back decode-utf8-lossy(chunk)
+
+task find-byte-from
+  mark private
+  take raw-bytes, like bytes
+  take total, like number
+  take start, like number
+  take target, like number
+  like number
+
+  flex index, start
+
+  walk case, is-below(index, total)
+    case is-same(djot-byte-at(raw-bytes, index), target)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task find-two-bytes-from
+  mark private
+  take raw-bytes, like bytes
+  take total, like number
+  take start, like number
+  take first-byte, like number
+  take second-byte, like number
+  like number
+
+  flex index, start
+  firm limit, subtract(total, 1)
+
+  walk case, is-below(index, limit)
+    case
+      and
+        is-same(djot-byte-at(raw-bytes, index), first-byte)
+        is-same(djot-byte-at(raw-bytes, add(index, 1)), second-byte)
+
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task count-leading-byte
+  mark private
+  take raw-bytes, like bytes
+  take total, like number
+  take target, like number
+  like number
+
+  flex count, 0
+
+  walk case, is-below(count, total)
+    case is-different(djot-byte-at(raw-bytes, count), target)
+      back count
+
+    save count, add(count, 1)
+
+  back count
+
+task is-all-byte
+  mark private
+  take raw-bytes, like bytes
+  take total, like number
+  take target, like number
+  like boolean
+
+  case is-same(total, 0)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-different(djot-byte-at(raw-bytes, index), target)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# ---- Attribute block `{#id .class key=val}` parsing ----
+
+task empty-djot-attribute
+  mark private
+  like djot-attribute
+
+  back
+    make djot-attribute
+      bind identifier, ''
+      bind classes, make list
+      bind pairs, make list
+
+task parse-djot-attribute-line
+  mark private
+  take trimmed-line, like text
+  like djot-attribute
+
+  firm raw-bytes, bytes-from-text(trimmed-line)
+  firm total, bytes-length(raw-bytes)
+
+  case is-below(total, 2)
+    back empty-djot-attribute()
+
+  firm inner-raw
+    slice-utf8
+      bind raw-bytes, raw-bytes
+      bind start, 1
+      bind end, subtract(total, 1)
+  firm inner, trim(inner-raw)
+  flex identifier, ''
+  flex classes, like list, like text
+    make list
+  flex pairs, like list, like prop-binding
+    make list
+
+  walk split(inner, ' ')
+    take raw-token
+
+    firm token, trim(raw-token)
+
+    case is-absent(token)
+      turn next
+
+    firm token-bytes, bytes-from-text(token)
+    firm token-len, bytes-length(token-bytes)
+    firm first-code, djot-byte-at(token-bytes, 0)
+
+    fork
+      case is-same(first-code, 35)
+        # `#identifier`
+        save identifier
+          slice-utf8
+            bind raw-bytes, token-bytes
+            bind start, 1
+            bind end, token-len
+      case is-same(first-code, 46)
+        # `.class`
+        firm class-name
+          slice-utf8
+            bind raw-bytes, token-bytes
+            bind start, 1
+            bind end, token-len
+        classes.push(class-name)
+      miss
+        firm eq-pos
+          find-byte-from
+            bind raw-bytes, token-bytes
+            bind total, token-len
+            bind start, 0
+            bind target, 61
+
+        case is-above(eq-pos, 0)
+          firm key-part
+            slice-utf8
+              bind raw-bytes, token-bytes
+              bind start, 0
+              bind end, eq-pos
+          firm val-part
+            slice-utf8
+              bind raw-bytes, token-bytes
+              bind start, add(eq-pos, 1)
+              bind end, token-len
+
+          pairs.push
+            make prop-binding
+              bind name, key-part
+              bind value, val-part
+
+  back
+    make djot-attribute
+      bind identifier, identifier
+      bind classes, classes
+      bind pairs, pairs
+
+# ---- Linear inline Djot parser ----
+
+task flush-plain-buffer
+  mark private
+  take raw-bytes, like bytes
+  take chunk-start, like number
+  take chunk-end, like number
+  take runs, like list, like inline-run
+
+  case is-below(chunk-start, chunk-end)
+    firm chunk-text
+      slice-utf8
+        bind raw-bytes, raw-bytes
+        bind start, chunk-start
+        bind end, chunk-end
+    runs.push(plain-run(chunk-text))
+
+# Parse one Djot paragraph's inline runs in O(n) linear bytes.
+# Supports `_em_`, `*strong*`, `{+ins+}`, `{-del-}`, ``$`math` ``,
+# `` `code` ``, and `[label](url)`.
+task parse-djot-inline-runs
+  mark private
+  take source-text, like text
+  take collector, like djot-inline-collector
+  like list, like inline-run
+
+  firm raw-bytes, bytes-from-text(source-text)
+  firm total, bytes-length(raw-bytes)
+  flex runs, like list, like inline-run
+    make list
+
+  flex cursor, 0
+  flex plain-start, 0
+
+  walk case, is-below(cursor, total)
+    firm code, djot-byte-at(raw-bytes, cursor)
+
+    # Inline math: $`...`
+    case
+      and
+        is-same(code, 36)
+        is-below(add(cursor, 1), total)
+        is-same(djot-byte-at(raw-bytes, add(cursor, 1)), 96)
+
+      firm close-tick
+        find-byte-from
+          bind raw-bytes, raw-bytes
+          bind total, total
+          bind start, add(cursor, 2)
+          bind target, 96
+
+      case is-above(close-tick, add(cursor, 1))
+        flush-plain-buffer
+          bind raw-bytes, raw-bytes
+          bind chunk-start, plain-start
+          bind chunk-end, cursor
+          bind runs, runs
+
+        firm math-body
+          slice-utf8
+            bind raw-bytes, raw-bytes
+            bind start, add(cursor, 2)
+            bind end, close-tick
+        runs.push
+          inline-math-run
+            bind source, math-body
+            bind latex, math-body
+            bind math-ast, make none
+
+        save cursor, add(close-tick, 1)
+        save plain-start, cursor
+        turn next
+
+    # Inline code: `...`
+    case is-same(code, 96)
+      firm close-tick
+        find-byte-from
+          bind raw-bytes, raw-bytes
+          bind total, total
+          bind start, add(cursor, 1)
+          bind target, 96
+
+      case is-above(close-tick, cursor)
+        flush-plain-buffer
+          bind raw-bytes, raw-bytes
+          bind chunk-start, plain-start
+          bind chunk-end, cursor
+          bind runs, runs
+
+        firm code-body
+          slice-utf8
+            bind raw-bytes, raw-bytes
+            bind start, add(cursor, 1)
+            bind end, close-tick
+        runs.push(code-run(code-body))
+        save cursor, add(close-tick, 1)
+        save plain-start, cursor
+        turn next
+
+    # Emphasis: _..._
+    case is-same(code, 95)
+      firm close-under
+        find-byte-from
+          bind raw-bytes, raw-bytes
+          bind total, total
+          bind start, add(cursor, 1)
+          bind target, 95
+
+      case is-above(close-under, add(cursor, 1))
+        flush-plain-buffer
+          bind raw-bytes, raw-bytes
+          bind chunk-start, plain-start
+          bind chunk-end, cursor
+          bind runs, runs
+
+        firm em-body
+          slice-utf8
+            bind raw-bytes, raw-bytes
+            bind start, add(cursor, 1)
+            bind end, close-under
+        runs.push(emphasis-run(em-body))
+        save cursor, add(close-under, 1)
+        save plain-start, cursor
+        turn next
+
+    # Strong: *...*
+    case is-same(code, 42)
+      firm close-star
+        find-byte-from
+          bind raw-bytes, raw-bytes
+          bind total, total
+          bind start, add(cursor, 1)
+          bind target, 42
+
+      case is-above(close-star, add(cursor, 1))
+        flush-plain-buffer
+          bind raw-bytes, raw-bytes
+          bind chunk-start, plain-start
+          bind chunk-end, cursor
+          bind runs, runs
+
+        firm strong-body
+          slice-utf8
+            bind raw-bytes, raw-bytes
+            bind start, add(cursor, 1)
+            bind end, close-star
+        runs.push(strong-run(strong-body))
+        save cursor, add(close-star, 1)
+        save plain-start, cursor
+        turn next
+
+    # Insert `{+...+}` or Delete `{-...-}`
+    case and(is-same(code, 123), is-below(add(cursor, 1), total))
+      firm next-code, djot-byte-at(raw-bytes, add(cursor, 1))
+
+      case is-same(next-code, 43)
+        firm close-ins
+          find-two-bytes-from
+            bind raw-bytes, raw-bytes
+            bind total, total
+            bind start, add(cursor, 2)
+            bind first-byte, 43
+            bind second-byte, 125
+
+        case is-above(close-ins, add(cursor, 1))
+          flush-plain-buffer
+            bind raw-bytes, raw-bytes
+            bind chunk-start, plain-start
+            bind chunk-end, cursor
+            bind runs, runs
+
+          firm inserted-text
+            slice-utf8
+              bind raw-bytes, raw-bytes
+              bind start, add(cursor, 2)
+              bind end, close-ins
+          collector.inserted-spans.push(inserted-text)
+          runs.push(emphasis-run(inserted-text))
+          save cursor, add(close-ins, 2)
+          save plain-start, cursor
+          turn next
+
+      case is-same(next-code, 45)
+        firm close-del
+          find-two-bytes-from
+            bind raw-bytes, raw-bytes
+            bind total, total
+            bind start, add(cursor, 2)
+            bind first-byte, 45
+            bind second-byte, 125
+
+        case is-above(close-del, add(cursor, 1))
+          flush-plain-buffer
+            bind raw-bytes, raw-bytes
+            bind chunk-start, plain-start
+            bind chunk-end, cursor
+            bind runs, runs
+
+          firm deleted-text
+            slice-utf8
+              bind raw-bytes, raw-bytes
+              bind start, add(cursor, 2)
+              bind end, close-del
+          collector.deleted-spans.push(deleted-text)
+          runs.push(plain-run(deleted-text))
+          save cursor, add(close-del, 2)
+          save plain-start, cursor
+          turn next
+
+    # Link: [label](url)
+    case is-same(code, 91)
+      firm close-bracket
+        find-byte-from
+          bind raw-bytes, raw-bytes
+          bind total, total
+          bind start, add(cursor, 1)
+          bind target, 93
+
+      case
+        and
+          is-above(close-bracket, cursor)
+          is-below(add(close-bracket, 1), total)
+          is-same(djot-byte-at(raw-bytes, add(close-bracket, 1)), 40)
+
+        firm close-paren
+          find-byte-from
+            bind raw-bytes, raw-bytes
+            bind total, total
+            bind start, add(close-bracket, 2)
+            bind target, 41
+
+        case is-above(close-paren, add(close-bracket, 1))
+          flush-plain-buffer
+            bind raw-bytes, raw-bytes
+            bind chunk-start, plain-start
+            bind chunk-end, cursor
+            bind runs, runs
+
+          firm label-text
+            slice-utf8
+              bind raw-bytes, raw-bytes
+              bind start, add(cursor, 1)
+              bind end, close-bracket
+          firm url-text
+            slice-utf8
+              bind raw-bytes, raw-bytes
+              bind start, add(close-bracket, 2)
+              bind end, close-paren
+          runs.push(link-run(url-text, label-text))
+          save cursor, add(close-paren, 1)
+          save plain-start, cursor
+          turn next
+
+    save cursor, add(cursor, 1)
+
+  flush-plain-buffer
+    bind raw-bytes, raw-bytes
+    bind chunk-start, plain-start
+    bind chunk-end, total
+    bind runs, runs
+
+  back runs
+
+# ---- Block-level linear Djot parser ----
+
+task is-ordered-list-line
+  mark private
+  take trimmed-line, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(trimmed-line)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, djot-byte-at(raw-bytes, index)
+
+    case not(and(is-minimum(code, 48), is-maximum(code, 57)))
+      halt
+
+    save index, add(index, 1)
+
+  case
+    and
+      is-above(index, 0)
+      is-below(add(index, 1), total)
+      is-same(djot-byte-at(raw-bytes, index), 46)
+      is-same(djot-byte-at(raw-bytes, add(index, 1)), 32)
+
+    back add(index, 2)
+
+  back -1
+
+task parse-callout-tone
+  mark private
+  take label, like text
+  like callout-tone
+
+  firm lowered, to-lower-case(trim(label))
+
+  sift lowered
+    case 'caution'
+    case 'warning'
+      back make callout-tone.caution
+    case 'accent'
+    case 'callout'
+    case 'tip'
+      back make callout-tone.accent
+    miss
+      back make callout-tone.neutral
+
+task flush-paragraph-lines
+  mark private
+  take para-lines, like list, like text
+  take target-blocks, like list, like book-block
+  take collector, like djot-inline-collector
+
+  case is-same(para-lines.length, 0)
+    back
+
+  firm joined, join(para-lines, ' ')
+  firm runs, parse-djot-inline-runs(joined, collector)
+
+  target-blocks.push
+    make book-block.paragraph
+      bind runs, runs
+
+# Parse Djot markup into a `@fate/book` `book-document` with
+# structured fail-closed diagnostics on malformed unclosed fences.
+task book-from-djot-checked
+  take source, like text
+  take document-identifier, like text
+    fall 'djot-document'
+  like djot-parse-result
+
+  firm lines, split(source, '\n')
+  firm total-lines, lines.length
+
+  flex diagnostics, like list, like djot-diagnostic
+    make list
+  flex block-attributes, like list, like djot-attribute
+    make list
+  firm collector
+    make djot-inline-collector
+      bind inserted-spans, make list
+      bind deleted-spans, make list
+
+  flex title, ''
+  flex blocks, like list, like book-block
+    make list
+  flex pending-attr, empty-djot-attribute()
+  flex has-pending-attr, false
+  flex para-lines, like list, like text
+    make list
+
+  flex line-index, 0
+
+  walk case, is-below(line-index, total-lines)
+    firm raw-line, lines.get(line-index)
+    firm trimmed, trim(raw-line)
+    firm line-number, add(line-index, 1)
+
+    case is-absent(trimmed)
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+      save line-index, add(line-index, 1)
+      turn next
+
+    # Block attribute line `{#id .class}` (or malformed unclosed `{...`)
+    case
+      and
+        starts-with(trimmed, '\{')
+        not(starts-with(trimmed, '\{+'))
+        not(starts-with(trimmed, '\{-'))
+
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+
+      fork
+        case ends-with(trimmed, '\}')
+          save pending-attr, parse-djot-attribute-line(trimmed)
+          save has-pending-attr, true
+          block-attributes.push(pending-attr)
+        miss
+          diagnostics.push
+            make djot-diagnostic
+              bind code, 'djot/unclosed-attribute'
+              bind line, line-number
+              bind message, 'Unclosed Djot attribute block on line {line-number}'
+
+      save line-index, add(line-index, 1)
+      turn next
+
+    # Fenced div (`::: callout`, `::: caution`, `::: theorem`)
+    case starts-with(trimmed, ':::')
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+
+      firm fence-bytes, bytes-from-text(trimmed)
+      firm fence-len, bytes-length(fence-bytes)
+      firm colon-count
+        count-leading-byte
+          bind raw-bytes, fence-bytes
+          bind total, fence-len
+          bind target, 58
+      firm fence-header-raw
+        slice-utf8
+          bind raw-bytes, fence-bytes
+          bind start, colon-count
+          bind end, fence-len
+      firm fence-header, trim(fence-header-raw)
+      firm open-line, line-number
+
+      flex inner-lines, like list, like text
+        make list
+      flex closed, false
+      save line-index, add(line-index, 1)
+
+      walk case, is-below(line-index, total-lines)
+        firm candidate, trim(lines.get(line-index))
+        firm cand-bytes, bytes-from-text(candidate)
+        firm cand-len, bytes-length(cand-bytes)
+        firm all-colons
+          is-all-byte
+            bind raw-bytes, cand-bytes
+            bind total, cand-len
+            bind target, 58
+
+        case and(is-minimum(cand-len, colon-count), all-colons)
+
+          save closed, true
+          save line-index, add(line-index, 1)
+          halt
+
+        inner-lines.push(lines.get(line-index))
+        save line-index, add(line-index, 1)
+
+      fork
+        case not(closed)
+          diagnostics.push
+            make djot-diagnostic
+              bind code, 'djot/unclosed-div-fence'
+              bind line, open-line
+              bind message, 'Unclosed Djot fenced div `:::` opened on line {open-line}'
+        miss
+          flex div-blocks, like list, like book-block
+            make list
+          flex div-para, like list, like text
+            make list
+
+          walk inner-lines
+            take inner-line
+
+            firm inner-trimmed, trim(inner-line)
+
+            fork
+              case is-absent(inner-trimmed)
+                flush-paragraph-lines
+                  bind para-lines, div-para
+                  bind target-blocks, div-blocks
+                  bind collector, collector
+                save div-para, make list
+              miss
+                div-para.push(inner-trimmed)
+
+          flush-paragraph-lines
+            bind para-lines, div-para
+            bind target-blocks, div-blocks
+            bind collector, collector
+
+          firm header-lower, to-lower-case(fence-header)
+
+          fork
+            case starts-with(header-lower, 'theorem')
+              firm thm-id
+                fork
+                  case and(has-pending-attr, is-present(pending-attr.identifier))
+                    pending-attr.identifier
+                  miss 'thm-{open-line}'
+              blocks.push
+                make book-block.theorem
+                  bind identifier, thm-id
+                  bind kind, make theorem-kind.theorem
+                  bind title, fence-header
+                  bind number-text, ''
+                  bind body, div-blocks
+                  bind proof, make list
+                  bind proof-binding, make none
+            miss
+              firm callout-title
+                fork
+                  case is-present(fence-header)
+                    fence-header
+                  miss 'Callout'
+
+              blocks.push
+                make book-block.callout
+                  bind title, callout-title
+                  bind tone, parse-callout-tone(fence-header)
+                  bind body, div-blocks
+
+      save has-pending-attr, false
+      save pending-attr, empty-djot-attribute()
+      turn next
+
+    # Fenced code block (```` ```lang ````)
+    case starts-with(trimmed, '```')
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+
+      firm fence-bytes, bytes-from-text(trimmed)
+      firm fence-len, bytes-length(fence-bytes)
+      firm tick-count
+        count-leading-byte
+          bind raw-bytes, fence-bytes
+          bind total, fence-len
+          bind target, 96
+      firm lang-raw
+        slice-utf8
+          bind raw-bytes, fence-bytes
+          bind start, tick-count
+          bind end, fence-len
+      firm lang-label, trim(lang-raw)
+      firm open-line, line-number
+
+      flex code-lines, like list, like text
+        make list
+      flex closed, false
+      save line-index, add(line-index, 1)
+
+      walk case, is-below(line-index, total-lines)
+        firm candidate, trim(lines.get(line-index))
+        firm cand-bytes, bytes-from-text(candidate)
+        firm cand-len, bytes-length(cand-bytes)
+        firm all-ticks
+          is-all-byte
+            bind raw-bytes, cand-bytes
+            bind total, cand-len
+            bind target, 96
+
+        case and(is-minimum(cand-len, tick-count), all-ticks)
+
+          save closed, true
+          save line-index, add(line-index, 1)
+          halt
+
+        code-lines.push(lines.get(line-index))
+        save line-index, add(line-index, 1)
+
+      fork
+        case not(closed)
+          diagnostics.push
+            make djot-diagnostic
+              bind code, 'djot/unclosed-code-fence'
+              bind line, open-line
+              bind message, 'Unclosed Djot code fence opened on line {open-line}'
+        miss
+          blocks.push
+            make book-block.code-block
+              bind language, lang-label
+              bind content, join(code-lines, '\n')
+              bind caption, ''
+
+      save has-pending-attr, false
+      save pending-attr, empty-djot-attribute()
+      turn next
+
+    # Display math: $$`...` (single-line or multi-line)
+    case starts-with(trimmed, '$$`')
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+
+      firm math-bytes, bytes-from-text(trimmed)
+      firm math-len, bytes-length(math-bytes)
+      firm open-line, line-number
+
+      fork
+        case and(is-above(math-len, 3), ends-with(trimmed, '`'))
+          firm formula-raw
+            slice-utf8
+              bind raw-bytes, math-bytes
+              bind start, 3
+              bind end, subtract(math-len, 1)
+          firm formula, trim(formula-raw)
+          firm eq-id
+            fork
+              case and(has-pending-attr, is-present(pending-attr.identifier))
+                pending-attr.identifier
+              miss 'eq-{open-line}'
+
+          blocks.push
+            make book-block.display-math
+              bind identifier, eq-id
+              bind source, formula
+              bind latex, formula
+              bind math-ast, make none
+              bind numbered, true
+              bind number-text, ''
+          save line-index, add(line-index, 1)
+        miss
+          flex math-lines, like list, like text
+            make list
+          firm first-rest-raw
+            slice-utf8
+              bind raw-bytes, math-bytes
+              bind start, 3
+              bind end, math-len
+          firm first-rest, trim(first-rest-raw)
+
+          case is-present(first-rest)
+            math-lines.push(first-rest)
+
+          flex closed, false
+          save line-index, add(line-index, 1)
+
+          walk case, is-below(line-index, total-lines)
+            firm candidate, trim(lines.get(line-index))
+
+            case ends-with(candidate, '`')
+              firm cand-bytes, bytes-from-text(candidate)
+              firm cand-len, bytes-length(cand-bytes)
+              firm tail-raw
+                slice-utf8
+                  bind raw-bytes, cand-bytes
+                  bind start, 0
+                  bind end, subtract(cand-len, 1)
+              firm tail, trim(tail-raw)
+
+              case is-present(tail)
+                math-lines.push(tail)
+
+              save closed, true
+              save line-index, add(line-index, 1)
+              halt
+
+            math-lines.push(candidate)
+            save line-index, add(line-index, 1)
+
+          fork
+            case not(closed)
+              diagnostics.push
+                make djot-diagnostic
+                  bind code, 'djot/unclosed-math-fence'
+                  bind line, open-line
+                  bind message, 'Unclosed Djot display math block opened on line {open-line}'
+            miss
+              firm formula, join(math-lines, ' ')
+              firm eq-id
+                fork
+                  case and(has-pending-attr, is-present(pending-attr.identifier))
+                    pending-attr.identifier
+                  miss 'eq-{open-line}'
+
+              blocks.push
+                make book-block.display-math
+                  bind identifier, eq-id
+                  bind source, formula
+                  bind latex, formula
+                  bind math-ast, make none
+                  bind numbered, true
+                  bind number-text, ''
+
+      save has-pending-attr, false
+      save pending-attr, empty-djot-attribute()
+      turn next
+
+    # Headings (`#`, `##`, `###`, ...)
+    case starts-with(trimmed, '#')
+      firm head-bytes, bytes-from-text(trimmed)
+      firm head-len, bytes-length(head-bytes)
+      firm hash-count
+        count-leading-byte
+          bind raw-bytes, head-bytes
+          bind total, head-len
+          bind target, 35
+
+      case
+        and
+          is-above(hash-count, 0)
+          is-maximum(hash-count, 6)
+          is-below(hash-count, head-len)
+          is-same(djot-byte-at(head-bytes, hash-count), 32)
+
+        flush-paragraph-lines
+          bind para-lines, para-lines
+          bind target-blocks, blocks
+          bind collector, collector
+        save para-lines, make list
+
+        firm heading-raw
+          slice-utf8
+            bind raw-bytes, head-bytes
+            bind start, add(hash-count, 1)
+            bind end, head-len
+        firm heading-text, trim(heading-raw)
+        firm resolved-id
+          fork
+            case and(has-pending-attr, is-present(pending-attr.identifier))
+              pending-attr.identifier
+            miss slugify-text(heading-text)
+
+        case and(is-same(hash-count, 1), is-absent(title))
+          save title, heading-text
+
+        blocks.push
+          make book-block.section
+            bind identifier, resolved-id
+            bind slug, slugify-text(heading-text)
+            bind title, heading-text
+            bind level, hash-count
+            bind number-text, ''
+            bind children, make list
+
+        save has-pending-attr, false
+        save pending-attr, empty-djot-attribute()
+        save line-index, add(line-index, 1)
+        turn next
+
+    # Horizontal rule (`---` or `***`)
+    case or(is-same(trimmed, '---'), is-same(trimmed, '***'))
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+      blocks.push(make book-block.horizontal-rule)
+      save has-pending-attr, false
+      save pending-attr, empty-djot-attribute()
+      save line-index, add(line-index, 1)
+      turn next
+
+    # Unordered list (`- item` or `* item`)
+    case or(starts-with(trimmed, '- '), starts-with(trimmed, '* '))
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+
+      flex list-entries, like list, like list-entry
+        make list
+
+      walk case, is-below(line-index, total-lines)
+        firm item-line, trim(lines.get(line-index))
+
+        case not(or(starts-with(item-line, '- '), starts-with(item-line, '* ')))
+          halt
+
+        firm item-bytes, bytes-from-text(item-line)
+        firm item-raw
+          slice-utf8
+            bind raw-bytes, item-bytes
+            bind start, 2
+            bind end, bytes-length(item-bytes)
+        firm item-text, trim(item-raw)
+        flex item-blocks, like list, like book-block
+          make list
+
+        item-blocks.push
+          make book-block.paragraph
+            bind runs, parse-djot-inline-runs(item-text, collector)
+
+        list-entries.push
+          make list-entry
+            bind blocks, item-blocks
+
+        save line-index, add(line-index, 1)
+
+      blocks.push
+        make book-block.bullet-list
+          bind ordered, false
+          bind items, list-entries
+
+      save has-pending-attr, false
+      save pending-attr, empty-djot-attribute()
+      turn next
+
+    # Ordered list (`1. item`)
+    firm ordered-offset, is-ordered-list-line(trimmed)
+
+    case is-above(ordered-offset, 0)
+      flush-paragraph-lines
+        bind para-lines, para-lines
+        bind target-blocks, blocks
+        bind collector, collector
+      save para-lines, make list
+
+      flex list-entries, like list, like list-entry
+        make list
+
+      walk case, is-below(line-index, total-lines)
+        firm item-line, trim(lines.get(line-index))
+        firm item-offset, is-ordered-list-line(item-line)
+
+        case not(is-above(item-offset, 0))
+          halt
+
+        firm item-bytes, bytes-from-text(item-line)
+        firm item-raw
+          slice-utf8
+            bind raw-bytes, item-bytes
+            bind start, item-offset
+            bind end, bytes-length(item-bytes)
+        firm item-text, trim(item-raw)
+        flex item-blocks, like list, like book-block
+          make list
+
+        item-blocks.push
+          make book-block.paragraph
+            bind runs, parse-djot-inline-runs(item-text, collector)
+
+        list-entries.push
+          make list-entry
+            bind blocks, item-blocks
+
+        save line-index, add(line-index, 1)
+
+      blocks.push
+        make book-block.bullet-list
+          bind ordered, true
+          bind items, list-entries
+
+      save has-pending-attr, false
+      save pending-attr, empty-djot-attribute()
+      turn next
+
+    # Default: accumulate paragraph line
+    para-lines.push(trimmed)
+    save has-pending-attr, false
+    save pending-attr, empty-djot-attribute()
+    save line-index, add(line-index, 1)
+
+  flush-paragraph-lines
+    bind para-lines, para-lines
+    bind target-blocks, blocks
+    bind collector, collector
+
+  firm metadata
+    make document-metadata
+      bind title, title
+      bind subtitle, ''
+      bind authors, make list
+      bind contact-email, ''
+      bind date, ''
+      bind subject, ''
+      bind keywords, make list
+      bind copyright, ''
+
+  firm document
+    make book-document
+      bind identifier, document-identifier
+      bind metadata, metadata
+      bind profile, make book-profile.web
+      bind page-multiple, 0
+      bind active-look, ''
+      bind looks, make list
+      bind views, make list
+      bind macros, make list
+      bind value-bindings, make list
+      bind abstract-blocks, make list
+      bind body, blocks
+      bind citations, make list
+
+  back
+    make djot-parse-result
+      bind ok, is-same(diagnostics.length, 0)
+      bind document, document
+      bind diagnostics, diagnostics
+      bind inserted-spans, collector.inserted-spans
+      bind deleted-spans, collector.deleted-spans
+      bind block-attributes, block-attributes
+
+# Convenience wrapper returning the lifted `book-document`.
+task book-from-djot
+  take source, like text
+  take document-identifier, like text
+    fall 'djot-document'
+  like book-document
+
+  back book-from-djot-checked(source, document-identifier).document

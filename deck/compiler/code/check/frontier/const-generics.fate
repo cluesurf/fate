@@ -10,6 +10,24 @@ load @fate/base/hash
   find hash
   find keys
 
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+  find type
+  find expression-type
+  find expression-span
+  find binary-op
+  find function-param
+
 form const-expr
   case const-literal
     link value, like number
@@ -505,3 +523,863 @@ task monomorphize-const-key
 
   firm joined, join(parts, ',')
   back '{base-name}[{joined}]'
+
+# ---- AST lowering and program-wide const-generic checking ----
+
+task is-const-nat-type
+  take given, like type
+  like boolean
+
+  sift given
+    case number
+      back true
+    case named
+      take name
+      back
+        or
+          is-equal(name, 'nat')
+          or
+            is-equal(name, 'natural-number')
+            or(is-equal(name, 'const-nat'), is-equal(name, 'usize'))
+    # miss-safe: only integer and nat-named types qualify as compile-time const indices
+    miss back false
+
+task const-expr-from-ast-bounded, mark private
+  # roam-reason: structural recursion over expression AST bounded explicitly by depth <= 32
+  mark roam
+  take node, like expression
+  take depth, like number
+  like maybe, like const-expr
+
+  case is-above(depth, 32)
+    back make none
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case integer
+      take value
+      back make some, make-const-literal(value)
+
+    case variable
+      take name
+      back make some, make-const-param(name)
+
+    case binary
+      take op
+      take left
+      take right
+
+      firm left-const, const-expr-from-ast-bounded(left, next-depth)
+      firm right-const, const-expr-from-ast-bounded(right, next-depth)
+
+      sift left-const
+        case some
+          take left-expr
+          sift right-const
+            case some
+              take right-expr
+              sift op
+                case plus
+                  back make some, make-const-add(left-expr, right-expr)
+                case minus
+                  back make some, make-const-sub(left-expr, right-expr)
+                case times
+                  back make some, make-const-mul(left-expr, right-expr)
+                case divide
+                  back make some, make-const-div(left-expr, right-expr)
+                case remainder
+                  back make some, make-const-mod(left-expr, right-expr)
+                case equal
+                  back make some, make-const-eq(left-expr, right-expr)
+                case below
+                  back make some, make-const-lt(left-expr, right-expr)
+                # miss-safe: unsupported binary operators fail closed as non-const
+                miss back make none
+            case none
+              back make none
+        case none
+          back make none
+
+    case call
+      take callee
+      take args
+
+      case is-unequal(args.length, 2)
+        back make none
+
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          take name
+          save callee-name, name
+        # miss-safe: non-variable callees are not static const arithmetic operators
+        miss back make none
+
+      firm left-const, const-expr-from-ast-bounded(get(args, 0), next-depth)
+      firm right-const, const-expr-from-ast-bounded(get(args, 1), next-depth)
+
+      sift left-const
+        case some
+          take left-expr
+          sift right-const
+            case some
+              take right-expr
+              case is-equal(callee-name, 'add')
+                back make some, make-const-add(left-expr, right-expr)
+              case is-equal(callee-name, 'subtract')
+                back make some, make-const-sub(left-expr, right-expr)
+              case is-equal(callee-name, 'multiply')
+                back make some, make-const-mul(left-expr, right-expr)
+              case is-equal(callee-name, 'divide')
+                back make some, make-const-div(left-expr, right-expr)
+              case is-equal(callee-name, 'modulo')
+                back make some, make-const-mod(left-expr, right-expr)
+              case or(is-equal(callee-name, 'minimum'), is-equal(callee-name, 'min'))
+                back make some, make-const-min(left-expr, right-expr)
+              case or(is-equal(callee-name, 'maximum'), is-equal(callee-name, 'max'))
+                back make some, make-const-max(left-expr, right-expr)
+              back make none
+            case none
+              back make none
+        case none
+          back make none
+
+    # miss-safe: any non-const AST expression fails closed to none
+    miss back make none
+
+# Lower a Fate AST expression into a compile-time `const-expr` when statically representable.
+task const-expr-from-ast
+  take node, like expression
+  like maybe, like const-expr
+
+  back const-expr-from-ast-bounded(node, 0)
+
+# Extract compile-time const arguments carried in `type.named.value-args`.
+task const-args-from-type
+  take given, like type
+  like list, like const-expr
+
+  flex out, make list
+
+  sift given
+    case named
+      take value-args
+
+      walk value-args
+        take raw-arg
+        sift const-expr-from-ast(raw-arg)
+          case some
+            take lowered
+            out.push(lowered)
+          case none
+            flex skipped, 0
+
+    # miss-safe: non-named types carry no const value-args
+    miss flex ignored, 0
+
+  back out
+
+task const-type-form-name, mark private
+  take given, like type
+  like text
+
+  sift given
+    case named
+      take name
+      back name
+    # miss-safe: non-named types have no nominal form head
+    miss back ''
+
+form const-function-signature
+  link name, like text
+  link params, like list, like function-param
+  link result, like maybe, like type
+
+form const-check-context, mark shared
+  link file, like text
+  link indexed-forms
+    like hash
+      like text
+      like number
+  link functions
+    like hash
+      like text
+      like const-function-signature
+  link diagnostics, like list, like diagnostic
+  link proven-spans
+    like hash
+      like text
+      like boolean
+
+task const-span-file, mark private
+  take at, like span
+  take fallback, like text
+  like text
+
+  sift at.file
+    case some
+      take written
+      case is-present(written)
+        back written
+    case none
+      flex no-file, 0
+
+  back fallback
+
+task const-span-key, mark private
+  take at, like span
+  like text
+
+  firm file-name, const-span-file(at, '')
+  back '{file-name}:{at.start.line}:{at.start.column}'
+
+task push-const-diagnostic, mark private
+  take context, like const-check-context
+  take at, like span
+  take message, like text
+  take hint, like text
+
+  firm resolved-file, const-span-file(at, context.file)
+  firm input
+    make diagnostic-input
+      bind file, resolved-file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make type-mismatch
+  context.diagnostics.push(diagnose(kind, input))
+
+task is-const-index-callee, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'at')
+      or
+        is-equal(name, 'at-vec')
+        or
+          is-equal(name, 'vec-at')
+          or
+            is-equal(name, 'fixed-at')
+            or
+              is-equal(name, 'fixed-get')
+              or(is-equal(name, 'index-at'), is-equal(name, 'get'))
+
+task lookup-expr-const-args, mark private
+  take node, like expression
+  take local-args
+    like hash
+      like text
+      like list, like const-expr
+  like list, like const-expr
+
+  sift node
+    case variable
+      take name
+      case local-args.has(name)
+        back local-args.get(name)
+    # miss-safe: non-variable expressions fall through to inferred AST expression type
+    miss flex fallback, 0
+
+  sift expression-type(node)
+    case some
+      take inferred
+      back const-args-from-type(inferred)
+    case none
+      back make list
+
+task infer-call-const-return, mark private
+  take callee-name, like text
+  take call-args, like list, like expression
+  take local-args
+    like hash
+      like text
+      like list, like const-expr
+  take context, like const-check-context
+  like list, like const-expr
+
+  case not(context.functions.has(callee-name))
+    back make list
+
+  firm signature, context.functions.get(callee-name)
+  flex solved
+    like hash
+      like text
+      like number
+    make hash
+
+  flex param-index, 0
+
+  walk case
+    and
+      is-below(param-index, signature.params.length)
+      is-below(param-index, call-args.length)
+
+    firm param, get(signature.params, param-index)
+    firm arg-expr, get(call-args, param-index)
+
+    sift param.type
+      case some
+        take param-type
+        firm formal-consts, const-args-from-type(param-type)
+
+        case is-above(formal-consts.length, 0)
+          firm actual-consts, lookup-expr-const-args(arg-expr, local-args)
+
+          case is-equal(formal-consts.length, actual-consts.length)
+            firm unified
+              unify-const-args
+                bind left-arguments, formal-consts
+                bind right-arguments, actual-consts
+                bind initial-bindings, solved
+
+            sift unified
+              case const-unified
+                take solved-bindings
+                save solved, solved-bindings
+              case const-mismatch
+                take reason
+                push-const-diagnostic
+                  bind context, context
+                  bind at, expression-span(arg-expr)
+                  bind message, 'const-generics/mismatch in call to "{callee-name}": {reason}'
+                  bind hint, 'align the compile-time const generic arguments with the parameter signature'
+      case none
+        flex untyped-param, 0
+
+    save param-index, add(param-index, 1)
+
+  flex out, make list
+
+  sift signature.result
+    case some
+      take return-type
+      firm raw-return-consts, const-args-from-type(return-type)
+
+      walk raw-return-consts
+        take item
+        sift evaluate-const-expr(item, solved)
+          case const-value
+            take resolved-value
+            out.push(make-const-literal(resolved-value))
+          # miss-safe: unresolved symbolic const expressions stay symbolic in return propagation
+          miss out.push(item)
+    case none
+      flex no-return, 0
+
+  back out
+
+task check-const-expression, mark private
+  # roam-reason: structural expression walk bounded explicitly by depth <= 64
+  mark roam
+  take node, like expression
+  take local-args
+    like hash
+      like text
+      like list, like const-expr
+  take context, like const-check-context
+  take depth, like number
+  like list, like const-expr
+
+  case is-above(depth, 64)
+    back make list
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case call
+      take callee
+      take args
+      take span
+
+      walk args
+        take arg-item
+        firm ignored-arg
+          check-const-expression
+            bind node, arg-item
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          take name
+          save callee-name, name
+        # miss-safe: only direct variable callees participate in static const-generic dispatch
+        miss flex indirect-callee, 0
+
+      case and(is-const-index-callee(callee-name), is-minimum(args.length, 2))
+        firm target-consts, lookup-expr-const-args(get(args, 0), local-args)
+
+        case is-above(target-consts.length, 0)
+          sift const-expr-from-ast(get(args, 1))
+            case some
+              take index-const
+              firm empty-bindings, make hash
+              firm verdict
+                check-array-bounds-const
+                  bind index-expression, index-const
+                  bind length-expression, get(target-consts, 0)
+                  bind bindings, empty-bindings
+
+              sift verdict
+                case bounds-valid
+                  context.proven-spans.set(const-span-key(span), true)
+                case bounds-out-of-range
+                  take reason
+                  push-const-diagnostic
+                    bind context, context
+                    bind at, span
+                    bind message, 'const-generics/index-out-of-bounds: {reason}'
+                    bind hint, 'use a compile-time index strictly less than the fixed length'
+                case bounds-unknown
+                  flex unknown-bound, 0
+            case none
+              flex dynamic-index, 0
+
+      case is-present(callee-name)
+        back
+          infer-call-const-return
+            bind callee-name, callee-name
+            bind call-args, args
+            bind local-args, local-args
+            bind context, context
+
+      back make list
+
+    case member
+      take target
+      take index, name maybe-index-expr
+      take span
+
+      firm ignored-target
+        check-const-expression
+          bind node, target
+          bind local-args, local-args
+          bind context, context
+          bind depth, next-depth
+
+      sift maybe-index-expr
+        case some
+          take index-expr
+          firm ignored-idx
+            check-const-expression
+              bind node, index-expr
+              bind local-args, local-args
+              bind context, context
+              bind depth, next-depth
+
+          firm target-consts, lookup-expr-const-args(target, local-args)
+
+          case is-above(target-consts.length, 0)
+            sift const-expr-from-ast(index-expr)
+              case some
+                take index-const
+                firm empty-bindings, make hash
+                firm verdict
+                  check-array-bounds-const
+                    bind index-expression, index-const
+                    bind length-expression, get(target-consts, 0)
+                    bind bindings, empty-bindings
+
+                sift verdict
+                  case bounds-valid
+                    context.proven-spans.set(const-span-key(span), true)
+                  case bounds-out-of-range
+                    take reason
+                    push-const-diagnostic
+                      bind context, context
+                      bind at, span
+                      bind message, 'const-generics/index-out-of-bounds: {reason}'
+                      bind hint, 'use a compile-time index strictly less than the fixed length'
+                  case bounds-unknown
+                    flex unknown-bound, 0
+              case none
+                flex dynamic-index, 0
+        case none
+          flex field-member, 0
+
+      back make list
+
+    case binary
+      take left
+      take right
+      firm ignored-left
+        check-const-expression
+          bind node, left
+          bind local-args, local-args
+          bind context, context
+          bind depth, next-depth
+      firm ignored-right
+        check-const-expression
+          bind node, right
+          bind local-args, local-args
+          bind context, context
+          bind depth, next-depth
+      back make list
+
+    case record
+      take fields
+      walk fields
+        take field-item
+        firm ignored-field
+          check-const-expression
+            bind node, field-item.value
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+      back lookup-expr-const-args(node, local-args)
+
+    case array
+      take items
+      walk items
+        take elem
+        firm ignored-elem
+          check-const-expression
+            bind node, elem
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+      back make list
+
+    # miss-safe: leaf expressions carry no nested const-generic indexing calls
+    miss back lookup-expr-const-args(node, local-args)
+
+task check-const-statements, mark private
+  # roam-reason: structural statement-block walk bounded explicitly by depth <= 64
+  mark roam
+  take statements, like list, like statement
+  take local-args
+    like hash
+      like text
+      like list, like const-expr
+  take context, like const-check-context
+  take depth, like number
+
+  case is-above(depth, 64)
+    back
+
+  firm next-depth, add(depth, 1)
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        take name
+        take type, name declared-type
+        take init
+        take span
+
+        firm init-consts
+          check-const-expression
+            bind node, init
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+
+        flex declared-consts, make list
+
+        sift declared-type
+          case some
+            take given-type
+            save declared-consts, const-args-from-type(given-type)
+          case none
+            flex untyped-let, 0
+
+        case and(is-above(declared-consts.length, 0), is-above(init-consts.length, 0))
+          firm empty-bindings, make hash
+          firm unified
+            unify-const-args
+              bind left-arguments, declared-consts
+              bind right-arguments, init-consts
+              bind initial-bindings, empty-bindings
+
+          sift unified
+            case const-unified
+              flex matched-let, 0
+            case const-mismatch
+              take reason
+              push-const-diagnostic
+                bind context, context
+                bind at, span
+                bind message, 'const-generics/mismatch for "{name}": {reason}'
+                bind hint, 'align the declared const generic length with the initializer'
+
+        fork
+          case is-above(declared-consts.length, 0)
+            local-args.set(name, declared-consts)
+          case is-above(init-consts.length, 0)
+            local-args.set(name, init-consts)
+          miss flex no-const-local, 0
+
+      case expression
+        take expr
+        firm ignored-expr
+          check-const-expression
+            bind node, expr
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+
+      case return
+        take value
+        sift value
+          case some
+            take returned
+            firm ignored-ret
+              check-const-expression
+                bind node, returned
+                bind local-args, local-args
+                bind context, context
+                bind depth, next-depth
+          case none
+            flex void-ret, 0
+
+      case if
+        take branches
+        take otherwise
+        walk branches
+          take branch
+          firm ignored-cond
+            check-const-expression
+              bind node, branch.cond
+              bind local-args, local-args
+              bind context, context
+              bind depth, next-depth
+          check-const-statements
+            bind statements, branch.body
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+        sift otherwise
+          case some
+            take else-body
+            check-const-statements
+              bind statements, else-body
+              bind local-args, local-args
+              bind context, context
+              bind depth, next-depth
+          case none
+            flex no-else, 0
+
+      case while
+        take cond
+        take body
+        firm ignored-cond
+          check-const-expression
+            bind node, cond
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+        check-const-statements
+          bind statements, body
+          bind local-args, local-args
+          bind context, context
+          bind depth, next-depth
+
+      case for-each
+        take iterable
+        take body
+        firm ignored-iter
+          check-const-expression
+            bind node, iterable
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+        check-const-statements
+          bind statements, body
+          bind local-args, local-args
+          bind context, context
+          bind depth, next-depth
+
+      case guard
+        take body
+        take catches
+        take finally
+        check-const-statements
+          bind statements, body
+          bind local-args, local-args
+          bind context, context
+          bind depth, next-depth
+        walk catches
+          take clause
+          check-const-statements
+            bind statements, clause.body
+            bind local-args, local-args
+            bind context, context
+            bind depth, next-depth
+        sift finally
+          case some
+            take final-body
+            check-const-statements
+              bind statements, final-body
+              bind local-args, local-args
+              bind context, context
+              bind depth, next-depth
+          case none
+            flex no-finally, 0
+
+      # miss-safe: declarations and non-executable statements contain no runtime const-index sites
+      miss turn next
+
+task run-const-generics-analysis, mark private
+  take program, like list, like statement
+  take file, like text
+  like const-check-context
+
+  flex indexed-forms
+    like hash
+      like text
+      like number
+    make hash
+  flex functions
+    like hash
+      like text
+      like const-function-signature
+    make hash
+  flex has-const-indexed, false
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        take name
+        take indices
+        flex nat-count, 0
+
+        walk indices
+          take idx
+          case is-const-nat-type(idx.type)
+            save nat-count, add(nat-count, 1)
+
+        case is-above(nat-count, 0)
+          indexed-forms.set(name, nat-count)
+          save has-const-indexed, true
+
+      case function
+        take name
+        take params
+        take result
+
+        functions.set
+          name
+          make const-function-signature
+            bind name, name
+            bind params, params
+            bind result, result
+
+        walk params
+          take param
+          sift param.type
+            case some
+              take param-type
+              case is-above(const-args-from-type(param-type).length, 0)
+                save has-const-indexed, true
+            case none
+              flex untyped-param, 0
+
+      # miss-safe: top-level registration scans record-type and function declarations only
+      miss turn next
+
+  firm context
+    make const-check-context
+      bind file, file
+      bind indexed-forms, indexed-forms
+      bind functions, functions
+      bind diagnostics, make list
+      bind proven-spans, make hash
+
+  case not(has-const-indexed)
+    back context
+
+  flex top-locals
+    like hash
+      like text
+      like list, like const-expr
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take params
+        take body
+        take stub
+
+        case stub
+          turn next
+
+        flex fn-locals
+          like hash
+            like text
+            like list, like const-expr
+          make hash
+
+        walk params
+          take param
+          sift param.type
+            case some
+              take param-type
+              firm param-consts, const-args-from-type(param-type)
+              case is-above(param-consts.length, 0)
+                fn-locals.set(param.name, param-consts)
+            case none
+              flex untyped-param, 0
+
+        check-const-statements
+          bind statements, body
+          bind local-args, fn-locals
+          bind context, context
+          bind depth, 0
+
+      case let
+        flex single, make list
+        single.push(one)
+        check-const-statements
+          bind statements, single
+          bind local-args, top-locals
+          bind context, context
+          bind depth, 0
+
+      case expression
+        flex single, make list
+        single.push(one)
+        check-const-statements
+          bind statements, single
+          bind local-args, top-locals
+          bind context, context
+          bind depth, 0
+
+      # miss-safe: top-level walk checks function bodies and executable top-level statements
+      miss turn next
+
+  back context
+
+# Program-wide fail-closed const-generics checker (const arithmetic propagation,
+# argument unification, and static out-of-bounds rejection).
+task check-program-const-generics
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  firm context, run-const-generics-analysis(program, file)
+  back context.diagnostics
+
+# Return span keys of every const-indexed access statically proven safe by
+# `check-array-bounds-const` so `proof-elide` elides redundant bounds checks.
+task collect-proven-const-index-spans
+  take program, like list, like statement
+  like hash
+    like text
+    like boolean
+
+  firm context, run-const-generics-analysis(program, '')
+  back context.proven-spans

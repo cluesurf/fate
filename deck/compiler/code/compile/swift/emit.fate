@@ -142,6 +142,10 @@ load @fate/compiler/compile/backend/names
 load @fate/compiler/ir/constant-pool
   find constant-list-summary
 
+load @fate/compiler/optimize/layout
+  find plan-explicit-soa-form
+  find soa-column-spec
+
 load @fate/compiler/compile/node/children
   find node-handle
   find node-children
@@ -907,7 +911,27 @@ task swift-erased-vars-of-indices
   walk indices
     take idx
 
-    case swift-is-erased-type(idx.type, inspect-forms, out)
+    flex is-const-nat, false
+
+    sift idx.type
+      case named
+        take name, name idx-type-name
+        case
+          or
+            is-equal(idx-type-name, 'nat')
+            or(is-equal(idx-type-name, 'natural-number'), is-equal(idx-type-name, 'const-nat'))
+
+          save is-const-nat, true
+      # miss-safe: non-named index types check general proof erasure below
+      miss flex other-idx, 0
+
+    firm swift-idx-erased
+      swift-is-erased-type
+        bind given, idx.type
+        bind inspect-forms, inspect-forms
+        bind erased-vars, out
+
+    case or(is-const-nat, swift-idx-erased)
       save out.{idx.name}, true
 
   back out
@@ -6975,6 +6999,551 @@ task open-loop
   st.loop-labels.push('')
   back ''
 
+# ---- lexical scope-exit zeroize for secret locals ----
+form swift-secret-local, mark private
+  link name, like text
+  link kind, like text
+  link form-name, like text
+
+task swift-strip-mangle, mark private
+  take name, like text
+  like text
+
+  firm at, index-of(name, '__')
+
+  case is-minimum(at, 0)
+    back
+      substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, at
+
+  back name
+
+task swift-secret-kind-from-name, mark private
+  take raw-name, like text
+  like text
+
+  firm base, swift-strip-mangle(raw-name)
+
+  case or(is-equal(base, 'secret-bytes'), is-equal(base, 'secret-text'), is-equal(base, 'secret'))
+    back base
+
+  back ''
+
+task swift-sole-drop-hook-for, mark private
+  take raw-form, like text
+  take facts, like swift-facts
+  like text
+
+  case or(is-absent(raw-form), not(facts.inspect-forms.has(raw-form)))
+    back ''
+
+  flex is-sole-form, false
+
+  sift facts.inspect-forms.get(raw-form)
+    case record-type
+      take sole
+      save is-sole-form, sole
+    # miss-safe: only record-type declarations can be mark sole forms with drop hooks
+    miss back ''
+
+  case not(is-sole-form)
+    back ''
+
+  firm drop-name, '{raw-form}_drop'
+  case facts.function-params.has(drop-name)
+    back drop-name
+
+  firm free-name, '{raw-form}_free'
+  case facts.function-params.has(free-name)
+    back free-name
+
+  back ''
+
+task swift-secret-local-of-let, mark private
+  take node, like statement
+  take facts, like swift-facts
+  like maybe swift-secret-local
+
+  sift node
+    case let
+      take name, name let-name
+      take init, name let-init
+      take type, name let-type
+      take ghost, name let-ghost
+
+      case let-ghost
+        back make none
+
+      flex raw-form, named-of(let-type)
+
+      case is-absent(raw-form)
+        save raw-form, named-of(expression-type(let-init))
+
+      flex secret-kind, swift-secret-kind-from-name(raw-form)
+
+      case is-absent(secret-kind)
+        sift let-init
+          case record
+            take name, name rec-name
+            save raw-form, rec-name
+            save secret-kind, swift-secret-kind-from-name(rec-name)
+          case call
+            take callee, name call-callee
+
+            sift call-callee
+              case variable
+                take name, name fn-name
+                firm bare-fn, swift-strip-mangle(fn-name)
+
+                fork
+                  case is-equal(bare-fn, 'seal-secret-bytes')
+                    save raw-form, 'secret-bytes'
+                    save secret-kind, 'secret-bytes'
+                  case is-equal(bare-fn, 'seal-secret-text')
+                    save raw-form, 'secret-text'
+                    save secret-kind, 'secret-text'
+                  case is-equal(bare-fn, 'seal-secret')
+                    save raw-form, 'secret'
+                    save secret-kind, 'secret'
+                  miss firm not-secret-ctor, 0
+              miss firm not-var-callee, 0
+          miss firm not-secret-init, 0
+
+      case is-absent(secret-kind)
+        firm drop-fn, swift-sole-drop-hook-for(raw-form, facts)
+        case is-present(drop-fn)
+          save secret-kind, 'sole-drop:{drop-fn}'
+
+      case is-absent(secret-kind)
+        back make none
+
+      back
+        make some
+          make swift-secret-local
+            bind name, let-name
+            bind kind, secret-kind
+            bind form-name, raw-form
+
+    miss back make none
+
+task swift-expr-mentions-name, mark private
+  take node, like expression
+  take target-name, like text
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 64)
+    back true
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case variable
+      take name, name var-name
+      back is-equal(var-name, target-name)
+    case member
+      take target, name member-target
+      take index, name member-index
+
+      case
+        swift-expr-mentions-name
+          bind node, member-target
+          bind target-name
+          bind depth, next-depth
+
+        back true
+
+      sift member-index
+        case some
+          take index-expr
+          back
+            swift-expr-mentions-name
+              bind node, index-expr
+              bind target-name
+              bind depth, next-depth
+        case none
+          back false
+    case unary
+      take operand, name unary-operand
+      back
+        swift-expr-mentions-name
+          bind node, unary-operand
+          bind target-name
+          bind depth, next-depth
+    case binary
+      take left, name left-expr
+      take right, name right-expr
+      back
+        or
+          swift-expr-mentions-name
+            bind node, left-expr
+            bind target-name
+            bind depth, next-depth
+          swift-expr-mentions-name
+            bind node, right-expr
+            bind target-name
+            bind depth, next-depth
+    case conditional
+      take branches, name cond-branches
+      take otherwise, name cond-otherwise
+
+      walk cond-branches
+        take branch
+        case
+          or
+            swift-expr-mentions-name
+              bind node, branch.cond
+              bind target-name
+              bind depth, next-depth
+            swift-expr-mentions-name
+              bind node, branch.value
+              bind target-name
+              bind depth, next-depth
+
+          back true
+
+      sift cond-otherwise
+        case some
+          take else-expr
+          back
+            swift-expr-mentions-name
+              bind node, else-expr
+              bind target-name
+              bind depth, next-depth
+        case none
+          back false
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      case
+        swift-expr-mentions-name
+          bind node, call-callee
+          bind target-name
+          bind depth, next-depth
+
+        back true
+
+      walk call-args
+        take arg
+        case
+          swift-expr-mentions-name
+            bind node, arg
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+      back false
+    case array
+      take items, name array-items
+
+      walk array-items
+        take item
+        case
+          swift-expr-mentions-name
+            bind node, item
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+      back false
+    case map
+      take entries, name map-entries
+
+      walk map-entries
+        take entry
+        case
+          or
+            swift-expr-mentions-name
+              bind node, entry.key
+              bind target-name
+              bind depth, next-depth
+            swift-expr-mentions-name
+              bind node, entry.value
+              bind target-name
+              bind depth, next-depth
+
+          back true
+
+      back false
+    case record
+      take fields, name rec-fields
+      take positional, name rec-positional
+      take base, name rec-base
+
+      walk rec-fields
+        take field
+        case
+          swift-expr-mentions-name
+            bind node, field.value
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+      walk rec-positional
+        take item
+        case
+          swift-expr-mentions-name
+            bind node, item
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+      sift rec-base
+        case some
+          take base-expr
+          back
+            swift-expr-mentions-name
+              bind node, base-expr
+              bind target-name
+              bind depth, next-depth
+        case none
+          back false
+    case await
+      take expr, name await-expr
+      back
+        swift-expr-mentions-name
+          bind node, await-expr
+          bind target-name
+          bind depth, next-depth
+    case closure
+      take body, name closure-body
+      back
+        swift-statements-escape-name
+          bind statements, closure-body
+          bind target-name
+          bind depth, next-depth
+    miss back false
+
+task swift-statements-escape-name, mark private
+  take statements, like list statement
+  take target-name, like text
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 64)
+    back true
+
+  firm next-depth, add(depth, 1)
+
+  walk statements
+    take one
+
+    sift one
+      case return
+        take value, name ret-value
+
+        sift ret-value
+          case some
+            take ret-expr
+            case
+              swift-expr-mentions-name
+                bind node, ret-expr
+                bind target-name
+                bind depth, next-depth
+
+              back true
+          case none
+            firm no-ret-expr, 0
+
+      case assign
+        take target, name assign-target
+        take value, name assign-value
+
+        flex self-assign, false
+
+        sift assign-target
+          case variable
+            take name, name assigned-name
+            save self-assign, is-equal(assigned-name, target-name)
+          miss firm not-self, 0
+
+        case
+          and
+            not(self-assign)
+            swift-expr-mentions-name
+              bind node, assign-value
+              bind target-name
+              bind depth, next-depth
+
+          back true
+
+      case if
+        take branches, name if-branches
+        take otherwise, name if-otherwise
+
+        walk if-branches
+          take branch
+          case
+            swift-statements-escape-name
+              bind statements, branch.body
+              bind target-name
+              bind depth, next-depth
+
+            back true
+
+        sift if-otherwise
+          case some
+            take else-body
+            case
+              swift-statements-escape-name
+                bind statements, else-body
+                bind target-name
+                bind depth, next-depth
+
+              back true
+          case none
+            firm no-else, 0
+
+      case while
+        take body, name while-body
+        case
+          swift-statements-escape-name
+            bind statements, while-body
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+      case for-each
+        take body, name for-body
+        case
+          swift-statements-escape-name
+            bind statements, for-body
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+      case match
+        take cases, name match-cases
+        take otherwise, name match-otherwise
+
+        walk match-cases
+          take arm
+          case
+            swift-statements-escape-name
+              bind statements, arm.body
+              bind target-name
+              bind depth, next-depth
+
+            back true
+
+        sift match-otherwise
+          case some
+            take miss-body
+            case
+              swift-statements-escape-name
+                bind statements, miss-body
+                bind target-name
+                bind depth, next-depth
+
+              back true
+          case none
+            firm no-match-else, 0
+
+      case guard
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
+
+        case
+          swift-statements-escape-name
+            bind statements, guard-body
+            bind target-name
+            bind depth, next-depth
+
+          back true
+
+        walk guard-catches
+          take clause
+          case
+            swift-statements-escape-name
+              bind statements, clause.body
+              bind target-name
+              bind depth, next-depth
+
+            back true
+
+        sift guard-finally
+          case some
+            take fin-body
+            case
+              swift-statements-escape-name
+                bind statements, fin-body
+                bind target-name
+                bind depth, next-depth
+
+              back true
+          case none
+            firm no-finally, 0
+
+      miss firm skipped-escape-stmt, 0
+
+  back false
+
+task swift-secret-field-names, mark private
+  take form-name, like text
+  take facts, like swift-facts
+  like list text
+
+  flex names, like list text
+    make list
+
+  case facts.inspect-forms.has(form-name)
+    sift facts.inspect-forms.get(form-name)
+      case record-type
+        take fields, name rt-fields
+
+        walk rt-fields
+          take field
+          case not(field.ghost)
+            names.push(camel(field.name))
+      miss firm not-record, 0
+
+  case is-equal(names.length, 0)
+    names.push('payload')
+
+  back names
+
+task swift-secret-defer-line, mark private
+  take secret-local, like swift-secret-local
+  take facts, like swift-facts
+  like text
+
+  firm binding, vname(secret-local.name)
+
+  case starts-with(secret-local.kind, 'sole-drop:')
+    firm drop-fn-raw
+      substring
+        bind value, secret-local.kind
+        bind start-index, 10
+        bind end-index, rune-count(secret-local.kind)
+    back 'defer \{ {camel(drop-fn-raw)}({binding}) \}'
+
+  firm field-names, swift-secret-field-names(secret-local.form-name, facts)
+  flex steps, like list text
+    make list
+
+  walk field-names
+    take field-name
+
+    fork
+      case is-equal(secret-local.kind, 'secret-bytes')
+        steps.push('if !{binding}.{field-name}.isEmpty \{ {binding}.{field-name}.resetBytes(in: 0..<{binding}.{field-name}.count) \}')
+      case is-equal(secret-local.kind, 'secret-text')
+        steps.push('{binding}.{field-name}.removeAll(keepingCapacity: false)')
+      miss
+        steps.push('_ = {binding}.{field-name}')
+
+  back 'defer \{ {join-texts(steps, '; ')} \}'
+
 # the body of a statement list, a three-statement swap on a
 # plain array written as `swapAt`, and an owned list filled by a
 # counted loop after it given room first
@@ -7018,10 +7587,46 @@ task emit-block
         flex nothing, 0
 
     case not(swapped)
-      flex line, emit-statement-in(get(body, at), depth, field-scope, st, facts)
+      firm current-statement, get(body, at)
+      flex line
+        emit-statement-in
+          bind node, current-statement
+          bind depth
+          bind field-scope
+          bind st
+          bind facts
+
+      flex secret-defer, ''
 
       case is-present(line)
+        sift swift-secret-local-of-let(current-statement, facts)
+          case some
+            take secret-local
+
+            firm escapes
+              swift-statements-escape-name
+                bind statements, body
+                bind target-name, secret-local.name
+                bind depth, 0
+
+            case not(escapes)
+              case starts-with(line, 'let ')
+                firm rest
+                  substring
+                    bind value, line
+                    bind start-index, 4
+                    bind end-index, rune-count(line)
+
+                save line, 'var {rest}'
+
+              save secret-defer, swift-secret-defer-line(secret-local, facts)
+          case none
+            firm not-secret-let, 0
+
         lines.push('{pad(depth)}{line}')
+
+        case is-present(secret-defer)
+          lines.push('{pad(depth)}{secret-defer}')
 
       sift reserve-at(body, at, st)
         case some
@@ -12335,9 +12940,67 @@ task emit-form
         back join-texts(class-lines, '\n')
 
       save st.declared-forms.{form-name}, true
-      back 'struct {pascal(form-name)}{generics}{conforms} \{\n{join-texts(fields, '\n')}\n{pad(depth)}\}'
+      flex struct-code, 'struct {pascal(form-name)}{generics}{conforms} \{\n{join-texts(fields, '\n')}\n{pad(depth)}\}'
+
+      case rule-sets.contains('soa')
+        flex soa-names, make list
+        flex soa-types, make list
+
+        walk form-fields
+          take field
+          firm soa-erased
+            swift-is-erased-type
+              bind given, field.type
+              bind inspect-forms, facts.inspect-forms
+              bind erased-vars, erased-vars
+
+          case or(field.ghost, soa-erased)
+            turn next
+
+          soa-names.push(camel(field.name))
+          firm soa-field-type
+            field-type-text
+              bind owner, form-name
+              bind name, field.name
+              bind given, field.type
+              bind st, st
+              bind facts, facts
+          soa-types.push(soa-field-type)
+
+        firm soa-plan
+          plan-explicit-soa-form
+            bind form-name, form-name
+            bind field-names, soa-names
+            bind field-types, soa-types
+
+        firm soa-block
+          lace swift-soa-companion
+            bind form-pascal, pascal(form-name)
+            bind generics, generics
+            bind columns, soa-plan.columns
+        save struct-code, '{struct-code}\n{soa-block}'
+
+      back struct-code
 
     miss back ''
+
+lace swift-soa-companion
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take form-pascal, like text
+  take generics, like text
+  take columns, like list, like soa-column-spec
+
+  line
+  'struct {{form-pascal}}Soa{{generics}} {'
+  line
+  indent
+    walk columns
+      take column
+      'var {{column.field-name}}: [{{column.field-type}}] = []'
+      line
+  '}'
 
 task emit-mask
   take node, like statement

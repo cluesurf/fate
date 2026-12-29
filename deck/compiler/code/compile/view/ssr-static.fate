@@ -1,0 +1,1250 @@
+# Compile-time static SSR HTML lowering, contextual auto-escaping,
+# and resumable signal state serialization.
+#
+# Compiles pure-static `view` subtrees directly into flat,
+# zero-DOM-allocation HTML string builders with compile-time
+# pre-escaped static chunks and compile-time-selected contextual
+# escapers (HTML text, HTML attribute, URL attribute, CSS value,
+# and script JSON). Static views ship zero client hydration JS.
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find as-boolean, name ssr-json-as-boolean
+  find as-number, name ssr-json-as-number
+  find as-text, name ssr-json-as-text
+  find get-field, name ssr-json-get-field
+  find is-boolean, name ssr-json-is-boolean
+  find is-null, name ssr-json-is-null
+  find is-object, name ssr-json-is-object
+  find is-text, name ssr-json-is-text
+  find object-keys, name ssr-json-object-keys
+  find parse, name ssr-json-parse
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find chunk-part
+  find expression
+  find field-value
+  find function-param
+  find statement
+  find template-part
+  find type
+  find value-part
+  find view-node
+
+# ---- Contextual auto-escaping contexts ----
+
+# Escape context selected at compile time for every dynamic slot
+# in a static SSR HTML template.
+form ssr-escape-context
+  case html-text
+  case html-attribute
+  case url-attribute
+  case css-value
+  case script-json
+
+# One serialized prop name/value pair for an island boundary.
+form island-prop-entry
+  link name, like text
+  link value, like text
+
+# One serialized reactive signal snapshot entry.
+form serialized-signal-entry
+  link name, like text
+  link value-json, like text
+  link version, like number
+
+# ---- Contextual pure-Fate escapers ----
+
+task ssr-byte-at
+  mark private
+  take raw-bytes, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, raw-bytes
+      bind index, index
+      bind fallback, 0
+
+# Escape text content for an HTML element body (`&`, `<`, `>`).
+task escape-ssr-html-text
+  take raw, like text
+  like text
+
+  firm s1, raw.replace-all('&', '&amp;')
+  firm s2, s1.replace-all('<', '&lt;')
+  back s2.replace-all('>', '&gt;')
+
+# Escape text for a double-quoted HTML attribute (`&`, `"`, `'`, `<`, `>`).
+task escape-ssr-html-attribute
+  take raw, like text
+  like text
+
+  firm s1, raw.replace-all('&', '&amp;')
+  firm s2, s1.replace-all('"', '&quot;')
+  firm s3, s2.replace-all('\'', '&#39;')
+  firm s4, s3.replace-all('<', '&lt;')
+  back s4.replace-all('>', '&gt;')
+
+# Extract a normalized lowercase ASCII scheme prefix by stripping
+# whitespace and ASCII control characters (<= 0x20, 0x7f), matching
+# HTML URL parser scheme extraction.
+task extract-url-prefix
+  mark private
+  take raw, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(raw)
+  firm total, bytes-length(raw-bytes)
+  flex parts, like list, like text
+    make list
+
+  flex index, 0
+  flex kept, 0
+
+  walk case, and(is-below(index, total), is-below(kept, 64))
+    firm code, ssr-byte-at(raw-bytes, index)
+
+    case and(is-above(code, 32), is-different(code, 127))
+      fork
+        case and(is-minimum(code, 65), is-maximum(code, 90))
+          parts.push(rune-to-text(add(code, 32)))
+        miss
+          parts.push(rune-to-text(code))
+
+      save kept, add(kept, 1)
+
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+# Contextually sanitize and escape a URL-bearing attribute value
+# (`href`, `src`, `action`, `formaction`, `poster`, `data`, etc.).
+# Fail-closed: blocks `javascript:`, `vbscript:`, `data:`, unknown
+# schemes, and protocol-relative `//` or `\` prefixes by returning
+# `'about:blank'`.
+task escape-ssr-url
+  take raw, like text
+  like text
+
+  firm compact, extract-url-prefix(raw)
+
+  case is-absent(compact)
+    back ''
+
+  case
+    or
+      starts-with(compact, '//')
+      starts-with(compact, '/\\')
+      starts-with(compact, '\\')
+
+    back 'about:blank'
+
+  firm colon-at, index-of(compact, ':')
+  firm slash-at, index-of(compact, '/')
+  firm query-at, index-of(compact, '?')
+  firm hash-at, index-of(compact, '#')
+
+  flex first-delim, -1
+
+  case is-minimum(slash-at, 0)
+    save first-delim, slash-at
+
+  case
+    and
+      is-minimum(query-at, 0)
+      or(is-same(first-delim, -1), is-below(query-at, first-delim))
+
+    save first-delim, query-at
+
+  case
+    and
+      is-minimum(hash-at, 0)
+      or(is-same(first-delim, -1), is-below(hash-at, first-delim))
+
+    save first-delim, hash-at
+
+  firm has-scheme
+    and
+      is-minimum(colon-at, 0)
+      or(is-same(first-delim, -1), is-below(colon-at, first-delim))
+
+  case has-scheme
+    firm allowed
+      or
+        starts-with(compact, 'http://')
+        starts-with(compact, 'https://')
+        starts-with(compact, 'mailto:')
+        starts-with(compact, 'tel:')
+
+    case not(allowed)
+      back 'about:blank'
+
+  back escape-ssr-html-attribute(trim(raw))
+
+# Contextually sanitize and escape a CSS inline `style` value.
+# Fail-closed: neutralizes `expression(`, `javascript:`, `vbscript:`,
+# `url(`, `@import`, `behavior:`, `-moz-binding`, backslashes,
+# angle brackets, and control characters by returning `''`.
+task escape-ssr-css-value
+  take raw, like text
+  like text
+
+  firm lowered, to-lower-case(raw)
+  firm compact, extract-url-prefix(raw)
+
+  case
+    or
+      contains(compact, 'expression(')
+      contains(compact, 'javascript:')
+      contains(compact, 'vbscript:')
+      contains(compact, 'url(')
+      contains(compact, '@import')
+      contains(compact, 'behavior:')
+      contains(compact, '-moz-binding')
+      contains(lowered, '</')
+      contains(lowered, '<')
+      contains(lowered, '>')
+      contains(lowered, '\\')
+
+    back ''
+
+  firm raw-bytes, bytes-from-text(raw)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, ssr-byte-at(raw-bytes, index)
+
+    case
+      or
+        and(is-below(code, 32), is-different(code, 9))
+        is-same(code, 127)
+
+      back ''
+
+    save index, add(index, 1)
+
+  back escape-ssr-html-attribute(trim(raw))
+
+task hex-nibble
+  mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    miss back 'f'
+
+# Escape raw text for placement inside a JSON string literal embedded
+# in HTML attributes or `<script type="application/json">` tags.
+# Escapes `\`, `"`, control characters (`\n`, `\r`, `\t`, `\u00xx`),
+# HTML breakout characters (`<` -> `\u003c`, `>` -> `\u003e`,
+# `&` -> `\u0026`, `</` -> `\u003c\/`), and JS line separators
+# U+2028 / U+2029 so neither JSON nor `<script>` can ever break out.
+task escape-ssr-json-string-content
+  take raw, like text
+  like text
+
+  firm runes, to-runes(raw)
+  firm total, runes.length
+  flex parts, like list, like text
+    make list
+
+  flex index, 0
+  flex previous-code, 0
+
+  walk case, is-below(index, total)
+    firm code, runes.get(index)
+
+    fork
+      case is-same(code, 92)
+        parts.push('\\\\')
+      case is-same(code, 34)
+        parts.push('\\"')
+      case is-same(code, 10)
+        parts.push('\\n')
+      case is-same(code, 13)
+        parts.push('\\r')
+      case is-same(code, 9)
+        parts.push('\\t')
+      case is-same(code, 8)
+        parts.push('\\b')
+      case is-same(code, 12)
+        parts.push('\\f')
+      case is-same(code, 60)
+        parts.push('\\u003c')
+      case is-same(code, 62)
+        parts.push('\\u003e')
+      case is-same(code, 38)
+        parts.push('\\u0026')
+      case and(is-same(code, 47), is-same(previous-code, 60))
+        parts.push('\\/')
+      case is-same(code, 8232)
+        parts.push('\\u2028')
+      case is-same(code, 8233)
+        parts.push('\\u2029')
+      case is-below(code, 32)
+        firm hi, divide(code, 16)
+        firm lo, modulo(code, 16)
+        parts.push('\\u00{hex-nibble(hi)}{hex-nibble(lo)}')
+      miss
+        parts.push(rune-to-text(code))
+
+    save previous-code, code
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+# Escape an already-serialized JSON document so it can be embedded
+# safely inside `<script type="application/json">` without `</script>`,
+# `<!--`, or U+2028/U+2029 breakouts.
+task escape-ssr-script-json
+  take raw-json, like text
+  like text
+
+  firm runes, to-runes(raw-json)
+  firm total, runes.length
+  flex parts, like list, like text
+    make list
+
+  flex index, 0
+  flex previous-code, 0
+
+  walk case, is-below(index, total)
+    firm code, runes.get(index)
+
+    fork
+      case is-same(code, 60)
+        parts.push('\\u003c')
+      case is-same(code, 62)
+        parts.push('\\u003e')
+      case is-same(code, 38)
+        parts.push('\\u0026')
+      case and(is-same(code, 47), is-same(previous-code, 60))
+        parts.push('\\/')
+      case is-same(code, 8232)
+        parts.push('\\u2028')
+      case is-same(code, 8233)
+        parts.push('\\u2029')
+      miss
+        parts.push(rune-to-text(code))
+
+    save previous-code, code
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+# Escape `raw` according to compile-time-selected `context`.
+task escape-ssr-contextual
+  take context, like ssr-escape-context
+  take raw, like text
+  like text
+
+  sift context
+    case html-text
+      back escape-ssr-html-text(raw)
+    case html-attribute
+      back escape-ssr-html-attribute(raw)
+    case url-attribute
+      back escape-ssr-url(raw)
+    case css-value
+      back escape-ssr-css-value(raw)
+    case script-json
+      back escape-ssr-script-json(raw)
+
+# Classify an HTML attribute name into its compile-time escape context.
+task select-ssr-attribute-context
+  take attribute-name, like text
+  like ssr-escape-context
+
+  firm lowered, to-lower-case(trim(attribute-name))
+
+  sift lowered
+    case 'href'
+    case 'src'
+    case 'action'
+    case 'formaction'
+    case 'xlink:href'
+    case 'poster'
+    case 'cite'
+    case 'data'
+    case 'ping'
+    case 'background'
+      back make ssr-escape-context.url-attribute
+    case 'style'
+      back make ssr-escape-context.css-value
+    case 'data-term-props'
+    case 'data-fate-signals'
+    case 'data-fate-signal-state'
+      back make ssr-escape-context.script-json
+    miss
+      back make ssr-escape-context.html-attribute
+
+# Reject inline `on*` event attributes, `srcdoc`, or invalid attribute names.
+task is-blocked-ssr-attribute
+  take attribute-name, like text
+  like boolean
+
+  firm trimmed, trim(attribute-name)
+  firm lowered, to-lower-case(trimmed)
+
+  case
+    or
+      is-absent(trimmed)
+      is-same(lowered, 'srcdoc')
+      and(is-above(rune-count(lowered), 2), starts-with(lowered, 'on'))
+
+    back true
+
+  firm raw-bytes, bytes-from-text(trimmed)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, ssr-byte-at(raw-bytes, index)
+
+    firm allowed
+      or
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-same(code, 45)
+        is-same(code, 95)
+        is-same(code, 58)
+        is-same(code, 46)
+
+    case not(allowed)
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Serialize island prop pairs into an XSS-safe, script-breakout-safe
+# JSON object string.
+task serialize-island-props-json
+  take entries, like list, like island-prop-entry
+  like text
+
+  case is-same(entries.length, 0)
+    back '\{\}'
+
+  flex parts, like list, like text
+    make list
+
+  walk entries
+    take entry
+
+    firm safe-key, escape-ssr-json-string-content(entry.name)
+    firm safe-val, escape-ssr-json-string-content(entry.value)
+    parts.push('"{safe-key}":"{safe-val}"')
+
+  back '\{{join(parts, ',')}\}'
+
+# ---- Resumable signal graph serialization ----
+
+# Serialize a list of reactive signal entries into a script-safe
+# JSON payload mapping signal names to `{ "value": ..., "version": N }`.
+task serialize-signal-graph-json
+  take entries, like list, like serialized-signal-entry
+  like text
+
+  case is-same(entries.length, 0)
+    back '\{\}'
+
+  flex parts, like list, like text
+    make list
+
+  walk entries
+    take entry
+
+    firm safe-key, escape-ssr-json-string-content(entry.name)
+    firm safe-value, escape-ssr-script-json(trim(entry.value-json))
+    firm value-payload
+      fork
+        case is-present(safe-value)
+          safe-value
+        miss 'null'
+
+    parts.push('"{safe-key}":\{"value":{value-payload},"version":{entry.version}\}')
+
+  back '\{{join(parts, ',')}\}'
+
+# Emit an XSS-safe `<script type="application/json" data-fate-signals="...">`
+# element carrying serialized resumable signal state for `island-identifier`.
+task render-resumable-signals-script
+  take island-identifier, like text
+  take entries, like list, like serialized-signal-entry
+  like text
+
+  firm safe-id, escape-ssr-html-attribute(island-identifier)
+  firm payload, serialize-signal-graph-json(entries)
+
+  back '<script type="application/json" data-fate-signals="{safe-id}">{payload}</script>'
+
+# Parse a serialized signal JSON payload (`{"count":5}` or
+# `{"count":{"value":5,"version":2}}`) into a pure-Fate `hash text text`
+# mapping signal name -> stringified scalar value. Fail-closed on
+# malformed JSON (returns empty hash, never panics).
+task parse-resumable-signals-json
+  take raw-json, like text
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  firm trimmed, trim(raw-json)
+
+  case is-absent(trimmed)
+    back out
+
+  fork
+    mark unsafe
+    firm parsed, ssr-json-parse(trimmed)
+
+    case not(ssr-json-is-object(parsed))
+      back out
+
+    firm keys, ssr-json-object-keys(parsed)
+
+    walk keys
+      take key
+
+      firm raw-field, ssr-json-get-field(parsed, key)
+
+      fork
+        case ssr-json-is-object(raw-field)
+          firm inner, ssr-json-get-field(raw-field, 'value')
+
+          fork
+            case ssr-json-is-text(inner)
+              out.set(key, ssr-json-as-text(inner))
+            case ssr-json-is-boolean(inner)
+              fork
+                case ssr-json-as-boolean(inner)
+                  out.set(key, 'true')
+                miss
+                  out.set(key, 'false')
+            case ssr-json-is-null(inner)
+              out.set(key, '')
+            miss
+              out.set(key, '{ssr-json-as-number(inner)}')
+        case ssr-json-is-text(raw-field)
+          out.set(key, ssr-json-as-text(raw-field))
+        case ssr-json-is-boolean(raw-field)
+          fork
+            case ssr-json-as-boolean(raw-field)
+              out.set(key, 'true')
+            miss
+              out.set(key, 'false')
+        case ssr-json-is-null(raw-field)
+          out.set(key, '')
+        miss
+          out.set(key, '{ssr-json-as-number(raw-field)}')
+
+  halt take
+    take problem
+
+    read problem
+    back out
+
+  back out
+
+# ---- Compile-time 0-JS Static SSR HTML Compiler ----
+
+# One segment of a compiled flat SSR HTML builder.
+form ssr-html-part
+  case static-chunk
+    link html, like text
+  case dynamic-slot
+    link context, like ssr-escape-context
+    link expr, like expression
+
+# Compiled static SSR lowering plan for one `view` declaration.
+form ssr-static-view-plan
+  link view-name, like text
+  link pure-static, like boolean
+  link has-interactivity, like boolean
+  link dom-allocations, like number
+  link parts, like list, like ssr-html-part
+  link pre-escaped-html, like text
+  link html-expression, like expression
+
+# Program-wide static SSR compilation bundle separating 0-JS static
+# views from interactive client islands.
+form ssr-program-bundle
+  link zero-client-js, like boolean
+  link static-view-names, like list, like text
+  link interactive-island-names, like list, like text
+  link plans, like list, like ssr-static-view-plan
+  link lowered-ssr-functions, like list, like statement
+
+form ssr-plan-state, mark shared
+  link parts, like list, like ssr-html-part
+  link has-interactivity, like boolean
+  link walk-counter, like number
+  link view-name, like text
+
+task ssr-zero-span
+  mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task ssr-is-void-tag
+  mark private
+  take tag, like text
+  like boolean
+
+  firm lowered, to-lower-case(tag)
+
+  sift lowered
+    case 'area'
+    case 'base'
+    case 'br'
+    case 'col'
+    case 'embed'
+    case 'hr'
+    case 'img'
+    case 'input'
+    case 'link'
+    case 'meta'
+    case 'param'
+    case 'source'
+    case 'track'
+    case 'wbr'
+      back true
+    miss
+      back false
+
+task ssr-is-valid-tag
+  mark private
+  take tag, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(tag)
+  firm total, bytes-length(raw-bytes)
+
+  case is-same(total, 0)
+    back false
+
+  firm first, ssr-byte-at(raw-bytes, 0)
+  firm first-alpha
+    or
+      and is-minimum(first, 65), is-maximum(first, 90)
+      and is-minimum(first, 97), is-maximum(first, 122)
+
+  case not(first-alpha)
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm code, ssr-byte-at(raw-bytes, index)
+    firm ok
+      or
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-same(code, 45)
+
+    case not(ok)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task ssr-resolved-tag
+  mark private
+  take name, like text
+  take props, like list, like field-value
+  take children, like list, like view-node
+  like text
+
+  case is-same(name, 'block')
+    back 'div'
+
+  case is-same(name, 'flow')
+    back 'span'
+
+  case is-same(name, 'link')
+    flex has-rel, false
+    flex has-path, false
+
+    walk props
+      take prop
+
+      case is-same(prop.name, 'rel')
+        save has-rel, true
+
+      case is-same(prop.name, 'path')
+        save has-path, true
+
+    case and(has-rel, and(not(has-path), is-same(children.length, 0)))
+      back 'link'
+
+    back 'a'
+
+  back name
+
+task ssr-resolved-attr
+  mark private
+  take source-tag, like text
+  take emitted-tag, like text
+  take prop-name, like text
+  like text
+
+  case
+    and
+      is-same(source-tag, 'link')
+      is-same(emitted-tag, 'a')
+      is-same(prop-name, 'path')
+
+    back 'href'
+
+  back prop-name
+
+task ssr-escaper-name
+  mark private
+  take context, like ssr-escape-context
+  like text
+
+  sift context
+    case html-text
+      back 'escape-ssr-html-text'
+    case html-attribute
+      back 'escape-ssr-html-attribute'
+    case url-attribute
+      back 'escape-ssr-url'
+    case css-value
+      back 'escape-ssr-css-value'
+    case script-json
+      back 'escape-ssr-script-json'
+
+task push-ssr-static
+  mark private
+  take state, like ssr-plan-state
+  take html, like text
+
+  case is-absent(html)
+    back
+
+  state.parts.push
+    make ssr-html-part.static-chunk
+      bind html, html
+
+task push-ssr-dynamic
+  mark private
+  take state, like ssr-plan-state
+  take context, like ssr-escape-context
+  take expr, like expression
+
+  state.parts.push
+    make ssr-html-part.dynamic-slot
+      bind context, context
+      bind expr, expr
+
+task ssr-emit-attribute-part
+  mark private
+  take state, like ssr-plan-state
+  take attr-name, like text
+  take expr, like expression
+
+  case is-blocked-ssr-attribute(attr-name)
+    back
+
+  firm context, select-ssr-attribute-context(attr-name)
+
+  sift expr
+    case string
+      take value, name raw-value
+      firm escaped, escape-ssr-contextual(context, raw-value)
+      push-ssr-static(state, ' {attr-name}="{escaped}"')
+    miss
+      push-ssr-static(state, ' {attr-name}="')
+      push-ssr-dynamic
+        bind state, state
+        bind context, context
+        bind expr, expr
+      push-ssr-static(state, '"')
+
+task lower-ssr-view-nodes
+  mark private
+  # roam-reason: structural recursion over finite view-node AST tree
+  mark roam
+  take nodes, like list, like view-node
+  take state, like ssr-plan-state
+
+  walk nodes
+    take node
+
+    sift node
+      case text
+        take value
+        push-ssr-static(state, escape-ssr-html-text(value))
+
+      case read
+        take value
+        push-ssr-dynamic
+          bind state, state
+          bind context, make ssr-escape-context.html-text
+          bind expr, value
+
+      case element
+        take name
+        take attributes
+        take props
+        take children
+
+        firm emitted-tag
+          ssr-resolved-tag
+            bind name, name
+            bind props, props
+            bind children, children
+
+        case not(ssr-is-valid-tag(emitted-tag))
+          turn next
+
+        push-ssr-static(state, '<{emitted-tag}')
+
+        walk attributes
+          take attr
+
+          fork
+            case attr.event
+              save state.has-interactivity, true
+            miss
+              firm resolved-attr
+                ssr-resolved-attr
+                  bind source-tag, name
+                  bind emitted-tag, emitted-tag
+                  bind prop-name, attr.name
+
+              ssr-emit-attribute-part
+                bind state, state
+                bind attr-name, resolved-attr
+                bind expr, attr.value
+
+        walk props
+          take prop
+
+          firm resolved-prop
+            ssr-resolved-attr
+              bind source-tag, name
+              bind emitted-tag, emitted-tag
+              bind prop-name, prop.name
+
+          ssr-emit-attribute-part
+            bind state, state
+            bind attr-name, resolved-prop
+            bind expr, prop.value
+
+        push-ssr-static(state, '>')
+
+        case not(ssr-is-void-tag(emitted-tag))
+          lower-ssr-view-nodes(children, state)
+          push-ssr-static(state, '</{emitted-tag}>')
+
+      case save
+        save state.has-interactivity, true
+
+      case call
+        save state.has-interactivity, true
+
+      case fork
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          lower-ssr-view-nodes(branch.body, state)
+
+        flex rest, like list, like view-node
+          make list
+
+        walk otherwise
+          take other
+          rest.push(other)
+
+        lower-ssr-view-nodes(rest, state)
+
+      case walk
+        take body
+
+        firm walk-index, state.walk-counter
+        save state.walk-counter, add(walk-index, 1)
+        firm loop-id, '{state.view-name}:walk-{walk-index}'
+        push-ssr-static(state, '<!--fate-loop:{loop-id}-->')
+        lower-ssr-view-nodes(body, state)
+        push-ssr-static(state, '<!--/fate-loop:{loop-id}-->')
+
+      case slot
+        push-ssr-static(state, '<!--fate-slot-->')
+
+task coalesce-ssr-parts
+  mark private
+  take raw-parts, like list, like ssr-html-part
+  like list, like ssr-html-part
+
+  flex merged, like list, like ssr-html-part
+    make list
+  flex pending-chunks, like list, like text
+    make list
+
+  walk raw-parts
+    take part
+
+    sift part
+      case static-chunk
+        take html
+        pending-chunks.push(html)
+      case dynamic-slot
+        take context
+        take expr
+
+        case is-above(pending-chunks.length, 0)
+          merged.push
+            make ssr-html-part.static-chunk
+              bind html, join(pending-chunks, '')
+          save pending-chunks, make list
+
+        merged.push
+          make ssr-html-part.dynamic-slot
+            bind context, context
+            bind expr, expr
+
+  case is-above(pending-chunks.length, 0)
+    merged.push
+      make ssr-html-part.static-chunk
+        bind html, join(pending-chunks, '')
+
+  back merged
+
+task build-ssr-html-expression
+  mark private
+  take parts, like list, like ssr-html-part
+  take at, like span
+  like expression
+
+  case is-same(parts.length, 0)
+    back
+      make expression.string
+        bind value, ''
+        bind span, at
+
+  case is-same(parts.length, 1)
+    sift parts.get(0)
+      case static-chunk
+        take html
+        back
+          make expression.string
+            bind value, html
+            bind span, at
+      case dynamic-slot
+        take context
+        take expr
+        flex call-args, like list, like expression
+          make list
+        call-args.push(expr)
+        back
+          make expression.call
+            bind callee
+              make expression.variable
+                bind name, ssr-escaper-name(context)
+                bind span, at
+            bind args, call-args
+            bind span, at
+
+  flex template-parts, like list, like template-part
+    make list
+
+  walk parts
+    take part
+
+    sift part
+      case static-chunk
+        take html
+        template-parts.push(chunk-part(html))
+      case dynamic-slot
+        take context
+        take expr
+        flex call-args, like list, like expression
+          make list
+        call-args.push(expr)
+        firm escaped-call
+          make expression.call
+            bind callee
+              make expression.variable
+                bind name, ssr-escaper-name(context)
+                bind span, at
+            bind args, call-args
+            bind span, at
+        template-parts.push(value-part(escaped-call))
+
+  back
+    make expression.template
+      bind parts, template-parts
+      bind span, at
+
+# Compile a single `statement.view` into a flat, zero-DOM-allocation
+# SSR HTML string-builder plan. Pure-static views coalesce into a
+# single pre-escaped HTML string literal with `dom-allocations == 0`.
+task compile-static-ssr-view
+  take definition, like statement
+  like ssr-static-view-plan
+
+  sift definition
+    case view
+      take name
+      take body
+      take span, name view-span
+
+      firm state
+        make ssr-plan-state
+          bind parts, make list
+          bind has-interactivity, false
+          bind walk-counter, 0
+          bind view-name, name
+
+      lower-ssr-view-nodes(body, state)
+
+      firm merged, coalesce-ssr-parts(state.parts)
+      firm expr, build-ssr-html-expression(merged, view-span)
+      flex static-only, not(state.has-interactivity)
+      flex static-chunks, like list, like text
+        make list
+
+      walk merged
+        take part
+
+        sift part
+          case static-chunk
+            take html
+            static-chunks.push(html)
+          case dynamic-slot
+            save static-only, false
+
+      back
+        make ssr-static-view-plan
+          bind view-name, name
+          bind pure-static, not(state.has-interactivity)
+          bind has-interactivity, state.has-interactivity
+          bind dom-allocations, 0
+          bind parts, merged
+          bind pre-escaped-html, join(static-chunks, '')
+          bind html-expression, expr
+
+    miss
+      firm at, ssr-zero-span()
+      back
+        make ssr-static-view-plan
+          bind view-name, ''
+          bind pure-static, false
+          bind has-interactivity, false
+          bind dom-allocations, 0
+          bind parts, make list
+          bind pre-escaped-html, ''
+          bind html-expression
+            make expression.string
+              bind value, ''
+              bind span, at
+
+# Evaluate a compiled `ssr-static-view-plan` against `bindings`
+# directly into flat HTML with zero DOM node allocations and full
+# compile-time-selected contextual escaping.
+task render-static-ssr-plan
+  take plan, like ssr-static-view-plan
+  take bindings
+    like hash
+      like text
+      like text
+  like text
+
+  flex output, like list, like text
+    make list
+
+  walk plan.parts
+    take part
+
+    sift part
+      case static-chunk
+        take html
+        output.push(html)
+      case dynamic-slot
+        take context
+        take expr
+
+        flex raw-value, ''
+
+        sift expr
+          case string
+            take value
+            save raw-value, value
+          case variable
+            take name
+            save raw-value, bindings.get-or(name, '')
+          case integer
+            take value
+            save raw-value, '{value}'
+          case boolean
+            take value
+            fork
+              case value
+                save raw-value, 'true'
+              miss
+                save raw-value, 'false'
+          miss
+            save raw-value, ''
+
+        output.push(escape-ssr-contextual(context, raw-value))
+
+  back join(output, '')
+
+# Compile all static views in `program` into flat 0-DOM-allocation
+# SSR HTML builder functions (`render-ssr-<view>`) and exclude
+# pure-static views from client island JS chunks (`zero-client-js`).
+task compile-static-ssr-program
+  take program, like list, like statement
+  like ssr-program-bundle
+
+  flex static-names, like list, like text
+    make list
+  flex interactive-names, like list, like text
+    make list
+  flex plans, like list, like ssr-static-view-plan
+    make list
+  flex lowered-fns, like list, like statement
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case view
+        take name
+        take params
+        take span, name view-span
+
+        firm plan, compile-static-ssr-view(one)
+        plans.push(plan)
+
+        fork
+          case plan.has-interactivity
+            interactive-names.push(name)
+          miss
+            static-names.push(name)
+
+            flex fn-params, like list, like function-param
+              make list
+            flex param-index, 1
+
+            walk case, is-below(param-index, params.length)
+              firm param, params.get(param-index)
+              fn-params.push
+                make function-param
+                  bind name, param.name
+                  bind type, param.type
+              save param-index, add(param-index, 1)
+
+            flex fn-body, like list, like statement
+              make list
+
+            fn-body.push
+              make statement.return
+                bind value, make some, plan.html-expression
+                bind span, view-span
+
+            lowered-fns.push
+              make statement.function
+                bind name, 'render-ssr-{name}'
+                bind params, fn-params
+                bind body, fn-body
+                bind result, make some, make type.string
+                bind generics, make list
+                bind span, view-span
+
+      miss turn next
+
+  back
+    make ssr-program-bundle
+      bind zero-client-js, is-same(interactive-names.length, 0)
+      bind static-view-names, static-names
+      bind interactive-island-names, interactive-names
+      bind plans, plans
+      bind lowered-ssr-functions, lowered-fns

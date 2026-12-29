@@ -1,0 +1,843 @@
+# Token-budgeted cursor-paginated `readWindow(offset, limit)` reader for
+# `fate serve mcp`.
+#
+# Supports:
+# - Cursor pagination over top-level declarations (`offset`, `limit`,
+#   `budget`, `next_offset`, `has_more`, `source_revision`).
+# - Focus-symbol + ancestor context + referenced-definition expansion with
+#   greedy sibling packing ordered by marginal token cost.
+# - Deterministic SHA-256 content-addressed handle elision
+#   (`blob:sha256:<prefix>:<bytes>`) for oversized inline string/data blocks.
+
+load @fate/base/list
+  find list
+  find join, name win-list-join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/float
+  find to-decimal, name win-to-decimal
+
+load @fate/base/bytes
+  find from-text, name win-bytes-from-text
+  find length, name win-bytes-length
+
+load @fate/base/text
+  find ends-with, name win-ends-with
+  find rune-count, name win-rune-count
+  find split, name win-split
+  find starts-with, name win-starts-with
+  find substring, name win-substring
+  find trim, name win-trim
+
+load @fate/base/text/unicode
+  find to-runes, name win-to-runes
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name win-sha256-text
+
+load @fate/base/json
+  find make-object, name win-json-object
+  find make-array, name win-json-array
+  find set-field, name win-json-set
+  find push-item, name win-json-push
+  find from-text, name win-json-text
+  find from-number, name win-json-number
+  find from-boolean, name win-json-boolean
+
+load ./confinement
+  find canonical-mcp-workspace-root
+  find confine-mcp-workspace-path
+  find read-mcp-confined-text
+
+load ./patch
+  find symbol-span
+  find list-file-symbol-spans
+
+load ./revision-store
+  find sync-file-revision
+
+form elided-blob-entry
+  link handle, like text
+  link sha256, like text
+  link bytes, like number
+  link line, like number
+
+form elide-slice-result
+  link text, like text
+  link blobs, like list, like elided-blob-entry
+
+form window-declaration-item
+  link kind, like text
+  link name, like text
+  link line, like number
+  link end-line, like number
+  link symbol-hash, like text
+  link cst-hash, like text
+  link signature, like text
+  link role, like text
+  link tokens, like number
+  link slice, like text
+  link blobs, like list, like elided-blob-entry
+
+form read-window-request
+  link root, like text
+  link path, like text
+  link offset, like number
+    fall 0
+  link limit, like number
+    fall 20
+  link budget, like number
+    fall 4000
+  link focus-symbol, like text
+    fall ''
+  link elide-threshold, like number
+    fall 256
+
+form read-window-result
+  link ok, like boolean
+  link not-found, like boolean
+  link error-code, like text
+  link error, like text
+  link payload, like unknown
+
+task win-estimate-tokens, mark private
+  take content, like text
+  like number
+
+  firm count, win-rune-count(content)
+  firm rounded, add(count, 3)
+  firm remainder, modulo(rounded, 4)
+
+  back divide(subtract(rounded, remainder), 4)
+
+task win-is-identifier-rune, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 48), is-maximum(code, 57)
+      is-equal(code, 45)
+      is-equal(code, 95)
+
+task win-extract-identifiers, mark private
+  take content, like text
+  like hash text, boolean
+
+  flex found, like hash text, boolean
+    make hash
+
+  firm runes, win-to-runes(content)
+  firm length, runes.length
+  flex index, 0
+  flex token-start, -1
+
+  walk case, is-below(index, length)
+    firm code, runes.get(index)
+    firm inside, win-is-identifier-rune(code)
+
+    fork
+      case and(inside, is-below(token-start, 0))
+        save token-start, index
+      case and(not(inside), is-minimum(token-start, 0))
+        firm word
+          win-substring
+            bind value, content
+            bind start-index, token-start
+            bind end-index, index
+
+        found.set(word, true)
+        save token-start, -1
+      miss
+        void
+
+    save index, add(index, 1)
+
+  case is-minimum(token-start, 0)
+    firm tail
+      win-substring
+        bind value, content
+        bind start-index, token-start
+        bind end-index, length
+
+    found.set(tail, true)
+
+  back found
+
+task win-make-blob-handle, mark private
+  take content, like text
+  take line-number, like number
+  like elided-blob-entry
+
+  firm digest, win-sha256-text(content)
+  firm prefix
+    win-substring
+      bind value, digest
+      bind start-index, 0
+      bind end-index, 16
+
+  firm byte-length, win-bytes-length(win-bytes-from-text(content))
+  firm handle, 'blob:sha256:{prefix}:{byte-length}'
+
+  back
+    make elided-blob-entry
+      bind handle, handle
+      bind sha256, digest
+      bind bytes, byte-length
+      bind line, line-number
+
+task win-line-indent-width, mark private
+  take line, like text
+  like number
+
+  firm runes, win-to-runes(line)
+  flex index, 0
+
+  walk case, is-below(index, runes.length)
+    firm code, runes.get(index)
+
+    case and(is-unequal(code, 32), is-unequal(code, 9))
+      back index
+
+    save index, add(index, 1)
+
+  back runes.length
+
+task win-elide-inline-quotes-on-line, mark private
+  take line, like text
+  take line-number, like number
+  take threshold, like number
+  take blobs, like list, like elided-blob-entry
+  like text
+
+  firm runes, win-to-runes(line)
+  firm length, runes.length
+
+  case is-maximum(length, threshold)
+    back line
+
+  flex parts, like list, like text
+    make list
+
+  flex cursor, 0
+  flex scan, 0
+
+  walk case, is-below(scan, length)
+    firm code, runes.get(scan)
+
+    fork
+      case is-equal(code, 39)
+        flex close-index, add(scan, 1)
+        flex escaped, false
+        flex closed, false
+
+        walk case, is-below(close-index, length)
+          firm inner-code, runes.get(close-index)
+
+          fork
+            case escaped
+              save escaped, false
+            case is-equal(inner-code, 92)
+              save escaped, true
+            case is-equal(inner-code, 39)
+              save closed, true
+              halt
+            miss
+              void
+
+          save close-index, add(close-index, 1)
+
+        fork
+          case and(closed, is-above(subtract(close-index, scan), threshold))
+            firm before
+              win-substring
+                bind value, line
+                bind start-index, cursor
+                bind end-index, scan
+
+            firm raw-body
+              win-substring
+                bind value, line
+                bind start-index, add(scan, 1)
+                bind end-index, close-index
+
+            firm blob, win-make-blob-handle(raw-body, line-number)
+
+            blobs.push(blob)
+            parts.push(before)
+            parts.push('\'{blob.handle}\'')
+            save cursor, add(close-index, 1)
+            save scan, add(close-index, 1)
+          case closed
+            save scan, add(close-index, 1)
+          miss
+            save scan, length
+      miss
+        save scan, add(scan, 1)
+
+  case is-equal(parts.length, 0)
+    back line
+
+  case is-below(cursor, length)
+    parts.push
+      win-substring
+        bind value, line
+        bind start-index, cursor
+        bind end-index, length
+
+  back win-list-join(parts, '')
+
+# Elide oversized inline string literals and multi-line `text` blocks
+# above `threshold` runes into deterministic `blob:sha256:<prefix>:<bytes>`
+# content-addressed handles.
+task elide-oversized-blocks
+  take slice-text, like text
+  take base-line, like number
+  take threshold, like number
+  like elide-slice-result
+
+  flex effective-threshold, threshold
+
+  case is-below(effective-threshold, 32)
+    save effective-threshold, 32
+
+  firm lines, win-split(slice-text, '\n')
+  flex output-lines, like list, like text
+    make list
+  flex blobs, like list, like elided-blob-entry
+    make list
+  flex index, 0
+
+  walk case, is-below(index, lines.length)
+    firm raw-line, lines.get(index)
+    firm trimmed, win-trim(raw-line)
+    firm current-line-number, add(base-line, index)
+
+    fork
+      case or(is-equal(trimmed, 'text'), win-ends-with(trimmed, ' text'))
+        firm block-indent, win-line-indent-width(raw-line)
+        flex block-end, add(index, 1)
+        flex block-body, like list, like text
+          make list
+
+        walk case, is-below(block-end, lines.length)
+          firm candidate, lines.get(block-end)
+          firm candidate-trimmed, win-trim(candidate)
+          firm candidate-indent, win-line-indent-width(candidate)
+
+          case
+            and
+              is-present(candidate-trimmed)
+              is-maximum(candidate-indent, block-indent)
+
+            halt
+
+          block-body.push(candidate)
+          save block-end, add(block-end, 1)
+
+        firm joined-body, win-list-join(block-body, '\n')
+
+        fork
+          case is-above(win-rune-count(joined-body), effective-threshold)
+            firm blob, win-make-blob-handle(joined-body, current-line-number)
+            firm indent-prefix
+              win-substring
+                bind value, raw-line
+                bind start-index, 0
+                bind end-index, block-indent
+
+            blobs.push(blob)
+            output-lines.push(raw-line)
+            output-lines.push('{indent-prefix}  {blob.handle}')
+            save index, block-end
+          miss
+            output-lines.push(raw-line)
+            save index, add(index, 1)
+      miss
+        firm rewritten
+          win-elide-inline-quotes-on-line
+            bind line, raw-line
+            bind line-number, current-line-number
+            bind threshold, effective-threshold
+            bind blobs, blobs
+
+        output-lines.push(rewritten)
+        save index, add(index, 1)
+
+  back
+    make elide-slice-result
+      bind text, win-list-join(output-lines, '\n')
+      bind blobs, blobs
+
+task win-prepare-item, mark private
+  take entry, like symbol-span
+  take role-label, like text
+  take threshold, like number
+  like window-declaration-item
+
+  firm elided
+    elide-oversized-blocks
+      bind slice-text, entry.slice
+      bind base-line, entry.line
+      bind threshold, threshold
+
+  firm cost, win-estimate-tokens(elided.text)
+
+  back
+    make window-declaration-item
+      bind kind, entry.kind
+      bind name, entry.name
+      bind line, entry.line
+      bind end-line, entry.end-line
+      bind symbol-hash, entry.symbol-hash
+      bind cst-hash, entry.cst-hash
+      bind signature, entry.signature
+      bind role, role-label
+      bind tokens, cost
+      bind slice, elided.text
+      bind blobs, elided.blobs
+
+task win-sort-by-token-cost, mark private
+  take items, like list, like window-declaration-item
+  like list, like window-declaration-item
+
+  flex sorted, like list, like window-declaration-item
+    make list
+
+  walk items
+    take candidate
+    sorted.push(candidate)
+    flex position, subtract(sorted.length, 1)
+
+    walk case, is-above(position, 0)
+      firm previous, sorted.get(subtract(position, 1))
+      firm current, sorted.get(position)
+      firm should-swap
+        or
+          is-above(previous.tokens, current.tokens)
+          and is-equal(previous.tokens, current.tokens), is-above(previous.line, current.line)
+
+      case not(should-swap)
+        halt
+
+      sorted.set(subtract(position, 1), current)
+      sorted.set(position, previous)
+      save position, subtract(position, 1)
+
+  back sorted
+
+task win-extract-ancestor-context, mark private
+  take source-text, like text
+  like list, like text
+
+  firm lines, win-split(source-text, '\n')
+  flex header, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, lines.length)
+    firm line, lines.get(index)
+    firm trimmed, win-trim(line)
+
+    case
+      or
+        win-starts-with(trimmed, 'load ')
+        win-starts-with(trimmed, 'deck ')
+        win-starts-with(trimmed, 'role ')
+
+      header.push(line)
+
+      flex child-index, add(index, 1)
+
+      walk case, is-below(child-index, lines.length)
+        firm child, lines.get(child-index)
+
+        case not(win-starts-with(child, '  '))
+          halt
+
+        header.push(child)
+        save child-index, add(child-index, 1)
+
+      save index, child-index
+      turn next
+
+    save index, add(index, 1)
+
+  back header
+
+task win-blob-to-json, mark private
+  take blob, like elided-blob-entry
+  like unknown
+
+  flex encoded, win-json-object()
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'handle'
+      bind field, win-json-text(blob.handle)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'sha256'
+      bind field, win-json-text(blob.sha256)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'bytes'
+      bind field, win-json-number(win-to-decimal(blob.bytes))
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'line'
+      bind field, win-json-number(win-to-decimal(blob.line))
+
+  back encoded
+
+task win-item-to-json, mark private
+  take item, like window-declaration-item
+  like unknown
+
+  flex encoded, win-json-object()
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'kind'
+      bind field, win-json-text(item.kind)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'name'
+      bind field, win-json-text(item.name)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'line'
+      bind field, win-json-number(win-to-decimal(item.line))
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'end_line'
+      bind field, win-json-number(win-to-decimal(item.end-line))
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'symbol_hash'
+      bind field, win-json-text(item.symbol-hash)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'cst_hash'
+      bind field, win-json-text(item.cst-hash)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'signature'
+      bind field, win-json-text(item.signature)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'role'
+      bind field, win-json-text(item.role)
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'tokens'
+      bind field, win-json-number(win-to-decimal(item.tokens))
+  save encoded
+    win-json-set
+      bind value, encoded
+      bind key, 'slice'
+      bind field, win-json-text(item.slice)
+
+  back encoded
+
+# Execute a token-budgeted `readWindow(offset, limit)` over a workspace file.
+task read-window
+  take request, like read-window-request
+  like read-window-result
+
+  firm canonical-root, canonical-mcp-workspace-root(request.root)
+  flex effective-root, request.root
+
+  case is-present(canonical-root)
+    save effective-root, canonical-root
+
+  case or(is-absent(win-trim(effective-root)), is-equal(win-trim(effective-root), '/'))
+    back
+      make read-window-result
+        bind ok, false
+        bind not-found, false
+        bind error-code, 'invalid_workspace'
+        bind error, 'MCP readWindow requires a confined non-root workspace directory'
+        bind payload, win-json-object()
+
+  firm confined, confine-mcp-workspace-path(effective-root, request.path)
+
+  case not(confined.ok)
+    back
+      make read-window-result
+        bind ok, false
+        bind not-found, false
+        bind error-code, confined.code
+        bind error, confined.error
+        bind payload, win-json-object()
+
+  firm read-outcome, read-mcp-confined-text(effective-root, confined)
+
+  case not(read-outcome.ok)
+    flex missing-payload, win-json-object()
+    save missing-payload
+      win-json-set
+        bind value, missing-payload
+        bind key, 'ok'
+        bind field, win-json-boolean(false)
+    save missing-payload
+      win-json-set
+        bind value, missing-payload
+        bind key, 'path'
+        bind field, win-json-text(confined.relative)
+    save missing-payload
+      win-json-set
+        bind value, missing-payload
+        bind key, 'error_code'
+        bind field, win-json-text('file_not_found')
+    save missing-payload
+      win-json-set
+        bind value, missing-payload
+        bind key, 'error'
+        bind field, win-json-text(read-outcome.error)
+
+    back
+      make read-window-result
+        bind ok, false
+        bind not-found, read-outcome.not-found
+        bind error-code, 'file_not_found'
+        bind error, read-outcome.error
+        bind payload, missing-payload
+
+  firm source-text, read-outcome.text
+  firm synced
+    sync-file-revision
+      bind workspace-root, effective-root
+      bind relative-file, confined.relative
+      bind source-text, source-text
+
+  firm all-spans, list-file-symbol-spans(source-text)
+  flex effective-offset, request.offset
+
+  case is-below(effective-offset, 0)
+    save effective-offset, 0
+
+  flex effective-limit, request.limit
+
+  case is-below(effective-limit, 1)
+    save effective-limit, 1
+
+  flex effective-budget, request.budget
+
+  case is-below(effective-budget, 1)
+    save effective-budget, 1
+
+  flex ordered, like list, like window-declaration-item
+    make list
+
+  fork
+    case is-present(request.focus-symbol)
+      flex focus-items, like list, like window-declaration-item
+        make list
+      flex focus-refs, like hash text, boolean
+        make hash
+
+      walk all-spans
+        take entry
+
+        case is-equal(entry.name, request.focus-symbol)
+          firm prepared
+            win-prepare-item
+              bind entry, entry
+              bind role-label, 'focus'
+              bind threshold, request.elide-threshold
+
+          focus-items.push(prepared)
+          firm identifiers, win-extract-identifiers(entry.slice)
+
+          walk identifiers.keys()
+            take token-name
+            focus-refs.set(token-name, true)
+
+      flex referenced-items, like list, like window-declaration-item
+        make list
+      flex sibling-items, like list, like window-declaration-item
+        make list
+
+      walk all-spans
+        take entry
+
+        case is-equal(entry.name, request.focus-symbol)
+          turn next
+
+        fork
+          case focus-refs.has(entry.name)
+            referenced-items.push
+              win-prepare-item
+                bind entry, entry
+                bind role-label, 'referenced'
+                bind threshold, request.elide-threshold
+          miss
+            sibling-items.push
+              win-prepare-item
+                bind entry, entry
+                bind role-label, 'sibling'
+                bind threshold, request.elide-threshold
+
+      walk focus-items
+        take item
+        ordered.push(item)
+
+      walk win-sort-by-token-cost(referenced-items)
+        take item
+        ordered.push(item)
+
+      walk win-sort-by-token-cost(sibling-items)
+        take item
+        ordered.push(item)
+    miss
+      walk all-spans
+        take entry
+        ordered.push
+          win-prepare-item
+            bind entry, entry
+            bind role-label, 'declaration'
+            bind threshold, request.elide-threshold
+
+  firm ancestor-lines, win-extract-ancestor-context(source-text)
+  firm ancestor-text, win-list-join(ancestor-lines, '\n')
+  flex used-tokens, win-estimate-tokens(ancestor-text)
+  flex items-json, win-json-array()
+  flex blobs-json, win-json-array()
+  flex seen-handles, like hash text, boolean
+    make hash
+  flex returned-count, 0
+  flex cursor, effective-offset
+
+  walk case, and(is-below(cursor, ordered.length), is-below(returned-count, effective-limit))
+    firm item, ordered.get(cursor)
+    firm next-tokens, add(used-tokens, item.tokens)
+
+    case and(is-above(returned-count, 0), is-above(next-tokens, effective-budget))
+      halt
+
+    save items-json, win-json-push(items-json, win-item-to-json(item))
+    save used-tokens, next-tokens
+    save returned-count, add(returned-count, 1)
+    save cursor, add(cursor, 1)
+
+    walk item.blobs
+      take blob
+
+      case not(seen-handles.has(blob.handle))
+        seen-handles.set(blob.handle, true)
+        save blobs-json, win-json-push(blobs-json, win-blob-to-json(blob))
+
+  firm next-offset, add(effective-offset, returned-count)
+  firm has-more, is-below(next-offset, ordered.length)
+  firm omitted-count, subtract(ordered.length, returned-count)
+
+  flex payload, win-json-object()
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'ok'
+      bind field, win-json-boolean(true)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'path'
+      bind field, win-json-text(confined.relative)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'file_hash'
+      bind field, win-json-text(synced.file-hash)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'source_revision'
+      bind field, win-json-text(synced.source-revision)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'cache_hit'
+      bind field, win-json-boolean(synced.cache-hit)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'offset'
+      bind field, win-json-number(win-to-decimal(effective-offset))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'limit'
+      bind field, win-json-number(win-to-decimal(effective-limit))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'total'
+      bind field, win-json-number(win-to-decimal(ordered.length))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'returned'
+      bind field, win-json-number(win-to-decimal(returned-count))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'next_offset'
+      bind field, win-json-number(win-to-decimal(next-offset))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'has_more'
+      bind field, win-json-boolean(has-more)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'budget'
+      bind field, win-json-number(win-to-decimal(effective-budget))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'used_tokens'
+      bind field, win-json-number(win-to-decimal(used-tokens))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'omitted_count'
+      bind field, win-json-number(win-to-decimal(omitted-count))
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'ancestor_context'
+      bind field, win-json-text(ancestor-text)
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'items'
+      bind field, items-json
+  save payload
+    win-json-set
+      bind value, payload
+      bind key, 'elided_blobs'
+      bind field, blobs-json
+
+  back
+    make read-window-result
+      bind ok, true
+      bind not-found, false
+      bind error-code, ''
+      bind error, ''
+      bind payload, payload

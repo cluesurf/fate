@@ -1,0 +1,1355 @@
+# `hold.lock` determinism, anti-weak-spec, and assurance-grade floor gate.
+#
+# Combines three fail-closed defenses against proof weakening:
+# 1. `audit-contract-strength`: rejects trivially weak `land` contracts
+#    (`land true`, reflexive `x == x`, constant tautologies, `land`
+#    referencing neither `back`/`result` nor any declared parameter) and
+#    nondeterministic or impure calls (`clock`, `now-instant`, `random`,
+#    `variable`, `read`, `http`) inside `lead`/`land`/`hold`/`fall`.
+# 2. `build-hold-lock`: pins `extract-spec-hashes` digests, per-obligation
+#    assurance-grade floors, and allowed axioms under a canonical SHA-256
+#    `lockDigest`.
+# 3. `verify-hold-lock`: fails closed on digest tampering, spec drift,
+#    weak or nondeterministic contracts, unlocked axioms, missing locked
+#    obligations, or assurance-grade downgrades
+#    (`assurance-grade-rank(live) < assurance-grade-rank(locked)`).
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-text
+  find format, name hold-lock-json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find object-keys
+  find parse, name hold-lock-json-parse
+  find push-item
+  find set-field
+
+load @fate/base/list
+  find join
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find contains
+  find replace-all
+  find trim
+
+load @fate/compiler/check/graded-certificate
+  find assurance-grade-name
+  find assurance-grade-rank
+  find parse-assurance-grade
+
+load @fate/compiler/check/proof-bundle
+  find extract-spec-hashes
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse, name hold-lock-parse-tree
+  find render-head
+
+# ---- 1. Public forms ----
+
+form contract-strength-finding
+  link file, like text
+  link symbol, like text
+  link clause-kind, like text
+  link kind, like text
+  link offending-token, like text
+  link message, like text
+
+form contract-strength-report
+  link ok, like boolean
+  link checked-clauses, like number
+  link weak-count, like number
+  link nondeterministic-count, like number
+  link findings, like list, like contract-strength-finding
+
+form hold-lock-manifest
+  link schema-version, like text
+  link lock-digest, like text
+  link spec-hashes
+    like hash
+      like text
+      like text
+  link grade-floors
+    like hash
+      like text
+      like text
+  link allowed-axioms, like list, like text
+
+form hold-lock-verdict
+  link ok, like boolean
+  link lock-digest, like text
+  link checked-specs, like number
+  link checked-grades, like number
+  link downgrade-count, like number
+  link weak-spec-count, like number
+  link nondeterministic-count, like number
+  link errors, like list, like text
+
+# ---- 2. Deterministic sorting helpers ----
+
+task sort-lock-texts
+  mark private
+  take items, like list, like text
+  like list, like text
+
+  flex copied, like list, like text
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back sort(copied, from-texts)
+
+task copy-sorted-lock-map
+  mark private
+  take table
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk sort-lock-texts(table.keys())
+    take key
+    out.set(key, table.get(key))
+
+  back out
+
+# ---- 3. CST helpers for anti-weak-spec and determinism analysis ----
+
+task lock-cst-head
+  mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes, name group-nodes
+
+      case is-above(group-nodes.length, 0)
+        firm first, group-nodes.get(0)
+
+        sift first
+          case name
+            back render-head(first)
+          miss
+            back ''
+
+      back ''
+
+    case name
+      back render-head(item)
+    miss
+      back ''
+
+task lock-cst-second-word
+  mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes, name group-nodes
+
+      case is-above(group-nodes.length, 1)
+        back lock-cst-head(group-nodes.get(1))
+
+      back ''
+    miss
+      back ''
+
+task lock-cst-canonical
+  mark private
+  take item, like node
+  take depth, like number
+  like text
+
+  case is-above(depth, 128)
+    back '<depth-limit>'
+
+  sift item
+    case group
+      take nodes, name group-nodes
+      flex parts, like list, like text
+        make list
+
+      walk group-nodes
+        take child
+        firm rendered, lock-cst-canonical(child, add(depth, 1))
+
+        case is-present(rendered)
+          parts.push(rendered)
+
+      back '({join(parts, ' ')})'
+
+    case name
+      back render-head(item)
+    case integer
+      take text, name integer-text
+      back integer-text
+    case decimal
+      take text, name decimal-text
+      back decimal-text
+    case radix
+      take text, name radix-text
+      back radix-text
+    case chunk
+      take text, name chunk-text
+      back chunk-text
+    miss
+      back ''
+
+task is-nondeterministic-symbol
+  mark private
+  take symbol-name, like text
+  like boolean
+
+  sift symbol-name
+    case 'clock'
+      back true
+    case 'now-instant'
+      back true
+    case 'now'
+      back true
+    case 'read-nanoseconds'
+      back true
+    case 'read-milliseconds'
+      back true
+    case 'system-time'
+      back true
+    case 'monotonic-time'
+      back true
+    case 'random'
+      back true
+    case 'random-number'
+      back true
+    case 'random-bytes'
+      back true
+    case 'random-uuid'
+      back true
+    case 'uuid'
+      back true
+    case 'variable'
+      back true
+    case 'has-variable'
+      back true
+    case 'set-variable'
+      back true
+    case 'environment'
+      back true
+    case 'read'
+      back true
+    case 'read-file'
+      back true
+    case 'read-text'
+      back true
+    case 'read-bytes'
+      back true
+    case 'write-path'
+      back true
+    case 'write-file'
+      back true
+    case 'http'
+      back true
+    case 'fetch'
+      back true
+    case 'request'
+      back true
+    case 'socket'
+      back true
+    case 'run'
+      back true
+    case 'run-with-input'
+      back true
+    case 'spawn-process'
+      back true
+    miss
+      back false
+
+task is-pure-operator-keyword
+  mark private
+  take symbol-name, like text
+  like boolean
+
+  sift symbol-name
+    case 'true'
+      back true
+    case 'false'
+      back true
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'not'
+      back true
+    case 'add'
+      back true
+    case 'subtract'
+      back true
+    case 'multiply'
+      back true
+    case 'divide'
+      back true
+    case 'modulo'
+      back true
+    case 'is-equal'
+      back true
+    case 'is-same'
+      back true
+    case 'is-unequal'
+      back true
+    case 'is-different'
+      back true
+    case 'is-below'
+      back true
+    case 'is-above'
+      back true
+    case 'is-minimum'
+      back true
+    case 'is-maximum'
+      back true
+    case 'is-present'
+      back true
+    case 'is-absent'
+      back true
+    case 'math'
+      back true
+    case 'lead'
+      back true
+    case 'land'
+      back true
+    case 'hold'
+      back true
+    case 'fall'
+      back true
+    case 'have'
+      back true
+    case 'must'
+      back true
+    case 'down'
+      back true
+    miss
+      back false
+
+task collect-cst-symbols
+  mark private
+  take item, like node
+  take depth, like number
+  take symbols, like list, like text
+
+  case is-above(depth, 128)
+    back
+
+  sift item
+    case name
+      symbols.push(render-head(item))
+    case group
+      take nodes, name group-nodes
+
+      walk group-nodes
+        take child
+        collect-cst-symbols(child, add(depth, 1), symbols)
+    miss
+      void
+
+task extract-clause-body-nodes
+  mark private
+  take clause, like node
+  like list, like node
+
+  flex output, like list, like node
+    make list
+
+  sift clause
+    case group
+      take nodes, name clause-nodes
+      flex start-index, 1
+
+      # Handle nested `hold lead <expr>` / `hold land <expr>` / `hold fall <expr>`
+      case is-above(clause-nodes.length, 2)
+        firm head-word, lock-cst-head(clause-nodes.get(0))
+        firm second-word, lock-cst-head(clause-nodes.get(1))
+        firm is-hold-nested
+          and
+            is-same(head-word, 'hold')
+            or
+              is-same(second-word, 'lead')
+              is-same(second-word, 'land')
+              is-same(second-word, 'fall')
+
+        case is-hold-nested
+          save start-index, 2
+
+      flex index, start-index
+
+      walk case, is-below(index, clause-nodes.length)
+        output.push(clause-nodes.get(index))
+        save index, add(index, 1)
+
+    miss
+      void
+
+  back output
+
+task is-constant-literal-node
+  mark private
+  take item, like node
+  like boolean
+
+  sift item
+    case integer
+      back true
+    case decimal
+      back true
+    case radix
+      back true
+    case text
+      back true
+    case name
+      firm word, render-head(item)
+      back or(is-same(word, 'true'), is-same(word, 'false'))
+    miss
+      back false
+
+task is-reflexive-operator
+  mark private
+  take operator-name, like text
+  like boolean
+
+  sift operator-name
+    case 'is-equal'
+      back true
+    case 'is-same'
+      back true
+    case 'is-minimum'
+      back true
+    case 'is-maximum'
+      back true
+    case '=='
+      back true
+    case '='
+      back true
+    case '<='
+      back true
+    case '>='
+      back true
+    miss
+      back false
+
+task is-irreflexive-operator
+  mark private
+  take operator-name, like text
+  like boolean
+
+  sift operator-name
+    case 'is-unequal'
+      back true
+    case 'is-different'
+      back true
+    case 'is-below'
+      back true
+    case 'is-above'
+      back true
+    case '!='
+      back true
+    case '<'
+      back true
+    case '>'
+      back true
+    miss
+      back false
+
+task unwrap-single-group
+  mark private
+  take item, like node
+  take depth, like number
+  like node
+
+  case is-above(depth, 32)
+    back item
+
+  sift item
+    case group
+      take nodes, name group-nodes
+
+      case is-same(group-nodes.length, 1)
+        back unwrap-single-group(group-nodes.get(0), add(depth, 1))
+
+      case and(is-same(group-nodes.length, 2), is-same(lock-cst-head(group-nodes.get(0)), 'math'))
+        back unwrap-single-group(group-nodes.get(1), add(depth, 1))
+
+      back item
+    miss
+      back item
+
+task is-tautological-body
+  mark private
+  take body-nodes, like list, like node
+  like text
+
+  case is-same(body-nodes.length, 0)
+    back 'weak-spec/tautology'
+
+  # Infix form like `x == x`, `1 == 1`, `x <= x`, `x >= x`
+  case is-same(body-nodes.length, 3)
+    firm mid-word, lock-cst-head(body-nodes.get(1))
+
+    case is-reflexive-operator(mid-word)
+      firm left-key, lock-cst-canonical(body-nodes.get(0), 0)
+      firm right-key, lock-cst-canonical(body-nodes.get(2), 0)
+
+      case is-same(left-key, right-key)
+        back 'weak-spec/reflexive'
+
+      case and(is-constant-literal-node(body-nodes.get(0)), is-constant-literal-node(body-nodes.get(2)))
+        back 'weak-spec/tautology'
+
+  # Prefix call split across sibling nodes: `is-equal(x, x)` or `is-same x, x`
+  case is-same(body-nodes.length, 3)
+    firm head-word, lock-cst-head(body-nodes.get(0))
+
+    case is-reflexive-operator(head-word)
+      firm left-key, lock-cst-canonical(body-nodes.get(1), 0)
+      firm right-key, lock-cst-canonical(body-nodes.get(2), 0)
+
+      case is-same(left-key, right-key)
+        back 'weak-spec/reflexive'
+
+      case and(is-constant-literal-node(body-nodes.get(1)), is-constant-literal-node(body-nodes.get(2)))
+        back 'weak-spec/tautology'
+
+  case is-same(body-nodes.length, 1)
+    firm single, unwrap-single-group(body-nodes.get(0), 0)
+
+    sift single
+      case name
+        firm word, render-head(single)
+
+        case is-same(word, 'true')
+          back 'weak-spec/tautology'
+
+      case group
+        take nodes, name inner-nodes
+
+        case is-same(inner-nodes.length, 2)
+          firm op, lock-cst-head(inner-nodes.get(0))
+          firm arg-text, lock-cst-canonical(inner-nodes.get(1), 0)
+
+          case and(is-same(op, 'not'), is-same(arg-text, 'false'))
+            back 'weak-spec/tautology'
+
+        case is-same(inner-nodes.length, 3)
+          firm op-prefix, lock-cst-head(inner-nodes.get(0))
+          firm op-infix, lock-cst-head(inner-nodes.get(1))
+
+          case is-reflexive-operator(op-prefix)
+            firm first-key, lock-cst-canonical(inner-nodes.get(1), 0)
+            firm second-key, lock-cst-canonical(inner-nodes.get(2), 0)
+
+            case is-same(first-key, second-key)
+              back 'weak-spec/reflexive'
+
+            case and(is-constant-literal-node(inner-nodes.get(1)), is-constant-literal-node(inner-nodes.get(2)))
+              back 'weak-spec/tautology'
+
+          case is-reflexive-operator(op-infix)
+            firm left-key, lock-cst-canonical(inner-nodes.get(0), 0)
+            firm right-key, lock-cst-canonical(inner-nodes.get(2), 0)
+
+            case is-same(left-key, right-key)
+              back 'weak-spec/reflexive'
+
+            case and(is-constant-literal-node(inner-nodes.get(0)), is-constant-literal-node(inner-nodes.get(2)))
+              back 'weak-spec/tautology'
+
+          case is-same(op-prefix, 'or')
+            firm left-key, lock-cst-canonical(inner-nodes.get(1), 0)
+            firm right-key, lock-cst-canonical(inner-nodes.get(2), 0)
+
+            case or(is-same(left-key, 'true'), is-same(right-key, 'true'))
+              back 'weak-spec/tautology'
+
+      miss
+        void
+
+  # Also catch `math` wrapper passed as multiple sibling tokens: `land math x == x`
+  case and(is-same(body-nodes.length, 4), is-same(lock-cst-head(body-nodes.get(0)), 'math'))
+    firm mid-word, lock-cst-head(body-nodes.get(2))
+
+    case is-reflexive-operator(mid-word)
+      firm left-key, lock-cst-canonical(body-nodes.get(1), 0)
+      firm right-key, lock-cst-canonical(body-nodes.get(3), 0)
+
+      case is-same(left-key, right-key)
+        back 'weak-spec/reflexive'
+
+  back ''
+
+task is-vacuous-lead-body
+  mark private
+  take body-nodes, like list, like node
+  like boolean
+
+  case is-same(body-nodes.length, 1)
+    firm single, unwrap-single-group(body-nodes.get(0), 0)
+
+    sift single
+      case name
+        back is-same(render-head(single), 'false')
+      case group
+        take nodes, name inner-nodes
+
+        case is-same(inner-nodes.length, 3)
+          firm op-prefix, lock-cst-head(inner-nodes.get(0))
+          firm op-infix, lock-cst-head(inner-nodes.get(1))
+
+          case is-irreflexive-operator(op-prefix)
+            firm first-key, lock-cst-canonical(inner-nodes.get(1), 0)
+            firm second-key, lock-cst-canonical(inner-nodes.get(2), 0)
+            back is-same(first-key, second-key)
+
+          case is-irreflexive-operator(op-infix)
+            firm left-key, lock-cst-canonical(inner-nodes.get(0), 0)
+            firm right-key, lock-cst-canonical(inner-nodes.get(2), 0)
+            back is-same(left-key, right-key)
+      miss
+        back false
+
+  case is-same(body-nodes.length, 3)
+    firm head-word, lock-cst-head(body-nodes.get(0))
+    firm mid-word, lock-cst-head(body-nodes.get(1))
+
+    case is-irreflexive-operator(head-word)
+      back is-same(lock-cst-canonical(body-nodes.get(1), 0), lock-cst-canonical(body-nodes.get(2), 0))
+
+    case is-irreflexive-operator(mid-word)
+      back is-same(lock-cst-canonical(body-nodes.get(0), 0), lock-cst-canonical(body-nodes.get(2), 0))
+
+  back false
+
+form strength-audit-sink
+  mark shared
+  link checked-clauses, like number
+  link weak-count, like number
+  link nondeterministic-count, like number
+  link findings, like list, like contract-strength-finding
+
+task audit-single-clause
+  mark private
+  take file-path, like text
+  take symbol-name, like text
+  take clause-kind, like text
+  take clause-node, like node
+  take declared-parameters
+    like hash
+      like text
+      like boolean
+  take is-task-postcondition, like boolean
+  take sink, like strength-audit-sink
+
+  save sink.checked-clauses, add(sink.checked-clauses, 1)
+
+  firm body-nodes, extract-clause-body-nodes(clause-node)
+  flex symbols, like list, like text
+    make list
+
+  walk body-nodes
+    take body-node
+    collect-cst-symbols
+      bind item, body-node
+      bind depth, 0
+      bind symbols, symbols
+
+  # 1. Determinism and purity check across lead/land/hold/fall.
+  flex saw-impure
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk symbols
+    take token
+
+    case and(is-nondeterministic-symbol(token), not(saw-impure.has(token)))
+      saw-impure.set(token, true)
+      save sink.nondeterministic-count, add(sink.nondeterministic-count, 1)
+      sink.findings.push
+        make contract-strength-finding
+          bind file, file-path
+          bind symbol, symbol-name
+          bind clause-kind, clause-kind
+          bind kind, 'nondeterministic-spec'
+          bind offending-token, token
+          bind message, 'Nondeterministic or impure call "{token}" is forbidden inside {clause-kind} contract on "{symbol-name}"'
+
+  # 2. Vacuous precondition check on `lead` / `have`.
+  case or(is-same(clause-kind, 'lead'), is-same(clause-kind, 'have'))
+    case is-vacuous-lead-body(body-nodes)
+      save sink.weak-count, add(sink.weak-count, 1)
+      sink.findings.push
+        make contract-strength-finding
+          bind file, file-path
+          bind symbol, symbol-name
+          bind clause-kind, clause-kind
+          bind kind, 'weak-spec/vacuous-lead'
+          bind offending-token, lock-cst-canonical(clause-node, 0)
+          bind message, 'Unsatisfiable precondition in {clause-kind} on "{symbol-name}" makes the contract vacuous'
+
+  # 3. Anti-weak-spec checks on `land` / `must` / `hold`.
+  case or(is-same(clause-kind, 'land'), is-same(clause-kind, 'must'), is-same(clause-kind, 'hold'))
+    firm weakness-kind, is-tautological-body(body-nodes)
+
+    case is-present(weakness-kind)
+      save sink.weak-count, add(sink.weak-count, 1)
+      sink.findings.push
+        make contract-strength-finding
+          bind file, file-path
+          bind symbol, symbol-name
+          bind clause-kind, clause-kind
+          bind kind, weakness-kind
+          bind offending-token, lock-cst-canonical(clause-node, 0)
+          bind message, 'Trivially weak {clause-kind} contract ({weakness-kind}) on "{symbol-name}"'
+
+    # Task postconditions MUST reference `back`/`result` or at least one declared parameter.
+    case and(is-task-postcondition, is-absent(weakness-kind))
+      flex references-subject, false
+
+      walk symbols
+        take token
+
+        case or(is-same(token, 'back'), is-same(token, 'result'), declared-parameters.has(token))
+          save references-subject, true
+
+      case not(references-subject)
+        save sink.weak-count, add(sink.weak-count, 1)
+        sink.findings.push
+          make contract-strength-finding
+            bind file, file-path
+            bind symbol, symbol-name
+            bind clause-kind, clause-kind
+            bind kind, 'weak-spec/ignores-subject'
+            bind offending-token, lock-cst-canonical(clause-node, 0)
+            bind message, 'Postcondition {clause-kind} on "{symbol-name}" references neither `back`/`result` nor any declared parameter'
+
+task audit-file-contract-strength
+  mark private
+  take file-path, like text
+  take source-text, like text
+  take sink, like strength-audit-sink
+
+  firm source
+    make token-source
+      bind file, file-path
+      bind text, source-text
+
+  firm parsed, hold-lock-parse-tree(source)
+
+  case not(parsed.ok)
+    save sink.weak-count, add(sink.weak-count, 1)
+    sink.findings.push
+      make contract-strength-finding
+        bind file, file-path
+        bind symbol, '<file>'
+        bind clause-kind, 'parse'
+        bind kind, 'unparseable-spec'
+        bind offending-token, ''
+        bind message, 'Source file "{file-path}" failed to parse during contract strength audit'
+    back
+
+  sift parsed.tree
+    case root
+      take root-nodes
+
+      walk root-nodes
+        take top
+        firm top-head, lock-cst-head(top)
+        firm is-audited-declaration
+          or
+            is-same(top-head, 'task')
+            is-same(top-head, 'rule')
+            is-same(top-head, 'claim')
+            is-same(top-head, 'theorem')
+            is-same(top-head, 'form')
+
+        case not(is-audited-declaration)
+          turn next
+
+        flex declaration-name, lock-cst-second-word(top)
+
+        case is-absent(declaration-name)
+          save declaration-name, top-head
+
+        flex declared-parameters
+          like hash
+            like text
+            like boolean
+          make hash
+
+        sift top
+          case group
+            take nodes, name child-nodes
+            flex param-index, 2
+
+            walk case, is-below(param-index, child-nodes.length)
+              firm child, child-nodes.get(param-index)
+              firm child-head, lock-cst-head(child)
+
+              case or(is-same(child-head, 'take'), is-same(child-head, 'link'))
+                firm param-name, lock-cst-second-word(child)
+
+                case is-present(param-name)
+                  declared-parameters.set(param-name, true)
+
+              save param-index, add(param-index, 1)
+
+            flex clause-index, 2
+
+            walk case, is-below(clause-index, child-nodes.length)
+              firm child, child-nodes.get(clause-index)
+              firm child-head, lock-cst-head(child)
+              firm is-task, is-same(top-head, 'task')
+
+              fork
+                case or(is-same(child-head, 'lead'), is-same(child-head, 'have'))
+                  audit-single-clause
+                    bind file-path, file-path
+                    bind symbol-name, declaration-name
+                    bind clause-kind, child-head
+                    bind clause-node, child
+                    bind declared-parameters, declared-parameters
+                    bind is-task-postcondition, false
+                    bind sink, sink
+
+                case or(is-same(child-head, 'land'), is-same(child-head, 'must'))
+                  audit-single-clause
+                    bind file-path, file-path
+                    bind symbol-name, declaration-name
+                    bind clause-kind, child-head
+                    bind clause-node, child
+                    bind declared-parameters, declared-parameters
+                    bind is-task-postcondition, is-task
+                    bind sink, sink
+
+                case or(is-same(child-head, 'fall'), is-same(child-head, 'down'))
+                  audit-single-clause
+                    bind file-path, file-path
+                    bind symbol-name, declaration-name
+                    bind clause-kind, child-head
+                    bind clause-node, child
+                    bind declared-parameters, declared-parameters
+                    bind is-task-postcondition, false
+                    bind sink, sink
+
+                case is-same(child-head, 'hold')
+                  firm nested-head, lock-cst-second-word(child)
+                  flex effective-kind, 'hold'
+                  flex is-nested-land, false
+
+                  fork
+                    case is-same(nested-head, 'lead')
+                      save effective-kind, 'lead'
+                    case is-same(nested-head, 'land')
+                      save effective-kind, 'land'
+                      save is-nested-land, is-task
+                    case is-same(nested-head, 'fall')
+                      save effective-kind, 'fall'
+                    miss
+                      save effective-kind, 'hold'
+
+                  audit-single-clause
+                    bind file-path, file-path
+                    bind symbol-name, declaration-name
+                    bind clause-kind, effective-kind
+                    bind clause-node, child
+                    bind declared-parameters, declared-parameters
+                    bind is-task-postcondition, is-nested-land
+                    bind sink, sink
+
+                miss
+                  void
+
+              save clause-index, add(clause-index, 1)
+
+          miss
+            void
+
+task audit-contract-strength
+  take file-sources
+    like hash
+      like text
+      like text
+  like contract-strength-report
+
+  firm sink
+    make strength-audit-sink
+      bind checked-clauses, 0
+      bind weak-count, 0
+      bind nondeterministic-count, 0
+      bind findings, make list
+
+  walk sort-lock-texts(file-sources.keys())
+    take file-path
+    audit-file-contract-strength(file-path, file-sources.get(file-path), sink)
+
+  back
+    make contract-strength-report
+      bind ok, is-same(sink.findings.length, 0)
+      bind checked-clauses, sink.checked-clauses
+      bind weak-count, sink.weak-count
+      bind nondeterministic-count, sink.nondeterministic-count
+      bind findings, sink.findings
+
+# ---- 4. `hold.lock` canonical JSON builder and fail-closed verifier ----
+
+task encode-sorted-text-map
+  mark private
+  take table
+    like hash
+      like text
+      like text
+  like unknown
+
+  flex out, make-object()
+
+  walk sort-lock-texts(table.keys())
+    take key
+
+    save out
+      set-field
+        bind value, out
+        bind key, key
+        bind field, from-text(table.get(key))
+
+  back out
+
+task encode-sorted-text-array
+  mark private
+  take items, like list, like text
+  like unknown
+
+  flex out, make-array()
+
+  walk sort-lock-texts(items)
+    take item
+    save out, push-item(out, from-text(item))
+
+  back out
+
+task compute-hold-lock-digest
+  mark private
+  take spec-hashes
+    like hash
+      like text
+      like text
+  take grade-floors
+    like hash
+      like text
+      like text
+  take allowed-axioms, like list, like text
+  like text
+
+  # Strict alphabetical key order for deterministic SHA-256 digest.
+  flex body, make-object()
+
+  save body
+    set-field
+      bind value, body
+      bind key, 'allowedAxioms'
+      bind field, encode-sorted-text-array(allowed-axioms)
+
+  save body
+    set-field
+      bind value, body
+      bind key, 'gradeFloors'
+      bind field, encode-sorted-text-map(grade-floors)
+
+  save body
+    set-field
+      bind value, body
+      bind key, 'schemaVersion'
+      bind field, from-text('fate-hold-lock/1')
+
+  save body
+    set-field
+      bind value, body
+      bind key, 'specHashes'
+      bind field, encode-sorted-text-map(spec-hashes)
+
+  firm canonical-body, hold-lock-json-format(body)
+  back digest-sha256-text('fate-hold-lock/1|{canonical-body}')
+
+task build-hold-lock
+  take file-sources
+    like hash
+      like text
+      like text
+  take obligation-grades
+    like hash
+      like text
+      like text
+  take allowed-axioms, like list, like text
+  like hold-lock-manifest
+
+  firm spec-hashes, copy-sorted-lock-map(extract-spec-hashes(file-sources))
+  firm grade-floors, copy-sorted-lock-map(obligation-grades)
+  firm sorted-axioms, sort-lock-texts(allowed-axioms)
+
+  firm digest
+    compute-hold-lock-digest
+      bind spec-hashes, spec-hashes
+      bind grade-floors, grade-floors
+      bind allowed-axioms, sorted-axioms
+
+  back
+    make hold-lock-manifest
+      bind schema-version, 'fate-hold-lock/1'
+      bind lock-digest, digest
+      bind spec-hashes, spec-hashes
+      bind grade-floors, grade-floors
+      bind allowed-axioms, sorted-axioms
+
+task encode-hold-lock
+  take manifest, like hold-lock-manifest
+  like text
+
+  flex out, make-object()
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'allowedAxioms'
+      bind field, encode-sorted-text-array(manifest.allowed-axioms)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'gradeFloors'
+      bind field, encode-sorted-text-map(manifest.grade-floors)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'lockDigest'
+      bind field, from-text(manifest.lock-digest)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'schemaVersion'
+      bind field, from-text(manifest.schema-version)
+
+  save out
+    set-field
+      bind value, out
+      bind key, 'specHashes'
+      bind field, encode-sorted-text-map(manifest.spec-hashes)
+
+  back hold-lock-json-format(out)
+
+task decode-lock-text-map
+  mark private
+  take value, like unknown
+  like maybe
+    like hash
+      like text
+      like text
+
+  case not(is-object(value))
+    back make none
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk sort-lock-texts(object-keys(value))
+    take key
+    firm field, get-field(value, key)
+
+    case not(is-text(field))
+      back make none
+
+    out.set(key, as-text(field))
+
+  back make some, out
+
+task decode-lock-text-list
+  mark private
+  take value, like unknown
+  like maybe, like list, like text
+
+  case not(is-array(value))
+    back make none
+
+  flex out, like list, like text
+    make list
+  firm count, array-size(value)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm item, array-item(value, index)
+
+    case not(is-text(item))
+      back make none
+
+    out.push(as-text(item))
+    save index, add(index, 1)
+
+  back make some, out
+
+task verify-hold-lock
+  take lock-json, like text
+  take live-file-sources
+    like hash
+      like text
+      like text
+  take live-obligation-grades
+    like hash
+      like text
+      like text
+  take live-axioms, like list, like text
+  like hold-lock-verdict
+
+  flex errors, like list, like text
+    make list
+  flex parsed, make-object()
+  flex parse-ok, false
+
+  fork
+    mark unsafe
+    save parsed, hold-lock-json-parse(lock-json)
+    save parse-ok, true
+
+  halt take
+    take problem
+    save parse-ok, false
+
+  case or(not(parse-ok), not(is-object(parsed)))
+    errors.push('Invalid hold.lock JSON payload')
+
+    back
+      make hold-lock-verdict
+        bind ok, false
+        bind lock-digest, ''
+        bind checked-specs, 0
+        bind checked-grades, 0
+        bind downgrade-count, 0
+        bind weak-spec-count, 0
+        bind nondeterministic-count, 0
+        bind errors, errors
+
+  firm schema-value, get-field(parsed, 'schemaVersion')
+  firm digest-value, get-field(parsed, 'lockDigest')
+
+  case or(not(is-text(schema-value)), is-different(as-text(schema-value), 'fate-hold-lock/1'))
+    errors.push('Unsupported or missing hold.lock schemaVersion')
+
+  case not(is-text(digest-value))
+    errors.push('hold.lock is missing lockDigest')
+
+  flex claimed-digest, ''
+
+  case is-text(digest-value)
+    save claimed-digest, as-text(digest-value)
+
+  sift decode-lock-text-map(get-field(parsed, 'specHashes'))
+    case none
+      errors.push('hold.lock specHashes is missing or malformed')
+
+      back
+        make hold-lock-verdict
+          bind ok, false
+          bind lock-digest, claimed-digest
+          bind checked-specs, 0
+          bind checked-grades, 0
+          bind downgrade-count, 0
+          bind weak-spec-count, 0
+          bind nondeterministic-count, 0
+          bind errors, errors
+
+    case some
+      take locked-specs
+
+      sift decode-lock-text-map(get-field(parsed, 'gradeFloors'))
+        case none
+          errors.push('hold.lock gradeFloors is missing or malformed')
+
+          back
+            make hold-lock-verdict
+              bind ok, false
+              bind lock-digest, claimed-digest
+              bind checked-specs, 0
+              bind checked-grades, 0
+              bind downgrade-count, 0
+              bind weak-spec-count, 0
+              bind nondeterministic-count, 0
+              bind errors, errors
+
+        case some
+          take locked-grades
+
+          sift decode-lock-text-list(get-field(parsed, 'allowedAxioms'))
+            case none
+              errors.push('hold.lock allowedAxioms is missing or malformed')
+
+              back
+                make hold-lock-verdict
+                  bind ok, false
+                  bind lock-digest, claimed-digest
+                  bind checked-specs, 0
+                  bind checked-grades, 0
+                  bind downgrade-count, 0
+                  bind weak-spec-count, 0
+                  bind nondeterministic-count, 0
+                  bind errors, errors
+
+            case some
+              take allowed-axioms
+
+              # 1. Verify canonical SHA-256 lockDigest integrity.
+              firm expected-digest
+                compute-hold-lock-digest
+                  bind spec-hashes, locked-specs
+                  bind grade-floors, locked-grades
+                  bind allowed-axioms, allowed-axioms
+
+              case is-different(claimed-digest, expected-digest)
+                errors.push('hold.lock digest mismatch: claimed {claimed-digest}, recomputed {expected-digest}')
+
+              # 2. Enforce contract strength and determinism on live sources.
+              firm strength, audit-contract-strength(live-file-sources)
+
+              walk strength.findings
+                take finding
+                errors.push('{finding.file}#{finding.symbol} [{finding.kind}]: {finding.message}')
+
+              # 3. Verify spec hashes and reject spec drift or unlocked axioms.
+              firm live-specs, extract-spec-hashes(live-file-sources)
+              flex checked-specs, 0
+
+              walk sort-lock-texts(locked-specs.keys())
+                take spec-key
+                save checked-specs, add(checked-specs, 1)
+                firm expected-hash, locked-specs.get(spec-key)
+
+                fork
+                  case not(live-specs.has(spec-key))
+                    errors.push('Locked specification missing: {spec-key}')
+                  miss
+                    firm actual-hash, live-specs.get(spec-key)
+
+                    case is-different(actual-hash, expected-hash)
+                      errors.push('Specification drift on {spec-key}: expected {expected-hash}, got {actual-hash}')
+
+              walk sort-lock-texts(live-specs.keys())
+                take live-key
+
+                case and(not(locked-specs.has(live-key)), contains(live-key, '::axiom::'))
+                  errors.push('Unlocked axiom introduced in source: {live-key}')
+
+              flex allowed-axiom-set
+                like hash
+                  like text
+                  like boolean
+                make hash
+
+              walk allowed-axioms
+                take axiom-name
+                allowed-axiom-set.set(axiom-name, true)
+
+              walk sort-lock-texts(live-axioms)
+                take live-axiom
+
+                case not(allowed-axiom-set.has(live-axiom))
+                  errors.push('Unlocked axiom "{live-axiom}" is not permitted by hold.lock')
+
+              # 4. Enforce per-obligation assurance-grade floor monotonicity.
+              flex checked-grades, 0
+              flex downgrade-count, 0
+
+              walk sort-lock-texts(locked-grades.keys())
+                take obligation-key
+                save checked-grades, add(checked-grades, 1)
+                firm locked-grade-text, locked-grades.get(obligation-key)
+
+                sift parse-assurance-grade(locked-grade-text)
+                  case none
+                    save downgrade-count, add(downgrade-count, 1)
+                    errors.push('Invalid locked grade "{locked-grade-text}" on "{obligation-key}"')
+                  case some
+                    take locked-grade
+
+                    fork
+                      case not(live-obligation-grades.has(obligation-key))
+                        save downgrade-count, add(downgrade-count, 1)
+                        errors.push('Locked obligation "{obligation-key}" (floor {locked-grade-text}) is missing from live run')
+                      miss
+                        firm live-grade-text, live-obligation-grades.get(obligation-key)
+
+                        sift parse-assurance-grade(live-grade-text)
+                          case none
+                            save downgrade-count, add(downgrade-count, 1)
+                            errors.push('Invalid live grade "{live-grade-text}" on "{obligation-key}"')
+                          case some
+                            take live-grade
+                            firm locked-rank, assurance-grade-rank(locked-grade)
+                            firm live-rank, assurance-grade-rank(live-grade)
+
+                            case is-below(live-rank, locked-rank)
+                              save downgrade-count, add(downgrade-count, 1)
+                              errors.push('Assurance-grade downgrade on "{obligation-key}": locked {locked-grade-text}, live {live-grade-text}')
+
+              # Refuse any live refuted or vacuous obligation unconditionally.
+              walk sort-lock-texts(live-obligation-grades.keys())
+                take live-obligation-key
+                firm live-grade-text, live-obligation-grades.get(live-obligation-key)
+
+                case or(is-same(live-grade-text, 'refuted'), is-same(live-grade-text, 'vacuous'))
+                  errors.push('Live obligation "{live-obligation-key}" has failing grade "{live-grade-text}"')
+
+              case and(is-same(checked-specs, 0), is-same(checked-grades, 0))
+                errors.push('hold.lock protects zero specifications and zero obligation grade floors')
+
+              back
+                make hold-lock-verdict
+                  bind ok, is-same(errors.length, 0)
+                  bind lock-digest, claimed-digest
+                  bind checked-specs, checked-specs
+                  bind checked-grades, checked-grades
+                  bind downgrade-count, downgrade-count
+                  bind weak-spec-count, strength.weak-count
+                  bind nondeterministic-count, strength.nondeterministic-count
+                  bind errors, errors

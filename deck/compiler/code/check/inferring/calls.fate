@@ -68,6 +68,13 @@ load @fate/compiler/check/type/relations
   find substitute-type-value-args
   find is-never-type
   find is-gradual-type
+  find split-associated-equality-bound-type
+  find associated-equality-bound
+  find canonical-type-key
+
+load @fate/compiler/check/traits
+  find resolve-associated-type
+  find resolve-nested-associated-type
 
 load @fate/compiler/check/instance-search
   find instance-goal
@@ -2969,7 +2976,64 @@ task infer-masked, mark private
     # a braced key: a literal one sets a property on TypeScript
     # (traps T007)
     flex self-key, 'self'
-    save self-of.{self-key}, get(arg-types, 0)
+    firm self-arg-type, get(arg-types, 0)
+    save self-of.{self-key}, self-arg-type
+
+    firm resolved-self-arg, resolve-deep(st, self-arg-type)
+
+    sift resolved-self-arg
+      case variable
+        take self-var-id
+        walk st.current-bounds
+          take active-bound
+          sift resolve-deep(st, active-bound.variable)
+            case variable
+              take active-var-id
+              case is-equal(active-var-id, self-var-id)
+                walk active-bound.args
+                  take active-arg
+                  sift split-associated-equality-bound-type(active-arg)
+                    case some
+                      take eq-bound
+                      firm resolved-expected, resolve-deep(st, eq-bound.expected-type)
+                      firm self-proj-key, 'self.{eq-bound.member-name}'
+                      firm mask-proj-key, '{active-bound.mask}.{eq-bound.member-name}'
+                      save self-of.{self-proj-key}, resolved-expected
+                      save self-of.{mask-proj-key}, resolved-expected
+                    case none
+                      flex not-assoc-eq-arg, 0
+            # miss-safe: active bounds on non-variable types do not match a type variable self receiver
+            miss flex non-var-bound, 0
+
+      case named
+        take name, name self-form-name
+        walk st.associated-types.declarations.keys()
+          take assoc-mask-name
+          walk st.associated-types.declarations.get(assoc-mask-name)
+            take assoc-decl
+            firm resolved-member
+              resolve-associated-type
+                bind table, st.associated-types
+                bind mask-name, assoc-mask-name
+                bind target-name, self-form-name
+                bind member-name, assoc-decl.member-name
+            sift resolved-member
+              case some
+                take bound-member-type
+                firm seeded-member
+                  seed-given-type
+                    bind st, st
+                    bind given, bound-member-type
+                    bind generics, self-of
+                firm self-proj-key, 'self.{assoc-decl.member-name}'
+                firm mask-proj-key, '{assoc-mask-name}.{assoc-decl.member-name}'
+                save self-of.{self-proj-key}, seeded-member
+                save self-of.{mask-proj-key}, seeded-member
+              case none
+                flex no-assoc-member, 0
+
+      # miss-safe: only type variables and nominal forms carry associated type bindings
+      miss flex non-assoc-self, 0
 
   case masked
     flex declared, st.mask-tasks.get(name)
@@ -3046,6 +3110,11 @@ task verify-trait-bounds
     back
 
   flex locals, make list
+  flex enclosing-assoc
+    like hash
+      like text
+      like type
+    make hash
 
   walk enclosing-bounds
     take enclosing-bound
@@ -3061,7 +3130,13 @@ task verify-trait-bounds
         walk enclosing-bound.args
           take ea
 
-          enc-args.push(resolve-deep(st, ea))
+          sift split-associated-equality-bound-type(ea)
+            case some
+              take eq-bound
+              firm enc-assoc-key, '{enc-id}:{enclosing-bound.mask}:{eq-bound.member-name}'
+              save enclosing-assoc.{enc-assoc-key}, resolve-deep(st, eq-bound.expected-type)
+            case none
+              enc-args.push(resolve-deep(st, ea))
 
         flex loc
           make local-bound
@@ -3084,16 +3159,34 @@ task verify-trait-bounds
     goal-args.push(concrete)
 
     flex goal-poisoned, is-error-type(concrete)
+    flex positional-bound-args, like list, like type
+      make list
+    flex assoc-constraints, like list, like associated-equality-bound
+      make list
 
     walk bound.args
       take ba
 
-      firm resolved-arg, resolve-deep(st, ba)
+      sift split-associated-equality-bound-type(ba)
+        case some
+          take eq-bound
+          firm resolved-expected, resolve-deep(st, eq-bound.expected-type)
 
-      case is-error-type(resolved-arg)
-        save goal-poisoned, true
+          case is-error-type(resolved-expected)
+            save goal-poisoned, true
 
-      goal-args.push(resolved-arg)
+          assoc-constraints.push
+            make associated-equality-bound
+              bind member-name, eq-bound.member-name
+              bind expected-type, resolved-expected
+        case none
+          firm resolved-arg, resolve-deep(st, ba)
+
+          case is-error-type(resolved-arg)
+            save goal-poisoned, true
+
+          goal-args.push(resolved-arg)
+          positional-bound-args.push(ba)
 
     case goal-poisoned
       turn next
@@ -3108,6 +3201,7 @@ task verify-trait-bounds
         turn next
 
       case variable
+        take concrete-var-id
         flex var-outcome
           resolve-instance-outcome
             bind table, st.search-table
@@ -3133,7 +3227,7 @@ task verify-trait-bounds
 
             flex bi, 0
 
-            walk bound.args
+            walk positional-bound-args
               take ba
 
               flex si, add(bi, 1)
@@ -3142,6 +3236,19 @@ task verify-trait-bounds
                 unify-at(st, ba, get(out-args, si), at-span)
 
               save bi, add(bi, 1)
+
+            walk assoc-constraints
+              take eq-constraint
+              firm enc-key, '{concrete-var-id}:{bound.mask}:{eq-constraint.member-name}'
+
+              fork
+                case enclosing-assoc.has(enc-key)
+                  unify-at(st, enclosing-assoc.get(enc-key), eq-constraint.expected-type, at-span)
+                miss
+                  say st
+                    make type-mismatch
+                    at-span
+                    'the type variable here does not guarantee "{bound.mask}.{eq-constraint.member-name} = {show-type(eq-constraint.expected-type)}"; add "bind {eq-constraint.member-name}, like {show-type(eq-constraint.expected-type)}" to its "need {bound.mask}" bound'
 
           case none
             fork
@@ -3193,7 +3300,7 @@ task verify-trait-bounds
             # back into the call site's bound args
             flex bi, 0
 
-            walk bound.args
+            walk positional-bound-args
               take ba
 
               flex si, add(bi, 1)
@@ -3202,6 +3309,52 @@ task verify-trait-bounds
                 unify-at(st, ba, get(out-args, si), at-span)
 
               save bi, add(bi, 1)
+
+            # verify associated-type equality constraints (`bind item, like number`)
+            walk assoc-constraints
+              take eq-constraint
+              firm resolved-member
+                resolve-nested-associated-type
+                  bind table, st.associated-types
+                  bind mask-name, bound.mask
+                  bind target-name, target-label
+                  bind member-path, eq-constraint.member-name
+
+              sift resolved-member
+                case some
+                  take actual-member-type
+                  firm actual-resolved, resolve-deep(st, actual-member-type)
+                  firm expected-resolved, resolve-deep(st, eq-constraint.expected-type)
+                  firm actual-is-var
+                    sift actual-resolved
+                      case variable
+                        true
+                      miss false
+                  firm expected-is-var
+                    sift expected-resolved
+                      case variable
+                        true
+                      miss false
+
+                  fork
+                    case or(actual-is-var, expected-is-var)
+                      unify-at
+                        bind st, st
+                        bind a, actual-resolved
+                        bind b, expected-resolved
+                        bind at, at-span
+                    miss
+                      case is-unequal(canonical-type-key(actual-resolved), canonical-type-key(expected-resolved))
+                        say st
+                          make type-mismatch
+                          at-span
+                          'associated type "{bound.mask}.{eq-constraint.member-name}" on "{target-label}" is "{show-type(actual-resolved)}", expected "{show-type(expected-resolved)}"'
+
+                case none
+                  say st
+                    make type-mismatch
+                    at-span
+                    '"{target-label}" does not define associated type "{eq-constraint.member-name}" required by "{bound.mask}"'
 
           case none
             fork

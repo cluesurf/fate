@@ -1,0 +1,542 @@
+# Optional plugin fuel metering for `.wasm` and `.fate` CLI
+# plugins.
+#
+# - `.wasm` plugins route through `work/sandbox/wasm/runner` with
+#   explicit instruction fuel (`wasm-policy.fuel-limit`), linear
+#   memory ceiling (`wasm-memory-mb`), and wall-clock timeout.
+# - `.fate` and PATH plugins execute under `FATE_PLUGIN_FUEL` plus
+#   bounded wall-clock timeout via `@fate/base/process/run:run`,
+#   failing closed with `plugin/fuel-exhausted` (exit code 124).
+
+load @fate/base/bytes
+  find byte-at-or, name fuel-byte-at-or
+  find from-text, name fuel-bytes-from-text
+  find length, name fuel-bytes-length
+
+load @fate/base/environment
+  find has-variable, name fuel-has-variable
+  find variable, name fuel-variable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run
+  find command-absence
+  find command-timeout
+  find run, name fuel-run-process
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find rune-count
+  find split
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/command/work/sandbox/wasm/runner
+  find default-wasm-policy
+  find run-wasm-sandboxed
+  find wasm-policy-with-limits
+
+# Fuel, timeout, and linear-memory limits applied to plugin runs.
+form plugin-fuel-policy
+  link fuel-limit, like maybe number
+  link timeout-milliseconds, like number
+  link wasm-memory-mb, like number
+
+# Deterministic execution receipt produced by a metered plugin run.
+form plugin-fuel-receipt
+  link ok, like boolean
+  link exhausted, like boolean
+  link fuel-limit, like number
+  link fuel-consumed, like number
+  link exit-code, like number
+  link code, like text
+
+  link output, like text
+    fall ''
+
+  link error, like text
+    fall ''
+
+# Default unmetered plugin policy (`fuel-limit: none`).
+task default-plugin-fuel-policy
+  like plugin-fuel-policy
+
+  firm no-limit, like maybe number
+    make none
+
+  back
+    make plugin-fuel-policy
+      bind fuel-limit, no-limit
+      bind timeout-milliseconds, 10000
+      bind wasm-memory-mb, 128
+
+# Construct an explicit `plugin-fuel-policy`.
+task make-plugin-fuel-policy
+  take fuel-limit, like maybe number
+  take timeout-milliseconds, like number
+    fall 10000
+  take wasm-memory-mb, like number
+    fall 128
+  like plugin-fuel-policy
+
+  back
+    make plugin-fuel-policy
+      bind fuel-limit
+      bind timeout-milliseconds
+      bind wasm-memory-mb
+
+task parse-non-negative-integer, mark private
+  take raw, like text
+  like maybe number
+
+  firm cleaned, trim(raw)
+
+  case is-absent(cleaned)
+    back make none
+
+  firm octets, fuel-bytes-from-text(cleaned)
+  firm total, fuel-bytes-length(octets)
+
+  case or(is-same(total, 0), is-above(total, 15))
+    back make none
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      fuel-byte-at-or
+        bind value, octets
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 48), is-above(octet, 57))
+      back make none
+
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  back make some, accumulator
+
+task read-fuel-environment-text, mark private
+  take primary-key, like text
+  take fallback-key, like text
+  like maybe text
+
+  case fuel-has-variable(primary-key)
+    firm found-primary, fuel-variable(primary-key)
+    back make some, found-primary
+
+  case fuel-has-variable(fallback-key)
+    firm found-fallback, fuel-variable(fallback-key)
+    back make some, found-fallback
+
+  back make none
+
+# Read optional plugin fuel metering policy from `FATE_PLUGIN_FUEL`,
+# `FATE_PLUGIN_TIMEOUT_MS`, and `FATE_PLUGIN_MEMORY_MB`. Invalid
+# non-empty `FATE_PLUGIN_FUEL` values fail closed to `some(0)`.
+task plugin-fuel-policy-from-environment
+  like plugin-fuel-policy
+
+  flex fuel-limit, like maybe number
+    make none
+
+  sift read-fuel-environment-text('FATE_PLUGIN_FUEL', 'TERM_PLUGIN_FUEL')
+    case some
+      take raw-fuel
+
+      case is-present(trim(raw-fuel))
+        sift parse-non-negative-integer(raw-fuel)
+          case some
+            take parsed-fuel
+            save fuel-limit, make some, parsed-fuel
+          case none
+            # fail-closed: malformed fuel budget immediately exhausts
+            save fuel-limit, make some, 0
+
+    case none
+      firm no-fuel-env, 0
+
+  flex timeout-milliseconds, 10000
+
+  sift read-fuel-environment-text('FATE_PLUGIN_TIMEOUT_MS', 'TERM_PLUGIN_TIMEOUT_MS')
+    case some
+      take raw-timeout
+
+      sift parse-non-negative-integer(raw-timeout)
+        case some
+          take parsed-timeout
+
+          case is-above(parsed-timeout, 0)
+            save timeout-milliseconds, parsed-timeout
+
+        case none
+          firm keep-default-timeout, 0
+
+    case none
+      firm no-timeout-env, 0
+
+  flex wasm-memory-mb, 128
+
+  sift read-fuel-environment-text('FATE_PLUGIN_MEMORY_MB', 'TERM_PLUGIN_MEMORY_MB')
+    case some
+      take raw-memory
+
+      sift parse-non-negative-integer(raw-memory)
+        case some
+          take parsed-memory
+
+          case is-above(parsed-memory, 0)
+            save wasm-memory-mb, parsed-memory
+
+        case none
+          firm keep-default-memory, 0
+
+    case none
+      firm no-memory-env, 0
+
+  back
+    make plugin-fuel-policy
+      bind fuel-limit
+      bind timeout-milliseconds
+      bind wasm-memory-mb
+
+# Whether `policy` configures an explicit fuel limit.
+task has-plugin-fuel-limit
+  take policy, like plugin-fuel-policy
+  like boolean
+
+  sift policy.fuel-limit
+    case some
+      back true
+    case none
+      back false
+
+# Whether `entry-path` refers to a WebAssembly `.wasm` plugin.
+task is-wasm-plugin-path
+  take entry-path, like text
+  like boolean
+
+  back ends-with(to-lower-case(trim(entry-path)), '.wasm')
+
+# Pure deterministic fuel-budget check returning a fail-closed
+# `plugin/fuel-exhausted` receipt (exit 124) whenever `limit <= 0`
+# or `consumed > limit`.
+task evaluate-plugin-fuel-budget
+  take limit, like number
+  take consumed, like number
+  like plugin-fuel-receipt
+
+  case or(is-maximum(limit, 0), is-above(consumed, limit))
+    back
+      make plugin-fuel-receipt
+        bind ok, false
+        bind exhausted, true
+        bind fuel-limit, limit
+        bind fuel-consumed, consumed
+        bind exit-code, 124
+        bind code, 'plugin/fuel-exhausted'
+        bind output, ''
+        bind error, 'plugin exhausted its fuel budget ({consumed} > {limit})'
+
+  back
+    make plugin-fuel-receipt
+      bind ok, true
+      bind exhausted, false
+      bind fuel-limit, limit
+      bind fuel-consumed, consumed
+      bind exit-code, 0
+      bind code, 'ok'
+      bind output, ''
+      bind error, ''
+
+task parse-reported-fuel-consumed, mark private
+  take stderr-text, like text
+  like number
+
+  firm marker, 'FATE_PLUGIN_FUEL_CONSUMED='
+
+  walk split(stderr-text, '\n')
+    take line
+
+    firm at, index-of(line, marker)
+
+    case is-minimum(at, 0)
+      firm value-text
+        substring
+          bind value, line
+          bind start-index, add(at, rune-count(marker))
+          bind end-index, rune-count(line)
+
+      sift parse-non-negative-integer(value-text)
+        case some
+          take parsed
+          back parsed
+        case none
+          firm ignore-bad-marker, 0
+
+  back 0
+
+task effective-plugin-timeout, mark private
+  take policy, like plugin-fuel-policy
+  like number
+
+  flex bounded, policy.timeout-milliseconds
+
+  case is-below(bounded, 1)
+    save bounded, 10000
+
+  back bounded
+
+# Execute a `.wasm` plugin through `work/sandbox/wasm/runner` with
+# deterministic instruction fuel, memory cap, and timeout.
+task execute-metered-wasm-plugin
+  mark async
+  take wasm-path, like text
+  take argument-list, like list text
+  take policy, like plugin-fuel-policy
+  like plugin-fuel-receipt
+
+  flex fuel-budget, 50000000
+
+  sift policy.fuel-limit
+    case some
+      take configured-fuel
+
+      case is-maximum(configured-fuel, 0)
+        back
+          make plugin-fuel-receipt
+            bind ok, false
+            bind exhausted, true
+            bind fuel-limit, configured-fuel
+            bind fuel-consumed, configured-fuel
+            bind exit-code, 124
+            bind code, 'plugin/fuel-exhausted'
+            bind output, ''
+            bind error, 'wasm plugin fuel limit must be positive'
+
+      save fuel-budget, configured-fuel
+
+    case none
+      save fuel-budget, 50000000
+
+  firm timeout-ms, effective-plugin-timeout(policy)
+  flex memory-mb, policy.wasm-memory-mb
+
+  case is-below(memory-mb, 1)
+    save memory-mb, 128
+
+  firm wasm-policy
+    wasm-policy-with-limits
+      bind policy, default-wasm-policy('plugin')
+      bind fuel-limit, fuel-budget
+      bind max-memory-mb, memory-mb
+      bind timeout-ms, timeout-ms
+
+  firm outcome
+    run-wasm-sandboxed
+      bind wasm-path
+      bind policy, wasm-policy
+      bind program-args, argument-list
+      wait true
+
+  case outcome.ok
+    back
+      make plugin-fuel-receipt
+        bind ok, true
+        bind exhausted, false
+        bind fuel-limit, fuel-budget
+        bind fuel-consumed, 0
+        bind exit-code, 0
+        bind code, 'ok'
+        bind output, outcome.stdout
+        bind error, outcome.stderr
+
+  case
+    or
+      is-same(outcome.code, 'sandbox/wasm-fuel-exhausted')
+      is-same(outcome.code, 'sandbox/wasm-timeout')
+      outcome.timed-out
+
+    back
+      make plugin-fuel-receipt
+        bind ok, false
+        bind exhausted, true
+        bind fuel-limit, fuel-budget
+        bind fuel-consumed, fuel-budget
+        bind exit-code, 124
+        bind code, 'plugin/fuel-exhausted'
+        bind output, outcome.stdout
+        bind error, outcome.error
+
+  back
+    make plugin-fuel-receipt
+      bind ok, false
+      bind exhausted, false
+      bind fuel-limit, fuel-budget
+      bind fuel-consumed, 0
+      bind exit-code, outcome.exit-code
+      bind code, outcome.code
+      bind output, outcome.stdout
+      bind error, outcome.error
+
+# Execute a `.fate` or PATH plugin process bounded by
+# `FATE_PLUGIN_FUEL` and wall-clock timeout, failing closed with
+# `plugin/fuel-exhausted` (exit 124) on exhaustion or timeout.
+task execute-metered-process-plugin
+  mark async
+  mark unsafe
+  take command, like text
+  take argument-list, like list text
+  take working-directory, like text
+  take policy, like plugin-fuel-policy
+  like plugin-fuel-receipt
+
+  flex has-limit, false
+  flex limit-value, 0
+
+  sift policy.fuel-limit
+    case some
+      take configured-fuel
+
+      save has-limit, true
+      save limit-value, configured-fuel
+
+      case is-maximum(configured-fuel, 0)
+        back
+          make plugin-fuel-receipt
+            bind ok, false
+            bind exhausted, true
+            bind fuel-limit, configured-fuel
+            bind fuel-consumed, configured-fuel
+            bind exit-code, 124
+            bind code, 'plugin/fuel-exhausted'
+            bind output, ''
+            bind error, 'plugin fuel limit exhausted before execution'
+
+    case none
+      save has-limit, false
+
+  flex child-environment, like hash text, text
+    make hash
+
+  child-environment.set('FATE_NO_DAEMON', '1')
+  child-environment.set('TERM_NO_DAEMON', '1')
+
+  case has-limit
+    child-environment.set('FATE_PLUGIN_FUEL', '{limit-value}')
+    child-environment.set('TERM_PLUGIN_FUEL', '{limit-value}')
+
+  firm timeout-ms, effective-plugin-timeout(policy)
+
+  fork
+    mark unsafe
+    firm outcome
+      fuel-run-process
+        bind command
+        bind argument-list
+        bind directory, working-directory
+        bind environment, child-environment
+        bind limit, timeout-ms
+        bind group, true
+        wait true
+
+    firm lowered-error, to-lower-case(outcome.error)
+    firm reported-consumed, parse-reported-fuel-consumed(outcome.error)
+
+    case
+      or
+        is-same(outcome.code, 124)
+        contains(lowered-error, 'plugin/fuel-exhausted')
+        contains(lowered-error, 'fuel-exhausted')
+        and has-limit, is-above(reported-consumed, limit-value)
+
+      flex final-consumed, limit-value
+
+      case is-above(reported-consumed, final-consumed)
+        save final-consumed, reported-consumed
+
+      back
+        make plugin-fuel-receipt
+          bind ok, false
+          bind exhausted, true
+          bind fuel-limit, limit-value
+          bind fuel-consumed, final-consumed
+          bind exit-code, 124
+          bind code, 'plugin/fuel-exhausted'
+          bind output, outcome.output
+          bind error, outcome.error
+
+    case is-same(outcome.code, 0)
+      back
+        make plugin-fuel-receipt
+          bind ok, true
+          bind exhausted, false
+          bind fuel-limit, limit-value
+          bind fuel-consumed, reported-consumed
+          bind exit-code, 0
+          bind code, 'ok'
+          bind output, outcome.output
+          bind error, outcome.error
+
+    back
+      make plugin-fuel-receipt
+        bind ok, false
+        bind exhausted, false
+        bind fuel-limit, limit-value
+        bind fuel-consumed, reported-consumed
+        bind exit-code, outcome.code
+        bind code, 'plugin/exit-nonzero'
+        bind output, outcome.output
+        bind error, outcome.error
+
+  halt take
+    take problem
+
+    sift problem
+      case command-timeout
+        back
+          make plugin-fuel-receipt
+            bind ok, false
+            bind exhausted, true
+            bind fuel-limit, limit-value
+            bind fuel-consumed, limit-value
+            bind exit-code, 124
+            bind code, 'plugin/fuel-exhausted'
+            bind output, output
+            bind error, error
+
+      case command-absence
+        back
+          make plugin-fuel-receipt
+            bind ok, false
+            bind exhausted, false
+            bind fuel-limit, limit-value
+            bind fuel-consumed, 0
+            bind exit-code, 127
+            bind code, 'plugin/command-missing'
+            bind output, ''
+            bind error, reason
+
+      miss
+        back
+          make plugin-fuel-receipt
+            bind ok, false
+            bind exhausted, false
+            bind fuel-limit, limit-value
+            bind fuel-consumed, 0
+            bind exit-code, 1
+            bind code, 'plugin/runtime-error'
+            bind output, ''
+            bind error, 'plugin execution failed'

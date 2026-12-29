@@ -1,0 +1,1412 @@
+# Strict `--exact-effects` capability checker.
+#
+# Walks each non-stub `statement.function`, keeping
+# `declared-capabilities` strictly separate from body-used
+# capabilities (direct effect `mask` operations, `perform(...)`,
+# `host.<cap>`, `@fate/base/*` load-mapped capabilities via
+# `sandbox:capabilities-for-load`, plus fixed-point transitive
+# callee capabilities minus enclosing `feed` / `with-layer`
+# providers).
+#
+# Emits fail-closed diagnostics:
+# - `effect/unused-need`: declared `need <cap>` never exercised by
+#   the task body or its transitive callees.
+# - `effect/undeclared-need`: capability exercised directly or
+#   transitively without a matching `need <cap>` (or inside a
+#   `mark pure` task).
+# - `effect/redundant-pure-need`: `mark pure` combined with a
+#   non-pure `need <cap>`, or `need pure` combined with another
+#   capability.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/compiler/check/purity
+  find is-pure-bind-at
+
+load @fate/compiler/check/sandbox
+  find capabilities-for-load
+
+load @fate/compiler/compile/import-scope
+  find file-scope
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+
+load @fate/compiler/compile/node/children
+  find node-children
+  find node-handle
+  find skip-carried
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find marker
+  find severity
+  find span
+
+load @fate/compiler/parser/span-files
+  find file-of-span, name exact-span-file
+
+# Call edge from a task body to a callee paired with the exact set
+# of capabilities satisfied by enclosing `feed` / `with-layer`
+# providers at that call site.
+form exact-call-edge
+  link callee, like text
+  link fed-capabilities, like list text
+
+# Mutable scan state for one function body (keeps body-used
+# capabilities completely separate from `declared-capabilities`).
+form exact-body-scan, mark shared
+  link task-name, like text
+  link known-tasks, like hash text, boolean
+  link masks, like hash text, boolean
+  link effectful-binds, like hash text, boolean
+  link native-aliases, like hash text, boolean
+  link symbol-caps, like hash text, list(text)
+  link skip, like list text
+  link direct-used, like list text
+  link call-edges, like list exact-call-edge
+
+firm exact-maximum-depth, 64
+
+task strip-exact-suffix, mark private
+  take raw-name, like text
+  like text
+
+  firm cut, index-of(raw-name, '__')
+
+  case is-above(cut, 0)
+    back
+      substring
+        bind value, raw-name
+        bind start-index, 0
+        bind end-index, cut
+
+  back raw-name
+
+task copy-exact-flags, mark private
+  take source, like hash text, boolean
+  like hash text, boolean
+
+  flex copied, like hash text, boolean
+    make hash
+
+  walk source.keys()
+    take key
+
+    copied.set(key, source.get(key))
+
+  back copied
+
+task copy-exact-texts, mark private
+  take items, like list text
+  like list text
+
+  flex copied, like list text
+    make list
+
+  walk items
+    take item
+
+    copied.push(item)
+
+  back copied
+
+task add-unique-exact-text, mark private
+  take items, like list text
+  take value, like text
+  like list text
+
+  case
+    and
+      is-present(value)
+      not(items.contains(value))
+
+    items.push(value)
+
+  back items
+
+task normalize-exact-capability, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+  flex base-token, trimmed
+  firm colon-index, index-of(trimmed, ':')
+
+  case is-above(colon-index, 0)
+    save base-token
+      substring
+        bind value, trimmed
+        bind start-index, 0
+        bind end-index, colon-index
+
+  firm lower, to-lower-case(base-token)
+
+  case is-same(lower, 'file-read')
+    back 'file/read'
+  case is-same(lower, 'file-write')
+    back 'file/write'
+  case is-same(lower, 'network')
+    back 'net/http'
+
+  back lower
+
+task exact-capability-matches, mark private
+  take declared, like text
+  take required, like text
+  like boolean
+
+  firm norm-declared, normalize-exact-capability(declared)
+  firm norm-required, normalize-exact-capability(required)
+
+  case is-same(norm-declared, norm-required)
+    back true
+
+  case
+    and
+      is-same(norm-declared, 'file')
+      or
+        is-same(norm-required, 'file/read')
+        is-same(norm-required, 'file/write')
+
+    back true
+
+  case
+    and
+      is-same(norm-declared, 'net')
+      or
+        is-same(norm-required, 'net/http')
+        is-same(norm-required, 'net/tcp')
+
+    back true
+
+  case
+    and
+      is-same(norm-declared, 'host')
+      starts-with(norm-required, 'host/')
+
+    back true
+
+  back false
+
+task exact-list-satisfies, mark private
+  take provided, like list text
+  take required, like text
+  like boolean
+
+  walk provided
+    take entry
+
+    case exact-capability-matches(entry, required)
+      back true
+
+  back false
+
+task exact-fed-satisfies, mark private
+  take fed, like hash text, boolean
+  take required, like text
+  like boolean
+
+  walk fed.keys()
+    take entry
+
+    case exact-capability-matches(entry, required)
+      back true
+
+  back false
+
+task load-spec-from-file-path, mark private
+  take file-path, like text
+  like text
+
+  case is-absent(file-path)
+    back ''
+
+  case
+    or
+      starts-with(file-path, '@fate/')
+      starts-with(file-path, '@term/')
+      starts-with(file-path, '@tool/')
+
+    back file-path
+
+  firm marker, '/deck/'
+  firm deck-index, index-of(file-path, marker)
+
+  case is-below(deck-index, 0)
+    back ''
+
+  firm after-deck
+    substring
+      bind value, file-path
+      bind start-index, add(deck-index, 6)
+      bind end-index, rune-count(file-path)
+
+  firm code-marker, '/code/'
+  firm code-index, index-of(after-deck, code-marker)
+
+  case is-below(code-index, 1)
+    back ''
+
+  firm package-name
+    substring
+      bind value, after-deck
+      bind start-index, 0
+      bind end-index, code-index
+
+  flex rest
+    substring
+      bind value, after-deck
+      bind start-index, add(code-index, 6)
+      bind end-index, rune-count(after-deck)
+
+  case
+    or
+      ends-with(rest, '.fate')
+      ends-with(rest, '.term')
+      ends-with(rest, '.tree')
+
+    save rest
+      substring
+        bind value, rest
+        bind start-index, 0
+        bind end-index, subtract(rune-count(rest), 5)
+
+  case ends-with(rest, '/base')
+    save rest
+      substring
+        bind value, rest
+        bind start-index, 0
+        bind end-index, subtract(rune-count(rest), 5)
+
+  case is-same(rest, 'base')
+    back '@fate/{package-name}'
+
+  case
+    or
+      is-same(package-name, 'base')
+      is-same(package-name, 'database')
+      is-same(package-name, 'platform')
+      is-same(package-name, 'interface')
+      is-same(package-name, 'ai')
+
+    back '@fate/{package-name}/{rest}'
+
+  back ''
+
+task capabilities-from-file-and-symbol, mark private
+  take file-path, like text
+  take symbol-name, like text
+  like list text
+
+  flex out, like list text
+    make list
+
+  firm load-path, load-spec-from-file-path(file-path)
+
+  case is-absent(load-path)
+    back out
+
+  flex symbols, like list text
+    make list
+
+  firm bare, strip-exact-suffix(symbol-name)
+
+  case is-present(bare)
+    symbols.push(bare)
+
+  back capabilities-for-load(load-path, symbols)
+
+task merge-symbol-caps, mark private
+  take table, like hash text, list(text)
+  take key, like text
+  take caps, like list text
+
+  case is-same(caps.length, 0)
+    back
+
+  flex current, like list text
+    make list
+
+  case table.has(key)
+    save current, copy-exact-texts(table.get(key))
+
+  walk caps
+    take cap
+
+    save current, add-unique-exact-text(current, cap)
+
+  table.set(key, current)
+
+task extract-capability-label, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case string
+      take value
+      back value
+
+    case variable
+      take name
+      back strip-exact-suffix(name)
+
+    case member
+      take target
+      take name, name member-name
+
+      sift target
+        case variable
+          take name, name owner-name
+          back '{strip-exact-suffix(owner-name)}.{member-name}'
+
+        # miss-safe: nested member target resolves to leaf member name
+        miss back member-name
+
+    # miss-safe: non-literal, non-variable expression does not name a static capability
+    miss back ''
+
+task record-direct-capability, mark private
+  take scan, like exact-body-scan
+  take capability, like text
+  take fed, like hash text, boolean
+
+  case
+    or
+      is-absent(capability)
+      is-same(normalize-exact-capability(capability), 'pure')
+
+    back
+
+  case not(exact-fed-satisfies(fed, capability))
+    save scan.direct-used, add-unique-exact-text(scan.direct-used, capability)
+
+task record-symbol-reference, mark private
+  take scan, like exact-body-scan
+  take symbol-name, like text
+  take fed, like hash text, boolean
+
+  firm bare, strip-exact-suffix(symbol-name)
+
+  case scan.symbol-caps.has(symbol-name)
+    walk scan.symbol-caps.get(symbol-name)
+      take cap
+
+      record-direct-capability
+        bind scan
+        bind capability, cap
+        bind fed
+
+  case
+    and
+      is-different(bare, symbol-name)
+      scan.symbol-caps.has(bare)
+
+    walk scan.symbol-caps.get(bare)
+      take cap
+
+      record-direct-capability
+        bind scan
+        bind capability, cap
+        bind fed
+
+  case scan.effectful-binds.has(symbol-name)
+    record-direct-capability
+      bind scan
+      bind capability, 'host/native'
+      bind fed
+
+  case scan.known-tasks.has(symbol-name)
+    scan.call-edges.push
+      make exact-call-edge
+        bind callee, symbol-name
+        bind fed-capabilities, fed.keys()
+
+task scan-exact-block
+  mark private
+  # roam-reason: mutually recursive with scan-exact-handle over finite AST blocks bounded by depth >= exact-maximum-depth
+  mark roam
+  take scan, like exact-body-scan
+  take statements, like list statement
+  take outer-locals, like hash text, boolean
+  take fed, like hash text, boolean
+  take depth, like number
+
+  case is-minimum(depth, exact-maximum-depth)
+    record-direct-capability
+      bind scan
+      bind capability, 'host/native'
+      bind fed
+    back
+
+  firm next-depth, add(depth, 1)
+  flex locals, copy-exact-flags(outer-locals)
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        take name, name let-name
+        take init, name let-init
+
+        scan-exact-handle
+          bind scan
+          bind handle
+            make node-handle.expression-handle
+              bind node, let-init
+          bind locals
+          bind fed
+          bind depth, next-depth
+
+        locals.set(let-name, true)
+
+      case function
+        take name, name nested-name
+        locals.set(nested-name, true)
+
+      # miss-safe: remaining statement variants delegate directly to scan-exact-handle
+      miss
+        scan-exact-handle
+          bind scan
+          bind handle
+            make node-handle.statement-handle
+              bind node, one
+          bind locals
+          bind fed
+          bind depth, next-depth
+
+task scan-exact-handle
+  mark private
+  # roam-reason: mutually recursive with scan-exact-block over finite AST subtrees bounded by depth >= exact-maximum-depth
+  mark roam
+  take scan, like exact-body-scan
+  take handle, like node-handle
+  take locals, like hash text, boolean
+  take fed, like hash text, boolean
+  take depth, like number
+
+  case is-minimum(depth, exact-maximum-depth)
+    record-direct-capability
+      bind scan
+      bind capability, 'host/native'
+      bind fed
+    back
+
+  firm next-depth, add(depth, 1)
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case native
+          record-direct-capability
+            bind scan
+            bind capability, 'host/native'
+            bind fed
+
+        case
+          bind
+          record-direct-capability
+            bind scan
+            bind capability, 'host/native'
+            bind fed
+
+        case for-each
+          take item, name loop-item
+          take index, name loop-index
+          take iterable, name loop-iterable
+          take body, name loop-body
+
+          scan-exact-handle
+            bind scan
+            bind handle
+              make node-handle.expression-handle
+                bind node, loop-iterable
+            bind locals
+            bind fed
+            bind depth, next-depth
+
+          flex inner-locals, copy-exact-flags(locals)
+          inner-locals.set(loop-item, true)
+
+          case is-present(loop-index)
+            inner-locals.set(loop-index, true)
+
+          scan-exact-block
+            bind scan
+            bind statements, loop-body
+            bind outer-locals, inner-locals
+            bind fed
+            bind depth, next-depth
+
+          back
+
+        case if
+          take branches, name if-branches
+          take otherwise, name if-otherwise
+
+          walk if-branches
+            take branch
+
+            scan-exact-handle
+              bind scan
+              bind handle
+                make node-handle.expression-handle
+                  bind node, branch.cond
+              bind locals
+              bind fed
+              bind depth, next-depth
+
+            scan-exact-block
+              bind scan
+              bind statements, branch.body
+              bind outer-locals, locals
+              bind fed
+              bind depth, next-depth
+
+          sift if-otherwise
+            case some
+              take miss-body
+
+              scan-exact-block
+                bind scan
+                bind statements, miss-body
+                bind outer-locals, locals
+                bind fed
+                bind depth, next-depth
+
+            case none
+              firm no-if-else, 0
+
+          back
+
+        case while
+          take cond, name loop-cond
+          take body, name loop-body
+
+          scan-exact-handle
+            bind scan
+            bind handle
+              make node-handle.expression-handle
+                bind node, loop-cond
+            bind locals
+            bind fed
+            bind depth, next-depth
+
+          scan-exact-block
+            bind scan
+            bind statements, loop-body
+            bind outer-locals, locals
+            bind fed
+            bind depth, next-depth
+
+          back
+
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+          take otherwise, name match-otherwise
+
+          scan-exact-handle
+            bind scan
+            bind handle
+              make node-handle.expression-handle
+                bind node, match-subject
+            bind locals
+            bind fed
+            bind depth, next-depth
+
+          walk match-cases
+            take arm
+
+            flex arm-locals, copy-exact-flags(locals)
+
+            walk arm.binds
+              take bound-name
+
+              arm-locals.set(bound-name, true)
+
+            sift arm.guard
+              case some
+                take guard-expr
+
+                scan-exact-handle
+                  bind scan
+                  bind handle
+                    make node-handle.expression-handle
+                      bind node, guard-expr
+                  bind locals, arm-locals
+                  bind fed
+                  bind depth, next-depth
+
+              case none
+                firm no-arm-guard, 0
+
+            scan-exact-block
+              bind scan
+              bind statements, arm.body
+              bind outer-locals, arm-locals
+              bind fed
+              bind depth, next-depth
+
+          sift match-otherwise
+            case some
+              take miss-body
+
+              scan-exact-block
+                bind scan
+                bind statements, miss-body
+                bind outer-locals, locals
+                bind fed
+                bind depth, next-depth
+
+            case none
+              firm no-match-else, 0
+
+          back
+
+        case guard
+          take body, name guard-body
+          take catches, name guard-catches
+          take finally, name guard-finally
+
+          scan-exact-block
+            bind scan
+            bind statements, guard-body
+            bind outer-locals, locals
+            bind fed
+            bind depth, next-depth
+
+          walk guard-catches
+            take clause
+
+            flex catch-locals, copy-exact-flags(locals)
+
+            case is-present(clause.name)
+              catch-locals.set(clause.name, true)
+
+            scan-exact-block
+              bind scan
+              bind statements, clause.body
+              bind outer-locals, catch-locals
+              bind fed
+              bind depth, next-depth
+
+          sift guard-finally
+            case some
+              take finally-body
+
+              scan-exact-block
+                bind scan
+                bind statements, finally-body
+                bind outer-locals, locals
+                bind fed
+                bind depth, next-depth
+
+            case none
+              firm no-finally, 0
+
+          back
+
+        # miss-safe: remaining statement variants introduce no lexical scopes and descend via node-children
+        miss firm descend-statement, 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case closure
+          take params, name closure-params
+          take body, name closure-body
+
+          flex closure-locals, copy-exact-flags(locals)
+
+          walk closure-params
+            take param
+
+            closure-locals.set(param.name, true)
+
+          scan-exact-block
+            bind scan
+            bind statements, closure-body
+            bind outer-locals, closure-locals
+            bind fed
+            bind depth, next-depth
+
+          back
+
+        case call
+          take callee, name call-callee
+          take args, name call-arguments
+          take command-spec, name call-command-spec
+
+          sift call-command-spec
+            case some
+              record-direct-capability
+                bind scan
+                bind capability, 'host/process'
+                bind fed
+            case none
+              firm no-command-spec, 0
+
+          sift call-callee
+            case variable
+              take name, name callee-name
+
+              firm bare-callee, strip-exact-suffix(callee-name)
+
+              # `feed(cap, provider, body)` / `with-layer(cap, provider, body)`
+              # satisfies `cap` for calls inside `body`
+              case
+                and
+                  not(locals.has(callee-name))
+                  or
+                    is-same(bare-callee, 'feed')
+                    is-same(bare-callee, 'with-layer')
+                  is-minimum(call-arguments.length, 2)
+
+                firm fed-cap, extract-capability-label(call-arguments.get(0))
+                flex body-start, 1
+
+                case is-minimum(call-arguments.length, 3)
+                  save body-start, 2
+
+                # Scan provider arguments in outer `fed` scope
+                flex provider-index, 0
+
+                walk case, is-below(provider-index, body-start)
+                  scan-exact-handle
+                    bind scan
+                    bind handle
+                      make node-handle.expression-handle
+                        bind node, call-arguments.get(provider-index)
+                    bind locals
+                    bind fed
+                    bind depth, next-depth
+
+                  save provider-index, add(provider-index, 1)
+
+                flex inner-fed, copy-exact-flags(fed)
+
+                case is-present(fed-cap)
+                  inner-fed.set(fed-cap, true)
+
+                flex body-index, body-start
+
+                walk case, is-below(body-index, call-arguments.length)
+                  scan-exact-handle
+                    bind scan
+                    bind handle
+                      make node-handle.expression-handle
+                        bind node, call-arguments.get(body-index)
+                    bind locals
+                    bind fed, inner-fed
+                    bind depth, next-depth
+
+                  save body-index, add(body-index, 1)
+
+                back
+
+              # `perform('cap.op')` / `perform('cap')`
+              case
+                and
+                  not(locals.has(callee-name))
+                  is-same(bare-callee, 'perform')
+                  is-above(call-arguments.length, 0)
+
+                firm op-label, extract-capability-label(call-arguments.get(0))
+
+                case is-present(op-label)
+                  firm dot-index, index-of(op-label, '.')
+                  flex owner-cap, op-label
+
+                  case is-above(dot-index, 0)
+                    save owner-cap
+                      substring
+                        bind value, op-label
+                        bind start-index, 0
+                        bind end-index, dot-index
+
+                  record-direct-capability
+                    bind scan
+                    bind capability, owner-cap
+                    bind fed
+
+              # `host('cap')` / `provide-host('cap')` / `live-host('cap')`
+              case
+                and
+                  not(locals.has(callee-name))
+                  or
+                    is-same(bare-callee, 'host')
+                    is-same(bare-callee, 'provide-host')
+                    is-same(bare-callee, 'live-host')
+
+                flex host-cap, 'host'
+
+                case is-above(call-arguments.length, 0)
+                  firm arg-cap, extract-capability-label(call-arguments.get(0))
+
+                  case is-present(arg-cap)
+                    save host-cap, arg-cap
+
+                record-direct-capability
+                  bind scan
+                  bind capability, host-cap
+                  bind fed
+
+              # Direct task or imported stdlib capability call
+              case not(locals.has(callee-name))
+                record-symbol-reference
+                  bind scan
+                  bind symbol-name, callee-name
+                  bind fed
+
+            case member
+              take target, name member-target
+              take name, name member-op
+
+              sift member-target
+                case variable
+                  take name, name owner-name
+
+                  firm bare-owner, strip-exact-suffix(owner-name)
+
+                  case not(locals.has(owner-name))
+                    case is-same(bare-owner, 'host')
+                      record-direct-capability
+                        bind scan
+                        bind capability, member-op
+                        bind fed
+
+                    case or(scan.masks.has(owner-name), scan.masks.has(bare-owner))
+                      record-direct-capability
+                        bind scan
+                        bind capability, bare-owner
+                        bind fed
+
+                    case scan.native-aliases.has(owner-name)
+                      record-direct-capability
+                        bind scan
+                        bind capability, 'host/native'
+                        bind fed
+
+                # miss-safe: nested member targets descend via node-children
+                miss firm descend-member-target, 0
+
+            # miss-safe: complex callee expressions descend via node-children
+            miss firm descend-callee, 0
+
+        case member
+          take target, name member-target
+          take name, name member-field
+
+          sift member-target
+            case variable
+              take name, name owner-name
+
+              case
+                and
+                  not(locals.has(owner-name))
+                  is-same(strip-exact-suffix(owner-name), 'host')
+
+                record-direct-capability
+                  bind scan
+                  bind capability, member-field
+                  bind fed
+
+            # miss-safe: non-variable member receivers descend via node-children
+            miss firm descend-member, 0
+
+        case variable
+          take name, name variable-name
+
+          case not(locals.has(variable-name))
+            record-symbol-reference
+              bind scan
+              bind symbol-name, variable-name
+              bind fed
+
+        # miss-safe: remaining expression variants carry no capability references and descend via node-children
+        miss firm descend-expression, 0
+
+    # miss-safe: type/view handles execute no runtime capabilities
+    miss back
+
+  walk node-children(handle, scan.skip)
+    take child
+
+    scan-exact-handle
+      bind scan
+      bind handle, child
+      bind locals
+      bind fed
+      bind depth, next-depth
+
+task make-exact-diagnostic, mark private
+  take diagnostic-code, like number
+  take diagnostic-name, like text
+  take message, like text
+  take file-name, like text
+  take location, like span
+  take hint, like text
+  like diagnostic
+
+  flex markers, like list marker
+    make list
+
+  markers.push
+    make marker
+      bind span, location
+
+  back
+    make diagnostic
+      bind code, diagnostic-code
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message
+      bind file, file-name
+      bind span, location
+      bind markers
+      bind hint
+      bind severity, make severity.error
+      bind fixes, make none
+
+# Verify exact capability rows across `program`, rejecting unused
+# `need` declarations (`effect/unused-need`), undeclared capability
+# usages (`effect/undeclared-need`), and `mark pure` combined with
+# non-pure `need` (`effect/redundant-pure-need`).
+task check-exact-effects
+  take program, like list statement
+  take file, like text
+  take scopes, like list file-scope
+    fall make list
+  like list diagnostic
+
+  flex diagnostics, like list diagnostic
+    make list
+
+  flex masks, like hash text, boolean
+    make hash
+
+  flex known-tasks, like hash text, boolean
+    make hash
+
+  flex task-order, like list text
+    make list
+
+  flex effectful-binds, like hash text, boolean
+    make hash
+
+  flex native-aliases, like hash text, boolean
+    make hash
+
+  flex symbol-caps, like hash text, list(text)
+    make hash
+
+  # Index load-mapped capabilities from `file-scope` entries.
+  walk scopes
+    take scope
+
+    walk scope.finds
+      take entry
+
+      walk entry.targets
+        take target-file
+
+        firm target-caps
+          capabilities-from-file-and-symbol(target-file, entry.name)
+
+        merge-symbol-caps
+          bind table, symbol-caps
+          bind key, entry.name
+          bind caps, target-caps
+
+    walk scope.aliases
+      take alias-entry
+
+      walk alias-entry.targets
+        take target-file
+
+        firm alias-caps
+          capabilities-from-file-and-symbol(target-file, alias-entry.name)
+
+        merge-symbol-caps
+          bind table, symbol-caps
+          bind key, alias-entry.name
+          bind caps, alias-caps
+
+  # Pass 1: register masks, functions (stubs and non-stubs),
+  # effectful `bind`s, and `native` dock aliases.
+  walk program
+    take one
+
+    sift one
+      case mask
+        take name, name mask-name
+        masks.set(mask-name, true)
+        masks.set(strip-exact-suffix(mask-name), true)
+
+      case function
+        take name, name fn-name
+        take span, name fn-span
+        take stub, name fn-stub
+        take declared-capabilities, name fn-needs
+
+        case not(known-tasks.has(fn-name))
+          known-tasks.set(fn-name, true)
+          task-order.push(fn-name)
+
+        firm fn-file, exact-span-file(fn-span)
+        firm file-caps, capabilities-from-file-and-symbol(fn-file, fn-name)
+
+        merge-symbol-caps
+          bind table, symbol-caps
+          bind key, fn-name
+          bind caps, file-caps
+
+        case is-same(fn-stub, true)
+          flex stub-caps, like list text
+            make list
+
+          walk fn-needs
+            take cap
+
+            case
+              and
+                is-present(cap)
+                is-different(normalize-exact-capability(cap), 'pure')
+
+              save stub-caps, add-unique-exact-text(stub-caps, cap)
+
+          merge-symbol-caps
+            bind table, symbol-caps
+            bind key, fn-name
+            bind caps, stub-caps
+
+      case
+        bind
+        take name, name bind-name
+        take span, name bind-span
+
+        firm bind-file, exact-span-file(bind-span)
+
+        firm pure-bind
+          is-pure-bind-at
+            bind name, bind-name
+            bind file-path, bind-file
+            bind origin-deck, ''
+
+        case not(pure-bind)
+          effectful-binds.set(bind-name, true)
+
+      case native
+        take alias, name native-alias
+        native-aliases.set(native-alias, true)
+
+      # miss-safe: Pass 1 registers only mask, function, bind, and native declarations
+      miss firm skipped-pass-one, 0
+
+  firm skip, skip-carried(make list)
+
+  flex direct-used-by-task, like hash text, list(text)
+    make hash
+
+  flex edges-by-task, like hash text, list(exact-call-edge)
+    make hash
+
+  # Pass 2: collect body-used capabilities and scoped call edges
+  # strictly independent of each task's `declared-capabilities`.
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take body, name fn-body
+        take span, name fn-span
+        take stub, name fn-stub
+
+        flex seed-used, like list text
+          make list
+
+        flex seed-edges, like list exact-call-edge
+          make list
+
+        case is-same(fn-stub, true)
+          case symbol-caps.has(fn-name)
+            save seed-used, copy-exact-texts(symbol-caps.get(fn-name))
+
+          direct-used-by-task.set(fn-name, seed-used)
+          edges-by-task.set(fn-name, seed-edges)
+          turn next
+
+        firm fn-file, exact-span-file(fn-span)
+        firm stdlib-caps, capabilities-from-file-and-symbol(fn-file, fn-name)
+
+        case is-above(stdlib-caps.length, 0)
+          direct-used-by-task.set(fn-name, copy-exact-texts(stdlib-caps))
+          edges-by-task.set(fn-name, seed-edges)
+          turn next
+
+        flex initial-locals, like hash text, boolean
+          make hash
+
+        walk fn-params
+          take param
+
+          initial-locals.set(param.name, true)
+
+        firm scan
+          make exact-body-scan
+            bind task-name, fn-name
+            bind known-tasks
+            bind masks
+            bind effectful-binds
+            bind native-aliases
+            bind symbol-caps
+            bind skip
+            bind direct-used, seed-used
+            bind call-edges, seed-edges
+
+        flex empty-fed, like hash text, boolean
+          make hash
+
+        scan-exact-block
+          bind scan
+          bind statements, fn-body
+          bind outer-locals, initial-locals
+          bind fed, empty-fed
+          bind depth, 0
+
+        direct-used-by-task.set(fn-name, scan.direct-used)
+        edges-by-task.set(fn-name, scan.call-edges)
+
+      # miss-safe: Pass 2 scans only function bodies
+      miss firm skipped-pass-two, 0
+
+  # Pass 3: bounded fixed-point transitive propagation subtracting
+  # enclosing `feed` providers at each call edge.
+  flex used-by-task, like hash text, list(text)
+    make hash
+
+  walk task-order
+    take fn-name
+
+    fork
+      case direct-used-by-task.has(fn-name)
+        used-by-task.set(fn-name, copy-exact-texts(direct-used-by-task.get(fn-name)))
+      miss
+        flex empty-used, like list text
+          make list
+
+        used-by-task.set(fn-name, empty-used)
+
+  firm max-rounds, add(task-order.length, 4)
+  flex round, 0
+  flex changed, true
+
+  walk case, and(changed, is-below(round, max-rounds))
+    save changed, false
+    save round, add(round, 1)
+
+    walk task-order
+      take fn-name
+
+      case not(edges-by-task.has(fn-name))
+        turn next
+
+      flex current-used, copy-exact-texts(used-by-task.get(fn-name))
+
+      walk edges-by-task.get(fn-name)
+        take edge
+
+        case not(used-by-task.has(edge.callee))
+          turn next
+
+        walk used-by-task.get(edge.callee)
+          take callee-cap
+
+          case exact-list-satisfies(edge.fed-capabilities, callee-cap)
+            turn next
+
+          case not(current-used.contains(callee-cap))
+            current-used.push(callee-cap)
+            save changed, true
+
+      used-by-task.set(fn-name, current-used)
+
+  # Pass 4: compare each non-stub function's declared capabilities
+  # against its exact computed body-used capabilities.
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take span, name fn-span
+        take stub, name fn-stub
+        take declared-pure, name fn-pure
+        take declared-capabilities, name fn-declared
+
+        case is-same(fn-stub, true)
+          turn next
+
+        flex fn-file, exact-span-file(fn-span)
+
+        case is-absent(fn-file)
+          save fn-file, file
+
+        case
+          and
+            is-present(file)
+            is-different(fn-file, file)
+
+          turn next
+
+        flex unique-declared, like list text
+          make list
+
+        walk fn-declared
+          take cap
+
+          save unique-declared, add-unique-exact-text(unique-declared, cap)
+
+        flex used-caps, like list text
+          make list
+
+        case used-by-task.has(fn-name)
+          save used-caps, sort(copy-exact-texts(used-by-task.get(fn-name)), from-texts)
+
+        firm task-is-pure, is-same(fn-pure, true)
+
+        fork
+          case task-is-pure
+            walk unique-declared
+              take cap
+
+              case is-different(normalize-exact-capability(cap), 'pure')
+                diagnostics.push
+                  make-exact-diagnostic
+                    bind diagnostic-code, 9112
+                    bind diagnostic-name, 'effect/redundant-pure-need'
+                    bind message
+                      'task "{fn-name}" is marked `mark pure` and cannot also declare `need {cap}`'
+                    bind file-name, fn-file
+                    bind location, fn-span
+                    bind hint
+                      'remove `need {cap}` from pure task "{fn-name}" or remove `mark pure`'
+
+            walk used-caps
+              take required-cap
+
+              diagnostics.push
+                make-exact-diagnostic
+                  bind diagnostic-code, 9111
+                  bind diagnostic-name, 'effect/undeclared-need'
+                  bind message
+                    'task "{fn-name}" is marked `mark pure` but exercises capability "{required-cap}"'
+                  bind file-name, fn-file
+                  bind location, fn-span
+                  bind hint
+                    'remove the side-effecting call or replace `mark pure` with `need {required-cap}`'
+
+          miss
+            # Check for `need pure` paired with concrete capabilities
+            flex has-pure-need, false
+            flex concrete-declared, like list text
+              make list
+
+            walk unique-declared
+              take cap
+
+              fork
+                case is-same(normalize-exact-capability(cap), 'pure')
+                  save has-pure-need, true
+                miss
+                  concrete-declared.push(cap)
+
+            case and(has-pure-need, is-above(concrete-declared.length, 0))
+              firm first-concrete, concrete-declared.get(0)
+
+              diagnostics.push
+                make-exact-diagnostic
+                  bind diagnostic-code, 9112
+                  bind diagnostic-name, 'effect/redundant-pure-need'
+                  bind message
+                    'task "{fn-name}" combines `need pure` with non-pure capability `need {first-concrete}`'
+                  bind file-name, fn-file
+                  bind location, fn-span
+                  bind hint
+                    'remove redundant `need pure` from task "{fn-name}"'
+
+            # Reject every declared `need` never exercised by body or callees
+            walk concrete-declared
+              take declared-cap
+
+              flex exercised, false
+
+              walk used-caps
+                take required-cap
+
+                case exact-capability-matches(declared-cap, required-cap)
+                  save exercised, true
+
+              case not(exercised)
+                diagnostics.push
+                  make-exact-diagnostic
+                    bind diagnostic-code, 9110
+                    bind diagnostic-name, 'effect/unused-need'
+                    bind message
+                      'task "{fn-name}" declares `need {declared-cap}` which is never used in its body or transitive callees'
+                    bind file-name, fn-file
+                    bind location, fn-span
+                    bind hint
+                      'remove the unused `need {declared-cap}` declaration from task "{fn-name}"'
+
+            # Reject every exercised capability not declared in `need`
+            walk used-caps
+              take required-cap
+
+              case not(exact-list-satisfies(concrete-declared, required-cap))
+                diagnostics.push
+                  make-exact-diagnostic
+                    bind diagnostic-code, 9111
+                    bind diagnostic-name, 'effect/undeclared-need'
+                    bind message
+                      'task "{fn-name}" exercises capability "{required-cap}" without declaring `need {required-cap}`'
+                    bind file-name, fn-file
+                    bind location, fn-span
+                    bind hint
+                      'add `need {required-cap}` to task "{fn-name}" or satisfy it via an enclosing `feed`'
+
+      # miss-safe: Pass 4 validates only top-level function declarations
+      miss firm skipped-pass-four, 0
+
+  back diagnostics
