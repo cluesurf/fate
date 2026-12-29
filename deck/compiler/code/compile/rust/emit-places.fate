@@ -75,6 +75,7 @@ load ./emit-support
   find is-shared
   find spell
   find spell-type
+  find current-ownership-mode
   find root-variable
   find number-text
   find statement-handles
@@ -248,13 +249,44 @@ task held-by-value, mark private
       not(st.cell-vars.has(name))
       not(st.borrowed-names.has(name))
       not(st.lent-names.has(name))
+      not(st.lent-maps.has(name))
       not(st.owned-names.has(name))
+      not(st.owned-maps.has(name))
       not(st.slice-names.has(name))
+
+# True when whole-program ownership analysis classified `name`
+# in the current task as `owned-move` (single-use, non-loop,
+# non-closure-escaping, non-shadowed) and the value is held
+# directly by value outside guards and closures.
+task ownership-move-allowed, mark private
+  take value, like expression
+  take name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  back
+    and
+      is-equal(st.closure-depth, 0)
+      is-equal(st.guard-depth, 0)
+      is-equal
+        current-ownership-mode
+          bind binding-name, name
+          bind st
+          bind facts
+        'owned-move'
+      not(st.narrowing.has(name))
+      held-by-value
+        bind value
+        bind name
+        bind st
+        bind facts
 
 # True when a variable read at a call or ownership boundary may
 # move directly without `.clone()`: single-use locals in
-# `st.move-args` or proven last-use moves, excluding cells,
-# borrowed parameters, lent collections, and slice views.
+# `st.move-args`, `ownership-mode` `owned-move` bindings, or
+# proven last-use moves, excluding cells, borrowed parameters,
+# lent collections, and slice views.
 task can-move-at-last-use
   take value, like expression
   take name, like text
@@ -270,10 +302,21 @@ task can-move-at-last-use
       st.cell-vars.has(name)
       st.borrowed-names.has(name)
       st.lent-names.has(name)
+      st.lent-maps.has(name)
+      st.owned-maps.has(name)
       st.slice-names.has(name)
       st.static-str-locals.has(name)
 
     back false
+
+  case
+    ownership-move-allowed
+      bind value
+      bind name
+      bind st
+      bind facts
+
+    back true
 
   case
     and
@@ -430,6 +473,15 @@ task owned
 
       save clones, false
 
+    case
+      ownership-move-allowed
+        bind value
+        bind name
+        bind st
+        bind facts
+
+      save clones, false
+
   case clones
     save clones
       and
@@ -519,6 +571,89 @@ task plain-list
     miss flex nothing, 0
 
   back 'Vec::new()'
+
+# a hash given to a field that owns it (`field-maps`), as the
+# plain `FateMap`: an owned map local moves in, a lent map
+# clones out of its reference, a fresh-map task's answer or map
+# literal is emitted raw without `Rc<RefCell>`, and a shared
+# map borrows and clones its `FateMap`
+task plain-map
+  take dispatch, like emit-dispatch
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift value
+    case variable
+      take name, name variable-name
+
+      case st.owned-maps.has(variable-name)
+        back vname(variable-name)
+
+      case st.lent-maps.has(variable-name)
+        back '{vname(variable-name)}.clone()'
+
+      back '({dispatch-emit-expr(dispatch, value, st, facts)}).borrow().clone()'
+
+    case call
+      take callee, name call-callee
+
+      flex raw-callee, false
+
+      sift call-callee
+        case variable
+          take name, name callee-name
+
+          case
+            and
+              not(st.local-names.has(callee-name))
+              facts.fresh-maps.has(callee-name)
+
+            save raw-callee, true
+
+        miss flex nothing, 0
+
+      case raw-callee
+        save st.raw-fresh-map, true
+
+        flex made
+          dispatch-emit-expr
+            bind dispatch
+            bind node, value
+            bind st
+            bind facts
+
+        save st.raw-fresh-map, false
+        back made
+
+      back '({dispatch-emit-expr(dispatch, value, st, facts)}).borrow().clone()'
+
+    case map
+      save st.raw-fresh-map, true
+
+      flex made
+        dispatch-emit-expr
+          bind dispatch
+          bind node, value
+          bind st
+          bind facts
+
+      save st.raw-fresh-map, false
+      back made
+
+    case record
+      take name, name record-name
+      take fields, name record-fields
+
+      case and(is-equal(record-name, 'hash'), is-equal(record-fields.length, 0))
+        back 'FateMap::new()'
+
+      back '({dispatch-emit-expr(dispatch, value, st, facts)}).borrow().clone()'
+
+    miss flex nothing, 0
+
+  back 'FateMap::new()'
 
 # A value flowing into an `unknown` or `dynamic` slot boxes, a
 # literal integer pinned to `i64` and a list or a hash naming
@@ -855,6 +990,33 @@ task owned-path
 
     miss back false
 
+# a path `r/field` to a plain record's hash field that the
+# record owns (`field-maps`): the `FateMap` itself
+task owned-map-path
+  take target, like expression
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back false
+
+        case none
+          flex holder, named-of(expression-type(member-target))
+
+          case is-equal(kind-of-node(member-target), 'named')
+            back facts.field-maps.has('{holder}/{member-name}')
+
+          back false
+
+    miss back false
+
 # is this a raise's frames, `flow` read off a value typed
 # `exception` (the carrier, decision 085)
 task is-caught-flow
@@ -1026,13 +1188,17 @@ task view
       case
         or
           st.lent-names.has(variable-name)
+          st.lent-maps.has(variable-name)
+          and
+            st.owned-names.has(variable-name)
+            not(st.cell-vars.has(variable-name))
           st.owned-maps.has(variable-name)
 
         back vname(variable-name)
 
     miss flex nothing, 0
 
-  case owned-path(target, facts)
+  case or(owned-path(target, facts), owned-map-path(target, facts))
     flex outer, st.writing-path
     save st.writing-path, write
 
@@ -2516,6 +2682,8 @@ task left-out-empty
     fork
       case facts.field-lists.has('{name}/{field.name}')
         save empty, 'Vec::new()'
+      case facts.field-maps.has('{name}/{field.name}')
+        save empty, 'FateMap::new()'
       miss
         save empty
           left-out-empty

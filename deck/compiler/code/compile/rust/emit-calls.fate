@@ -142,6 +142,7 @@ load ./emit-places
   find box-unknown
   find box-pushed
   find owned-path
+  find owned-map-path
   find is-readonly-const-list
   find is-readonly-text-const-list
   find view
@@ -163,6 +164,10 @@ load ./emit-places
   find raising-instance
   find slot-adapter
   find left-out-empty
+
+load ./arena
+  find arena-helper-name
+  find arena-variable-name
 
 # `char-at` and `char-code-at` of an ASCII text: a byte read,
 # with the same answer past either end as the code-point read,
@@ -355,10 +360,73 @@ task string-expr, mark private
 # handle: `set` yields the map, `delete` and `push` a boolean or
 # the new length, `keys`, `values` and the list-returning ops a
 # new handle, sizes as i64
+# Detect extended list and map receiver methods (beyond the
+# core lowered-members table) so unboxed `Vec<T>` and
+# `FateMap<K, V>` locals lower directly with zero `.borrow()`.
+task extra-collection-call, mark private
+  take callee, like expression
+  like maybe, like collection-op
+
+  sift callee
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      case is-some-expression(member-index)
+        back make none
+
+      firm target-kind, kind-of-node(member-target)
+
+      case
+        and
+          is-equal(target-kind, 'array')
+          or
+            is-equal(member-name, 'clear')
+            is-equal(member-name, 'reverse')
+            is-equal(member-name, 'sort')
+            is-equal(member-name, 'is-empty')
+            is-equal(member-name, 'isEmpty')
+            is-equal(member-name, 'contains')
+            is-equal(member-name, 'first')
+            is-equal(member-name, 'last')
+
+        firm found
+          make collection-op
+            bind target, member-target
+            bind op, member-name
+            bind kind, 'array'
+
+        back make some, found
+
+      case
+        and
+          is-equal(target-kind, 'map')
+          or
+            is-equal(member-name, 'clear')
+            is-equal(member-name, 'is-empty')
+            is-equal(member-name, 'isEmpty')
+            is-equal(member-name, 'get-or')
+            is-equal(member-name, 'getOr')
+            is-equal(member-name, 'entries')
+
+        firm found
+          make collection-op
+            bind target, member-target
+            bind op, member-name
+            bind kind, 'map'
+
+        back make some, found
+
+    miss flex nothing, 0
+
+  back make none
+
 task collection-expr, mark private
   take dispatch, like emit-dispatch
   take op, like collection-op
   take args, like list expression
+  take call-type, like maybe, like type
   take elided-index, like boolean
   take st, like rust-state
   take facts, like rust-facts
@@ -492,16 +560,40 @@ task collection-expr, mark private
     # is made one
     flex text-key, false
     flex map-target-name, variable-name-of(op-target)
+    firm map-is-field, owned-map-path(op-target, facts)
 
-    flex owned-map
+    firm map-is-direct-var
       and
         is-present(map-target-name)
-        st.owned-maps.has(map-target-name)
+        not(st.cell-vars.has(map-target-name))
+        or
+          st.owned-maps.has(map-target-name)
+          st.lent-maps.has(map-target-name)
 
+    flex owned-map, or(map-is-direct-var, map-is-field)
     flex map-receiver, target
 
-    case owned-map
-      save map-receiver, vname(map-target-name)
+    fork
+      case map-is-direct-var
+        save map-receiver, vname(map-target-name)
+      case map-is-field
+        firm outer-writing, st.writing-path
+
+        save st.writing-path
+          or
+            is-equal(name, 'set')
+            is-equal(name, 'delete')
+            is-equal(name, 'clear')
+
+        save map-receiver
+          member-path
+            bind dispatch
+            bind node, op-target
+            bind st
+            bind facts
+
+        save st.writing-path, outer-writing
+      miss flex nothing, 0
 
     sift held
       case some
@@ -540,6 +632,20 @@ task collection-expr, mark private
 
       back '{target}.borrow().get(&{first}).cloned().unwrap()'
 
+    case or(is-equal(name, 'get-or'), is-equal(name, 'getOr'))
+      firm fallback-expr, get(arg, 1)
+
+      case owned-map
+        case text-key
+          back '{map-receiver}.get_text({str-of(dispatch, get(args, 0), st, facts)}).cloned().unwrap_or_else(|| {fallback-expr})'
+
+        back '{map-receiver}.get(&{first}).cloned().unwrap_or_else(|| {fallback-expr})'
+
+      case text-key
+        back '{target}.borrow().get_text({str-of(dispatch, get(args, 0), st, facts)}).cloned().unwrap_or_else(|| {fallback-expr})'
+
+      back '{target}.borrow().get(&{first}).cloned().unwrap_or_else(|| {fallback-expr})'
+
     case is-equal(name, 'set')
       flex stored, first
 
@@ -572,6 +678,24 @@ task collection-expr, mark private
 
       back '\{ let __del_key = {first}; {target}.borrow_mut().remove(&__del_key).is_some() \}'
 
+    case is-equal(name, 'clear')
+      case owned-map
+        back '\{ {map-receiver}.clear(); \}'
+
+      case is-equal(kind-of(call-type), 'map')
+        case bind-target
+          back '\{ let __target = ({target}).clone(); __target.borrow_mut().clear(); __target \}'
+
+        back '\{ {target}.borrow_mut().clear(); {target}.clone() \}'
+
+      back '\{ {target}.borrow_mut().clear(); \}'
+
+    case or(is-equal(name, 'is-empty'), is-equal(name, 'isEmpty'))
+      case owned-map
+        back '({map-receiver}.len() == 0)'
+
+      back '({target}.borrow().len() == 0)'
+
     case is-equal(name, 'keys')
       case owned-map
         case and(text-key, facts.context.text-keys)
@@ -593,11 +717,29 @@ task collection-expr, mark private
       back
         wrap-list('{target}.borrow().values().cloned().collect::<Vec<_>>()')
 
+    case is-equal(name, 'entries')
+      firm entry-is-pair, is-equal(named-of(element-of(call-type)), 'pair')
+      flex key-expr, 'k.clone()'
+
+      case and(text-key, facts.context.text-keys)
+        save key-expr, 'k.as_str().to_string()'
+
+      flex pair-expr, '({key-expr}, v.clone())'
+
+      case entry-is-pair
+        save pair-expr, 'Pair \{ first: {key-expr}, second: v.clone() \}'
+
+      case owned-map
+        back wrap-list('{map-receiver}.iter().map(|(k, v)| {pair-expr}).collect::<Vec<_>>()')
+
+      back wrap-list('{target}.borrow().iter().map(|(k, v)| {pair-expr}).collect::<Vec<_>>()')
+
     back ''
 
   flex list-target-name, variable-name-of(op-target)
+  firm list-is-field, owned-path(op-target, facts)
 
-  flex owned-list
+  firm list-is-direct-var
     and
       is-present(list-target-name)
       not(st.cell-vars.has(list-target-name))
@@ -607,10 +749,25 @@ task collection-expr, mark private
           st.lent-names.has(list-target-name)
           is-equal(st.lent-names.get(list-target-name), 'write')
 
+  flex owned-list, or(list-is-direct-var, list-is-field)
   flex list-receiver, target
 
-  case owned-list
-    save list-receiver, vname(list-target-name)
+  fork
+    case list-is-direct-var
+      save list-receiver, vname(list-target-name)
+    case list-is-field
+      firm outer-writing, st.writing-path
+      save st.writing-path, true
+
+      save list-receiver
+        member-path
+          bind dispatch
+          bind node, op-target
+          bind st
+          bind facts
+
+      save st.writing-path, outer-writing
+    miss flex nothing, 0
 
   case is-equal(name, 'push')
     case is-above(args.length, 0)
@@ -758,6 +915,33 @@ task collection-expr, mark private
 
     back '\{ let __start = {first}; let __drop = {drop-text}; let __items = vec![{join-texts(items, ', ')}]; let mut __b = {target}.borrow_mut(); let __n = __b.len() as i64; let __s = (__start).max(0).min(__n); let __d = (__drop).max(0).min(__n - __s); let (__s, __d) = (__s as usize, __d as usize); let _: Vec<_> = __b.splice(__s..__s + __d, __items).collect(); 0i64 \}'
 
+  case is-equal(name, 'clear')
+    case owned-list
+      back '\{ {list-receiver}.clear(); \}'
+
+    case is-equal(kind-of(call-type), 'array')
+      case bind-target
+        back '\{ let __target = ({target}).clone(); __target.borrow_mut().clear(); __target \}'
+
+      back '\{ {target}.borrow_mut().clear(); {target}.clone() \}'
+
+    back '\{ {target}.borrow_mut().clear(); \}'
+
+  case is-equal(name, 'reverse')
+    case owned-list
+      back '\{ {list-receiver}.reverse(); \}'
+
+    case is-equal(kind-of(call-type), 'array')
+      back wrap-list('{target}.borrow().iter().rev().cloned().collect::<Vec<_>>()')
+
+    back '\{ {target}.borrow_mut().reverse(); \}'
+
+  case is-equal(name, 'sort')
+    case owned-list
+      back '\{ {list-receiver}.sort_by(|__a, __b| __a.partial_cmp(__b).unwrap_or(std::cmp::Ordering::Equal)); \}'
+
+    back '\{ {target}.borrow_mut().sort_by(|__a, __b| __a.partial_cmp(__b).unwrap_or(std::cmp::Ordering::Equal)); \}'
+
   # a lent list, top-level read-only `const &[T]`, or owned Vec
   # is read as itself, a shared one through its cell
   flex data
@@ -766,6 +950,27 @@ task collection-expr, mark private
       false
       st
       facts
+
+  case or(is-equal(name, 'is-empty'), is-equal(name, 'isEmpty'))
+    back '{data}.is_empty()'
+
+  case is-equal(name, 'first')
+    case is-equal(named-of(call-type), 'maybe')
+      back '(match {data}.first() \{ std::option::Option::Some(__v) => Maybe::Some \{ value: __v.clone() \}, std::option::Option::None => Maybe::None \})'
+
+    flex on-empty-first
+      defect-raise('fate_defect("a read of an empty list")', st)
+
+    back '(match {data}.first() \{ std::option::Option::Some(__v) => __v.clone(), std::option::Option::None => {on-empty-first} \})'
+
+  case is-equal(name, 'last')
+    case is-equal(named-of(call-type), 'maybe')
+      back '(match {data}.last() \{ std::option::Option::Some(__v) => Maybe::Some \{ value: __v.clone() \}, std::option::Option::None => Maybe::None \})'
+
+    flex on-empty-last
+      defect-raise('fate_defect("a read of an empty list")', st)
+
+    back '(match {data}.last() \{ std::option::Option::Some(__v) => __v.clone(), std::option::Option::None => {on-empty-last} \})'
 
   case or(is-equal(name, 'at'), is-equal(name, 'get'))
     flex target-list-name, variable-name-of(op-target)
@@ -814,7 +1019,7 @@ task collection-expr, mark private
         bind suffix, read-suffix
         bind st
 
-  case is-equal(name, 'includes')
+  case or(is-equal(name, 'includes'), is-equal(name, 'contains'))
     case
       and
         is-readonly-text-const-list
@@ -1564,6 +1769,78 @@ task emit-argument, mark private
               bind st
               bind facts
 
+      # a hash the callee takes lent (`&FateMap` / `&mut FateMap`):
+      # a fresh-map call or map literal is taken raw without
+      # `Rc<RefCell>`
+      case
+        and
+          callee-variable
+          not(local-callee)
+          facts.lend-map-params.has(callee-name)
+
+        flex map-lending, facts.lend-map-params.get(callee-name)
+
+        case map-lending.has(i)
+          sift a
+            case call
+              take callee, name inner-callee
+
+              sift inner-callee
+                case variable
+                  take name, name inner-name
+
+                  case
+                    and
+                      not(st.local-names.has(inner-name))
+                      facts.fresh-maps.has(inner-name)
+
+                    plan.raw-lent.push(i)
+
+                    save st.raw-fresh-map, true
+
+                    flex made
+                      dispatch-emit-expr
+                        bind dispatch
+                        bind node, a
+                        bind st
+                        bind facts
+
+                    save st.raw-fresh-map, false
+                    back made
+
+                miss flex nothing, 0
+
+            case map
+              plan.raw-lent.push(i)
+              save st.raw-fresh-map, true
+
+              flex made
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, a
+                  bind st
+                  bind facts
+
+              save st.raw-fresh-map, false
+              back made
+
+            case record
+              take name, name rec-name
+              take fields, name rec-fields
+
+              case and(is-equal(rec-name, 'hash'), is-equal(rec-fields.length, 0))
+                plan.raw-lent.push(i)
+                back 'FateMap::new()'
+
+            miss flex nothing, 0
+
+          back
+            dispatch-emit-expr
+              bind dispatch
+              bind node, a
+              bind st
+              bind facts
+
       # a parameter the callee only calls is `impl Fn`, and
       # takes the value borrowed
       flex to-impl-fn, false
@@ -2047,9 +2324,128 @@ task emit-call
         back emit-call(dispatch, fast-copy(node), skip-background, st, facts)
 
       # read once and cleared, so the call's own arguments never
-      # take a fresh `Vec` raw
+      # take a fresh `Vec` or `FateMap` raw
       flex raw, st.raw-fresh
       save st.raw-fresh, false
+      flex raw-map, st.raw-fresh-map
+      save st.raw-fresh-map, false
+
+      # Scoped bump-arena call lowering: inside a proven
+      # non-escaping arena scope, route qualifying recursive ADT
+      # builders to `<fn>_arena(..., &mut __arena_<form>) -> u32`
+      # and read-only consumers to `<fn>_arena(..., &__arena_<form>)`.
+      case and(callee-variable, not(local-callee))
+        case facts.arena-plan.builders.has(callee-name)
+          firm builder-desc, facts.arena-plan.builders.get(callee-name)
+
+          case st.active-arena-forms.has(builder-desc.form-name)
+            flex arena-args, make list
+
+            walk call-args
+              take arena-arg
+
+              arena-args.push
+                owned
+                  bind dispatch
+                  bind value, arena-arg
+                  bind st
+                  bind facts
+
+            arena-args.push('&mut {arena-variable-name(builder-desc.form-name)}')
+            back '{arena-helper-name(callee-name)}({join-texts(arena-args, ', ')})'
+
+        case facts.arena-plan.consumers.has(callee-name)
+          firm consumer-desc, facts.arena-plan.consumers.get(callee-name)
+
+          case st.active-arena-forms.has(consumer-desc.form-name)
+            flex all-arena-args, true
+
+            walk consumer-desc.form-param-indices
+              take form-idx
+
+              case is-minimum(form-idx, call-args.length)
+                save all-arena-args, false
+                turn next
+
+              firm form-arg, get(call-args, form-idx)
+              firm form-arg-var, variable-name-of(form-arg)
+              flex arg-is-arena, false
+
+              case
+                and
+                  is-present(form-arg-var)
+                  st.active-arena-locals.has(form-arg-var)
+                  is-equal(st.active-arena-locals.get(form-arg-var), consumer-desc.form-name)
+
+                save arg-is-arena, true
+
+              case not(arg-is-arena)
+                sift form-arg
+                  case call
+                    take callee, name inner-callee
+
+                    firm inner-name, variable-name-of(inner-callee)
+
+                    case
+                      and
+                        is-present(inner-name)
+                        not(st.local-names.has(inner-name))
+                        facts.arena-plan.builders.has(inner-name)
+                        is-equal(facts.arena-plan.builders.get(inner-name).form-name, consumer-desc.form-name)
+
+                      save arg-is-arena, true
+
+                  miss flex nothing, 0
+
+              case not(arg-is-arena)
+                save all-arena-args, false
+
+            case all-arena-args
+              flex consumer-hoisted, make list
+              flex consumer-args, make list
+
+              walk call-args
+                take consumer-arg
+                take consumer-idx
+
+                fork
+                  case has-number(consumer-desc.form-param-indices, consumer-idx)
+                    firm form-arg-var, variable-name-of(consumer-arg)
+
+                    fork
+                      case
+                        and
+                          is-present(form-arg-var)
+                          st.active-arena-locals.has(form-arg-var)
+
+                        consumer-args.push(vname(form-arg-var))
+                      miss
+                        firm built-handle
+                          dispatch-emit-expr
+                            bind dispatch
+                            bind node, consumer-arg
+                            bind st
+                            bind facts
+
+                        consumer-hoisted.push('let __arena_arg_{consumer-idx}: u32 = {built-handle};')
+                        consumer-args.push('__arena_arg_{consumer-idx}')
+                  miss
+                    consumer-args.push
+                      owned
+                        bind dispatch
+                        bind value, consumer-arg
+                        bind st
+                        bind facts
+
+              consumer-args.push('&{arena-variable-name(consumer-desc.form-name)}')
+
+              firm arena-call
+                '{arena-helper-name(callee-name)}({join-texts(consumer-args, ', ')})'
+
+              case is-above(consumer-hoisted.length, 0)
+                back '\{ {join-texts(consumer-hoisted, ' ')} {arena-call} \}'
+
+              back arena-call
 
       # a push onto, or the size of, an owned list local or a
       # read / size on a top-level read-only `const &[T]` slice
@@ -2349,7 +2745,7 @@ task emit-call
             back bind-gap(callee-name)
 
       # a native map or list operation through the Rc<RefCell>
-      # handle
+      # handle (or direct unboxed Vec/FateMap)
       sift collection-call(call-callee)
         case some
           take operation
@@ -2358,6 +2754,23 @@ task emit-call
             collection-expr dispatch
               operation
               call-args
+              call-type
+              is-index-elided(st.elision, expression-span(node))
+              st
+              facts
+
+        case none
+          flex nothing, 0
+
+      sift extra-collection-call(call-callee)
+        case some
+          take extra-operation
+
+          back
+            collection-expr dispatch
+              extra-operation
+              call-args
+              call-type
               is-index-elided(st.elision, expression-span(node))
               st
               facts
@@ -2426,10 +2839,25 @@ task emit-call
         and
           callee-variable
           not(local-callee)
-          facts.lend-params.has(callee-name)
+          or
+            facts.lend-params.has(callee-name)
+            facts.lend-map-params.has(callee-name)
 
-        save lending, facts.lend-params.get(callee-name)
-        save has-lending, true
+        case facts.lend-params.has(callee-name)
+          firm list-lending, facts.lend-params.get(callee-name)
+
+          walk list-lending.keys()
+            take idx
+            lending.set(idx, list-lending.get(idx))
+
+        case facts.lend-map-params.has(callee-name)
+          firm map-lending, facts.lend-map-params.get(callee-name)
+
+          walk map-lending.keys()
+            take idx
+            lending.set(idx, map-lending.get(idx))
+
+        save has-lending, is-above(lending.keys().length, 0)
 
       # zero-cost proof erasure: a call whose result is an
       # erased Prop/hold type emits unit
@@ -2843,11 +3271,17 @@ task emit-call
             is-equal(kind-of(call-type), 'unit')
 
       flex fresh
-        and
-          not(raw)
-          callee-variable
-          not(local-callee)
-          facts.fresh-lists.has(callee-name)
+        or
+          and
+            not(raw)
+            callee-variable
+            not(local-callee)
+            facts.fresh-lists.has(callee-name)
+          and
+            not(raw-map)
+            callee-variable
+            not(local-callee)
+            facts.fresh-maps.has(callee-name)
 
       # a call to a task that only fills a list is the list made
       # in one allocation
@@ -3245,14 +3679,18 @@ task lent-ref, mark private
       take name, name variable-name
 
       back
-        and
-          st.lent-names.has(variable-name)
-          not(st.owned-names.has(variable-name))
+        or
+          and
+            st.lent-names.has(variable-name)
+            not(st.owned-names.has(variable-name))
+          and
+            st.lent-maps.has(variable-name)
+            not(st.owned-maps.has(variable-name))
 
     miss back false
 
-# an owned Vec, or a fresh task's taken raw, lent as itself with
-# no cell to borrow through
+# an owned Vec or FateMap, or a fresh task's taken raw, lent as
+# itself with no cell to borrow through
 task plain-at, mark private
   take args, like list expression
   take i, like number
@@ -3270,7 +3708,13 @@ task plain-at, mark private
     case variable
       take name, name variable-name
 
-      case st.owned-names.has(variable-name)
+      case
+        and
+          not(st.cell-vars.has(variable-name))
+          or
+            st.owned-names.has(variable-name)
+            st.owned-maps.has(variable-name)
+
         back true
 
     miss flex nothing, 0
@@ -3286,7 +3730,7 @@ task plain-at, mark private
 
     back true
 
-  back owned-path(a, facts)
+  back or(owned-path(a, facts), owned-map-path(a, facts))
 
 # the call as a statement-free value: its hoisted lends first, a
 # fresh task's `Vec` into the shared cell
