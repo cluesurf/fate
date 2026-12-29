@@ -1,0 +1,967 @@
+# Runtime boundary enforcement planner for public `lead`
+# preconditions.
+#
+# Decides which exported tasks require a checked public wrapper
+# (`foo` -> `foo__verified`), classifies every `have` precondition
+# clause as runtime-executable versus non-executable (specification,
+# ghost, temporal `past`, or universally quantified), and provides
+# gradual-argument detection so verified internal callers call
+# `foo__verified` with zero runtime overhead while untrusted
+# external, FFI, dynamic, or indirect callers always pass through
+# the checked public wrapper.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/base/collection-helpers
+  find join-texts
+
+load ./node
+  find statement
+  find expression
+  find type
+  find function-param
+  find expression-type
+
+form boundary-lead-context, mark shared
+  link erased-forms
+    like hash
+      like text
+      like boolean
+  link erased-tasks
+    like hash
+      like text
+      like boolean
+  link ghost-fields
+    like hash
+      like text
+      like boolean
+
+form boundary-lead-entry
+  link task-name, like text
+  link executable-clauses, like list, like expression
+  link non-executable-clauses, like list, like expression
+  link all-executable, like boolean
+
+form boundary-lead-plan, mark shared
+  link guarded-tasks
+    like hash
+      like text
+      like boundary-lead-entry
+  link unchecked-public-tasks
+    like hash
+      like text
+      like boolean
+  link context, like boundary-lead-context
+
+task empty-boundary-lead-context
+  like boundary-lead-context
+
+  back
+    make boundary-lead-context
+      bind erased-forms, make hash
+      bind erased-tasks, make hash
+      bind ghost-fields, make hash
+
+task empty-boundary-lead-plan
+  like boundary-lead-plan
+
+  back
+    make boundary-lead-plan
+      bind guarded-tasks, make hash
+      bind unchecked-public-tasks, make hash
+      bind context, empty-boundary-lead-context()
+
+task is-erased-width-label, mark private
+  take label, like text
+  like boolean
+
+  back
+    or
+      is-equal(label, '0')
+      is-equal(label, 'erased')
+      is-equal(label, 'ghost')
+      is-equal(label, 'spec')
+      is-equal(label, 'hold')
+      is-equal(label, 'evidence')
+      is-equal(label, 'mult-zero')
+
+task is-non-executable-builtin-name, mark private
+  take symbol-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(symbol-name, 'past')
+      is-equal(symbol-name, 'old')
+      is-equal(symbol-name, 'forall')
+      is-equal(symbol-name, 'exists')
+      is-equal(symbol-name, 'for-all')
+      is-equal(symbol-name, 'there-exists')
+      is-equal(symbol-name, 'fresh')
+      is-equal(symbol-name, 'unchanged')
+      is-equal(symbol-name, 'spec')
+      is-equal(symbol-name, 'ghost')
+      is-equal(symbol-name, 'evidence')
+      is-equal(symbol-name, 'proof')
+      is-equal(symbol-name, 'witness')
+      is-equal(symbol-name, 'axiom')
+      is-equal(symbol-name, 'theorem')
+      is-equal(symbol-name, 'claim')
+
+# roam-reason: walks nested type constructors with fail-closed depth bound 64
+task is-erased-type-for-boundary, mark private
+  mark roam
+  take given, like type
+  take context, like boundary-lead-context
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 64)
+    back true
+
+  firm next-depth, add(depth, 1)
+
+  sift given
+    case number
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case unknown
+      back false
+    case error
+      back true
+    case dynamic
+      back false
+    case bytes
+      back false
+    case variable
+      back false
+    case array
+      take element
+      back
+        is-erased-type-for-boundary
+          bind given, element
+          bind context
+          bind depth, next-depth
+    case map
+      take key
+      take value
+      back
+        or
+          is-erased-type-for-boundary
+            bind given, key
+            bind context
+            bind depth, next-depth
+          is-erased-type-for-boundary
+            bind given, value
+            bind context
+            bind depth, next-depth
+    case named
+      take name
+      take args
+
+      case
+        or
+          context.erased-forms.has(name)
+          is-equal(name, 'spec')
+          is-equal(name, 'ghost')
+          is-equal(name, 'hold')
+          is-equal(name, 'prop')
+          is-equal(name, 'evidence')
+
+        back true
+
+      walk args
+        take argument-type
+
+        case
+          is-erased-type-for-boundary
+            bind given, argument-type
+            bind context
+            bind depth, next-depth
+
+          back true
+
+      back false
+    case function
+      take params
+      take result
+
+      case
+        is-erased-type-for-boundary
+          bind given, result
+          bind context
+          bind depth, next-depth
+
+        back true
+
+      walk params
+        take parameter-type
+
+        case
+          is-erased-type-for-boundary
+            bind given, parameter-type
+            bind context
+            bind depth, next-depth
+
+          back true
+
+      back false
+
+task is-erased-maybe-type-for-boundary, mark private
+  take given, like maybe, like type
+  take context, like boundary-lead-context
+  like boolean
+
+  sift given
+    case some
+      take known
+      back
+        is-erased-type-for-boundary
+          bind given, known
+          bind context
+          bind depth, 0
+    case none
+      back false
+
+task build-boundary-lead-context
+  take program, like list, like statement
+  like boundary-lead-context
+
+  firm context, empty-boundary-lead-context()
+
+  # Pass 1: register erased forms (`spec`, `ghost`, `mark hold`, `mark prop`)
+  walk program
+    take node
+
+    sift node
+      case record-type
+        flex is-hold, read hold
+
+        case
+          or
+            is-hold
+            truncation
+            is-equal(twin-sort, 'spec')
+            is-equal(twin-sort, 'ghost')
+            is-equal(name, 'spec')
+            is-equal(name, 'ghost')
+
+          context.erased-forms.set(name, true)
+      # miss-safe: Pass 1 only indexes top-level record-type declarations
+      miss flex idle, 0
+
+  # Pass 2: register ghost/erased fields and erased/specification tasks
+  walk program
+    take node
+
+    sift node
+      case record-type
+        take name
+        take fields
+        take variants
+
+        walk fields
+          take field
+
+          case
+            or
+              field.ghost
+              is-erased-width-label(field.width)
+              is-erased-type-for-boundary
+                bind given, field.type
+                bind context
+                bind depth, 0
+
+            context.ghost-fields.set('{name}:{field.name}', true)
+
+        walk variants
+          take variant
+
+          walk variant.fields
+            take field
+
+            case
+              or
+                field.ghost
+                is-erased-width-label(field.width)
+                is-erased-type-for-boundary
+                  bind given, field.type
+                  bind context
+                  bind depth, 0
+
+              context.ghost-fields.set('{name}:{field.name}', true)
+              context.ghost-fields.set('{variant.name}:{field.name}', true)
+
+      case function
+        take name
+        take twin-sort
+        take result-width
+        take result
+        take claim
+        take theorem
+        take axiom
+        take is-tactic
+        take is-cast
+
+        case
+          or
+            claim
+            theorem
+            axiom
+            is-tactic
+            is-cast
+            is-equal(twin-sort, 'spec')
+            is-equal(twin-sort, 'ghost')
+            is-equal(twin-sort, 'evidence')
+            is-erased-width-label(result-width)
+            is-erased-maybe-type-for-boundary(result, context)
+
+          context.erased-tasks.set(name, true)
+      # miss-safe: Pass 2 only indexes record fields and function declarations
+      miss flex idle, 0
+
+  back context
+
+task is-erased-param-for-boundary
+  take parameter, like function-param
+  take context, like boundary-lead-context
+  like boolean
+
+  back
+    or
+      parameter.ghost
+      is-erased-width-label(parameter.width)
+      is-erased-maybe-type-for-boundary(parameter.type, context)
+
+task erased-locals-for-function
+  take node, like statement
+  take context, like boundary-lead-context
+  like hash
+    like text
+    like boolean
+
+  flex erased-locals, make hash
+
+  sift node
+    case function
+      take params
+      take universals
+
+      walk params
+        take parameter
+
+        case is-erased-param-for-boundary(parameter, context)
+          erased-locals.set(parameter.name, true)
+
+      walk universals
+        take universal
+        erased-locals.set(universal.name, true)
+    # miss-safe: non-function statements have no function parameters or universals
+    miss flex idle, 0
+
+  back erased-locals
+
+task needs-boundary-lead-guard
+  take node, like statement
+  like boolean
+
+  sift node
+    case function
+      take private
+      take internal
+      take stub
+      take claim
+      take theorem
+      take axiom
+      take is-tactic
+      take is-cast
+      take have
+      take method
+      take host-name
+      take lace-spec
+      take twin-sort
+      take result-width
+
+      case
+        or
+          private
+          internal
+          stub
+          claim
+          theorem
+          axiom
+          is-tactic
+          is-cast
+          is-present(host-name)
+          is-equal(have.length, 0)
+          is-equal(twin-sort, 'spec')
+          is-equal(twin-sort, 'ghost')
+          is-equal(twin-sort, 'evidence')
+          is-erased-width-label(result-width)
+
+        back false
+
+      sift method
+        case some
+          back false
+        case none
+          flex plain-function, 0
+
+      sift lace-spec
+        case some
+          back false
+        case none
+          flex plain-body, 0
+
+      back true
+    # miss-safe: only top-level function statements carry `lead` preconditions
+    miss back false
+
+task member-is-erased-for-boundary, mark private
+  take target, like expression
+  take field-name, like text
+  take context, like boundary-lead-context
+  like boolean
+
+  sift expression-type(target)
+    case some
+      take owner-type
+
+      sift owner-type
+        case named
+          take name, name owner-name
+          back
+            or
+              context.erased-forms.has(owner-name)
+              context.ghost-fields.has('{owner-name}:{field-name}')
+        # miss-safe: only named record/variant types declare ghost fields
+        miss back false
+    case none
+      back false
+
+# roam-reason: recursively validates precondition expression tree with fail-closed depth bound 64
+task is-executable-lead-clause
+  mark roam
+  take node, like expression
+  take context, like boundary-lead-context
+  take erased-locals
+    like hash
+      like text
+      like boolean
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 64)
+    back false
+
+  case is-erased-maybe-type-for-boundary(expression-type(node), context)
+    back false
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case null
+      back true
+    case variable
+      take name
+
+      back
+        and
+          not(erased-locals.has(name))
+          not(context.erased-tasks.has(name))
+          not(context.erased-forms.has(name))
+          not(is-non-executable-builtin-name(name))
+    case binary
+      take left
+      take right
+
+      back
+        and
+          is-executable-lead-clause
+            bind node, left
+            bind context
+            bind erased-locals
+            bind depth, next-depth
+          is-executable-lead-clause
+            bind node, right
+            bind context
+            bind erased-locals
+            bind depth, next-depth
+    case unary
+      take operand
+
+      back
+        is-executable-lead-clause
+          bind node, operand
+          bind context
+          bind erased-locals
+          bind depth, next-depth
+    case member
+      take target
+      take name
+      take index
+
+      firm erased-member
+        member-is-erased-for-boundary
+          bind target, target
+          bind field-name, name
+          bind context, context
+
+      case erased-member
+        back false
+
+      case
+        not
+          is-executable-lead-clause
+            bind node, target
+            bind context
+            bind erased-locals
+            bind depth, next-depth
+
+        back false
+
+      sift index
+        case some
+          take index-expression
+          back
+            is-executable-lead-clause
+              bind node, index-expression
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+        case none
+          back true
+    case call
+      take callee
+      take args
+
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case
+            or
+              is-non-executable-builtin-name(callee-name)
+              erased-locals.has(callee-name)
+              context.erased-tasks.has(callee-name)
+              context.erased-forms.has(callee-name)
+
+            back false
+        # miss-safe: non-variable callees are validated recursively directly below
+        miss flex check-callee, 0
+
+      case
+        not
+          is-executable-lead-clause
+            bind node, callee
+            bind context
+            bind erased-locals
+            bind depth, next-depth
+
+        back false
+
+      walk args
+        take argument
+
+        case
+          not
+            is-executable-lead-clause
+              bind node, argument
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+
+          back false
+
+      back true
+    case array
+      take items
+
+      walk items
+        take item
+
+        case
+          not
+            is-executable-lead-clause
+              bind node, item
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+
+          back false
+
+      back true
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        case
+          or
+            not
+              is-executable-lead-clause
+                bind node, entry.key
+                bind context
+                bind erased-locals
+                bind depth, next-depth
+            not
+              is-executable-lead-clause
+                bind node, entry.value
+                bind context
+                bind erased-locals
+                bind depth, next-depth
+
+          back false
+
+      back true
+    case record
+      take name
+      take fields
+      take positional
+      take base
+
+      case context.erased-forms.has(name)
+        back false
+
+      walk fields
+        take field
+
+        case context.ghost-fields.has('{name}:{field.name}')
+          back false
+
+        case
+          not
+            is-executable-lead-clause
+              bind node, field.value
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+
+          back false
+
+      walk positional
+        take item
+
+        case
+          not
+            is-executable-lead-clause
+              bind node, item
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+
+          back false
+
+      sift base
+        case some
+          take base-expression
+          back
+            is-executable-lead-clause
+              bind node, base-expression
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+        case none
+          back true
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name inner-expression
+
+            case
+              not
+                is-executable-lead-clause
+                  bind node, inner-expression
+                  bind context
+                  bind erased-locals
+                  bind depth, next-depth
+
+              back false
+          case chunk
+            turn next
+
+      back true
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case
+          or
+            not
+              is-executable-lead-clause
+                bind node, branch.cond
+                bind context
+                bind erased-locals
+                bind depth, next-depth
+            not
+              is-executable-lead-clause
+                bind node, branch.value
+                bind context
+                bind erased-locals
+                bind depth, next-depth
+
+          back false
+
+      sift otherwise
+        case some
+          take fallback-expression
+          back
+            is-executable-lead-clause
+              bind node, fallback-expression
+              bind context
+              bind erased-locals
+              bind depth, next-depth
+        case none
+          back true
+    case await
+      back false
+    case closure
+      back false
+    case hole
+      back false
+
+task classify-function-boundary-lead
+  take node, like statement
+  take context, like boundary-lead-context
+  like maybe, like boundary-lead-entry
+
+  case not(needs-boundary-lead-guard(node))
+    back make none
+
+  sift node
+    case function
+      take name
+      take have
+
+      firm erased-locals, erased-locals-for-function(node, context)
+      flex executable-clauses, make list
+      flex non-executable-clauses, make list
+
+      walk have
+        take clause
+
+        fork
+          case
+            is-executable-lead-clause
+              bind node, clause
+              bind context
+              bind erased-locals
+              bind depth, 0
+
+            executable-clauses.push(clause)
+          miss
+            non-executable-clauses.push(clause)
+
+      back
+        make some
+          make boundary-lead-entry
+            bind task-name, name
+            bind executable-clauses
+            bind non-executable-clauses
+            bind all-executable, is-equal(non-executable-clauses.length, 0)
+    # miss-safe: needs-boundary-lead-guard already filtered to function statements
+    miss back make none
+
+task classify-boundary-leads
+  take program, like list, like statement
+  like boundary-lead-plan
+
+  firm context, build-boundary-lead-context(program)
+  flex guarded-tasks, make hash
+  flex unchecked-public-tasks, make hash
+
+  walk program
+    take node
+
+    sift classify-function-boundary-lead(node, context)
+      case some
+        take entry
+
+        case is-above(entry.executable-clauses.length, 0)
+          guarded-tasks.set(entry.task-name, entry)
+
+        case is-above(entry.non-executable-clauses.length, 0)
+          unchecked-public-tasks.set(entry.task-name, true)
+      case none
+        turn next
+
+  back
+    make boundary-lead-plan
+      bind guarded-tasks
+      bind unchecked-public-tasks
+      bind context
+
+task has-executable-boundary-lead
+  take plan, like boundary-lead-plan
+  take task-name, like text
+  like boolean
+
+  back plan.guarded-tasks.has(task-name)
+
+task executable-boundary-lead-clauses
+  take plan, like boundary-lead-plan
+  take task-name, like text
+  like list, like expression
+
+  case plan.guarded-tasks.has(task-name)
+    back plan.guarded-tasks.get(task-name).executable-clauses
+
+  back make list
+
+task has-non-executable-boundary-lead
+  take plan, like boundary-lead-plan
+  take task-name, like text
+  like boolean
+
+  back plan.unchecked-public-tasks.has(task-name)
+
+task is-gradual-maybe-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case dynamic
+          back true
+        case unknown
+          back true
+        # miss-safe: only dynamic and unknown represent unchecked gradual arguments
+        miss back false
+    case none
+      back false
+
+task call-uses-gradual-argument
+  take arguments, like list, like expression
+  like boolean
+
+  walk arguments
+    take argument
+
+    case is-gradual-maybe-type(expression-type(argument))
+      back true
+
+  back false
+
+# roam-reason: renders precondition expression tree into compact human-readable clause text with depth bound 32
+task render-lead-clause-text
+  mark roam
+  take node, like expression
+  take depth, like number
+  like text
+
+  case is-above(depth, 32)
+    back '...'
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case integer
+      take value
+      take digits
+
+      case is-present(digits)
+        back digits
+
+      back '{value}'
+    case float
+      take value
+      back '{value}'
+    case boolean
+      take value
+      back '{value}'
+    case string
+      take value
+      back '"{value}"'
+    case unit
+      back 'unit'
+    case null
+      back 'null'
+    case variable
+      take name
+      back name
+    case binary
+      take op
+      take left
+      take right
+      firm left-text, render-lead-clause-text(left, next-depth)
+      firm right-text, render-lead-clause-text(right, next-depth)
+      back '({left-text} {op} {right-text})'
+    case unary
+      take op
+      take operand
+      back '({op}{render-lead-clause-text(operand, next-depth)})'
+    case member
+      take target
+      take name
+      take index
+      firm target-text, render-lead-clause-text(target, next-depth)
+
+      sift index
+        case some
+          take index-expression
+          back '{target-text}[{render-lead-clause-text(index-expression, next-depth)}]'
+        case none
+          back '{target-text}.{name}'
+    case call
+      take callee
+      take args
+      firm callee-text, render-lead-clause-text(callee, next-depth)
+      flex argument-texts, make list
+
+      walk args
+        take argument
+        argument-texts.push(render-lead-clause-text(argument, next-depth))
+
+      back '{callee-text}({join-texts(argument-texts, ', ')})'
+    case array
+      back '[...]'
+    case map
+      back '\{...\}'
+    case record
+      take name
+      back 'make {name}'
+    case template
+      back 'template'
+    case conditional
+      back 'fork'
+    case await
+      back 'await'
+    case closure
+      back 'closure'
+    case hole
+      take name
+      back '?{name}'

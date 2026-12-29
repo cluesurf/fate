@@ -1,0 +1,2974 @@
+# Nested pattern, range pattern (`band`), and inline or-pattern
+# validation, Maranget exhaustiveness/reachability checking, and
+# canonical flat decision-tree compilation for `sift`.
+#
+# All rich patterns compile into canonical flat `statement.match`,
+# `statement.if`, and `statement.let` nodes so downstream passes
+# (returns, linearity, borrows, Perceus, TIR, and all target
+# backends) require zero new AST statement or expression variants.
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/text
+  find starts-with
+  find substring
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find index-of
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find statement-branch
+  find match-case
+  find binary-op
+  find number-type
+  find float-type
+  find boolean-type
+  find string-type
+
+load @fate/compiler/compile/node/rewrite
+  find clone-statement
+  find clone-expression
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/check/arm
+  find match-pattern
+  find constructor-shape
+  find pattern-type-shape
+  find check-pattern-matrix
+
+load @fate/compiler/check/scheme
+  find scheme
+
+load ./state
+  find infer-state
+  find resolve-held
+  find expect
+  find seed-given-type
+
+load ./support
+  find say
+  find say-hinted
+  find generics-of
+  find infer-dispatch
+  find dispatch-check-body-at
+  find is-uninhabited-empty-form
+
+# ---- Parsed Pattern Representation ----
+
+form parsed-pattern
+  case wildcard
+  case word-pattern
+    link name, like text
+  case integer-pattern
+    link value, like number
+    link raw, like text
+  case float-pattern
+    link raw, like text
+  case text-pattern
+    link value, like text
+  case range-pattern
+    link kind, like text
+    link low-text, like text
+    link high-text, like text
+    link low-number, like number
+    link high-number, like number
+  case constructor-pattern
+    link name, like text
+    link subpatterns, like list parsed-pattern
+  case named-constructor-pattern
+    link name, like text
+    link field-names, like list text
+    link local-names, like list text
+  case or-pattern
+    link branches, like list parsed-pattern
+
+# Resolved pattern after typechecking against a concrete target type.
+form typed-pattern
+  case wildcard
+  case binding
+    link name, like text
+    link bound-type, like type
+  case integer-literal
+    link value, like number
+  case text-literal
+    link value, like text
+  case integer-range
+    link low, like number
+    link high, like number
+  case text-range
+    link low-code, like number
+    link high-code, like number
+  case constructor
+    link tag, like text
+    link field-names, like list text
+    link field-types, like list type
+    link subpatterns, like list typed-pattern
+  case or-alternatives
+    link alternatives, like list typed-pattern
+
+form pattern-cursor, mark shared
+  link source, like text
+  link offset, like number
+  link total, like number
+
+form integer-interval
+  link low, like number
+  link high, like number
+
+form decision-state, mark shared
+  link counter, like number
+  link fuel, like number
+  link fuel-exhausted, like boolean
+  link has-missing-cases, like boolean
+
+form matrix-column
+  link expr, like expression
+  link column-type, like type
+
+form matrix-binding
+  link name, like text
+  link value, like expression
+
+form matrix-row
+  link patterns, like list typed-pattern
+  link bindings, like list matrix-binding
+  link guard, like maybe expression
+  link body, like list statement
+  link source-index, like number
+
+form parsed-arm
+  link pattern, like parsed-pattern
+  link guard, like maybe expression
+  link body, like list statement
+  link index, like number
+
+form typed-arm
+  link pattern, like typed-pattern
+  link guard, like maybe expression
+  link body, like list statement
+  link index, like number
+
+# ---- Sentinel Detection ----
+
+task is-rich-pattern-label
+  take label, like text
+  like boolean
+
+  back or(starts-with(label, '__fate_band:'), starts-with(label, '__fate_pat:'))
+
+task match-has-rich-patterns
+  take cases, like list match-case
+  like boolean
+
+  walk cases
+    take branch
+
+    case is-rich-pattern-label(branch.label)
+      back true
+
+  back false
+
+# ---- Integer Parsing & Pattern Decoder ----
+
+task parse-decimal-integer, mark private
+  take raw, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(raw)
+  firm total, bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back 0
+
+  flex index, 0
+  flex negative, false
+
+  firm first-octet
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 0
+      bind fallback, 0
+
+  case is-equal(first-octet, 45)
+    save negative, true
+    save index, 1
+
+  flex acc, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, 0
+
+    case and(is-minimum(code, 48), is-maximum(code, 57))
+      save acc, add(multiply(acc, 10), subtract(code, 48))
+
+    save index, add(index, 1)
+
+  case negative
+    back subtract(0, acc)
+
+  back acc
+
+task first-rune-code, mark private
+  take value, like text
+  like number
+
+  back rune-code-at(value, 0)
+
+task cursor-read-until, mark private
+  take cursor, like pattern-cursor
+  take delimiter, like text
+  like text
+
+  flex pieces, like list text
+    make list
+
+  walk case, is-below(cursor.offset, cursor.total)
+    firm ch, rune-at(cursor.source, cursor.offset)
+    save cursor.offset, add(cursor.offset, 1)
+
+    case is-equal(ch, delimiter)
+      back join(pieces, '')
+
+    pieces.push(ch)
+
+  back join(pieces, '')
+
+task cursor-read-exact, mark private
+  take cursor, like pattern-cursor
+  take count, like number
+  like text
+
+  flex pieces, like list text
+    make list
+  flex taken, 0
+
+  walk case, and(is-below(taken, count), is-below(cursor.offset, cursor.total))
+    pieces.push(rune-at(cursor.source, cursor.offset))
+    save cursor.offset, add(cursor.offset, 1)
+    save taken, add(taken, 1)
+
+  back join(pieces, '')
+
+task parse-range-from-cursor, mark private
+  take cursor, like pattern-cursor
+  like parsed-pattern
+
+  firm kind, cursor-read-until(cursor, ':')
+
+  case is-equal(kind, 'i')
+    firm lo-raw, cursor-read-until(cursor, ':')
+    firm hi-raw, cursor-read-until(cursor, ';')
+
+    back
+      make parsed-pattern.range-pattern
+        bind kind, 'i'
+        bind low-text, lo-raw
+        bind high-text, hi-raw
+        bind low-number, parse-decimal-integer(lo-raw)
+        bind high-number, parse-decimal-integer(hi-raw)
+
+  case is-equal(kind, 't')
+    firm lo-len, parse-decimal-integer(cursor-read-until(cursor, ':'))
+    firm lo-str, cursor-read-exact(cursor, lo-len)
+    firm skip-sep, cursor-read-exact(cursor, 1)
+    firm hi-len, parse-decimal-integer(cursor-read-until(cursor, ':'))
+    firm hi-str, cursor-read-exact(cursor, hi-len)
+    firm skip-end, cursor-read-exact(cursor, 1)
+
+    back
+      make parsed-pattern.range-pattern
+        bind kind, 't'
+        bind low-text, lo-str
+        bind high-text, hi-str
+        bind low-number, 0
+        bind high-number, 0
+
+  case is-equal(kind, 'f')
+    firm lo-raw, cursor-read-until(cursor, ':')
+    firm hi-raw, cursor-read-until(cursor, ';')
+
+    back
+      make parsed-pattern.range-pattern
+        bind kind, 'f'
+        bind low-text, lo-raw
+        bind high-text, hi-raw
+        bind low-number, 0
+        bind high-number, 0
+
+  firm lo-kind, cursor-read-until(cursor, ':')
+  firm hi-kind, cursor-read-until(cursor, ';')
+
+  back
+    make parsed-pattern.range-pattern
+      bind kind, 'm'
+      bind low-text, lo-kind
+      bind high-text, hi-kind
+      bind low-number, 0
+      bind high-number, 0
+
+task parse-encoded-pattern, mark private
+  take cursor, like pattern-cursor
+  take depth, like number
+  like parsed-pattern
+  # roam-reason: structural recursion over finite encoded pattern string, bounded by depth <= 32
+  mark roam
+
+  case or(is-above(depth, 32), is-minimum(cursor.offset, cursor.total))
+    back make parsed-pattern.wildcard
+
+  firm tag, rune-at(cursor.source, cursor.offset)
+  save cursor.offset, add(cursor.offset, 1)
+
+  case is-equal(tag, 'W')
+    back make parsed-pattern.wildcard
+
+  # consume ':' after tag letter
+  case is-below(cursor.offset, cursor.total)
+    save cursor.offset, add(cursor.offset, 1)
+
+  case is-equal(tag, 'N')
+    firm name, cursor-read-until(cursor, ';')
+    back
+      make parsed-pattern.word-pattern
+        bind name, name
+
+  case is-equal(tag, 'I')
+    firm raw, cursor-read-until(cursor, ';')
+    back
+      make parsed-pattern.integer-pattern
+        bind value, parse-decimal-integer(raw)
+        bind raw, raw
+
+  case is-equal(tag, 'F')
+    firm raw, cursor-read-until(cursor, ';')
+    back
+      make parsed-pattern.float-pattern
+        bind raw, raw
+
+  case is-equal(tag, 'S')
+    firm str-len, parse-decimal-integer(cursor-read-until(cursor, ':'))
+    firm text-val, cursor-read-exact(cursor, str-len)
+    firm skip-semi, cursor-read-exact(cursor, 1)
+    back
+      make parsed-pattern.text-pattern
+        bind value, text-val
+
+  case is-equal(tag, 'R')
+    back parse-range-from-cursor(cursor)
+
+  case is-equal(tag, 'C')
+    firm ctor-name, cursor-read-until(cursor, ':')
+    firm arity, parse-decimal-integer(cursor-read-until(cursor, ':'))
+    flex subs, like list parsed-pattern
+      make list
+    flex index, 0
+
+    walk case, is-below(index, arity)
+      subs.push(parse-encoded-pattern(cursor, add(depth, 1)))
+      save index, add(index, 1)
+
+    back
+      make parsed-pattern.constructor-pattern
+        bind name, ctor-name
+        bind subpatterns, subs
+
+  case is-equal(tag, 'B')
+    firm ctor-name, cursor-read-until(cursor, ':')
+    firm pair-count, parse-decimal-integer(cursor-read-until(cursor, ':'))
+    flex field-names, like list text
+      make list
+    flex local-names, like list text
+      make list
+    flex index, 0
+
+    walk case, is-below(index, pair-count)
+      firm field-name, cursor-read-until(cursor, ':')
+      firm local-name, cursor-read-until(cursor, ';')
+      field-names.push(field-name)
+      local-names.push(local-name)
+      save index, add(index, 1)
+
+    back
+      make parsed-pattern.named-constructor-pattern
+        bind name, ctor-name
+        bind field-names, field-names
+        bind local-names, local-names
+
+  case is-equal(tag, 'O')
+    firm count, parse-decimal-integer(cursor-read-until(cursor, ':'))
+    flex branches, like list parsed-pattern
+      make list
+    flex index, 0
+
+    walk case, is-below(index, count)
+      branches.push(parse-encoded-pattern(cursor, add(depth, 1)))
+      save index, add(index, 1)
+
+    back
+      make parsed-pattern.or-pattern
+        bind branches, branches
+
+  back make parsed-pattern.wildcard
+
+task literal-kind-of-type, mark private
+  take maybe-type, like maybe type
+  like text
+
+  sift maybe-type
+    case none
+      back ''
+    case some
+      take inner
+
+      sift inner
+        case string
+          back 'string'
+        case number
+          back 'number'
+        case float
+          back 'float'
+        miss
+          back ''
+
+task parse-match-case-pattern, mark private
+  take branch, like match-case
+  like parsed-pattern
+
+  firm label, branch.label
+
+  case starts-with(label, '__fate_band:')
+    firm payload, '{substring(label, 12, rune-count(label))};'
+    firm cursor
+      make pattern-cursor
+        bind source, payload
+        bind offset, 0
+        bind total, rune-count(payload)
+
+    back parse-range-from-cursor(cursor)
+
+  case starts-with(label, '__fate_pat:')
+    firm payload, substring(label, 11, rune-count(label))
+    firm cursor
+      make pattern-cursor
+        bind source, payload
+        bind offset, 0
+        bind total, rune-count(payload)
+
+    back parse-encoded-pattern(cursor, 0)
+
+  firm lit-kind, literal-kind-of-type(branch.type)
+
+  case is-equal(lit-kind, 'string')
+    back
+      make parsed-pattern.text-pattern
+        bind value, label
+
+  case is-equal(lit-kind, 'number')
+    back
+      make parsed-pattern.integer-pattern
+        bind value, parse-decimal-integer(label)
+        bind raw, label
+
+  case is-equal(lit-kind, 'float')
+    back
+      make parsed-pattern.float-pattern
+        bind raw, label
+
+  case is-equal(branch.binds.length, 0)
+    back
+      make parsed-pattern.word-pattern
+        bind name, label
+
+  flex all-positional, true
+
+  walk branch.bind-fields
+    take field-tag
+
+    case not(starts-with(field-tag, '#'))
+      save all-positional, false
+
+  case and(all-positional, is-equal(branch.bind-fields.length, branch.binds.length))
+    flex subs, like list parsed-pattern
+      make list
+
+    walk branch.binds
+      take local-name
+
+      fork
+        case is-equal(local-name, '_')
+          subs.push(make parsed-pattern.wildcard)
+        miss
+          subs.push
+            make parsed-pattern.word-pattern
+              bind name, local-name
+
+    back
+      make parsed-pattern.constructor-pattern
+        bind name, label
+        bind subpatterns, subs
+
+  flex field-names, like list text
+    make list
+  flex local-names, like list text
+    make list
+  flex index, 0
+
+  walk branch.binds
+    take local-name
+    flex field-name, local-name
+
+    case is-below(index, branch.bind-fields.length)
+      firm given-field, get(branch.bind-fields, index)
+
+      case is-present(given-field)
+        save field-name, given-field
+
+    field-names.push(field-name)
+    local-names.push(local-name)
+    save index, add(index, 1)
+
+  back
+    make parsed-pattern.named-constructor-pattern
+      bind name, label
+      bind field-names, field-names
+      bind local-names, local-names
+
+# ---- Enum / Variant Field Lookup ----
+
+form variant-signature
+  link found, like boolean
+  link field-names, like list text
+  link field-types, like list type
+
+task lookup-variant-signature, mark private
+  take st, like infer-state
+  take target-type, like type
+  take variant-name, like text
+  like variant-signature
+
+  firm resolved, resolve-held(st, target-type)
+  flex empty-names, like list text
+    make list
+  flex empty-types, like list type
+    make list
+
+  sift resolved
+    case boolean
+      case or(is-equal(variant-name, 'true'), is-equal(variant-name, 'false'))
+        back
+          make variant-signature
+            bind found, true
+            bind field-names, empty-names
+            bind field-types, empty-types
+
+      back
+        make variant-signature
+          bind found, false
+          bind field-names, empty-names
+          bind field-types, empty-types
+
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case not(st.enums.has(type-name))
+        case and(is-equal(type-name, variant-name), st.records.has(type-name))
+          firm record-fields, st.records.get(type-name)
+          firm params, generics-of(st, type-name)
+          flex arg-map, like hash text, type
+            make hash
+          flex param-index, 0
+
+          walk params
+            take param-name
+
+            case is-below(param-index, type-args.length)
+              save arg-map.{param-name}, get(type-args, param-index)
+
+            save param-index, add(param-index, 1)
+
+          flex names, like list text
+            make list
+          flex types, like list type
+            make list
+
+          walk record-fields.keys()
+            take field-name
+            names.push(field-name)
+            types.push(seed-given-type(st, record-fields.get(field-name), arg-map))
+
+          back
+            make variant-signature
+              bind found, true
+              bind field-names, names
+              bind field-types, types
+
+        back
+          make variant-signature
+            bind found, false
+            bind field-names, empty-names
+            bind field-types, empty-types
+
+      firm variants, st.enums.get(type-name)
+
+      case not(contains(variants, variant-name))
+        back
+          make variant-signature
+            bind found, false
+            bind field-names, empty-names
+            bind field-types, empty-types
+
+      firm params, generics-of(st, type-name)
+      flex arg-map, like hash text, type
+        make hash
+      flex param-index, 0
+
+      walk params
+        take param-name
+
+        case is-below(param-index, type-args.length)
+          save arg-map.{param-name}, get(type-args, param-index)
+
+        save param-index, add(param-index, 1)
+
+      firm case-key, '{type-name}/{variant-name}'
+      flex names, like list text
+        make list
+      flex types, like list type
+        make list
+
+      fork
+        case st.case-fields.has(case-key)
+          firm fields-map, st.case-fields.get(case-key)
+
+          walk fields-map.keys()
+            take field-name
+            names.push(field-name)
+            types.push(seed-given-type(st, fields-map.get(field-name), arg-map))
+        miss
+          case st.variant-fields.has(variant-name)
+            firm fields-map, st.variant-fields.get(variant-name)
+
+            walk fields-map.keys()
+              take field-name
+              names.push(field-name)
+              types.push(seed-given-type(st, fields-map.get(field-name), arg-map))
+
+      back
+        make variant-signature
+          bind found, true
+          bind field-names, names
+          bind field-types, types
+
+    miss
+      back
+        make variant-signature
+          bind found, false
+          bind field-names, empty-names
+          bind field-types, empty-types
+
+# ---- Pattern Typechecking ----
+
+task typecheck-pattern, mark private
+  take st, like infer-state
+  take pat, like parsed-pattern
+  take expected-type, like type
+  take is-root, like boolean
+  take depth, like number
+  take at, like span
+  take bindings, like hash text, type
+  like typed-pattern
+  # roam-reason: structural recursion over finite parsed pattern tree, bounded by depth <= 32
+  mark roam
+
+  case is-above(depth, 32)
+    say st
+      make unexpected-node
+      at
+      'pattern nesting exceeds the maximum depth of 32'
+    back make typed-pattern.wildcard
+
+  firm resolved, resolve-held(st, expected-type)
+
+  sift pat
+    case wildcard
+      back make typed-pattern.wildcard
+
+    case word-pattern
+      take name
+
+      firm sig
+        lookup-variant-signature
+          bind st
+          bind target-type, resolved
+          bind variant-name, name
+
+      case sig.found
+        flex wildcard-subs, like list typed-pattern
+          make list
+
+        walk sig.field-names
+          take ignored-field
+          wildcard-subs.push(make typed-pattern.wildcard)
+
+        back
+          make typed-pattern.constructor
+            bind tag, name
+            bind field-names, sig.field-names
+            bind field-types, sig.field-types
+            bind subpatterns, wildcard-subs
+
+      case is-root
+        say-hinted st
+          make type-mismatch
+          at
+          'unknown pattern `{name}` for {show-type(resolved)}'
+          'use a declared variant name, a literal, or `miss`'
+
+        back make typed-pattern.wildcard
+
+      case bindings.has(name)
+        say-hinted st
+          make unexpected-node
+          at
+          'duplicate pattern binding `{name}` in the same `case` arm'
+          'give each bound value in a pattern its own name'
+        back make typed-pattern.wildcard
+
+      save bindings.{name}, resolved
+      back
+        make typed-pattern.binding
+          bind name, name
+          bind bound-type, resolved
+
+    case integer-pattern
+      take value
+      take raw
+
+      sift resolved
+        case number
+          back
+            make typed-pattern.integer-literal
+              bind value, value
+        miss
+          say-hinted st
+            make type-mismatch
+            at
+            'cannot match integer literal `{raw}` against {show-type(resolved)}'
+            'match an integer pattern only against a `number` value'
+          back make typed-pattern.wildcard
+
+    case float-pattern
+      take raw
+
+      say-hinted st
+        make type-mismatch
+        at
+        'decimal literal `{raw}` is not supported in `sift` patterns'
+        'branch on floating-point values with `fork` and `is-minimum`/`is-maximum`'
+      back make typed-pattern.wildcard
+
+    case text-pattern
+      take value
+
+      sift resolved
+        case string
+          back
+            make typed-pattern.text-literal
+              bind value, value
+        miss
+          say-hinted st
+            make type-mismatch
+            at
+            'cannot match text literal \'{value}\' against {show-type(resolved)}'
+            'match a text literal only against a `text` value'
+          back make typed-pattern.wildcard
+
+    case range-pattern
+      take kind
+      take low-text
+      take high-text
+      take low-number
+      take high-number
+
+      case is-equal(kind, 'f')
+        say-hinted st
+          make type-mismatch
+          at
+          'float ranges are not supported in `case band {low-text}, {high-text}`'
+          'use `fork` with `is-minimum` and `is-maximum` for floating-point bounds'
+        back make typed-pattern.wildcard
+
+      case is-equal(kind, 'm')
+        say-hinted st
+          make type-mismatch
+          at
+          '`case band` requires matching literal bounds (both integers or both single-rune texts)'
+          'write e.g. `case band 0, 9` or `case band \'a\', \'z\'`'
+        back make typed-pattern.wildcard
+
+      case is-equal(kind, 'i')
+        sift resolved
+          case number
+            case is-above(low-number, high-number)
+              say-hinted st
+                make unexpected-node
+                at
+                'inverted range in `case band {low-number}, {high-number}`: lower bound exceeds upper bound'
+                'swap the bounds to `case band {high-number}, {low-number}`'
+              back make typed-pattern.wildcard
+
+            back
+              make typed-pattern.integer-range
+                bind low, low-number
+                bind high, high-number
+          miss
+            say-hinted st
+              make type-mismatch
+              at
+              'cannot match integer range `case band {low-number}, {high-number}` against {show-type(resolved)}'
+              'integer ranges match `number` subjects only'
+            back make typed-pattern.wildcard
+
+      case is-equal(kind, 't')
+        sift resolved
+          case string
+            case or(is-unequal(rune-count(low-text), 1), is-unequal(rune-count(high-text), 1))
+              say-hinted st
+                make type-mismatch
+                at
+                'text range `case band \'{low-text}\', \'{high-text}\'` requires single-rune character literals'
+                'use single-character bounds such as `case band \'a\', \'z\'`'
+              back make typed-pattern.wildcard
+
+            firm lo-code, rune-code-at(low-text, 0)
+            firm hi-code, rune-code-at(high-text, 0)
+
+            case is-above(lo-code, hi-code)
+              say-hinted st
+                make unexpected-node
+                at
+                'inverted text range in `case band \'{low-text}\', \'{high-text}\'`: lower rune exceeds upper rune'
+                'swap the bounds to `case band \'{high-text}\', \'{low-text}\'`'
+              back make typed-pattern.wildcard
+
+            back
+              make typed-pattern.text-range
+                bind low-code, lo-code
+                bind high-code, hi-code
+          miss
+            say-hinted st
+              make type-mismatch
+              at
+              'cannot match text range `case band \'{low-text}\', \'{high-text}\'` against {show-type(resolved)}'
+              'text ranges match `text` subjects only'
+            back make typed-pattern.wildcard
+
+      back make typed-pattern.wildcard
+
+    case constructor-pattern
+      take name
+      take subpatterns
+
+      firm sig
+        lookup-variant-signature
+          bind st
+          bind target-type, resolved
+          bind variant-name, name
+
+      case not(sig.found)
+        say-hinted st
+          make type-mismatch
+          at
+          'unknown variant `{name}` in pattern for {show-type(resolved)}'
+          'check the variant name declared on the matched form'
+        back make typed-pattern.wildcard
+
+      case and(is-above(subpatterns.length, 0), is-unequal(subpatterns.length, sig.field-names.length))
+        say-hinted st
+          make type-mismatch
+          at
+          'pattern `{name}` expects {sig.field-names.length} sub-pattern(s), got {subpatterns.length}'
+          'provide one sub-pattern per declared field of `{name}` (or `_` to ignore a field)'
+        back make typed-pattern.wildcard
+
+      flex typed-subs, like list typed-pattern
+        make list
+      flex index, 0
+
+      walk sig.field-types
+        take field-type
+
+        fork
+          case is-below(index, subpatterns.length)
+            firm checked-sub
+              typecheck-pattern
+                bind st
+                bind pat, get(subpatterns, index)
+                bind expected-type, field-type
+                bind is-root, false
+                bind depth, add(depth, 1)
+                bind at
+                bind bindings
+
+            typed-subs.push(checked-sub)
+          miss
+            typed-subs.push(make typed-pattern.wildcard)
+
+        save index, add(index, 1)
+
+      back
+        make typed-pattern.constructor
+          bind tag, name
+          bind field-names, sig.field-names
+          bind field-types, sig.field-types
+          bind subpatterns, typed-subs
+
+    case named-constructor-pattern
+      take name
+      take field-names
+      take local-names
+
+      firm sig
+        lookup-variant-signature
+          bind st
+          bind target-type, resolved
+          bind variant-name, name
+
+      case not(sig.found)
+        say-hinted st
+          make type-mismatch
+          at
+          'unknown variant `{name}` in pattern for {show-type(resolved)}'
+          'check the variant name declared on the matched form'
+        back make typed-pattern.wildcard
+
+      flex subs, like list typed-pattern
+        make list
+
+      walk sig.field-names
+        take ignored-name
+        subs.push(make typed-pattern.wildcard)
+
+      firm single-shorthand, and(is-equal(sig.field-names.length, 1), is-equal(field-names.length, 1))
+      flex pair-index, 0
+
+      walk field-names
+        take raw-field
+        firm local-name, get(local-names, pair-index)
+        flex matched-slot, -1
+        flex slot-index, 0
+
+        walk sig.field-names
+          take declared-field
+
+          case is-equal(declared-field, raw-field)
+            save matched-slot, slot-index
+
+          save slot-index, add(slot-index, 1)
+
+        case and(is-below(matched-slot, 0), single-shorthand, is-equal(raw-field, local-name))
+          save matched-slot, 0
+
+        fork
+          case is-below(matched-slot, 0)
+            say-hinted st
+              make unknown-arm-field
+              at
+              '"take {raw-field}" under "case {name}" does not match any declared field'
+              'use a declared field name or `take <field>, name <local>`'
+          miss
+            firm field-type, get(sig.field-types, matched-slot)
+
+            case bindings.has(local-name)
+              say-hinted st
+                make unexpected-node
+                at
+                'duplicate pattern binding `{local-name}` in the same `case` arm'
+                'give each bound value in a pattern its own name'
+
+            save bindings.{local-name}, field-type
+            save subs.{matched-slot}
+              make typed-pattern.binding
+                bind name, local-name
+                bind bound-type, field-type
+
+        save pair-index, add(pair-index, 1)
+
+      back
+        make typed-pattern.constructor
+          bind tag, name
+          bind field-names, sig.field-names
+          bind field-types, sig.field-types
+          bind subpatterns, subs
+
+    case or-pattern
+      take branches
+
+      case is-equal(branches.length, 0)
+        back make typed-pattern.wildcard
+
+      flex typed-alts, like list typed-pattern
+        make list
+      flex first-bindings, like hash text, type
+        make hash
+      flex branch-index, 0
+
+      walk branches
+        take alt-pat
+        flex alt-bindings, like hash text, type
+          make hash
+        firm checked-alt
+          typecheck-pattern
+            bind st
+            bind pat, alt-pat
+            bind expected-type, resolved
+            bind is-root, is-root
+            bind depth, add(depth, 1)
+            bind at
+            bind bindings, alt-bindings
+
+        typed-alts.push(checked-alt)
+
+        fork
+          case is-equal(branch-index, 0)
+            walk alt-bindings.keys()
+              take b-name
+              save first-bindings.{b-name}, alt-bindings.get(b-name)
+          miss
+            walk first-bindings.keys()
+              take expected-name
+
+              case not(alt-bindings.has(expected-name))
+                say-hinted st
+                  make type-mismatch
+                  at
+                  'every alternative in `case or` must bind the same names: `{expected-name}` is missing from alternative {add(branch-index, 1)}'
+                  'bind `{expected-name}` in every `case or` branch or split into separate `case` arms'
+
+            walk alt-bindings.keys()
+              take extra-name
+
+              fork
+                case not(first-bindings.has(extra-name))
+                  say-hinted st
+                    make type-mismatch
+                    at
+                    'every alternative in `case or` must bind the same names: `{extra-name}` is not bound in the first alternative'
+                    'bind the same variable names across every `case or` branch'
+                miss
+                  expect
+                    bind st
+                    bind actual, alt-bindings.get(extra-name)
+                    bind wanted, first-bindings.get(extra-name)
+                    bind at
+                    bind what, '`case or` shared binding `{extra-name}`'
+
+        save branch-index, add(branch-index, 1)
+
+      walk first-bindings.keys()
+        take shared-name
+
+        case bindings.has(shared-name)
+          say-hinted st
+            make unexpected-node
+            at
+            'duplicate pattern binding `{shared-name}` in the same `case` arm'
+            'give each bound value its own name'
+
+        save bindings.{shared-name}, first-bindings.get(shared-name)
+
+      back
+        make typed-pattern.or-alternatives
+          bind alternatives, typed-alts
+
+# ---- Scalar Range / Literal Interval Coverage ----
+
+task interval-is-covered, mark private
+  take covered, like list integer-interval
+  take low, like number
+  take high, like number
+  like boolean
+
+  case is-equal(covered.length, 0)
+    back false
+
+  flex sorted, like list integer-interval
+    make list
+
+  walk covered
+    take item
+    sorted.push(item)
+
+  flex i, 1
+
+  walk case, is-below(i, sorted.length)
+    firm key, get(sorted, i)
+    flex j, subtract(i, 1)
+
+    walk case, is-minimum(j, 0)
+      firm prev, get(sorted, j)
+
+      fork
+        case is-above(prev.low, key.low)
+          save sorted.{add(j, 1)}, prev
+          save j, subtract(j, 1)
+        miss
+          halt
+
+    save sorted.{add(j, 1)}, key
+    save i, add(i, 1)
+
+  flex merged-low, get(sorted, 0).low
+  flex merged-high, get(sorted, 0).high
+  flex k, 1
+
+  walk case, is-below(k, sorted.length)
+    firm current, get(sorted, k)
+
+    fork
+      case is-maximum(current.low, add(merged-high, 1))
+        case is-above(current.high, merged-high)
+          save merged-high, current.high
+      miss
+        case and(is-minimum(low, merged-low), is-maximum(high, merged-high))
+          back true
+
+        save merged-low, current.low
+        save merged-high, current.high
+
+    save k, add(k, 1)
+
+  back and(is-minimum(low, merged-low), is-maximum(high, merged-high))
+
+task check-scalar-coverage, mark private
+  take st, like infer-state
+  take subject-type, like type
+  take arms, like list typed-arm
+  take has-otherwise, like boolean
+  take at, like span
+
+  flex intervals, like list integer-interval
+    make list
+  flex seen-texts, like list text
+    make list
+
+  walk arms
+    take arm
+    flex is-guarded, false
+
+    sift arm.guard
+      case some
+        save is-guarded, true
+      case none
+        firm nothing, 0
+
+    flex flat-pats, like list typed-pattern
+      make list
+
+    sift arm.pattern
+      case or-alternatives
+        take alternatives
+        walk alternatives
+          take alt
+          flat-pats.push(alt)
+      miss
+        flat-pats.push(arm.pattern)
+
+    flex all-covered, is-above(flat-pats.length, 0)
+
+    walk flat-pats
+      take sub-pat
+
+      sift sub-pat
+        case integer-literal
+          take value
+
+          firm is-lit-covered
+            interval-is-covered
+              bind covered, intervals
+              bind low, value
+              bind high, value
+
+          fork
+            case is-lit-covered
+              firm covered-lit, 0
+            miss
+              save all-covered, false
+
+          case not(is-guarded)
+            intervals.push
+              make integer-interval
+                bind low, value
+                bind high, value
+
+        case integer-range
+          take low
+          take high
+
+          firm is-range-covered
+            interval-is-covered
+              bind covered, intervals
+              bind low, low
+              bind high, high
+
+          fork
+            case is-range-covered
+              firm covered-range, 0
+            miss
+              save all-covered, false
+
+          case not(is-guarded)
+            intervals.push
+              make integer-interval
+                bind low, low
+                bind high, high
+
+        case text-literal
+          take value
+
+          fork
+            case is-equal(rune-count(value), 1)
+              firm code, first-rune-code(value)
+              firm is-rune-covered
+                interval-is-covered
+                  bind covered, intervals
+                  bind low, code
+                  bind high, code
+
+              fork
+                case is-rune-covered
+                  firm covered-rune, 0
+                miss
+                  save all-covered, false
+
+              case not(is-guarded)
+                intervals.push
+                  make integer-interval
+                    bind low, code
+                    bind high, code
+            miss
+              fork
+                case contains(seen-texts, value)
+                  firm covered-str, 0
+                miss
+                  save all-covered, false
+
+              case not(is-guarded)
+                seen-texts.push(value)
+
+        case text-range
+          take low-code
+          take high-code
+
+          firm is-text-range-covered
+            interval-is-covered
+              bind covered, intervals
+              bind low, low-code
+              bind high, high-code
+
+          fork
+            case is-text-range-covered
+              firm covered-text-range, 0
+            miss
+              save all-covered, false
+
+          case not(is-guarded)
+            intervals.push
+              make integer-interval
+                bind low, low-code
+                bind high, high-code
+
+        miss
+          save all-covered, false
+
+    case all-covered
+      say-hinted st
+        make unexpected-node
+        at
+        'unreachable `case` arm: all values matched by this pattern are already covered by earlier arms'
+        'remove the shadowed arm or reorder it above the broader pattern'
+
+  case and(not(has-otherwise), is-above(arms.length, 0))
+    firm domain-name, show-type(resolve-held(st, subject-type))
+    say-hinted st
+      make non-exhaustive
+      at
+      'match on {domain-name} needs a `miss` arm: literal and range cases cannot cover every value'
+      'add a `miss` arm for every remaining value'
+
+# ---- Maranget Exhaustiveness Bridge ----
+
+task build-type-shape, mark private
+  take st, like infer-state
+  take target-type, like type
+  take depth, like number
+  like pattern-type-shape
+  # roam-reason: structural recursion over finite type graph, bounded by depth <= 12
+  mark roam
+
+  case is-above(depth, 12)
+    back make pattern-type-shape.infinite-shape
+
+  firm resolved, resolve-held(st, target-type)
+
+  sift resolved
+    case boolean
+      back make pattern-type-shape.boolean-shape
+
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case not(st.enums.has(type-name))
+        case is-uninhabited-empty-form(st, type-name)
+          flex no-ctors, like list constructor-shape
+            make list
+          back
+            make pattern-type-shape.variants
+              bind constructors, no-ctors
+
+        case st.records.has(type-name)
+          firm sig
+            lookup-variant-signature
+              bind st
+              bind target-type, resolved
+              bind variant-name, type-name
+          flex field-shapes, like list pattern-type-shape
+            make list
+
+          walk sig.field-types
+            take field-type
+            firm nested-shape
+              build-type-shape
+                bind st
+                bind target-type, field-type
+                bind depth, add(depth, 1)
+            field-shapes.push(nested-shape)
+
+          flex single-ctor, like list constructor-shape
+            make list
+          single-ctor.push
+            make constructor-shape
+              bind tag, type-name
+              bind field-types, field-shapes
+
+          back
+            make pattern-type-shape.variants
+              bind constructors, single-ctor
+
+        back make pattern-type-shape.infinite-shape
+
+      firm variants, st.enums.get(type-name)
+      flex ctors, like list constructor-shape
+        make list
+
+      walk variants
+        take variant-name
+        firm sig
+          lookup-variant-signature
+            bind st
+            bind target-type, resolved
+            bind variant-name, variant-name
+        flex field-shapes, like list pattern-type-shape
+          make list
+
+        walk sig.field-types
+          take field-type
+          firm nested-shape
+            build-type-shape
+              bind st
+              bind target-type, field-type
+              bind depth, add(depth, 1)
+          field-shapes.push(nested-shape)
+
+        ctors.push
+          make constructor-shape
+            bind tag, variant-name
+            bind field-types, field-shapes
+
+      back
+        make pattern-type-shape.variants
+          bind constructors, ctors
+
+    miss
+      back make pattern-type-shape.infinite-shape
+
+task typed-to-maranget-list, mark private
+  take pat, like typed-pattern
+  take guarded, like boolean
+  take depth, like number
+  like list match-pattern
+  # roam-reason: structural recursion over finite typed pattern tree, bounded by depth <= 32
+  mark roam
+
+  flex out, like list match-pattern
+    make list
+
+  case is-above(depth, 32)
+    out.push(make match-pattern.wildcard)
+    back out
+
+  sift pat
+    case wildcard
+      flex base-pat, make match-pattern.wildcard
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, base-pat
+          out.push(guarded-pat)
+        miss
+          out.push(base-pat)
+      back out
+
+    case binding
+      flex base-pat, make match-pattern.wildcard
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, base-pat
+          out.push(guarded-pat)
+        miss
+          out.push(base-pat)
+      back out
+
+    case integer-literal
+      take value
+      flex base-pat
+        make match-pattern.literal
+          bind value, '{value}'
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, base-pat
+          out.push(guarded-pat)
+        miss
+          out.push(base-pat)
+      back out
+
+    case text-literal
+      take value
+      flex base-pat
+        make match-pattern.literal
+          bind value, '\'{value}\''
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, base-pat
+          out.push(guarded-pat)
+        miss
+          out.push(base-pat)
+      back out
+
+    case integer-range
+      take low
+      take high
+      flex base-pat
+        make match-pattern.literal
+          bind value, 'band({low}, {high})'
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, base-pat
+          out.push(guarded-pat)
+        miss
+          out.push(base-pat)
+      back out
+
+    case text-range
+      take low-code
+      take high-code
+      flex base-pat
+        make match-pattern.literal
+          bind value, 'band-rune({low-code}, {high-code})'
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, base-pat
+          out.push(guarded-pat)
+        miss
+          out.push(base-pat)
+      back out
+
+    case constructor
+      take tag
+      take subpatterns
+
+      flex sub-converted, like list match-pattern
+        make list
+
+      walk subpatterns
+        take sub-pat
+        firm sub-list
+          typed-to-maranget-list
+            bind pat, sub-pat
+            bind guarded, false
+            bind depth, add(depth, 1)
+
+        fork
+          case is-above(sub-list.length, 0)
+            sub-converted.push(get(sub-list, 0))
+          miss
+            sub-converted.push(make match-pattern.wildcard)
+
+      flex ctor-pat
+        make match-pattern.constructor
+          bind tag, tag
+          bind subpatterns, sub-converted
+
+      fork
+        case guarded
+          firm guarded-pat
+            make match-pattern.guarded
+              bind inner, ctor-pat
+          out.push(guarded-pat)
+        miss
+          out.push(ctor-pat)
+      back out
+
+    case or-alternatives
+      take alternatives
+
+      walk alternatives
+        take alt
+        firm expanded-alts
+          typed-to-maranget-list
+            bind pat, alt
+            bind guarded, guarded
+            bind depth, add(depth, 1)
+        walk expanded-alts
+          take expanded
+          out.push(expanded)
+
+      back out
+
+task check-algebraic-exhaustiveness, mark private
+  take st, like infer-state
+  take subject-type, like type
+  take arms, like list typed-arm
+  take has-otherwise, like boolean
+  take guard-strict, like boolean
+  take at, like span
+  like boolean
+
+  firm root-shape
+    build-type-shape
+      bind st
+      bind target-type, subject-type
+      bind depth, 0
+  flex maranget-rows, like list match-pattern
+    make list
+  flex row-to-arm, like list number
+    make list
+  flex arm-row-counts, like hash text, number
+    make hash
+
+  walk arms
+    take arm
+    flex is-guarded, false
+
+    sift arm.guard
+      case some
+        save is-guarded, true
+      case none
+        firm nothing, 0
+
+    firm expanded
+      typed-to-maranget-list
+        bind pat, arm.pattern
+        bind guarded, is-guarded
+        bind depth, 0
+    firm arm-key, '{arm.index}'
+    save arm-row-counts.{arm-key}, expanded.length
+
+    walk expanded
+      take row-pat
+      maranget-rows.push(row-pat)
+      row-to-arm.push(arm.index)
+
+  case has-otherwise
+    maranget-rows.push(make match-pattern.wildcard)
+    row-to-arm.push(-1)
+
+  firm report, check-pattern-matrix(maranget-rows, root-shape)
+
+  flex unreachable-counts, like hash text, number
+    make hash
+
+  walk report.unreachable-arms
+    take dead-row
+
+    case is-below(dead-row, row-to-arm.length)
+      firm dead-arm, get(row-to-arm, dead-row)
+
+      case is-minimum(dead-arm, 0)
+        firm dead-key, '{dead-arm}'
+        flex prior, 0
+
+        case unreachable-counts.has(dead-key)
+          save prior, unreachable-counts.get(dead-key)
+
+        save unreachable-counts.{dead-key}, add(prior, 1)
+
+  walk unreachable-counts.keys()
+    take dead-key
+    firm dead-count, unreachable-counts.get(dead-key)
+    firm total-for-arm, arm-row-counts.get(dead-key)
+
+    fork
+      case is-minimum(dead-count, total-for-arm)
+        say-hinted st
+          make unexpected-node
+          at
+          'unreachable `case` arm: already covered by earlier patterns'
+          'remove the shadowed arm or move it above the covering pattern'
+      miss
+        say-hinted st
+          make unexpected-node
+          at
+          'redundant alternative inside `case or`: already covered by earlier patterns'
+          'remove the redundant alternative from `case or`'
+
+  case not(report.exhaustive)
+    firm witnesses, join(report.missing-witnesses, ', ')
+    say-hinted st
+      make non-exhaustive
+      at
+      'non-exhaustive match: missing pattern(s): {witnesses}'
+      'add arms for the missing pattern(s) or a `miss` fallback'
+
+    back true
+
+  # In strict return position (`guard-strict`), `check-pattern-matrix`
+  # already excluded guarded rows from unconditional coverage, so
+  # `report.exhaustive` is true only when unguarded arms cover all cases.
+  back false
+
+# ---- Canonical AST Helpers ----
+
+task clone-statement-list, mark private
+  take body, like list statement
+  like list statement
+
+  flex out, like list statement
+    make list
+
+  walk body
+    take stmt
+    out.push(clone-statement(stmt))
+
+  back out
+
+task clone-maybe-expression, mark private
+  take expr, like maybe expression
+  like maybe expression
+
+  sift expr
+    case none
+      back make none
+    case some
+      take inner
+      back make some, clone-expression(inner)
+
+task make-binary-expr, mark private
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  take at, like span
+  like expression
+
+  back
+    make expression.binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, at
+
+task make-int-expr, mark private
+  take value, like number
+  take at, like span
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, at
+
+task make-string-expr, mark private
+  take value, like text
+  take at, like span
+  like expression
+
+  back
+    make expression.string
+      bind value, value
+      bind span, at
+
+task make-var-expr, mark private
+  take name, like text
+  take at, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, at
+
+task make-text-method-call, mark private
+  take target, like expression
+  take method-name, like text
+  take args, like list expression
+  take at, like span
+  like expression
+
+  firm callee
+    make expression.member
+      bind target, target
+      bind name, method-name
+      bind span, at
+
+  flex empty-names, like list text
+    make list
+
+  back
+    make expression.call
+      bind callee, callee
+      bind args, args
+      bind names, empty-names
+      bind lean, false
+      bind span, at
+
+task scalar-pattern-condition, mark private
+  take subject-expr, like expression
+  take pat, like typed-pattern
+  take at, like span
+  like expression
+  # roam-reason: structural recursion over finite scalar/or pattern tree, bounded by parser depth <= 32
+  mark roam
+
+  sift pat
+    case integer-literal
+      take value
+      back
+        make-binary-expr
+          bind op, make binary-op.equal
+          bind left, clone-expression(subject-expr)
+          bind right, make-int-expr(value, at)
+          bind at, at
+
+    case text-literal
+      take value
+      back
+        make-binary-expr
+          bind op, make binary-op.equal
+          bind left, clone-expression(subject-expr)
+          bind right, make-string-expr(value, at)
+          bind at, at
+
+    case integer-range
+      take low
+      take high
+      firm gte-low
+        make-binary-expr
+          bind op, make binary-op.at-least
+          bind left, clone-expression(subject-expr)
+          bind right, make-int-expr(low, at)
+          bind at, at
+      firm lte-high
+        make-binary-expr
+          bind op, make binary-op.at-most
+          bind left, clone-expression(subject-expr)
+          bind right, make-int-expr(high, at)
+          bind at, at
+      back
+        make-binary-expr
+          bind op, make binary-op.both
+          bind left, gte-low
+          bind right, lte-high
+          bind at, at
+
+    case text-range
+      take low-code
+      take high-code
+      flex no-args, like list expression
+        make list
+      firm len-call
+        make-text-method-call
+          bind target, clone-expression(subject-expr)
+          bind method-name, 'rune-count'
+          bind args, no-args
+          bind at, at
+      firm is-single-rune
+        make-binary-expr
+          bind op, make binary-op.equal
+          bind left, len-call
+          bind right, make-int-expr(1, at)
+          bind at, at
+
+      flex zero-args, like list expression
+        make list
+      zero-args.push(make-int-expr(0, at))
+      firm code-call-lo
+        make-text-method-call
+          bind target, clone-expression(subject-expr)
+          bind method-name, 'rune-code-at'
+          bind args, zero-args
+          bind at, at
+      firm gte-lo
+        make-binary-expr
+          bind op, make binary-op.at-least
+          bind left, code-call-lo
+          bind right, make-int-expr(low-code, at)
+          bind at, at
+
+      flex zero-args-hi, like list expression
+        make list
+      zero-args-hi.push(make-int-expr(0, at))
+      firm code-call-hi
+        make-text-method-call
+          bind target, clone-expression(subject-expr)
+          bind method-name, 'rune-code-at'
+          bind args, zero-args-hi
+          bind at, at
+      firm lte-hi
+        make-binary-expr
+          bind op, make binary-op.at-most
+          bind left, code-call-hi
+          bind right, make-int-expr(high-code, at)
+          bind at, at
+
+      firm in-range
+        make-binary-expr
+          bind op, make binary-op.both
+          bind left, gte-lo
+          bind right, lte-hi
+          bind at, at
+      back
+        make-binary-expr
+          bind op, make binary-op.both
+          bind left, is-single-rune
+          bind right, in-range
+          bind at, at
+
+    case or-alternatives
+      take alternatives
+
+      case is-equal(alternatives.length, 0)
+        back
+          make expression.boolean
+            bind value, false
+            bind span, at
+
+      flex combined
+        scalar-pattern-condition
+          bind subject-expr, subject-expr
+          bind pat, get(alternatives, 0)
+          bind at, at
+      flex index, 1
+
+      walk case, is-below(index, alternatives.length)
+        firm next-cond
+          scalar-pattern-condition
+            bind subject-expr, subject-expr
+            bind pat, get(alternatives, index)
+            bind at, at
+        save combined
+          make-binary-expr
+            bind op, make binary-op.either
+            bind left, combined
+            bind right, next-cond
+            bind at, at
+        save index, add(index, 1)
+
+      back combined
+
+    miss
+      back
+        make expression.boolean
+          bind value, true
+          bind span, at
+
+task compile-scalar-if-chain, mark private
+  take subject-expr, like expression
+  take arms, like list typed-arm
+  take otherwise, like maybe list(statement)
+  take at, like span
+  like statement
+
+  flex branches, like list statement-branch
+    make list
+
+  walk arms
+    take arm
+    flex cond
+      scalar-pattern-condition
+        bind subject-expr, subject-expr
+        bind pat, arm.pattern
+        bind at, at
+
+    sift arm.guard
+      case some
+        take guard-expr
+        save cond
+          make-binary-expr
+            bind op, make binary-op.both
+            bind left, cond
+            bind right, clone-expression(guard-expr)
+            bind at, at
+      case none
+        firm nothing, 0
+
+    branches.push
+      make statement-branch
+        bind cond, cond
+        bind body, clone-statement-list(arm.body)
+
+  flex cloned-otherwise, like maybe list(statement)
+    make none
+
+  sift otherwise
+    case some
+      take miss-body
+      save cloned-otherwise, make some, clone-statement-list(miss-body)
+    case none
+      firm nothing, 0
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, cloned-otherwise
+      bind span, at
+
+# ---- General Maranget Decision-Tree Compiler ----
+
+task is-irrefutable-pattern, mark private
+  take pat, like typed-pattern
+  like boolean
+
+  sift pat
+    case wildcard
+      back true
+    case binding
+      back true
+    miss
+      back false
+
+task expand-row-or-at, mark private
+  take row, like matrix-row
+  take col-index, like number
+  like list matrix-row
+  # roam-reason: structural recursion over finite or-alternatives at one column, bounded by parser depth <= 32
+  mark roam
+
+  firm cell, get(row.patterns, col-index)
+
+  sift cell
+    case or-alternatives
+      take alternatives
+      flex out, like list matrix-row
+        make list
+
+      walk alternatives
+        take alt
+        flex next-pats, like list typed-pattern
+          make list
+        flex i, 0
+
+        walk row.patterns
+          take existing
+
+          fork
+            case is-equal(i, col-index)
+              next-pats.push(alt)
+            miss
+              next-pats.push(existing)
+
+          save i, add(i, 1)
+
+        firm expanded-row
+          make matrix-row
+            bind patterns, next-pats
+            bind bindings, row.bindings
+            bind guard, row.guard
+            bind body, row.body
+            bind source-index, row.source-index
+
+        walk expand-row-or-at(expanded-row, col-index)
+          take flat
+          out.push(flat)
+
+      back out
+    miss
+      flex single, like list matrix-row
+        make list
+      single.push(row)
+      back single
+
+task emit-row-with-bindings, mark private
+  take row, like matrix-row
+  take columns, like list matrix-column
+  take at, like span
+  like list statement
+
+  flex out, like list statement
+    make list
+
+  walk row.bindings
+    take entry
+    out.push
+      make statement.let
+        bind name, entry.name
+        bind init, clone-expression(entry.value)
+        bind mutable, false
+        bind span, at
+
+  flex col-index, 0
+
+  walk row.patterns
+    take pat
+
+    sift pat
+      case binding
+        take name
+        firm col, get(columns, col-index)
+        out.push
+          make statement.let
+            bind name, name
+            bind init, clone-expression(col.expr)
+            bind mutable, false
+            bind span, at
+      miss
+        firm nothing, 0
+
+    save col-index, add(col-index, 1)
+
+  walk clone-statement-list(row.body)
+    take stmt
+    out.push(stmt)
+
+  back out
+
+task emit-bindings-only, mark private
+  take row, like matrix-row
+  take columns, like list matrix-column
+  take at, like span
+  like list statement
+
+  flex out, like list statement
+    make list
+
+  walk row.bindings
+    take entry
+    out.push
+      make statement.let
+        bind name, entry.name
+        bind init, clone-expression(entry.value)
+        bind mutable, false
+        bind span, at
+
+  flex col-index, 0
+
+  walk row.patterns
+    take pat
+
+    sift pat
+      case binding
+        take name
+        firm col, get(columns, col-index)
+        out.push
+          make statement.let
+            bind name, name
+            bind init, clone-expression(col.expr)
+            bind mutable, false
+            bind span, at
+      miss
+        firm nothing, 0
+
+    save col-index, add(col-index, 1)
+
+  back out
+
+task slice-rows-from, mark private
+  take rows, like list matrix-row
+  take start, like number
+  like list matrix-row
+
+  flex out, like list matrix-row
+    make list
+  flex i, start
+
+  walk case, is-below(i, rows.length)
+    out.push(get(rows, i))
+    save i, add(i, 1)
+
+  back out
+
+task replace-column-with-fields, mark private
+  take columns, like list matrix-column
+  take col-index, like number
+  take field-exprs, like list expression
+  take field-types, like list type
+  like list matrix-column
+
+  flex out, like list matrix-column
+    make list
+  flex i, 0
+
+  walk columns
+    take col
+
+    fork
+      case is-equal(i, col-index)
+        flex f, 0
+
+        walk field-exprs
+          take f-expr
+          out.push
+            make matrix-column
+              bind expr, f-expr
+              bind column-type, get(field-types, f)
+          save f, add(f, 1)
+      miss
+        out.push(col)
+
+    save i, add(i, 1)
+
+  back out
+
+task drop-column, mark private
+  take columns, like list matrix-column
+  take col-index, like number
+  like list matrix-column
+
+  flex out, like list matrix-column
+    make list
+  flex i, 0
+
+  walk columns
+    take col
+
+    case is-unequal(i, col-index)
+      out.push(col)
+
+    save i, add(i, 1)
+
+  back out
+
+task specialize-row-for-ctor, mark private
+  take row, like matrix-row
+  take col-index, like number
+  take col-expr, like expression
+  take ctor-tag, like text
+  take field-count, like number
+  like maybe matrix-row
+
+  firm cell, get(row.patterns, col-index)
+
+  sift cell
+    case constructor
+      take tag
+      take subpatterns
+
+      case is-unequal(tag, ctor-tag)
+        back make none
+
+      flex next-pats, like list typed-pattern
+        make list
+      flex i, 0
+
+      walk row.patterns
+        take existing
+
+        fork
+          case is-equal(i, col-index)
+            walk subpatterns
+              take sub-pat
+              next-pats.push(sub-pat)
+          miss
+            next-pats.push(existing)
+
+        save i, add(i, 1)
+
+      firm ctor-row
+        make matrix-row
+          bind patterns, next-pats
+          bind bindings, row.bindings
+          bind guard, row.guard
+          bind body, row.body
+          bind source-index, row.source-index
+
+      back make some, ctor-row
+
+    case wildcard
+      flex next-pats, like list typed-pattern
+        make list
+      flex i, 0
+
+      walk row.patterns
+        take existing
+
+        fork
+          case is-equal(i, col-index)
+            flex f, 0
+            walk case, is-below(f, field-count)
+              next-pats.push(make typed-pattern.wildcard)
+              save f, add(f, 1)
+          miss
+            next-pats.push(existing)
+
+        save i, add(i, 1)
+
+      firm wild-row
+        make matrix-row
+          bind patterns, next-pats
+          bind bindings, row.bindings
+          bind guard, row.guard
+          bind body, row.body
+          bind source-index, row.source-index
+
+      back make some, wild-row
+
+    case binding
+      take name
+
+      flex next-bindings, like list matrix-binding
+        make list
+      walk row.bindings
+        take existing
+        next-bindings.push(existing)
+      next-bindings.push
+        make matrix-binding
+          bind name, name
+          bind value, clone-expression(col-expr)
+
+      flex next-pats, like list typed-pattern
+        make list
+      flex i, 0
+
+      walk row.patterns
+        take existing
+
+        fork
+          case is-equal(i, col-index)
+            flex f, 0
+            walk case, is-below(f, field-count)
+              next-pats.push(make typed-pattern.wildcard)
+              save f, add(f, 1)
+          miss
+            next-pats.push(existing)
+
+        save i, add(i, 1)
+
+      firm bind-row
+        make matrix-row
+          bind patterns, next-pats
+          bind bindings, next-bindings
+          bind guard, row.guard
+          bind body, row.body
+          bind source-index, row.source-index
+
+      back make some, bind-row
+
+    miss
+      back make none
+
+task specialize-row-default, mark private
+  take row, like matrix-row
+  take col-index, like number
+  take col-expr, like expression
+  like maybe matrix-row
+
+  firm cell, get(row.patterns, col-index)
+
+  sift cell
+    case wildcard
+      flex next-pats, like list typed-pattern
+        make list
+      flex i, 0
+
+      walk row.patterns
+        take existing
+        case is-unequal(i, col-index)
+          next-pats.push(existing)
+        save i, add(i, 1)
+
+      firm def-wild-row
+        make matrix-row
+          bind patterns, next-pats
+          bind bindings, row.bindings
+          bind guard, row.guard
+          bind body, row.body
+          bind source-index, row.source-index
+
+      back make some, def-wild-row
+
+    case binding
+      take name
+      flex next-bindings, like list matrix-binding
+        make list
+      walk row.bindings
+        take existing
+        next-bindings.push(existing)
+      next-bindings.push
+        make matrix-binding
+          bind name, name
+          bind value, clone-expression(col-expr)
+
+      flex next-pats, like list typed-pattern
+        make list
+      flex i, 0
+
+      walk row.patterns
+        take existing
+        case is-unequal(i, col-index)
+          next-pats.push(existing)
+        save i, add(i, 1)
+
+      firm def-bind-row
+        make matrix-row
+          bind patterns, next-pats
+          bind bindings, next-bindings
+          bind guard, row.guard
+          bind body, row.body
+          bind source-index, row.source-index
+
+      back make some, def-bind-row
+
+    miss
+      back make none
+
+task compile-decision-tree, mark private
+  take st, like infer-state
+  take dstate, like decision-state
+  take columns, like list matrix-column
+  take rows, like list matrix-row
+  take at, like span
+  take depth, like number
+  like list statement
+  # roam-reason: Maranget decision-tree specialization over finite pattern matrix, bounded by fuel <= 4096 and depth <= 64
+  mark roam
+
+  flex empty-stmts, like list statement
+    make list
+
+  case is-equal(rows.length, 0)
+    back empty-stmts
+
+  case or(is-above(depth, 64), is-maximum(dstate.fuel, 0))
+    save dstate.fuel-exhausted, true
+    back empty-stmts
+
+  save dstate.fuel, subtract(dstate.fuel, 1)
+
+  firm first-row, get(rows, 0)
+
+  # Find first column where `first-row` is refutable (non-wildcard/non-binding).
+  flex test-col, -1
+  flex col-idx, 0
+
+  walk first-row.patterns
+    take cell
+
+    case and(is-below(test-col, 0), not(is-irrefutable-pattern(cell)))
+      save test-col, col-idx
+
+    save col-idx, add(col-idx, 1)
+
+  # Row 0 matches unconditionally on all columns!
+  case is-below(test-col, 0)
+    sift first-row.guard
+      case none
+        back
+          emit-row-with-bindings
+            bind row, first-row
+            bind columns, columns
+            bind at, at
+
+      case some
+        take guard-expr
+        firm binding-stmts
+          emit-bindings-only
+            bind row, first-row
+            bind columns, columns
+            bind at, at
+        firm remaining-rows, slice-rows-from(rows, 1)
+        firm fallback-stmts
+          compile-decision-tree
+            bind st
+            bind dstate
+            bind columns
+            bind rows, remaining-rows
+            bind at
+            bind depth, add(depth, 1)
+
+        flex guard-branches, like list statement-branch
+          make list
+        guard-branches.push
+          make statement-branch
+            bind cond, clone-expression(guard-expr)
+            bind body, clone-statement-list(first-row.body)
+
+        flex guard-otherwise, like maybe list(statement)
+          make none
+
+        case is-above(fallback-stmts.length, 0)
+          save guard-otherwise, make some, fallback-stmts
+
+        flex out, like list statement
+          make list
+
+        walk binding-stmts
+          take b-stmt
+          out.push(b-stmt)
+
+        out.push
+          make statement.if
+            bind branches, guard-branches
+            bind otherwise, guard-otherwise
+            bind span, at
+
+        back out
+
+  # Expand `or-alternatives` at `test-col` across all rows.
+  flex expanded-rows, like list matrix-row
+    make list
+
+  walk rows
+    take r
+
+    walk expand-row-or-at(r, test-col)
+      take flat-r
+      expanded-rows.push(flat-r)
+
+  firm active-col, get(columns, test-col)
+  firm active-type, resolve-held(st, active-col.column-type)
+  firm head-cell, get(get(expanded-rows, 0).patterns, test-col)
+
+  # Scalar test at `test-col` (integer/text literal or range) -> `statement.if`!
+  flex is-scalar-cell, false
+
+  sift head-cell
+    case integer-literal
+      save is-scalar-cell, true
+    case text-literal
+      save is-scalar-cell, true
+    case integer-range
+      save is-scalar-cell, true
+    case text-range
+      save is-scalar-cell, true
+    miss
+      firm nothing, 0
+
+  case is-scalar-cell
+    firm cond-expr
+      scalar-pattern-condition
+        bind subject-expr, active-col.expr
+        bind pat, head-cell
+        bind at, at
+
+    # Row 0 matches when `cond-expr` holds: drop `test-col` for row 0, and
+    # keep all later rows intact on the fallthrough path (and wildcards on the matched path).
+    firm row0, get(expanded-rows, 0)
+    flex matched-rows, like list matrix-row
+      make list
+
+    flex row0-pats, like list typed-pattern
+      make list
+    flex p-i, 0
+    walk row0.patterns
+      take p-item
+      case is-unequal(p-i, test-col)
+        row0-pats.push(p-item)
+      save p-i, add(p-i, 1)
+
+    matched-rows.push
+      make matrix-row
+        bind patterns, row0-pats
+        bind bindings, row0.bindings
+        bind guard, row0.guard
+        bind body, row0.body
+        bind source-index, row0.source-index
+
+    # Also include any later wildcard/binding rows after row 0 in case row 0's inner pattern or guard fails.
+    flex r-idx, 1
+    walk case, is-below(r-idx, expanded-rows.length)
+      sift specialize-row-default(get(expanded-rows, r-idx), test-col, active-col.expr)
+        case some
+          take def-r
+          matched-rows.push(def-r)
+        case none
+          firm nothing, 0
+      save r-idx, add(r-idx, 1)
+
+    firm reduced-cols, drop-column(columns, test-col)
+    firm then-body
+      compile-decision-tree
+        bind st
+        bind dstate
+        bind columns, reduced-cols
+        bind rows, matched-rows
+        bind at
+        bind depth, add(depth, 1)
+
+    firm else-rows, slice-rows-from(expanded-rows, 1)
+    firm else-body
+      compile-decision-tree
+        bind st
+        bind dstate
+        bind columns
+        bind rows, else-rows
+        bind at
+        bind depth, add(depth, 1)
+
+    flex branches, like list statement-branch
+      make list
+    branches.push
+      make statement-branch
+        bind cond, cond-expr
+        bind body, then-body
+
+    flex otherwise-opt, like maybe list(statement)
+      make none
+    case is-above(else-body.length, 0)
+      save otherwise-opt, make some, else-body
+
+    flex single-if, like list statement
+      make list
+    single-if.push
+      make statement.if
+        bind branches, branches
+        bind otherwise, otherwise-opt
+        bind span, at
+    back single-if
+
+  # Constructor / boolean switch at `test-col` -> canonical flat `statement.match`!
+  flex mentioned-tags, like list text
+    make list
+
+  walk expanded-rows
+    take r
+
+    sift get(r.patterns, test-col)
+      case constructor
+        take tag
+
+        case not(contains(mentioned-tags, tag))
+          mentioned-tags.push(tag)
+      miss
+        firm nothing, 0
+
+  # Determine all constructors of `active-type` so exhaustive matches omit `miss`.
+  flex all-type-tags, like list text
+    make list
+  flex finite-type, false
+
+  sift active-type
+    case boolean
+      save finite-type, true
+      all-type-tags.push('true')
+      all-type-tags.push('false')
+    case named
+      take name, name enum-name
+
+      fork
+        case st.enums.has(enum-name)
+          save finite-type, true
+          walk st.enums.get(enum-name)
+            take v-name
+            all-type-tags.push(v-name)
+        miss
+          case st.records.has(enum-name)
+            save finite-type, true
+            all-type-tags.push(enum-name)
+    miss
+      firm nothing, 0
+
+  flex emit-tags, like list text
+    make list
+  flex has-default-rows, false
+
+  walk expanded-rows
+    take r
+
+    case is-irrefutable-pattern(get(r.patterns, test-col))
+      save has-default-rows, true
+
+  # If all variants of a finite type are mentioned (or there are no unmentioned variants),
+  # emit every mentioned variant; if some variants are unmentioned and default rows exist,
+  # route them through `miss`.
+  walk mentioned-tags
+    take tag
+    emit-tags.push(tag)
+
+  flex unmentioned-exist, not(finite-type)
+
+  case finite-type
+    walk all-type-tags
+      take v-tag
+
+      case not(contains(emit-tags, v-tag))
+        save unmentioned-exist, true
+
+  flex match-cases, like list match-case
+    make list
+
+  walk emit-tags
+    take ctor-tag
+    firm sig
+      lookup-variant-signature
+        bind st
+        bind target-type, active-type
+        bind variant-name, ctor-tag
+    flex arm-binds, like list text
+      make list
+    flex arm-bind-fields, like list text
+      make list
+    flex arm-bind-spans, like list span
+      make list
+    flex field-exprs, like list expression
+      make list
+
+    walk sig.field-names
+      take field-name
+      save dstate.counter, add(dstate.counter, 1)
+      firm temp-local, '__pat_{dstate.counter}'
+      arm-binds.push(temp-local)
+      arm-bind-fields.push(field-name)
+      arm-bind-spans.push(at)
+      field-exprs.push(make-var-expr(temp-local, at))
+
+    flex spec-rows, like list matrix-row
+      make list
+
+    walk expanded-rows
+      take r
+
+      firm specialized
+        specialize-row-for-ctor
+          bind row, r
+          bind col-index, test-col
+          bind col-expr, active-col.expr
+          bind ctor-tag, ctor-tag
+          bind field-count, sig.field-names.length
+
+      sift specialized
+        case some
+          take spec-r
+          spec-rows.push(spec-r)
+        case none
+          firm nothing, 0
+
+    firm next-cols
+      replace-column-with-fields
+        bind columns, columns
+        bind col-index, test-col
+        bind field-exprs, field-exprs
+        bind field-types, sig.field-types
+    firm arm-body
+      compile-decision-tree
+        bind st
+        bind dstate
+        bind columns, next-cols
+        bind rows, spec-rows
+        bind at
+        bind depth, add(depth, 1)
+
+    match-cases.push
+      make match-case
+        bind label, ctor-tag
+        bind body, arm-body
+        bind binds, arm-binds
+        bind bind-fields, arm-bind-fields
+        bind bind-spans, arm-bind-spans
+        bind type, make none
+        bind guard, make none
+
+  flex match-otherwise, like maybe list(statement)
+    make none
+
+  case unmentioned-exist
+    fork
+      case has-default-rows
+        flex def-rows, like list matrix-row
+          make list
+
+        walk expanded-rows
+          take r
+
+          firm specialized-def
+            specialize-row-default
+              bind row, r
+              bind col-index, test-col
+              bind col-expr, active-col.expr
+
+          sift specialized-def
+            case some
+              take def-r
+              def-rows.push(def-r)
+            case none
+              firm nothing, 0
+
+        firm reduced-cols, drop-column(columns, test-col)
+        firm def-body
+          compile-decision-tree
+            bind st
+            bind dstate
+            bind columns, reduced-cols
+            bind rows, def-rows
+            bind at
+            bind depth, add(depth, 1)
+
+        save match-otherwise, make some, def-body
+      miss
+        case dstate.has-missing-cases
+          flex empty-fallback, like list statement
+            make list
+          save match-otherwise, make some, empty-fallback
+
+  flex single-match, like list statement
+    make list
+  single-match.push
+    make statement.match
+      bind subject, clone-expression(active-col.expr)
+      bind cases, match-cases
+      bind otherwise, match-otherwise
+      bind span, at
+
+  back single-match
+
+# ---- Main Entry Point ----
+
+task check-rich-match
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like statement
+  take subject-type, like type
+  take env, like hash text, scheme
+  take result, like type
+  take in-tail, like boolean
+  take guard-strict, like boolean
+  like statement
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+      take span, name match-span
+
+      firm resolved-subject, resolve-held(st, subject-type)
+
+      flex has-otherwise, false
+      sift match-otherwise
+        case some
+          save has-otherwise, true
+        case none
+          firm nothing, 0
+
+      flex parsed-arms, like list parsed-arm
+        make list
+      flex arm-index, 0
+
+      walk match-cases
+        take branch
+        parsed-arms.push
+          make parsed-arm
+            bind pattern, parse-match-case-pattern(branch)
+            bind guard, branch.guard
+            bind body, branch.body
+            bind index, arm-index
+        save arm-index, add(arm-index, 1)
+
+      flex typed-arms, like list typed-arm
+        make list
+
+      walk parsed-arms
+        take p-arm
+        flex arm-bindings, like hash text, type
+          make hash
+        firm checked-pat
+          typecheck-pattern
+            bind st
+            bind pat, p-arm.pattern
+            bind expected-type, resolved-subject
+            bind is-root, true
+            bind depth, 0
+            bind at, match-span
+            bind bindings, arm-bindings
+
+        typed-arms.push
+          make typed-arm
+            bind pattern, checked-pat
+            bind guard, p-arm.guard
+            bind body, p-arm.body
+            bind index, p-arm.index
+
+      flex is-scalar-domain, false
+
+      sift resolved-subject
+        case number
+          save is-scalar-domain, true
+        case string
+          save is-scalar-domain, true
+        miss
+          firm nothing, 0
+
+      flex has-missing, false
+
+      fork
+        case is-scalar-domain
+          check-scalar-coverage
+            bind st
+            bind subject-type, resolved-subject
+            bind arms, typed-arms
+            bind has-otherwise
+            bind at, match-span
+
+          firm lowered-if
+            compile-scalar-if-chain
+              bind subject-expr, match-subject
+              bind arms, typed-arms
+              bind otherwise, match-otherwise
+              bind at, match-span
+          flex wrapped, like list statement
+            make list
+          wrapped.push(lowered-if)
+          firm checked-list
+            dispatch-check-body-at
+              bind dispatch
+              bind st
+              bind body, wrapped
+              bind env
+              bind result
+              bind in-tail
+
+          case is-above(checked-list.length, 0)
+            back get(checked-list, 0)
+
+          back lowered-if
+        miss
+          save has-missing
+            check-algebraic-exhaustiveness
+              bind st
+              bind subject-type, resolved-subject
+              bind arms, typed-arms
+              bind has-otherwise
+              bind guard-strict
+              bind at, match-span
+
+          flex root-cols, like list matrix-column
+            make list
+          root-cols.push
+            make matrix-column
+              bind expr, match-subject
+              bind column-type, resolved-subject
+
+          flex root-rows, like list matrix-row
+            make list
+
+          walk typed-arms
+            take t-arm
+            flex row-pats, like list typed-pattern
+              make list
+            row-pats.push(t-arm.pattern)
+            flex empty-binds, like list matrix-binding
+              make list
+
+            root-rows.push
+              make matrix-row
+                bind patterns, row-pats
+                bind bindings, empty-binds
+                bind guard, t-arm.guard
+                bind body, t-arm.body
+                bind source-index, t-arm.index
+
+          sift match-otherwise
+            case some
+              take miss-body
+              flex miss-pats, like list typed-pattern
+                make list
+              miss-pats.push(make typed-pattern.wildcard)
+              flex empty-binds, like list matrix-binding
+                make list
+              root-rows.push
+                make matrix-row
+                  bind patterns, miss-pats
+                  bind bindings, empty-binds
+                  bind guard, make none
+                  bind body, miss-body
+                  bind source-index, -1
+            case none
+              firm nothing, 0
+
+          firm dstate
+            make decision-state
+              bind counter, 0
+              bind fuel, 4096
+              bind fuel-exhausted, false
+              bind has-missing-cases, has-missing
+
+          firm compiled
+            compile-decision-tree
+              bind st
+              bind dstate
+              bind columns, root-cols
+              bind rows, root-rows
+              bind at, match-span
+              bind depth, 0
+
+          case dstate.fuel-exhausted
+            say-hinted st
+              make unexpected-node
+              match-span
+              'pattern matrix compilation exceeded the 4096-node decision-tree budget'
+              'simplify deeply nested `or` or constructor patterns into smaller helper matches'
+
+          case is-equal(compiled.length, 0)
+            back node
+
+          firm checked-list
+            dispatch-check-body-at
+              bind dispatch
+              bind st
+              bind body, compiled
+              bind env
+              bind result
+              bind in-tail
+
+          case is-above(checked-list.length, 0)
+            back get(checked-list, 0)
+
+          back get(compiled, 0)
+    miss
+      back node

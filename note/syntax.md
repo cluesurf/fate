@@ -202,17 +202,67 @@ task pipeline
 ### Pattern matching (`sift`)
 
 ```fate
-sift item.state
-  case open
-    back '[ ] {item.title}'
-  case done
-    back '[x] {item.title}'
+sift response
+  case some(okay(value)), test is-above(value, 0)
+    back value
+  case some(okay(_))
+    back 0
+  case some(error(_))
+    back -1
+  case none
+    back -2
+
+sift status-code
+  case 200, 201, 204
+    back 'ok'
+  case band 400, 499
+    back 'client'
+  case or 500, 502, 503
+    back 'server'
+  miss
+    back 'other'
 ```
 
-- Exhaustive on variant forms, `unknown`/`dynamic` (requires `miss`), and caught exceptions.
-- Bind variant fields at the top of a `case` arm with `take <field>` or `take <field>, name <alias>`.
-- Value expression form: `back sift s` or `firm x, sift s` with one expression per arm.
-- Nested patterns and match guards are not supported yet. Nest another `sift` or `case` inside the arm.
+- Exhaustive on variant forms, `unknown`/`dynamic` (requires `miss`), and caught exceptions. Nested constructor patterns run Maranget exhaustiveness and reachability checking with minimal missing witnesses (such as `some(none)`).
+- Bind variant fields at the top of a `case` arm with `take <field>`, `take <field>, name <alias>`, positional binders (`case some value`), or nested constructors (`case some(okay(value))`, `case pair(some(0), _)`, or indented nested `case` blocks).
+- Attach boolean match guards inline (`case some value, test is-above(value, 0)`) or indented (`test <guard>`) under `case`. Guarded arms fall through to later arms on guard failure and never grant unconditional exhaustiveness coverage on their own.
+- Combine alternatives with stacked empty `case` arms, same-line literal comma lists (`case 200, 201, 204` or `case 'a', 'b'`), or inline `case or <p1>, <p2>` (shared variable bindings across `or` branches must match in names and types).
+- Match inclusive literal ranges with `case band <low>, <high>` on integer (`number`) or single-rune `text` subjects (bare `case band` with no bounds remains a normal variant arm).
+- Value expression form: `back sift s`, `firm x, sift s`, `flex x, sift s`, or `save x, sift s` with one expression per arm.
+
+### Concise `result` and `maybe` propagation (`draw`)
+
+```fate
+task load-port
+  take raw, like text
+  like result number, text
+
+  firm parsed, draw parse-port(raw)
+  firm checked, draw validate-port(parsed)
+    miss
+      take problem
+      back make error, 'invalid port: {problem}'
+
+  back make okay, checked
+```
+
+- `firm x, draw expr`, `flex x, draw expr`, `save x, draw expr`, and standalone `draw expr` unwrap `result<T, E>` (`okay` / early-return `error`) or `maybe<T>` (`some` / early-return `none`).
+- An optional indented `miss` block intercepts the `error` (with optional `take problem`) or `none` branch and must unconditionally diverge (`back`, `halt`, or `turn next`).
+- Parenthesized `draw(...)` always parses as a regular task call so user tasks named `draw` stay compatible.
+
+### Immutable record update (`make <form> / base <source>`)
+
+```fate
+firm moved, make point, base origin, bind x, 10
+
+firm updated
+  make user-profile
+    base current
+    bind role, 'admin'
+```
+
+- `base <source>` copies all omitted fields from `<source>` without mutating it, both in multi-line blocks and single-line inline `make <form>, base <source>, bind <field>, <value>`.
+- When `<source>` is uniquely owned at its last use, Perceus promotes `base <source>` into in-place FBIP cell reuse with zero extra allocation while preserving `<source>` whenever read later.
 
 ### Branching (`case` and `fork`)
 
