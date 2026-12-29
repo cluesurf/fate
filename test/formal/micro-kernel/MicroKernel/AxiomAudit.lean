@@ -6,6 +6,10 @@ import MicroKernel.Checker
 import MicroKernel.ClosureLinearity
 import MicroKernel.FailClosedFuel
 import MicroKernel.NumericLifting
+import MicroKernel.CoreDesugaring
+import MicroKernel.EffectMonomorphization
+import MicroKernel.BorrowLifetime
+import MicroKernel.QTTErasure
 
 /-!
 # End-to-End Soundness Corollaries and Axiom Audit
@@ -98,3 +102,25 @@ end MicroKernel
 #print axioms MicroKernel.i64_guard_neg_sound
 #print axioms MicroKernel.ieee_ulp_guard_binop_sound
 #print axioms MicroKernel.ieee_div_never_lifts_to_int
+#print axioms MicroKernel.desugar_preserves_expr
+#print axioms MicroKernel.desugar_preserves_eval
+#print axioms MicroKernel.desugared_expr_confluent
+#print axioms MicroKernel.core_scope_isolates_shadowed_mutation
+#print axioms MicroKernel.firm_mutation_rejected
+#print axioms MicroKernel.misdesugared_shadow_rejected
+#print axioms MicroKernel.mono_preserves_trace
+#print axioms MicroKernel.mono_row_polymorphic_preservation
+#print axioms MicroKernel.mono_preserves_capabilities
+#print axioms MicroKernel.unhandled_effect_rejected
+#print axioms MicroKernel.missing_capability_rejected
+#print axioms MicroKernel.borrow_step_preserves_valid
+#print axioms MicroKernel.no_aliasing_mut_and_any
+#print axioms MicroKernel.use_after_move_rejected
+#print axioms MicroKernel.borrow_outlives_owner_rejected
+#print axioms MicroKernel.reborrow_after_release_safe
+#print axioms MicroKernel.erasure_preserves_eval
+#print axioms MicroKernel.erased_arg_irrelevant
+#print axioms MicroKernel.hasQType_zero_binder_unused
+#print axioms MicroKernel.eraseTerm_passes_gate
+#print axioms MicroKernel.erasing_live_arg_rejected
+#print axioms MicroKernel.erasing_live_binder_rejected
