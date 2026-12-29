@@ -48,7 +48,7 @@ mod websocket {
 
     impl<T, F: FnMut() -> Option<T> + Unpin> std::future::Future for Attempt<T, F> {
         type Output = T;
-        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
+        fn poll(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
             let this = self.get_mut();
             match (this.call)() {
                 Some(answer) => {
@@ -57,7 +57,6 @@ mod websocket {
                 }
                 None => {
                     wait(this.fd, this.write, &mut this.tries);
-                    cx.waker().wake_by_ref();
                     std::task::Poll::Pending
                 }
             }
@@ -69,21 +68,19 @@ mod websocket {
     #[cfg(unix)]
     fn wait(fd: i32, write: bool, _tries: &mut u32) {
         if fd < 0 {
+            crate::__fate_mark_reactor_wait();
             let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
             crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
-            return;
+        } else {
+            crate::__term_wait_ready(fd, write);
         }
-        crate::__term_wait_ready(fd, write);
     }
 
     // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(_fd: i32, _write: bool, tries: &mut u32) {
-        let quiet = if *tries == 0 {
-            0
-        } else {
-            (50u64 << (*tries - 1).min(16)).min(QUIET_MOST)
-        };
+        crate::__fate_mark_reactor_wait();
+        let quiet = if *tries == 0 { 0 } else { (50u64 << (*tries - 1).min(16)).min(QUIET_MOST) };
         *tries = tries.saturating_add(1);
         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
         crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));

@@ -17,7 +17,7 @@
 #   trees in the parse cache and enforces the 3-step RSS eviction
 #   ladder on `resident-daemon-state`.
 # - Unified transports in 100% pure Fate:
-#   1. Real Unix domain socket at `<root>/.base/@fate/daemon.sock`
+#   1. Real Unix domain socket at `<root>/.base/@fate/code/daemon.sock`
 #      via `@fate/base/system/ipc` (`daemon/transport.fate`).
 #   2. Loopback HTTP (`127.0.0.1:<port>`) with JSON metadata in
 #      `<root>/.base/@fate/code/daemon.json`, serving `/health`,
@@ -240,6 +240,11 @@ load @fate/command/work/serve/daemon/base
   find make-resident-daemon-state
   find resident-daemon-state
 
+load @fate/command/work/serve/daemon/lock
+  find acquire-daemon-instance-lock
+  find daemon-lock-status
+  find release-daemon-instance-lock
+
 load @fate/command/work/serve/daemon/transport
   find daemon-file-watcher-handle
   find daemon-socket-server
@@ -353,7 +358,7 @@ form hot-tree-slot
 # ---- Construction & path helpers ----
 
 # Canonical Unix domain socket path:
-# `<root>/.base/@fate/daemon.sock` (or compact POSIX fallback if
+# `<root>/.base/@fate/code/daemon.sock` (or compact POSIX fallback if
 # path exceeds 100 bytes).
 task daemon-socket-descriptor-path
   take root, like text
@@ -865,6 +870,11 @@ task make-workspace-daemon-database
 
           firm ignored-problem, build-problem
 
+          firm zero-owed
+            make owed
+              bind total, 0
+              bind proven, 0
+
           back
             make daemon-build-summary
               bind ok, false
@@ -879,6 +889,13 @@ task make-workspace-daemon-database
               bind diagnostics, make list
               bind raw-diagnostics, make list
               bind open, make list
+              bind obligations, zero-owed
+              bind roll-ok, false
+              bind roll-exceptions, 0
+              bind roll-tasks, 0
+              bind roll-routes, 0
+              bind roll-tells, 0
+              bind revision, resident.revision
 
   flex empty-resolver, like maybe project-resolver
     make none
@@ -2737,7 +2754,7 @@ task write-daemon-descriptors, mark private
   firm serialized, '{daemon-json-stringify(payload)}\n'
 
   # Write JSON metadata ONLY to `.base/@fate/code/daemon.json`
-  # so `.base/@fate/daemon.sock` stays reserved exclusively for
+  # so `.base/@fate/code/daemon.sock` stays reserved exclusively for
   # the real Unix domain socket.
   write-descriptor-file
     bind target-path, legacy-path
@@ -3120,7 +3137,7 @@ task daemon-idle-check-interval, mark private
   back interval
 
 # Start the resident loopback HTTP workspace daemon and publish
-# discovery descriptors to `.base/@fate/daemon.sock` and
+# discovery descriptors to `.base/@fate/code/daemon.sock` and
 # `.base/@fate/code/daemon.json`.
 task start-workspace-daemon-http, mark async
   take root, like text
@@ -3451,11 +3468,67 @@ task run-workspace-daemon-stdio, mark async
 
     daemon-write-stdout('{final-reply}\n')
 
+task run-workspace-daemon-resident
+  mark private
+  mark async
+  take root, like text
+  take port, like number
+  take idle-milliseconds, like number
+  take maximum-hot-trees, like number
+
+  firm handle
+    start-workspace-daemon-http
+      bind root
+      bind port
+      bind host, '127.0.0.1'
+      bind idle-milliseconds
+      bind maximum-hot-trees
+
+  fork
+    mark unsafe
+    firm uds-started
+      start-daemon-socket-server(handle.database.resident, wait true)
+
+    sift uds-started
+      case okay
+        take value, name socket-server
+
+        daemon-write-stderr 'fate workspace daemon listening on unix://{socket-server.socket-path} and 127.0.0.1:{handle.port}\n'
+
+        run-daemon-socket-server-loop
+          bind socket-server
+          bind idle-milliseconds
+          bind poll-milliseconds, 500
+          wait true
+
+        firm shutdown-http, handle.close
+
+        shutdown-http(wait true)
+
+      case error
+        take value, name uds-error
+
+        firm shutdown-on-error, handle.close
+
+        shutdown-on-error(wait true)
+
+        case is-equal(daemon-index-of(uds-error, 'already active'), -1)
+          daemon-write-stderr 'fate workspace daemon failed to bind unix socket: {uds-error}\n'
+
+  halt take
+    take problem
+
+    firm shutdown-on-crash, handle.close
+
+    shutdown-on-crash(wait true)
+    back
+
 # CLI entry point for `fate serve daemon`:
 #
 # - `--stdio`: newline-delimited JSON-RPC 2.0 over stdin/stdout.
-# - Default: continuous OS file watcher (40 ms debounce) + real
-#   Unix domain socket `.base/@fate/daemon.sock` + loopback HTTP
+# - Default: exclusive OS lock at `.base/@fate/code/daemon.lock`,
+#   continuous OS file watcher (40 ms debounce), Unix domain
+#   socket `.base/@fate/code/daemon.sock`, and loopback HTTP
 #   compatibility server with metadata in `.base/@fate/code/daemon.json`.
 task run-workspace-daemon, mark async
   take root, like text
@@ -3472,40 +3545,36 @@ task run-workspace-daemon, mark async
     case stdio
       run-workspace-daemon-stdio(root, maximum-hot-trees)
     miss
-      firm handle
-        start-workspace-daemon-http
-          bind root
-          bind port
-          bind host, '127.0.0.1'
-          bind idle-milliseconds
-          bind maximum-hot-trees
+      firm lock-status, acquire-daemon-instance-lock(root)
 
-      firm uds-started
-        start-daemon-socket-server(handle.database.resident, wait true)
+      sift lock-status
+        case already-active
+          back
 
-      sift uds-started
-        case okay
-          take value, name socket-server
-
-          daemon-write-stderr 'fate workspace daemon listening on unix://{socket-server.socket-path} and 127.0.0.1:{handle.port}\n'
-
-          run-daemon-socket-server-loop
-            bind socket-server
-            bind idle-milliseconds
-            bind poll-milliseconds, 500
-            wait true
-
-          firm shutdown-http, handle.close
-
-          shutdown-http(wait true)
-
-        case error
-          take value, name uds-error
+        case acquired
+          take lock, name held-lock
 
           fork
-            case is-above(daemon-index-of(uds-error, 'already active'), -1)
-              firm duplicate-close, handle.close
+            mark unsafe
+            run-workspace-daemon-resident
+              bind root
+              bind port
+              bind idle-milliseconds
+              bind maximum-hot-trees
+              wait true
 
-              duplicate-close(wait true)
-            miss
-              daemon-write-stderr 'fate workspace daemon listening on 127.0.0.1:{handle.port} (UDS fallback: {uds-error})\n'
+            release-daemon-instance-lock(held-lock)
+
+          halt take
+            take problem
+
+            release-daemon-instance-lock(held-lock)
+            back
+
+        case unavailable
+          run-workspace-daemon-resident
+            bind root
+            bind port
+            bind idle-milliseconds
+            bind maximum-hot-trees
+            wait true

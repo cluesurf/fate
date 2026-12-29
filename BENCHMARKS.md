@@ -9,10 +9,11 @@ Reproducible benchmark methodology, known performance tradeoffs, suite inventory
 3. **Safe Rust bounds and overflow checks.** Generated Rust compiles as safe code through Rust's borrow checker, retains bounds checks unless statically discharged by refinement and range proofs, and emits checked signed integer overflow guards (`checked_*`) rather than silent wrapping or unrestricted raw pointer arithmetic.
 4. **Short-lived script startup on Node.js.** Small command-line scripts executed under `--environment node` pay V8 isolate and module-loader startup latency on every process spawn compared to tiny static C binaries. Compiling with `--environment rust` removes V8 startup overhead at run time, at the cost of ahead-of-time compilation before execution.
 5. **Cross-target parity over target-specific micro-tuning.** Single-file zero-manifest scripts and a shared standard library keep identical semantics across Rust, TypeScript, Swift, and Kotlin, including uniform overflow trapping and deterministic integer arithmetic. Programs that rely on platform-exclusive memory layouts or unchecked wrapping trade away that cross-target parity when tuned by hand.
+6. **Binary size against minimal `libc`-only C binaries.** Native Fate binaries include Rust standard-library formatting and unwind tables (`panic = "unwind"` for safe C ABI panic catching), producing larger executables than hand-stripped C programs linked only against `libc`.
 
 ## Methodology and Reproducibility
 
-Benchmark runs in this repository follow fail-closed rules implemented in [`task/bench-receipts.mjs`](./task/bench-receipts.mjs), [`task/bench.fate`](./task/bench.fate), and [`deck/test/code/bench/receipts.fate`](./deck/test/code/bench/receipts.fate).
+Benchmark runs in this repository follow fail-closed rules implemented in [`task/bench-receipts.mjs`](./task/bench-receipts.mjs), [`task/bench.fate`](./task/bench.fate), [`deck/benchmark/code/receipt-check.fate`](./deck/benchmark/code/receipt-check.fate), and [`deck/test/code/bench/receipts.fate`](./deck/test/code/bench/receipts.fate).
 
 - **Interleaved ABAB rounds.** Comparing two targets alternates execution order on every measured round (`A, B`, then `B, A`, repeating). Comparing three or more targets rotates the starting target cyclically on each round to cancel thermal throttling and OS scheduling drift.
 - **Warmup discard.** Every target executes `--warmup <count>` untimed warmup iterations (default `1`) before measured timing starts so JIT compilers, dynamic linkers, and filesystem caches settle.
@@ -81,7 +82,7 @@ node task/bench-receipts.mjs \
   --output tmp/receipt-all.json
 ```
 
-Verify an existing receipt file offline (checks `schema`, `receipt_sha256`, cross-target `stdout_sha256` equality, and zero privacy leaks):
+Verify an existing receipt file offline (checks `schema`, `binary_sha256` presence, `receipt_sha256`, cross-target `stdout_sha256` parity, 10x liveness linearity, and zero privacy leaks). Both the CLI script and the pure-Fate validator [`deck/benchmark/code/receipt-check.fate`](./deck/benchmark/code/receipt-check.fate) enforce the same fail-closed receipt invariants:
 
 ```sh
 node task/bench-receipts.mjs --verify-checksums tmp/receipt-all.json
@@ -148,9 +149,12 @@ Every run emits a JSON document matching the structure below. Numeric timing fie
         "node": {
           "status": "planned | passed | failed | skipped",
           "compiler_flags": ["fate build --emit node", "node --experimental-strip-types"],
+          "binary_sha256": null,
           "compile_milliseconds": null,
           "check_stdout_sha256": null,
           "timed_stdout_sha256": null,
+          "base_nanoseconds": null,
+          "ten_x_nanoseconds": null,
           "samples_nanoseconds": [],
           "minimum_milliseconds": null,
           "median_milliseconds": null,
@@ -165,9 +169,12 @@ Every run emits a JSON document matching the structure below. Numeric timing fie
             "fate build --emit rust --monolith",
             "rustc --edition 2021 -A warnings -C opt-level=3 -C codegen-units=1 -C panic=unwind"
           ],
+          "binary_sha256": null,
           "compile_milliseconds": null,
           "check_stdout_sha256": null,
           "timed_stdout_sha256": null,
+          "base_nanoseconds": null,
+          "ten_x_nanoseconds": null,
           "samples_nanoseconds": [],
           "minimum_milliseconds": null,
           "median_milliseconds": null,

@@ -110,7 +110,7 @@ mod prompt {
         type Output = std::io::Result<usize>;
         fn poll(
             self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
+            _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<usize>> {
             let this = self.get_mut();
             loop {
@@ -126,7 +126,6 @@ mod prompt {
                         // the loop waits on standard input beside every other descriptor, a hand-back and the next
                         // timer, and this read asks again on the round after it wakes
                         crate::__term_wait_ready(0, false);
-                        cx.waker().wake_by_ref();
                         return std::task::Poll::Pending;
                     }
                     if ready < 0 {

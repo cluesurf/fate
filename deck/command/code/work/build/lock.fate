@@ -1,0 +1,633 @@
+# Exclusive workspace `.building` build lock with PID/stale-lock
+# detection, clean LIFO stack release, and scoped execution guard
+# so concurrent `fate build` runs wait or refuse cleanly instead
+# of corrupting artifacts.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name build-lock-bytes-from-text
+  find length, name build-lock-bytes-length
+
+load @fate/base/clock
+  find sleep, name build-lock-sleep
+
+load @fate/base/file/blocking
+  find exists, name build-lock-path-exists
+  find try-read, name build-lock-try-read
+
+load @fate/base/file/create
+  find make-folder, name build-lock-make-folder
+  find write-new, name build-lock-write-new
+
+load @fate/base/file/remove
+  find remove-all, name build-lock-remove-all
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name build-lock-path-join
+
+load @fate/base/process/current
+  find read, name build-lock-read-process
+
+load @fate/base/process/probe
+  find is-alive, name build-lock-process-alive
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find split, name build-lock-text-split
+  find starts-with, name build-lock-starts-with
+  find substring, name build-lock-substring
+  find trim, name build-lock-trim
+
+load @fate/base/time
+  find now-instant, name build-lock-now-instant
+
+# Parsed ownership metadata stored inside a workspace `.building`
+# lock file.
+form build-lock-owner
+  link process-identifier, like number
+  link acquired-at-milliseconds, like number
+  link workspace-root, like text
+  link alive, like boolean
+
+# Configuration governing exclusive workspace build-lock
+# acquisition, stale-lock reclamation, and retry waits.
+form build-lock-options
+  link stale-after-milliseconds, like number
+    fall 300000
+
+  link reclaim-stale, like boolean
+    fall true
+
+  link maximum-wait-attempts, like number
+    fall 0
+
+  link poll-interval-milliseconds, like number
+    fall 25
+
+# Active exclusive lock handle for one workspace root.
+form workspace-build-lock, mark shared
+  link workspace-root, like text
+  link lock-path, like text
+  link owner-process-identifier, like number
+  link acquired-at-milliseconds, like number
+  link released, like boolean
+    fall false
+
+# Structured error returned when acquiring or releasing a
+# workspace build lock fails.
+form build-lock-error
+  case lock-busy
+    link lock-path, like text
+    link owner-process-identifier, like number
+    link reason, like text
+  case lock-stale-reclaim-failed
+    link lock-path, like text
+    link owner-process-identifier, like number
+    link reason, like text
+  case lock-io-failure
+    link lock-path, like text
+    link reason, like text
+  case lock-already-released
+    link lock-path, like text
+
+  task describe
+    take self
+    like text
+
+    sift self
+      case lock-busy
+        back '{self.lock-path}: busy (pid {self.owner-process-identifier}): {self.reason}'
+      case lock-stale-reclaim-failed
+        back '{self.lock-path}: stale reclaim failed (pid {self.owner-process-identifier}): {self.reason}'
+      case lock-io-failure
+        back '{self.lock-path}: {self.reason}'
+      case lock-already-released
+        back '{self.lock-path}: lock already released'
+
+# LIFO stack of acquired workspace build locks guaranteeing
+# reverse-order cleanup on scope exit.
+form build-lock-stack, mark shared
+  link locks, like list workspace-build-lock
+
+# ---- Private parsing and cleanup helpers ----
+
+task parse-decimal-number, mark private
+  take raw-text, like text
+  like maybe, like number
+
+  firm cleaned, build-lock-trim(raw-text)
+  firm raw-bytes, build-lock-bytes-from-text(cleaned)
+  firm total, build-lock-bytes-length(raw-bytes)
+
+  case is-same(total, 0)
+    back make none
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    fall subtract(total, index)
+
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index
+        bind fallback, 0
+
+    case or(is-below(octet, 48), is-above(octet, 57))
+      back make none
+
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  back make some, accumulator
+
+task remove-lock-path-quietly, mark private
+  take lock-path, like text
+  like boolean
+
+  fork
+    mark unsafe
+    build-lock-remove-all(lock-path)
+    back true
+
+  halt take
+    take ignored
+    back false
+
+task format-build-lock-payload, mark private
+  take process-identifier, like number
+  take acquired-at-milliseconds, like number
+  take workspace-root, like text
+  like text
+
+  back 'pid={process-identifier}\nacquired_at={acquired-at-milliseconds}\nworkspace={workspace-root}\n'
+
+# ---- Public lock inspection, acquisition, and LIFO release ----
+
+# Canonical `.building` lock file path for `workspace-root`.
+task build-lock-path
+  take workspace-root, like text
+  like text
+
+  back build-lock-path-join(workspace-root, '.building')
+
+# Parse PID, timestamp, workspace root, and OS liveness from
+# raw `.building` file contents.
+task parse-build-lock-metadata
+  take raw-text, like text
+  like maybe, like build-lock-owner
+
+  firm cleaned, build-lock-trim(raw-text)
+
+  case is-absent(cleaned)
+    back make none
+
+  flex parsed-process-identifier, 0
+  flex has-process-identifier, false
+  flex parsed-timestamp, 0
+  flex parsed-workspace, ''
+
+  walk build-lock-text-split(cleaned, '\n')
+    take line
+
+    firm trimmed-line, build-lock-trim(line)
+
+    case build-lock-starts-with(trimmed-line, 'pid=')
+      firm raw-value, build-lock-substring(trimmed-line, 4)
+
+      sift parse-decimal-number(raw-value)
+        case some
+          take value
+          save parsed-process-identifier, value
+          save has-process-identifier, true
+        case none
+          void
+
+    case build-lock-starts-with(trimmed-line, 'acquired_at=')
+      firm raw-value, build-lock-substring(trimmed-line, 12)
+
+      sift parse-decimal-number(raw-value)
+        case some
+          take value
+          save parsed-timestamp, value
+        case none
+          void
+
+    case build-lock-starts-with(trimmed-line, 'workspace=')
+      save parsed-workspace, build-lock-substring(trimmed-line, 10)
+
+  case not(has-process-identifier)
+    back make none
+
+  firm alive, build-lock-process-alive(parsed-process-identifier)
+
+  firm owner
+    make build-lock-owner
+      bind process-identifier, parsed-process-identifier
+      bind acquired-at-milliseconds, parsed-timestamp
+      bind workspace-root, parsed-workspace
+      bind alive
+
+  back make some, owner
+
+# Inspect the current `.building` lock file for `workspace-root`.
+task inspect-workspace-build-lock
+  take workspace-root, like text
+  like maybe, like build-lock-owner
+
+  firm lock-path, build-lock-path(workspace-root)
+
+  sift build-lock-try-read(lock-path)
+    case none
+      back make none
+    case some
+      take raw-text
+      back parse-build-lock-metadata(raw-text)
+
+# Return true when a `.building` lock exists and its recorded
+# owner PID is dead, unreadable, or older than
+# `stale-after-milliseconds`.
+task is-workspace-build-lock-stale
+  take workspace-root, like text
+  take now-milliseconds, like number
+    fall 0
+  take stale-after-milliseconds, like number
+    fall 300000
+  like boolean
+
+  firm lock-path, build-lock-path(workspace-root)
+
+  case not(build-lock-path-exists(lock-path))
+    back false
+
+  flex clock-now, now-milliseconds
+
+  case is-maximum(clock-now, 0)
+    save clock-now, build-lock-now-instant().to-epoch-milliseconds()
+
+  sift inspect-workspace-build-lock(workspace-root)
+    case none
+      back true
+
+    case some
+      take owner
+
+      case or(is-maximum(owner.process-identifier, 0), not(owner.alive))
+        back true
+
+      case
+        and
+          is-above(stale-after-milliseconds, 0)
+          is-above(owner.acquired-at-milliseconds, 0)
+          is-above(subtract(clock-now, owner.acquired-at-milliseconds), stale-after-milliseconds)
+
+        back true
+
+      back false
+
+# Remove a verified stale `.building` lock file. Refuses fail-closed
+# with `lock-busy` when a live build process holds the lock.
+task reclaim-stale-workspace-build-lock
+  take workspace-root, like text
+  take now-milliseconds, like number
+    fall 0
+  take stale-after-milliseconds, like number
+    fall 300000
+  like result boolean, build-lock-error
+
+  firm lock-path, build-lock-path(workspace-root)
+
+  case not(build-lock-path-exists(lock-path))
+    back make okay, false
+
+  firm stale
+    is-workspace-build-lock-stale
+      bind workspace-root
+      bind now-milliseconds
+      bind stale-after-milliseconds
+
+  case not(stale)
+    flex live-identifier, 0
+
+    sift inspect-workspace-build-lock(workspace-root)
+      case some
+        take owner
+        save live-identifier, owner.process-identifier
+      case none
+        void
+
+    back
+      make error
+        bind value
+          make build-lock-error.lock-busy
+            bind lock-path
+            bind owner-process-identifier, live-identifier
+            bind reason, 'active build process still holds workspace lock'
+
+  flex dead-identifier, 0
+
+  sift inspect-workspace-build-lock(workspace-root)
+    case some
+      take owner
+      save dead-identifier, owner.process-identifier
+    case none
+      void
+
+  case remove-lock-path-quietly(lock-path)
+    back make okay, true
+
+  back
+    make error
+      bind value
+        make build-lock-error.lock-stale-reclaim-failed
+          bind lock-path
+          bind owner-process-identifier, dead-identifier
+          bind reason, 'unable to remove stale .building lock file'
+
+# Attempt a single atomic exclusive acquisition of the workspace
+# `.building` lock using `O_CREAT | O_EXCL` (`write-new`).
+task try-acquire-workspace-build-lock
+  take workspace-root, like text
+  take options, like build-lock-options
+    fall make build-lock-options
+  like result workspace-build-lock, build-lock-error
+
+  firm cleaned-root, build-lock-trim(workspace-root)
+
+  case is-absent(cleaned-root)
+    back
+      make error
+        bind value
+          make build-lock-error.lock-io-failure
+            bind lock-path, '.building'
+            bind reason, 'workspace root cannot be empty'
+
+  firm lock-path, build-lock-path(cleaned-root)
+  firm current-process-identifier, build-lock-read-process().id
+  firm acquired-at, build-lock-now-instant().to-epoch-milliseconds()
+
+  firm payload
+    format-build-lock-payload
+      bind process-identifier, current-process-identifier
+      bind acquired-at-milliseconds, acquired-at
+      bind workspace-root, cleaned-root
+
+  fork
+    mark unsafe
+    build-lock-make-folder(cleaned-root)
+
+  halt take
+    take problem
+
+    back
+      make error
+        bind value
+          make build-lock-error.lock-io-failure
+            bind lock-path
+            bind reason, problem.note
+
+  flex created, false
+
+  fork
+    mark unsafe
+    save created, build-lock-write-new(lock-path, payload)
+
+  halt take
+    take problem
+
+    back
+      make error
+        bind value
+          make build-lock-error.lock-io-failure
+            bind lock-path
+            bind reason, problem.note
+
+  case created
+    back
+      make okay
+        bind value
+          make workspace-build-lock
+            bind workspace-root, cleaned-root
+            bind lock-path
+            bind owner-process-identifier, current-process-identifier
+            bind acquired-at-milliseconds, acquired-at
+            bind released, false
+
+  case options.reclaim-stale
+    firm reclaimed
+      reclaim-stale-workspace-build-lock
+        bind workspace-root, cleaned-root
+        bind now-milliseconds, acquired-at
+        bind stale-after-milliseconds, options.stale-after-milliseconds
+
+    sift reclaimed
+      case okay
+        take value, name removed-stale
+
+        case removed-stale
+          flex retried, false
+
+          fork
+            mark unsafe
+            save retried, build-lock-write-new(lock-path, payload)
+
+          halt take
+            take problem
+
+            back
+              make error
+                bind value
+                  make build-lock-error.lock-io-failure
+                    bind lock-path
+                    bind reason, problem.note
+
+          case retried
+            back
+              make okay
+                bind value
+                  make workspace-build-lock
+                    bind workspace-root, cleaned-root
+                    bind lock-path
+                    bind owner-process-identifier, current-process-identifier
+                    bind acquired-at-milliseconds, acquired-at
+                    bind released, false
+
+      case error
+        void
+
+  flex holder-identifier, 0
+
+  sift inspect-workspace-build-lock(cleaned-root)
+    case some
+      take owner
+      save holder-identifier, owner.process-identifier
+    case none
+      void
+
+  back
+    make error
+      bind value
+        make build-lock-error.lock-busy
+          bind lock-path
+          bind owner-process-identifier, holder-identifier
+          bind reason, 'concurrent build already holds workspace .building lock'
+
+# Acquire the exclusive workspace `.building` lock asynchronously,
+# waiting up to `options.maximum-wait-attempts` retries before
+# refusing cleanly with `lock-busy`.
+task acquire-workspace-build-lock, mark async
+  take workspace-root, like text
+  take options, like build-lock-options
+    fall make build-lock-options
+  like result workspace-build-lock, build-lock-error
+
+  flex attempt, 0
+  flex poll-milliseconds, options.poll-interval-milliseconds
+
+  case is-below(poll-milliseconds, 1)
+    save poll-milliseconds, 1
+
+  walk case, is-maximum(attempt, options.maximum-wait-attempts)
+    firm acquired, try-acquire-workspace-build-lock(workspace-root, options)
+
+    sift acquired
+      case okay
+        back acquired
+
+      case error
+        take value, name failure
+
+        sift failure
+          case lock-busy
+            case is-same(attempt, options.maximum-wait-attempts)
+              back make error, failure
+
+            build-lock-sleep(poll-milliseconds, wait true)
+          miss
+            back make error, failure
+
+    save attempt, add(attempt, 1)
+
+  back try-acquire-workspace-build-lock(workspace-root, options)
+
+# Release an active workspace `.building` lock handle safely,
+# verifying ownership before removing the lock file.
+task release-workspace-build-lock
+  take lock-handle, like workspace-build-lock
+  like result boolean, build-lock-error
+
+  case lock-handle.released
+    back
+      make error
+        bind value
+          make build-lock-error.lock-already-released
+            bind lock-path, lock-handle.lock-path
+
+  save lock-handle.released, true
+
+  flex owner-matches, true
+
+  sift inspect-workspace-build-lock(lock-handle.workspace-root)
+    case some
+      take owner
+
+      case is-different(owner.process-identifier, lock-handle.owner-process-identifier)
+        save owner-matches, false
+    case none
+      void
+
+  case owner-matches
+    remove-lock-path-quietly(lock-handle.lock-path)
+
+  back make okay, true
+
+# Create an empty LIFO lock stack for nested or multi-workspace
+# builds.
+task make-build-lock-stack
+  like build-lock-stack
+
+  flex empty-locks, like list workspace-build-lock
+    make list
+
+  back
+    make build-lock-stack
+      bind locks, empty-locks
+
+# Push an acquired lock handle onto a LIFO release stack.
+task push-build-lock
+  take stack, like build-lock-stack
+  take lock-handle, like workspace-build-lock
+
+  stack.locks.push(lock-handle)
+
+# Release all locks in `stack` in strict reverse (LIFO) order,
+# returning the ordered list of released lock paths.
+task release-build-locks-lifo
+  take stack, like build-lock-stack
+  like list text
+
+  flex released-paths, like list text
+    make list
+
+  walk case, is-above(stack.locks.length, 0)
+    fall stack.locks.length
+
+    firm last-index, subtract(stack.locks.length, 1)
+    firm lock-handle, stack.locks.get(last-index)
+
+    stack.locks.pop()
+    release-workspace-build-lock(lock-handle)
+    released-paths.push(lock-handle.lock-path)
+
+  back released-paths
+
+# Acquire the exclusive workspace `.building` lock, execute
+# `work(lock-handle)`, and guarantee release on both normal
+# return and raised failures.
+task with-workspace-build-lock
+  suit output
+  take workspace-root, like text
+  take options, like build-lock-options
+  take work
+    like task
+      take lock-handle, like workspace-build-lock
+      like output
+  like result output, build-lock-error
+
+  firm acquired, try-acquire-workspace-build-lock(workspace-root, options)
+
+  sift acquired
+    case error
+      take value, name failure
+      back make error, failure
+
+    case okay
+      take value, name held-lock
+
+      fork
+        mark unsafe
+        firm value, work(held-lock)
+        release-workspace-build-lock(held-lock)
+        back make okay, value
+
+      halt take
+        take problem
+
+        release-workspace-build-lock(held-lock)
+
+        back
+          make error
+            bind value
+              make build-lock-error.lock-io-failure
+                bind lock-path, held-lock.lock-path
+                bind reason, problem.note

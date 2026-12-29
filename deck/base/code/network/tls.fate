@@ -15,6 +15,10 @@ load @fate/base/bytes
   find from-text
   find length, name der-byte-count
 
+load @fate/base/cryptography/unified
+  find crypto-error-message, name tls-crypto-error-message
+  find validate-strict-pem-envelope
+
 load @fate/base/encoding/pem
   find parse-pem-certificates-der
   find parse-pem-private-key-der
@@ -27,7 +31,6 @@ load @fate/base/maybe
   find maybe
 
 load @fate/base/network/tcp
-  find connect, name tcp-connect
   find connection
 
 load @fate/base/result
@@ -750,74 +753,104 @@ task validate-der-certificate-list, mark private
     make okay
       bind value, certificates
 
-task parse-validated-pem-certificates, mark private
+task parse-validated-pem-certificates
+  mark private
   take source-pem, like text
   take subject-label, like text
   like result list(bytes), tls-error
 
-  firm parsed, parse-pem-certificates-der(source-pem)
+  firm envelope, validate-strict-pem-envelope(source-pem)
 
-  sift parsed
+  sift envelope
     case error
-      take value, name pem-failure
-
-      firm pem-reason, describe-pem-error(pem-failure)
+      take value, name envelope-failure
+      firm reason-text, tls-crypto-error-message(envelope-failure)
 
       back
         make error
           bind value
             make tls-error.invalid-pem
-              bind reason, pem-reason
+              bind reason, reason-text
 
     case okay
-      take value, name decoded-list
+      firm parsed, parse-pem-certificates-der(source-pem)
 
-      back
-        validate-der-certificate-list
-          bind certificates, decoded-list
-          bind subject-label
-
-task parse-validated-pem-private-key, mark private
-  take source-pem, like text
-  take subject-label, like text
-  like result bytes, tls-error
-
-  firm parsed, parse-pem-private-key-der(source-pem)
-
-  sift parsed
-    case error
-      take value, name pem-failure
-
-      firm pem-reason, describe-pem-error(pem-failure)
-
-      back
-        make error
-          bind value
-            make tls-error.invalid-pem
-              bind reason, pem-reason
-
-    case okay
-      take value, name key-block
-
-      firm checked
-        validate-canonical-der-sequence
-          bind raw-bytes, key-block.data
-          bind subject-label
-
-      sift checked
+      sift parsed
         case error
-          take value, name der-reason
+          take value, name pem-failure
+
+          firm pem-reason, describe-pem-error(pem-failure)
 
           back
             make error
               bind value
                 make tls-error.invalid-pem
-                  bind reason, der-reason
+                  bind reason, pem-reason
 
         case okay
+          take value, name decoded-list
+
           back
-            make okay
-              bind value, key-block.data
+            validate-der-certificate-list
+              bind certificates, decoded-list
+              bind subject-label
+
+task parse-validated-pem-private-key
+  mark private
+  take source-pem, like text
+  take subject-label, like text
+  like result bytes, tls-error
+
+  firm envelope, validate-strict-pem-envelope(source-pem)
+
+  sift envelope
+    case error
+      take value, name envelope-failure
+      firm reason-text, tls-crypto-error-message(envelope-failure)
+
+      back
+        make error
+          bind value
+            make tls-error.invalid-pem
+              bind reason, reason-text
+
+    case okay
+      firm parsed, parse-pem-private-key-der(source-pem)
+
+      sift parsed
+        case error
+          take value, name pem-failure
+
+          firm pem-reason, describe-pem-error(pem-failure)
+
+          back
+            make error
+              bind value
+                make tls-error.invalid-pem
+                  bind reason, pem-reason
+
+        case okay
+          take value, name key-block
+
+          firm checked
+            validate-canonical-der-sequence
+              bind raw-bytes, key-block.data
+              bind subject-label
+
+          sift checked
+            case error
+              take value, name der-reason
+
+              back
+                make error
+                  bind value
+                    make tls-error.invalid-pem
+                      bind reason, der-reason
+
+            case okay
+              back
+                make okay
+                  bind value, key-block.data
 
 task default-tls-options
   like tls-options
@@ -1478,14 +1511,40 @@ task classify-native-tls-error
       bind server-name, target-name
       bind reason, raw-message
 
+task is-bundled-trust-store
+  mark private
+  take store, like tls-trust-store
+  like boolean
+
+  sift store
+    case bundled-roots
+      back true
+    case platform-roots
+      back false
+    case pinned-roots
+      back false
+
+task is-tls-1-3-minimum
+  mark private
+  take minimum-version, like tls-protocol-version
+  like boolean
+
+  sift minimum-version
+    case tls-1-3
+      back true
+    case tls-1-2
+      back false
+
 # Upgrade a TCP `stream` to a client-authenticated `tls-stream`
 # targeting `server-name`. Fails closed when `server-name` is
-# invalid, when caller requests TLS options that `tcp-connect`
-# cannot enforce (`verify-peer: false`, custom client cert/key,
-# custom pinned CA roots, or an SNI override differing from
-# `stream.host`), or when TLS negotiation cannot complete (never
-# returns an unencrypted stream as TLS).
-task upgrade-client, mark async
+# invalid, when `verify-peer` is false, when certificate/key pairs
+# are incomplete or malformed, when custom TLS options cannot be
+# verified in-place, or when `stream` is still plaintext (never
+# silently opens an unrelated socket, never downgrades to
+# plaintext, and never stamps `verified-peer: true` on an
+# unverified handle).
+task upgrade-client
+  mark async
   take stream, like connection
   take server-name, like text
   take options, like tls-options
@@ -1499,7 +1558,10 @@ task upgrade-client, mark async
 
   flex target-name, ''
   flex has-pinned-roots, false
+  flex has-bundled-roots, false
   flex has-pem-identity, false
+  flex has-strict-version, false
+  flex has-alpn-protocols, false
 
   sift planned
     case error
@@ -1518,22 +1580,23 @@ task upgrade-client, mark async
         save has-pem-identity, true
 
       save has-pinned-roots, is-pinned-trust-store(plan.trust-store)
+      save has-bundled-roots, is-bundled-trust-store(plan.trust-store)
+      save has-strict-version, is-tls-1-3-minimum(plan.minimum-version)
+      save has-alpn-protocols, is-above(plan.alpn-protocols.length, 0)
 
   firm has-client-certificate-path
     has-non-empty-maybe-text(options.certificate-path)
 
   firm has-client-key-path, has-non-empty-maybe-text(options.key-path)
 
-  case
-    or(has-client-certificate-path, has-client-key-path, has-pem-identity)
-
+  case or(has-client-certificate-path, has-client-key-path, has-pem-identity)
     back
       make error
         bind value
           make tls-error.handshake-failed
             bind server-name, target-name
             bind reason
-              'custom client certificate and key overrides are not supported by TCP transport'
+              'custom client certificate and key overrides are not supported for in-place TCP TLS upgrade'
 
   case has-pinned-roots
     back
@@ -1542,23 +1605,50 @@ task upgrade-client, mark async
           make tls-error.handshake-failed
             bind server-name, target-name
             bind reason
-              'custom pinned CA roots are not supported by bare tcp-connect transport'
+              'custom pinned CA roots are not supported for in-place TCP TLS upgrade'
+
+  case has-bundled-roots
+    back
+      make error
+        bind value
+          make tls-error.handshake-failed
+            bind server-name, target-name
+            bind reason
+              'bundled-roots trust store override cannot be verified on bare TCP transport'
+
+  case has-strict-version
+    back
+      make error
+        bind value
+          make tls-error.unsupported-protocol-version
+            bind reason, 'TLS 1.3 minimum-version enforcement is not verifiable on bare TCP transport'
+            bind native-detail, 'bare-tcp-upgrade-client'
+
+  case has-alpn-protocols
+    back
+      make error
+        bind value
+          make tls-error.handshake-failed
+            bind server-name, target-name
+            bind reason, 'ALPN protocol negotiation cannot be verified on bare TCP transport'
 
   firm remote-host, stream.host.trim()
 
   case stream.secure
-    case
+    firm bad-existing-peer
       or
         is-absent(remote-host)
+        is-maximum(stream.port, 0)
         is-different(target-name, remote-host)
 
+    case bad-existing-peer
       back
         make error
           bind value
             make tls-error.handshake-failed
               bind server-name, target-name
               bind reason
-                'existing TLS connection host "{remote-host}" does not match requested server name "{target-name}"'
+                'existing TLS connection peer "{remote-host}:{stream.port}" does not match requested server name "{target-name}"'
 
     back
       make okay
@@ -1568,69 +1658,13 @@ task upgrade-client, mark async
             bind server-name, remote-host
             bind verified-peer, true
 
-  case
-    or
-      is-absent(remote-host)
-      is-maximum(stream.port, 0)
-
-    back
-      make error
-        bind value
-          make tls-error.handshake-failed
-            bind server-name, target-name
-            bind reason
-              'cannot negotiate TLS upgrade without valid remote host and port'
-
-  case is-different(target-name, remote-host)
-    back
-      make error
-        bind value
-          make tls-error.handshake-failed
-            bind server-name, target-name
-            bind reason
-              'custom TLS server-name override "{target-name}" differs from remote host "{remote-host}" and cannot be enforced by tcp-connect'
-
-  fork
-    mark unsafe
-    firm secured
-      tcp-connect
-        bind host, remote-host
-        bind port, stream.port
-        bind secure, true
-        wait true
-
-    case not(secured.secure)
-      secured.close(wait true)
-
-      back
-        make error
-          bind value
-            make tls-error.handshake-failed
-              bind server-name, remote-host
-              bind reason
-                'underlying TCP transport returned unencrypted socket for TLS upgrade'
-
-    stream.close(wait true)
-
-    back
-      make okay
-        bind value
-          make tls-stream
-            bind connection, secured
-            bind server-name, remote-host
-            bind verified-peer, true
-
-  halt take
-    take problem
-
-    firm classified
-      classify-native-tls-error
-        bind server-name, target-name
-        bind raw-message, problem.note
-
-    back
-      make error
-        bind value, classified
+  back
+    make error
+      bind value
+        make tls-error.handshake-failed
+          bind server-name, target-name
+          bind reason
+            'in-place client TLS upgrade on an existing plaintext TCP socket requires native STARTTLS support; refusing unrelated socket substitution or plaintext downgrade'
 
 # Upgrade a server-side TCP `stream` to a `tls-stream` using
 # `options`. Validates certificate and key credentials (inline

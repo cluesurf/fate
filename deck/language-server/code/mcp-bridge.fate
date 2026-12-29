@@ -17,6 +17,7 @@ load @fate/base/file/blocking
   find exists, name disk-exists
   find read, name disk-read
   find resolve-real, name disk-real
+  find try-path-kind-name, name disk-path-kind
 
 load @fate/base/float
   find to-decimal
@@ -175,23 +176,13 @@ task normalize-clean-path, mark private
     case not(or(is-absent(segment), is-equal(segment, '.')))
       kept.push(segment)
 
-  flex output
-    fork
-      case is-absolute
-        '/'
-      miss
-        ''
+  firm joined, kept.join('/')
 
-  flex index, 0
-
-  walk case, is-below(index, kept.length)
-    case is-above(index, 0)
-      save output, '{output}/'
-
-    save output, '{output}{kept.get(index)}'
-    save index, add(index, 1)
-
-  back output
+  fork
+    case is-absolute
+      back '/{joined}'
+    miss
+      back joined
 
 # Return true when any slash-separated segment of `raw` is `..`.
 task has-parent-segment, mark private
@@ -209,26 +200,60 @@ task has-parent-segment, mark private
 
   back false
 
+# Return the parent directory of a normalized absolute path, or
+# empty text once at a top-level segment or root.
+task parent-directory-of, mark private
+  take normalized, like text
+  like text
+
+  firm parts, split(normalized, '/')
+  flex kept, like list text
+    make list
+
+  walk parts
+    take segment
+
+    case is-present(segment)
+      kept.push(segment)
+
+  case is-maximum(kept.length, 1)
+    back ''
+
+  flex parent-segments, like list text
+    make list
+  flex index, 0
+  firm limit, subtract(kept.length, 1)
+
+  walk case, is-below(index, limit)
+    parent-segments.push(kept.get(index))
+    save index, add(index, 1)
+
+  firm joined, parent-segments.join('/')
+  back '/{joined}'
+
 # Return true when normalized `candidate` is strictly equal to
 # `root` or nested beneath `root/` (defeating sibling-prefix
-# escapes such as `/tmp/repo2` against `/tmp/repo`).
+# escapes such as `/tmp/repo2` against `/tmp/repo` and rejecting
+# empty or unrestricted `/` roots).
 task is-within-root, mark private
   take root, like text
   take candidate, like text
   like boolean
 
-  case is-equal(root, '/')
-    back starts-with(candidate, '/')
+  case or(is-absent(root), is-equal(root, '/'))
+    back false
   case is-equal(candidate, root)
     back true
 
   back starts-with(candidate, '{root}/')
 
 # Confine `requested-path` strictly inside `workspace-root`.
-# Rejects empty paths, NUL bytes, any `..` traversal segment,
-# drive-letter escapes, absolute escapes outside
-# `workspace-root`, and sibling-prefix escapes (`/tmp/repo2` vs
-# `/tmp/repo`). Returns `some(normalized-path)` or `none`.
+# Rejects empty paths, NUL/control bytes, unrestricted `/` roots,
+# any `..` traversal segment, drive-letter or UNC `//` escapes,
+# absolute escapes outside `workspace-root`, sibling-prefix
+# escapes (`/tmp/repo2` vs `/tmp/repo`), and on-disk symlinks (or
+# symlinked ancestor directories) escaping `workspace-root`.
+# Returns `some(normalized-path)` or `none`.
 task confine-workspace-path
   take workspace-root, like text
   take requested-path, like text
@@ -247,12 +272,12 @@ task confine-workspace-path
 
   firm normalized-root, normalize-clean-path(workspace-root)
 
-  case not(starts-with(normalized-root, '/'))
+  case or(not(starts-with(normalized-root, '/')), is-equal(normalized-root, '/'))
     back make none
 
   firm unified-request, replace-all(requested-path, '\\', '/')
 
-  case has-drive-prefix(unified-request)
+  case or(has-drive-prefix(unified-request), starts-with(unified-request, '//'))
     back make none
 
   firm candidate
@@ -262,21 +287,63 @@ task confine-workspace-path
       miss
         normalize-clean-path('{normalized-root}/{unified-request}')
 
-  case is-within-root(normalized-root, candidate)
-    back make some, candidate
+  case not(is-within-root(normalized-root, candidate))
+    back make none
 
-  back make none
+  flex effective-root, normalized-root
+
+  case disk-exists(normalized-root)
+    fork
+      mark unsafe
+      save effective-root, normalize-clean-path(disk-real(normalized-root))
+    halt take
+      take problem
+      back make none
+
+  case or(is-absent(effective-root), is-equal(effective-root, '/'))
+    back make none
+
+  flex probe, candidate
+
+  walk case, is-within-root(normalized-root, probe)
+    firm probe-kind, disk-path-kind(probe)
+    firm probe-present, or(disk-exists(probe), is-equal(probe-kind, 'link'))
+
+    case probe-present
+      flex resolved-probe, ''
+
+      fork
+        mark unsafe
+        save resolved-probe, normalize-clean-path(disk-real(probe))
+      halt take
+        take problem
+        back make none
+
+      case not(is-within-root(effective-root, resolved-probe))
+        back make none
+
+      case is-equal(probe-kind, 'link')
+        save probe, parent-directory-of(probe)
+        turn next
+
+      save probe, ''
+      turn next
+
+    save probe, parent-directory-of(probe)
+
+  back make some, candidate
 
 # ---- Bridge constructor & analysis engine ----
 
 # Construct a fresh stateful MCP bridge confined to
-# `workspace-root`. An empty root stays empty so path
-# confinement fails closed rather than granting access to `/`.
+# `workspace-root`. An empty or unrestricted `/` root stays empty
+# so path confinement fails closed rather than granting access to
+# the filesystem root.
 task make-mcp-bridge
   take workspace-root, like text
   like mcp-bridge
 
-  firm normalized-root
+  flex normalized-root
     fork
       case
         or
@@ -287,6 +354,9 @@ task make-mcp-bridge
         ''
       miss
         normalize-clean-path(workspace-root)
+
+  case or(not(starts-with(normalized-root, '/')), is-equal(normalized-root, '/'))
+    save normalized-root, ''
 
   back
     make mcp-bridge

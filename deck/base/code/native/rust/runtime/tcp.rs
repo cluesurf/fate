@@ -192,7 +192,7 @@ mod tcp {
         type Output = std::io::Result<T>;
         fn poll(
             self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
+            _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<T>> {
             let this = self.get_mut();
             loop {
@@ -200,7 +200,6 @@ mod tcp {
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         wait(this.fd, this.write, &mut this.tries);
-                        cx.waker().wake_by_ref();
                         return std::task::Poll::Pending;
                     }
                     answer => {
@@ -225,6 +224,7 @@ mod tcp {
     // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(_fd: i32, _write: bool, tries: &mut u32) {
+        crate::__fate_mark_reactor_wait();
         let quiet = if *tries == 0 {
             0
         } else {

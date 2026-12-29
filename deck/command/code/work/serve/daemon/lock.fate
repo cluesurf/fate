@@ -1,0 +1,209 @@
+# Single-instance workspace daemon lock at
+# `<project-root>/.base/@fate/code/daemon.lock`.
+#
+# Closes the startup TOCTOU race where concurrent CLI invocations
+# spawn multiple `fate serve daemon` processes that overwrite
+# `daemon.json` and unlink each other's live `daemon.sock`.
+#
+# Native Rust builds use kernel `flock(LOCK_EX | LOCK_NB)` with
+# `O_CLOEXEC` (released automatically by the OS even on `SIGKILL`).
+# Node builds use atomic `O_EXCL` lockfiles with dead-PID stale
+# lock reclamation.
+
+load @fate/base/file/blocking
+  find exists, name daemon-lock-file-exists
+
+load @fate/base/file/create
+  find make-folder, name daemon-lock-make-folder
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find directory, name daemon-lock-path-directory
+  find resolve-path, name daemon-lock-resolve-path
+
+load @fate/base/process/current
+  find is-single-executable, name daemon-lock-is-single-executable
+
+load @fate/base/system/lock
+  find file-lock
+  find inspect-lock-owner, name daemon-lock-inspect-owner
+  find is-lock-stale, name daemon-lock-is-stale
+  find lock-mode
+  find reclaim-stale-lock, name daemon-lock-reclaim-stale
+  find release-file-lock, name daemon-lock-release
+  find try-acquire-file-lock, name daemon-lock-try-acquire
+
+load @fate/command/work/small/home-folder
+  find project-home, name daemon-lock-project-home
+
+form daemon-lock-status
+  case acquired
+    link lock, like file-lock
+  case already-active
+  case unavailable
+
+# `<project-root>/.base/@fate/code/daemon.lock`
+task daemon-lock-path
+  take root, like text
+  like text
+
+  firm resolved-root, daemon-lock-resolve-path(root, '')
+  flex parts, like list text
+    make list
+
+  parts.push('daemon.lock')
+  back daemon-lock-project-home(resolved-root, parts)
+
+# Return true when a live workspace daemon currently holds
+# `<project-root>/.base/@fate/code/daemon.lock`.
+#
+# Does not create files in workspaces that have no lock file yet.
+# On native Rust binaries, probes with non-blocking `LOCK_SH` so
+# even the microsecond window before metadata is written is
+# detected and leftover files from exited processes never false-
+# positive. On Node, inspects the recorded owner PID liveness.
+task daemon-lock-is-active
+  take root, like text
+  like boolean
+
+  firm lock-path, daemon-lock-path(root)
+
+  case not(daemon-lock-file-exists(lock-path))
+    back false
+
+  case daemon-lock-is-single-executable()
+    firm probe
+      daemon-lock-try-acquire
+        bind path, lock-path
+        bind mode, make lock-mode.shared
+
+    sift probe
+      case okay
+        take value, name probe-lock
+
+        daemon-lock-release(probe-lock)
+        back false
+
+      case error
+        take value, name failure
+
+        sift failure
+          case busy
+            back true
+          miss
+            firm fallback-check, 0
+
+  sift daemon-lock-inspect-owner(lock-path)
+    case none
+      back false
+
+    case some
+      take value, name owner
+
+      back
+        and
+          is-above(owner.process-id, 0)
+          owner.alive
+
+# Acquire the exclusive workspace daemon lock before starting the
+# HTTP server, file watcher, or Unix domain socket listener.
+#
+# On native Rust (`flock`), `busy` is kernel proof that a live
+# daemon holds the lock, so we never unlink the file while busy.
+# On Node (`O_EXCL`), verified dead-PID lockfiles are reclaimed
+# once before retrying.
+task acquire-daemon-instance-lock
+  take root, like text
+  like daemon-lock-status
+
+  firm lock-path, daemon-lock-path(root)
+  firm parent-directory, daemon-lock-path-directory(lock-path)
+
+  fork
+    mark unsafe
+    daemon-lock-make-folder(parent-directory)
+
+  halt take
+    take ignored-problem
+
+    firm dropped, ignored-problem
+
+  firm attempt
+    daemon-lock-try-acquire
+      bind path, lock-path
+      bind mode, make lock-mode.exclusive
+
+  sift attempt
+    case okay
+      take value, name held-lock
+
+      back
+        make daemon-lock-status.acquired
+          bind lock, held-lock
+
+    case error
+      take value, name failure
+
+      sift failure
+        case busy
+          case
+            and
+              not(daemon-lock-is-single-executable())
+              daemon-lock-is-stale(lock-path)
+
+            firm reclaimed, daemon-lock-reclaim-stale(lock-path)
+
+            sift reclaimed
+              case okay
+                firm retry-attempt
+                  daemon-lock-try-acquire
+                    bind path, lock-path
+                    bind mode, make lock-mode.exclusive
+
+                sift retry-attempt
+                  case okay
+                    take value, name retry-lock
+
+                    back
+                      make daemon-lock-status.acquired
+                        bind lock, retry-lock
+
+                  case error
+                    take value, name retry-failure
+
+                    sift retry-failure
+                      case busy
+                        back make daemon-lock-status.already-active
+                      miss
+                        back make daemon-lock-status.unavailable
+
+              case error
+                back make daemon-lock-status.already-active
+
+          back make daemon-lock-status.already-active
+
+        miss
+          back make daemon-lock-status.unavailable
+
+# Release a held daemon instance lock without raising if it was
+# already released or its folder was cleaned up.
+task release-daemon-instance-lock
+  take held-lock, like file-lock
+  like boolean
+
+  fork
+    mark unsafe
+    firm released, daemon-lock-release(held-lock)
+
+    sift released
+      case okay
+        back true
+      case error
+        back false
+
+  halt take
+    take ignored-problem
+
+    back false

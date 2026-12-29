@@ -1,0 +1,559 @@
+# Pre-port Amdahl feasibility analyzer (`fate profile --worth-it`
+# and `fate port worth-it`).
+#
+# Parses V8 `--cpu-prof` JSON profiles and Python `cProfile`
+# text profiles, classifies compute vs I/O vs startup time,
+# computes the explicit Amdahl speedup ceiling `1 / (1 - share)`,
+# and honestly recommends `"Keep the original"` when startup or
+# I/O dominates.
+
+load @fate/base/file/blocking
+  find try-read, name port-worth-try-read
+
+load @fate/base/float
+  find to-decimal, name port-worth-to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item, name port-worth-json-item
+  find array-size, name port-worth-json-size
+  find as-number, name port-worth-json-as-number
+  find as-text, name port-worth-json-as-text
+  find format, name port-worth-json-format
+  find from-boolean, name port-worth-json-boolean
+  find from-number, name port-worth-json-number
+  find from-text, name port-worth-json-text
+  find get-field, name port-worth-json-field
+  find is-array, name port-worth-json-is-array
+  find is-object, name port-worth-json-is-object
+  find is-text, name port-worth-json-is-text
+  find json-kind, name port-worth-json-kind
+  find make-null, name port-worth-json-null
+  find make-object, name port-worth-json-object
+  find parse, name port-worth-json-parse
+  find set-field, name port-worth-json-set
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name port-worth-text-contains
+  find split, name port-worth-split
+  find starts-with, name port-worth-starts-with
+  find to-lower-case, name port-worth-lower
+  find trim, name port-worth-trim
+
+load @fate/base/text/number
+  find read-number, name port-worth-read-number
+  find to-fixed, name port-worth-to-fixed
+
+# ---- Public Forms ----
+
+form worth-it-report
+  link ok, like boolean
+  link profile-kind, like text
+  link total-milliseconds, like float
+  link compute-milliseconds, like float
+  link io-milliseconds, like float
+  link startup-milliseconds, like float
+  link compute-share, like float
+  link io-and-startup-share, like float
+  link amdahl-ceiling, like float
+  link recommendation, like text
+  link rationale, like text
+  link worth-porting, like boolean
+
+# ---- Core Amdahl Ceiling Calculation ----
+
+# Compute the explicit Amdahl speedup ceiling `1 / (1 - share)`
+# from compute, I/O, and startup durations and produce an honest
+# porting recommendation.
+task evaluate-amdahl-feasibility
+  take profile-kind, like text
+  take compute-milliseconds, like float
+  take io-milliseconds, like float
+  take startup-milliseconds, like float
+  like worth-it-report
+
+  flex safe-compute, compute-milliseconds
+  flex safe-io, io-milliseconds
+  flex safe-startup, startup-milliseconds
+
+  case is-below(safe-compute, 0.0)
+    save safe-compute, 0.0
+  case is-below(safe-io, 0.0)
+    save safe-io, 0.0
+  case is-below(safe-startup, 0.0)
+    save safe-startup, 0.0
+
+  firm total-milliseconds, add(safe-compute, add(safe-io, safe-startup))
+
+  case is-maximum(total-milliseconds, 0.0)
+    back
+      make worth-it-report
+        bind ok, false
+        bind profile-kind
+        bind total-milliseconds, 0.0
+        bind compute-milliseconds, 0.0
+        bind io-milliseconds, 0.0
+        bind startup-milliseconds, 0.0
+        bind compute-share, 0.0
+        bind io-and-startup-share, 1.0
+        bind amdahl-ceiling, 1.0
+        bind recommendation, 'Keep the original'
+        bind rationale, 'Profile has zero recorded execution time; cannot justify a port.'
+        bind worth-porting, false
+
+  firm compute-share, divide(safe-compute, total-milliseconds)
+  firm io-and-startup-share, subtract(1.0, compute-share)
+
+  flex amdahl-ceiling, 100.0
+
+  case is-above(io-and-startup-share, 0.01)
+    save amdahl-ceiling, divide(1.0, io-and-startup-share)
+
+  firm ceiling-text, port-worth-to-fixed(amdahl-ceiling, 2)
+  firm compute-percent, port-worth-to-fixed(multiply(compute-share, 100.0), 1)
+  firm io-percent, port-worth-to-fixed(multiply(io-and-startup-share, 100.0), 1)
+
+  flex recommendation, 'Keep the original'
+  flex rationale, ''
+  flex worth-porting, false
+
+  fork
+    case or(is-minimum(io-and-startup-share, 0.5), is-below(amdahl-ceiling, 2.0))
+      save recommendation, 'Keep the original'
+      save rationale
+        'I/O and startup consume {io-percent}% of total runtime (Amdahl ceiling {ceiling-text}x with only {compute-percent}% compute).'
+      save worth-porting, false
+    case is-below(amdahl-ceiling, 4.0)
+      save recommendation, 'Marginal: benchmark hot leaf first'
+      save rationale
+        'Compute share is {compute-percent}% (Amdahl ceiling {ceiling-text}x); measure real call-boundary overhead before porting.'
+      save worth-porting, false
+    miss
+      save recommendation, 'Port hot compute leaf to Fate'
+      save rationale
+        'Compute share is {compute-percent}% (Amdahl ceiling {ceiling-text}x); isolating the hot leaf unlocks substantial native speedup.'
+      save worth-porting, true
+
+  back
+    make worth-it-report
+      bind ok, true
+      bind profile-kind
+      bind total-milliseconds
+      bind compute-milliseconds, safe-compute
+      bind io-milliseconds, safe-io
+      bind startup-milliseconds, safe-startup
+      bind compute-share
+      bind io-and-startup-share
+      bind amdahl-ceiling
+      bind recommendation
+      bind rationale
+      bind worth-porting
+
+# ---- Frame Classification ----
+
+task classify-profile-frame, mark private
+  take function-name, like text
+  take source-url, like text
+  like text
+
+  firm lowered-name, port-worth-lower(function-name)
+  firm lowered-url, port-worth-lower(source-url)
+
+  case
+    or
+      is-same(lowered-name, '(idle)')
+      is-same(lowered-name, '(program)')
+      port-worth-text-contains(lowered-name, 'read')
+      port-worth-text-contains(lowered-name, 'write')
+      port-worth-text-contains(lowered-name, 'socket')
+      port-worth-text-contains(lowered-name, 'fetch')
+      port-worth-text-contains(lowered-name, 'sleep')
+      port-worth-text-contains(lowered-name, 'poll')
+      port-worth-text-contains(lowered-name, 'wait')
+      port-worth-text-contains(lowered-name, 'connect')
+      port-worth-text-contains(lowered-url, 'node:fs')
+      port-worth-text-contains(lowered-url, 'node:net')
+      port-worth-text-contains(lowered-url, 'node:http')
+      port-worth-text-contains(lowered-url, 'node:tls')
+      port-worth-text-contains(lowered-url, 'node:dns')
+      port-worth-text-contains(lowered-url, 'io.py')
+      port-worth-text-contains(lowered-url, 'ssl.py')
+
+    back 'io'
+
+  case
+    or
+      port-worth-text-contains(lowered-name, 'require')
+      port-worth-text-contains(lowered-name, 'import')
+      port-worth-text-contains(lowered-name, 'bootstrap')
+      port-worth-text-contains(lowered-url, 'node:internal/modules')
+      port-worth-text-contains(lowered-url, 'importlib')
+
+    back 'startup'
+
+  back 'compute'
+
+# ---- V8 `--cpu-prof` JSON Analyzer ----
+
+# Parse a V8 `--cpu-prof` JSON payload (`nodes`, `samples`,
+# `timeDeltas`) and evaluate Amdahl porting feasibility.
+task analyze-v8-cpu-profile
+  take raw-json, like text
+  like worth-it-report
+
+  flex parsed, port-worth-json-null()
+  flex parse-ok, false
+
+  fork
+    mark unsafe
+    save parsed, port-worth-json-parse(raw-json)
+    save parse-ok, true
+
+  halt take
+    take problem
+
+    save parse-ok, false
+
+  case or(not(parse-ok), not(port-worth-json-is-object(parsed)))
+    back
+      evaluate-amdahl-feasibility
+        bind profile-kind, 'v8-cpu-profile'
+        bind compute-milliseconds, 0.0
+        bind io-milliseconds, 0.0
+        bind startup-milliseconds, 0.0
+
+  # Index string node id -> frame bucket ('compute' | 'io' | 'startup')
+  # and sum optional `hitCount` weights as a fallback when `samples`
+  # and `timeDeltas` are omitted.
+  flex id-to-bucket, like hash text, text
+    make hash
+
+  flex hit-compute, 0.0
+  flex hit-io, 0.0
+  flex hit-startup, 0.0
+
+  firm nodes, port-worth-json-field(parsed, 'nodes')
+
+  case port-worth-json-is-array(nodes)
+    firm node-count, port-worth-json-size(nodes)
+    flex index, 0
+
+    walk case, is-below(index, node-count)
+      firm node-item, port-worth-json-item(nodes, index)
+
+      case port-worth-json-is-object(node-item)
+        firm id-field, port-worth-json-field(node-item, 'id')
+        firm frame-field, port-worth-json-field(node-item, 'callFrame')
+
+        flex fn-name, ''
+        flex fn-url, ''
+
+        case port-worth-json-is-object(frame-field)
+          firm name-field, port-worth-json-field(frame-field, 'functionName')
+          firm url-field, port-worth-json-field(frame-field, 'url')
+
+          case port-worth-json-is-text(name-field)
+            save fn-name, port-worth-json-as-text(name-field)
+
+          case port-worth-json-is-text(url-field)
+            save fn-url, port-worth-json-as-text(url-field)
+
+        firm bucket, classify-profile-frame(fn-name, fn-url)
+
+        case is-same(port-worth-json-kind(id-field), 'number')
+          firm id-text, port-worth-to-fixed(port-worth-json-as-number(id-field), 0)
+          id-to-bucket.set(id-text, bucket)
+
+        firm hit-field, port-worth-json-field(node-item, 'hitCount')
+
+        case is-same(port-worth-json-kind(hit-field), 'number')
+          firm hits, port-worth-json-as-number(hit-field)
+
+          fork
+            case is-same(bucket, 'io')
+              save hit-io, add(hit-io, hits)
+            case is-same(bucket, 'startup')
+              save hit-startup, add(hit-startup, hits)
+            miss
+              save hit-compute, add(hit-compute, hits)
+
+      save index, add(index, 1)
+
+  firm samples, port-worth-json-field(parsed, 'samples')
+  firm time-deltas, port-worth-json-field(parsed, 'timeDeltas')
+
+  flex compute-microseconds, 0.0
+  flex io-microseconds, 0.0
+  flex startup-microseconds, 0.0
+
+  case and(port-worth-json-is-array(samples), port-worth-json-is-array(time-deltas))
+    firm sample-count, port-worth-json-size(samples)
+    firm delta-count, port-worth-json-size(time-deltas)
+
+    flex count, sample-count
+
+    case is-below(delta-count, count)
+      save count, delta-count
+
+    flex index, 0
+
+    walk case, is-below(index, count)
+      firm sample-val, port-worth-json-item(samples, index)
+      firm delta-val, port-worth-json-item(time-deltas, index)
+
+      case
+        and
+          is-same(port-worth-json-kind(sample-val), 'number')
+          is-same(port-worth-json-kind(delta-val), 'number')
+
+        firm sample-id
+          port-worth-to-fixed(port-worth-json-as-number(sample-val), 0)
+
+        firm delta, port-worth-json-as-number(delta-val)
+        firm bucket, id-to-bucket.get-or(sample-id, 'compute')
+
+        fork
+          case is-same(bucket, 'io')
+            save io-microseconds, add(io-microseconds, delta)
+          case is-same(bucket, 'startup')
+            save startup-microseconds, add(startup-microseconds, delta)
+          miss
+            save compute-microseconds, add(compute-microseconds, delta)
+
+      save index, add(index, 1)
+
+  firm total-microseconds
+    add(compute-microseconds, add(io-microseconds, startup-microseconds))
+
+  case is-above(total-microseconds, 0.0)
+    back
+      evaluate-amdahl-feasibility
+        bind profile-kind, 'v8-cpu-profile'
+        bind compute-milliseconds, divide(compute-microseconds, 1000.0)
+        bind io-milliseconds, divide(io-microseconds, 1000.0)
+        bind startup-milliseconds, divide(startup-microseconds, 1000.0)
+
+  back
+    evaluate-amdahl-feasibility
+      bind profile-kind, 'v8-cpu-profile'
+      bind compute-milliseconds, hit-compute
+      bind io-milliseconds, hit-io
+      bind startup-milliseconds, hit-startup
+
+# ---- Python `cProfile` Text Analyzer ----
+
+task split-whitespace-columns, mark private
+  take raw-line, like text
+  like list text
+
+  firm pieces, port-worth-split(raw-line, ' ')
+
+  flex columns, like list text
+    make list
+
+  walk pieces
+    take piece
+
+    firm trimmed, port-worth-trim(piece)
+
+    case is-present(trimmed)
+      columns.push(trimmed)
+
+  back columns
+
+# Parse Python `cProfile` tabular output (`ncalls tottime percall
+# cumtime percall filename:lineno(function)`) and evaluate Amdahl
+# porting feasibility.
+task analyze-python-cprofile
+  take raw-text, like text
+  like worth-it-report
+
+  firm lines, port-worth-split(raw-text, '\n')
+  flex compute-seconds, 0.0
+  flex io-seconds, 0.0
+  flex startup-seconds, 0.0
+
+  walk lines
+    take raw-line
+
+    firm columns, split-whitespace-columns(raw-line)
+
+    case is-minimum(columns.length, 6)
+      firm tottime-maybe, port-worth-read-number(columns.get(1))
+
+      sift tottime-maybe
+        case none
+          firm skipped, 0
+        case some
+          take tottime-seconds
+
+          firm location, columns.get(5)
+          firm bucket, classify-profile-frame(location, location)
+
+          fork
+            case is-same(bucket, 'io')
+              save io-seconds, add(io-seconds, tottime-seconds)
+            case is-same(bucket, 'startup')
+              save startup-seconds, add(startup-seconds, tottime-seconds)
+            miss
+              save compute-seconds, add(compute-seconds, tottime-seconds)
+
+  back
+    evaluate-amdahl-feasibility
+      bind profile-kind, 'python-cprofile'
+      bind compute-milliseconds, multiply(compute-seconds, 1000.0)
+      bind io-milliseconds, multiply(io-seconds, 1000.0)
+      bind startup-milliseconds, multiply(startup-seconds, 1000.0)
+
+# Auto-detect and analyze a V8 `.cpuprofile` JSON file or Python
+# `cProfile` text file on disk.
+task analyze-profile-file
+  take profile-path, like text
+  like worth-it-report
+
+  sift port-worth-try-read(profile-path)
+    case none
+      back
+        evaluate-amdahl-feasibility
+          bind profile-kind, 'missing'
+          bind compute-milliseconds, 0.0
+          bind io-milliseconds, 0.0
+          bind startup-milliseconds, 0.0
+
+    case some
+      take content
+
+      firm trimmed, port-worth-trim(content)
+
+      case port-worth-starts-with(trimmed, '\{')
+        back analyze-v8-cpu-profile(trimmed)
+
+      back analyze-python-cprofile(content)
+
+# ---- JSON & Declarative `lace` Rendering ----
+
+task worth-it-report-to-json
+  take report, like worth-it-report
+  like unknown
+
+  flex root, port-worth-json-object()
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'ok'
+      bind field, port-worth-json-boolean(report.ok)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'profile_kind'
+      bind field, port-worth-json-text(report.profile-kind)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'total_milliseconds'
+      bind field, port-worth-json-number(report.total-milliseconds)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'compute_milliseconds'
+      bind field, port-worth-json-number(report.compute-milliseconds)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'io_milliseconds'
+      bind field, port-worth-json-number(report.io-milliseconds)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'startup_milliseconds'
+      bind field, port-worth-json-number(report.startup-milliseconds)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'compute_share'
+      bind field, port-worth-json-number(report.compute-share)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'io_and_startup_share'
+      bind field, port-worth-json-number(report.io-and-startup-share)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'amdahl_ceiling'
+      bind field, port-worth-json-number(report.amdahl-ceiling)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'worth_porting'
+      bind field, port-worth-json-boolean(report.worth-porting)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'recommendation'
+      bind field, port-worth-json-text(report.recommendation)
+
+  save root
+    port-worth-json-set
+      bind value, root
+      bind key, 'rationale'
+      bind field, port-worth-json-text(report.rationale)
+
+  back root
+
+lace worth-it-report-lace
+  mark private
+  mark indent, 2
+  take report, like worth-it-report
+  take compute-percent, like text
+  take io-percent, like text
+  take ceiling-text, like text
+
+  'Fate Pre-Port Feasibility ({report.profile-kind})'
+  line
+  'Compute share: {compute-percent}% | I/O + startup share: {io-percent}%'
+  line
+  'Amdahl speedup ceiling: {ceiling-text}x'
+  line
+  'Recommendation: {report.recommendation}'
+  line
+  'Rationale: {report.rationale}'
+  line
+
+task render-worth-it-report
+  take report, like worth-it-report
+  like text
+
+  firm compute-percent
+    port-worth-to-fixed(multiply(report.compute-share, 100.0), 1)
+
+  firm io-percent
+    port-worth-to-fixed(multiply(report.io-and-startup-share, 100.0), 1)
+
+  firm ceiling-text, port-worth-to-fixed(report.amdahl-ceiling, 2)
+
+  firm rendered
+    lace
+      worth-it-report-lace
+        bind report
+        bind compute-percent
+        bind io-percent
+        bind ceiling-text
+
+  back rendered

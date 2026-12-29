@@ -175,7 +175,7 @@ mod watch_file {
 
         fn poll(
             self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
+            _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<RawWatchEvent> {
             let this = self.get_mut();
             if this.watcher.shut.load(Ordering::SeqCst) {
@@ -212,6 +212,7 @@ mod watch_file {
                     }
                     #[cfg(not(unix))]
                     {
+                        crate::__fate_mark_reactor_wait();
                         // the first look again on the next round, then 50 us doubling up to QUIET_MOST
                         let quiet = if this.tries == 0 {
                             0
@@ -224,7 +225,6 @@ mod watch_file {
                             wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
                         });
                     }
-                    cx.waker().wake_by_ref();
                     std::task::Poll::Pending
                 }
             }
