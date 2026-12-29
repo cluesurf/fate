@@ -1,0 +1,501 @@
+# Declarative `lace` WGSL 8-byte tile-relative far-tree records
+# and two-pass 32-bit atomic compute micro-splat rasterizer
+# (`cs_far_pack_records`, `cs_far_splat_depth`,
+# `cs_far_splat_id`, `cs_far_resolve_color`) for trees
+# projecting under 2 pixels out to 12 km without requiring
+# 64-bit atomics.
+mark stable
+
+lace forest-far-points-wgsl-template
+  mark braces, 2
+
+  'struct ForestTreeGpu {'
+  line
+  indent 'pos_radius: vec4<f32>,', line, 'height_meta: vec4<f32>,', line
+  '};'
+  line
+  line
+  'struct FarTreeRecord {'
+  line
+  indent 'pos_packed: u32,', line, 'look_packed: u32,', line
+  '};'
+  line
+  line
+  'struct FarTileInfo {'
+  line
+  indent 'base_index: u32,'
+    line
+    'tree_count: u32,'
+    line
+    'origin_x: f32,'
+    line
+    'origin_z: f32,'
+    line
+    'y_base: f32,'
+    line
+    'y_scale: f32,'
+    line
+    'far_min_dist: f32,'
+    line
+    'max_radius: f32,'
+    line
+  '};'
+  line
+  line
+  'struct FarPointsUniform {'
+  line
+  indent 'view_proj: mat4x4<f32>,'
+    line
+    'cam_pos_focal: vec4<f32>,'
+    line
+    'viewport_params: vec4<f32>,'
+    line
+    'sun_dir_intensity: vec4<f32>,'
+    line
+    'sun_color_day: vec4<f32>,'
+    line
+    'fog_color_density: vec4<f32>,'
+    line
+    'tile_grid: vec4<f32>,'
+    line
+    'counts: vec4<u32>,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_far: FarPointsUniform;'
+  line
+  '@group(0) @binding(1) var<storage, read> all_trees: array<ForestTreeGpu>;'
+  line
+  '@group(0) @binding(2) var<storage, read_write> far_records: array<FarTreeRecord>;'
+  line
+  '@group(0) @binding(3) var<storage, read_write> tile_infos: array<FarTileInfo>;'
+  line
+  '@group(0) @binding(4) var<storage, read_write> depth_buf: array<atomic<u32>>;'
+  line
+  '@group(0) @binding(5) var<storage, read_write> winner_id_buf: array<atomic<u32>>;'
+  line
+  '@group(0) @binding(6) var t_far_color_out: texture_storage_2d<rgba16float, write>;'
+  line
+  line
+  'fn find_far_tile_index(tree_idx: u32, tile_count: u32) -> u32 {'
+  line
+  indent 'if (tile_count <= 1u) { return 0u; }'
+    line
+    'var lo: u32 = 0u;'
+    line
+    'var hi: u32 = tile_count - 1u;'
+    line
+    'for (var step_i: u32 = 0u; step_i < 16u; step_i = step_i + 1u) {'
+    line
+    indent 'if (lo >= hi) { break; }'
+      line
+      'let mid = (lo + hi + 1u) >> 1u;'
+      line
+      'if (tile_infos[mid].base_index <= tree_idx) {'
+      line
+      indent 'lo = mid;', line
+      '} else {'
+      line
+      indent 'hi = mid - 1u;', line
+      '}'
+      line
+    '}'
+    line
+    'return lo;'
+    line
+  '}'
+  line
+  line
+  'fn far_seed_unit(seed_q: u32) -> f32 {'
+  line
+  indent 'return f32(seed_q & 8191u) * (1.0 / 8191.0);', line
+  '}'
+  line
+  line
+  'fn in_far_field(proj_px: f32, seed_q: u32, handover_px: f32) -> bool {'
+  line
+  indent 'let jitter = 0.75 + 0.5 * far_seed_unit(seed_q);'
+    line
+    'let cutoff = max(handover_px, 0.5) * jitter;'
+    line
+    'return proj_px > 0.22 && proj_px <= cutoff;'
+    line
+  '}'
+  line
+  line
+  'fn unpack_far_position(rec: FarTreeRecord, tile: FarTileInfo) -> vec3<f32> {'
+  line
+  indent 'let tile_span = max(u_far.tile_grid.z, 64.0);'
+    line
+    'let xq = f32(rec.pos_packed & 2047u) * (1.0 / 2047.0);'
+    line
+    'let zq = f32((rec.pos_packed >> 11u) & 2047u) * (1.0 / 2047.0);'
+    line
+    'let yq = f32((rec.pos_packed >> 22u) & 1023u);'
+    line
+    'let wx = tile.origin_x + xq * tile_span;'
+    line
+    'let wz = tile.origin_z + zq * tile_span;'
+    line
+    'let wy = tile.y_base + yq * max(tile.y_scale, 0.05);'
+    line
+    'return vec3<f32>(wx, wy, wz);'
+    line
+  '}'
+  line
+  line
+  'fn unpack_far_height(look_packed: u32) -> f32 {'
+  line
+  indent 'let sq = f32((look_packed >> 19u) & 63u) * (1.0 / 63.0);'
+    line
+    'return mix(6.0, 34.0, sq);'
+    line
+  '}'
+  line
+  line
+  'fn species_far_albedo(species: u32, tint_u: f32) -> vec3<f32> {'
+  line
+  indent 'var base = vec3<f32>(0.072, 0.118, 0.054);'
+    line
+    'if (species == 1u) { base = vec3<f32>(0.058, 0.104, 0.052); }'
+    line
+    'if (species == 2u) { base = vec3<f32>(0.082, 0.124, 0.058); }'
+    line
+    'if (species >= 3u) { base = vec3<f32>(0.096, 0.132, 0.062); }'
+    line
+    'let tint = mix(0.84, 1.16, tint_u);'
+    line
+    'return base * tint;'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(256, 1, 1)'
+  line
+  'fn cs_far_pack_records(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let idx = gid.x;'
+    line
+    'if (idx >= u_far.counts.x) { return; }'
+    line
+    'let tree = all_trees[idx];'
+    line
+    'let tile_count = max(u_far.counts.y, 1u);'
+    line
+    'let tile_idx = find_far_tile_index(idx, tile_count);'
+    line
+    'let tile = tile_infos[tile_idx];'
+    line
+    'let tile_span = max(u_far.tile_grid.z, 64.0);'
+    line
+    'let x_norm = clamp((tree.pos_radius.x - tile.origin_x) / tile_span, 0.0, 1.0);'
+    line
+    'let z_norm = clamp((tree.pos_radius.z - tile.origin_z) / tile_span, 0.0, 1.0);'
+    line
+    'let y_step = max(tile.y_scale, 0.05);'
+    line
+    'let y_q = u32(clamp(round((tree.pos_radius.y - tile.y_base) / y_step), 0.0, 1023.0));'
+    line
+    'let x_q = u32(clamp(round(x_norm * 2047.0), 0.0, 2047.0));'
+    line
+    'let z_q = u32(clamp(round(z_norm * 2047.0), 0.0, 2047.0));'
+    line
+    'let pos_packed = (x_q & 2047u) | ((z_q & 2047u) << 11u) | ((y_q & 1023u) << 22u);'
+    line
+    'let packed_meta = tree.height_meta.w;'
+    line
+    'let species = min(u32(floor(max(packed_meta, 0.0) / 16.0)), 63u);'
+    line
+    'let tint_norm = clamp((tree.height_meta.z - 0.72) / 0.46, 0.0, 1.0);'
+    line
+    'let tint_q = u32(clamp(round(tint_norm * 8191.0), 0.0, 8191.0));'
+    line
+    'let scale_norm = clamp((tree.height_meta.x - 6.0) / 28.0, 0.0, 1.0);'
+    line
+    'let scale_q = u32(clamp(round(scale_norm * 63.0), 0.0, 63.0));'
+    line
+    'let yaw_norm = fract(tree.height_meta.y * 0.159154943);'
+    line
+    'let yaw_q = u32(clamp(round(yaw_norm * 127.0), 0.0, 127.0));'
+    line
+    'let look_packed = (species & 63u) | ((tint_q & 8191u) << 6u) | ((scale_q & 63u) << 19u) | ((yaw_q & 127u) << 25u);'
+    line
+    'far_records[idx] = FarTreeRecord(pos_packed, look_packed);'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(256, 1, 1)'
+  line
+  'fn cs_far_splat_depth(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let idx = gid.x;'
+    line
+    'if (idx >= u_far.counts.x) { return; }'
+    line
+    'let rec = far_records[idx];'
+    line
+    'let tile_count = max(u_far.counts.y, 1u);'
+    line
+    'let tile = tile_infos[find_far_tile_index(idx, tile_count)];'
+    line
+    'let base_pos = unpack_far_position(rec, tile);'
+    line
+    'let height = unpack_far_height(rec.look_packed);'
+    line
+    'let crown_pos = vec3<f32>(base_pos.x, base_pos.y + height * 0.55, base_pos.z);'
+    line
+    'let dist = length(crown_pos - u_far.cam_pos_focal.xyz);'
+    line
+    'let max_far = max(u_far.viewport_params.z, 1000.0);'
+    line
+    'if (dist < tile.far_min_dist || dist > max_far) { return; }'
+    line
+    'let proj_px = (height / max(dist, 1.0)) * u_far.cam_pos_focal.w;'
+    line
+    'let seed_q = (rec.look_packed >> 6u) & 8191u;'
+    line
+    'if (!in_far_field(proj_px, seed_q, u_far.viewport_params.w)) { return; }'
+    line
+    'let clip = u_far.view_proj * vec4<f32>(crown_pos, 1.0);'
+    line
+    'if (clip.w <= 0.05) { return; }'
+    line
+    'let ndc = clip.xyz / clip.w;'
+    line
+    'if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) { return; }'
+    line
+    'let sw = max(u_far.counts.z, 1u);'
+    line
+    'let sh = max(u_far.counts.w, 1u);'
+    line
+    'let px_f = (ndc.x * 0.5 + 0.5) * f32(sw);'
+    line
+    'let py_f = (0.5 - ndc.y * 0.5) * f32(sh);'
+    line
+    'let px0 = i32(floor(px_f));'
+    line
+    'let py0 = i32(floor(py_f));'
+    line
+    'let rev_z = clamp(1.0 - ndc.z, 1e-6, 0.999999);'
+    line
+    'let depth_bits = bitcast<u32>(rev_z);'
+    line
+    'let splat_w: i32 = select(1i, 2i, proj_px > 1.15);'
+    line
+    'for (var dy: i32 = 0; dy < splat_w; dy = dy + 1) {'
+    line
+    indent 'let py = py0 + dy;'
+      line
+      'if (py < 0 || py >= i32(sh)) { continue; }'
+      line
+      'for (var dx: i32 = 0; dx < splat_w; dx = dx + 1) {'
+      line
+      indent 'let px = px0 + dx;'
+        line
+        'if (px < 0 || px >= i32(sw)) { continue; }'
+        line
+        'let p_idx = u32(py) * sw + u32(px);'
+        line
+        'atomicMax(&depth_buf[p_idx], depth_bits);'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(256, 1, 1)'
+  line
+  'fn cs_far_splat_id(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let idx = gid.x;'
+    line
+    'if (idx >= u_far.counts.x) { return; }'
+    line
+    'let rec = far_records[idx];'
+    line
+    'let tile_count = max(u_far.counts.y, 1u);'
+    line
+    'let tile = tile_infos[find_far_tile_index(idx, tile_count)];'
+    line
+    'let base_pos = unpack_far_position(rec, tile);'
+    line
+    'let height = unpack_far_height(rec.look_packed);'
+    line
+    'let crown_pos = vec3<f32>(base_pos.x, base_pos.y + height * 0.55, base_pos.z);'
+    line
+    'let dist = length(crown_pos - u_far.cam_pos_focal.xyz);'
+    line
+    'let max_far = max(u_far.viewport_params.z, 1000.0);'
+    line
+    'if (dist < tile.far_min_dist || dist > max_far) { return; }'
+    line
+    'let proj_px = (height / max(dist, 1.0)) * u_far.cam_pos_focal.w;'
+    line
+    'let seed_q = (rec.look_packed >> 6u) & 8191u;'
+    line
+    'if (!in_far_field(proj_px, seed_q, u_far.viewport_params.w)) { return; }'
+    line
+    'let clip = u_far.view_proj * vec4<f32>(crown_pos, 1.0);'
+    line
+    'if (clip.w <= 0.05) { return; }'
+    line
+    'let ndc = clip.xyz / clip.w;'
+    line
+    'if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) { return; }'
+    line
+    'let sw = max(u_far.counts.z, 1u);'
+    line
+    'let sh = max(u_far.counts.w, 1u);'
+    line
+    'let px_f = (ndc.x * 0.5 + 0.5) * f32(sw);'
+    line
+    'let py_f = (0.5 - ndc.y * 0.5) * f32(sh);'
+    line
+    'let px0 = i32(floor(px_f));'
+    line
+    'let py0 = i32(floor(py_f));'
+    line
+    'let rev_z = clamp(1.0 - ndc.z, 1e-6, 0.999999);'
+    line
+    'let depth_bits = bitcast<u32>(rev_z);'
+    line
+    'let splat_w: i32 = select(1i, 2i, proj_px > 1.15);'
+    line
+    'let winner_key = idx + 1u;'
+    line
+    'for (var dy: i32 = 0; dy < splat_w; dy = dy + 1) {'
+    line
+    indent 'let py = py0 + dy;'
+      line
+      'if (py < 0 || py >= i32(sh)) { continue; }'
+      line
+      'for (var dx: i32 = 0; dx < splat_w; dx = dx + 1) {'
+      line
+      indent 'let px = px0 + dx;'
+        line
+        'if (px < 0 || px >= i32(sw)) { continue; }'
+        line
+        'let p_idx = u32(py) * sw + u32(px);'
+        line
+        'if (atomicLoad(&depth_buf[p_idx]) == depth_bits) {'
+        line
+        indent 'atomicMax(&winner_id_buf[p_idx], winner_key);', line
+        '}'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_far_resolve_color(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let sw = max(u_far.counts.z, 1u);'
+    line
+    'let sh = max(u_far.counts.w, 1u);'
+    line
+    'if (gid.x >= sw || gid.y >= sh) { return; }'
+    line
+    'let p_idx = gid.y * sw + gid.x;'
+    line
+    'let winner = atomicLoad(&winner_id_buf[p_idx]);'
+    line
+    'if (winner == 0u) {'
+    line
+    indent 'textureStore(t_far_color_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0, 0.0, 0.0, 0.0));'
+      line
+      'return;'
+      line
+    '}'
+    line
+    'let tree_idx = winner - 1u;'
+    line
+    'let rec = far_records[tree_idx];'
+    line
+    'let tile_count = max(u_far.counts.y, 1u);'
+    line
+    'let tile = tile_infos[find_far_tile_index(tree_idx, tile_count)];'
+    line
+    'let base_pos = unpack_far_position(rec, tile);'
+    line
+    'let height = unpack_far_height(rec.look_packed);'
+    line
+    'let crown_pos = vec3<f32>(base_pos.x, base_pos.y + height * 0.55, base_pos.z);'
+    line
+    'let species = rec.look_packed & 63u;'
+    line
+    'let tint_u = far_seed_unit((rec.look_packed >> 6u) & 8191u);'
+    line
+    'let yaw_angle = f32((rec.look_packed >> 25u) & 127u) * (6.283185307 / 127.0);'
+    line
+    'let albedo = species_far_albedo(species, tint_u);'
+    line
+    'let sun_dir = normalize(u_far.sun_dir_intensity.xyz);'
+    line
+    'let sun_radiance = u_far.sun_color_day.rgb * u_far.sun_dir_intensity.w;'
+    line
+    'let day_factor = clamp(u_far.sun_color_day.w, 0.0, 1.0);'
+    line
+    'let to_cam = u_far.cam_pos_focal.xyz - crown_pos;'
+    line
+    'let dist = max(length(to_cam), 1.0);'
+    line
+    'let view_dir = to_cam / dist;'
+    line
+    'let crown_n = normalize(vec3<f32>(cos(yaw_angle) * 0.32, 0.88, sin(yaw_angle) * 0.32));'
+    line
+    'let ndl_dir = max(dot(crown_n, sun_dir), 0.0);'
+    line
+    'let spread = 0.42;'
+    line
+    'let ndl = mix(0.5, ndl_dir, spread);'
+    line
+    'let broad_trans = 0.25 * (1.0 - ndl_dir);'
+    line
+    'let direct = albedo * sun_radiance * (0.318309886 * ndl + 0.14 * broad_trans);'
+    line
+    'let sky_amb = mix(vec3<f32>(0.018, 0.026, 0.048), vec3<f32>(0.24, 0.34, 0.50), day_factor);'
+    line
+    'let ground_amb = mix(vec3<f32>(0.008, 0.010, 0.014), vec3<f32>(0.09, 0.10, 0.08), day_factor);'
+    line
+    'let ambient = albedo * mix(ground_amb, sky_amb, 0.68);'
+    line
+    'let alt_pos = max(crown_pos.y, 0.0);'
+    line
+    'let height_atten = exp(-alt_pos * 0.0026);'
+    line
+    'let fog_density = u_far.fog_color_density.w + mix(0.00004, 0.00013, day_factor);'
+    line
+    'let fog_t = clamp((1.0 - exp(-dist * fog_density * height_atten)) * 0.78, 0.0, 0.96);'
+    line
+    'let alpine_blue = mix(vec3<f32>(0.016, 0.028, 0.058), vec3<f32>(0.38, 0.54, 0.78), day_factor);'
+    line
+    'let fog_col = mix(u_far.fog_color_density.rgb, alpine_blue, smoothstep(180.0, 2200.0, dist));'
+    line
+    'let cos_sun = max(dot(-view_dir, sun_dir), 0.0);'
+    line
+    'let mie = pow(cos_sun, 4.0) * mix(0.05, 0.18, day_factor);'
+    line
+    'let lit = direct + ambient;'
+    line
+    'let final_rgb = mix(lit, fog_col + u_far.sun_color_day.rgb * mie, fog_t);'
+    line
+    'textureStore(t_far_color_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(final_rgb, 1.0));'
+    line
+  '}'
+  line
+
+# Emit the Naga-valid WGSL 8-byte far-tree compute rasterizer
+# module.
+task render-forest-far-points-wgsl
+  like text
+
+  back
+    lace forest-far-points-wgsl-template()

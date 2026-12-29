@@ -41,7 +41,7 @@ fn opt_path(value: &str) -> Option<PathBuf> {
 
 pub(crate) fn resolve_asset_path(raw: &str) -> Result<PathBuf> {
     if raw.starts_with("land://") {
-        let cache = std::env::var("CLUESURF_LAND_CACHE").unwrap_or_else(|_| ".base/land".to_string());
+        let cache = std::env::var("CLUESURF_LAND_CACHE").unwrap_or_else(|_| ".base/@fate/code/land".to_string());
         let nas = std::env::var("CLUESURF_NAS_BAKED_WORLDS").unwrap_or_else(|_| "/Volumes/Data/datasets/baked-worlds".to_string());
         let r2 = std::env::var("CLUESURF_LAND_R2_ORIGIN").unwrap_or_else(|_| "https://land.term.surf".to_string());
         let hf = std::env::var("CLUESURF_LAND_HF_ORIGIN").unwrap_or_else(|_| "https://huggingface.co/datasets/cluesurf".to_string());
@@ -123,10 +123,17 @@ struct InteractiveApp {
     scene: Option<WorldScene>,
     camera: InteractiveCamera,
     presets: Vec<CameraPreset>,
+    keyframes: Vec<CameraKeyframe>,
+    active_preset_idx: usize,
+    tour_active: bool,
+    tour_elapsed: f32,
     governor: FrameBudgetGovernor,
     dragging: bool,
     last_cursor: Option<(f64, f64)>,
     hud_enabled: bool,
+    last_hud_render: Instant,
+    last_hud_yaw: f32,
+    last_hud_preset: String,
     start_time: Instant,
     last_frame_time: Instant,
 }
@@ -134,12 +141,16 @@ struct InteractiveApp {
 impl InteractiveApp {
     fn new(manifest: WorldManifest, hud_enabled: bool) -> Self {
         let presets = manifest.camera_presets();
+        let keyframes = manifest.camera_keyframes();
         let camera = make_camera_from_preset(presets[0].clone());
         let now = Instant::now();
         Self {
             hud_enabled, manifest, window: None, surface: None, surface_config: None, device: None, queue: None,
-            targets: None, renderer_3d: None, renderer_2d: None, ibl: None, scene: None, camera, presets,
-            governor: FrameBudgetGovernor::new(), dragging: false, last_cursor: None, start_time: now, last_frame_time: now,
+            targets: None, renderer_3d: None, renderer_2d: None, ibl: None, scene: None, camera, presets, keyframes,
+            active_preset_idx: 0, tour_active: false, tour_elapsed: 0.0,
+            governor: FrameBudgetGovernor::new(), dragging: false, last_cursor: None,
+            last_hud_render: now - std::time::Duration::from_secs(1), last_hud_yaw: -999.0, last_hud_preset: String::new(),
+            start_time: now, last_frame_time: now,
         }
     }
 
@@ -261,6 +272,15 @@ impl ApplicationHandler for InteractiveApp {
                     MouseScrollDelta::PixelDelta(p) => p.y * 0.04,
                 };
                 self.camera = camera_zoom(self.camera.clone(), scroll);
+                if let Some(scene) = self.scene.as_ref() {
+                    let p = scene.resolve_camera_collision(
+                        &self.manifest,
+                        glam::Vec3::new(self.camera.position_x as f32, self.camera.position_y as f32, self.camera.position_z as f32),
+                    );
+                    self.camera.position_x = p.x as f64;
+                    self.camera.position_y = p.y as f64;
+                    self.camera.position_z = p.z as f64;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
@@ -275,12 +295,29 @@ impl ApplicationHandler for InteractiveApp {
                         KeyCode::KeyQ => self.camera.move_down = pressed,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => self.camera.sprint = pressed,
                         KeyCode::KeyH if pressed => self.hud_enabled = !self.hud_enabled,
-                        KeyCode::Digit1 if pressed => self.camera = make_camera_from_preset(self.presets[0].clone()),
-                        KeyCode::Digit2 if pressed => self.camera = make_camera_from_preset(self.presets[1].clone()),
-                        KeyCode::Digit3 if pressed => self.camera = make_camera_from_preset(self.presets[2].clone()),
-                        KeyCode::Digit4 if pressed => self.camera = make_camera_from_preset(self.presets[3].clone()),
-                        KeyCode::Digit5 if pressed => self.camera = make_camera_from_preset(self.presets[4].clone()),
-                        KeyCode::Digit6 if pressed => self.camera = make_camera_from_preset(self.presets[5].clone()),
+                        KeyCode::Space if pressed => { self.tour_active = !self.tour_active; }
+                        KeyCode::KeyF if pressed => {
+                            if let Some(ref w) = self.window {
+                                let fs = if w.fullscreen().is_some() { None } else { Some(winit::window::Fullscreen::Borderless(None)) };
+                                w.set_fullscreen(fs);
+                            }
+                        }
+                        KeyCode::BracketLeft if pressed && !self.presets.is_empty() => {
+                            self.tour_active = false;
+                            self.active_preset_idx = (self.active_preset_idx + self.presets.len() - 1) % self.presets.len();
+                            self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone());
+                        }
+                        KeyCode::BracketRight if pressed && !self.presets.is_empty() => {
+                            self.tour_active = false;
+                            self.active_preset_idx = (self.active_preset_idx + 1) % self.presets.len();
+                            self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone());
+                        }
+                        KeyCode::Digit1 if pressed => { self.tour_active = false; self.active_preset_idx = 0; self.camera = make_camera_from_preset(self.presets[0].clone()); }
+                        KeyCode::Digit2 if pressed => { self.tour_active = false; self.active_preset_idx = 1.min(self.presets.len() - 1); self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone()); }
+                        KeyCode::Digit3 if pressed => { self.tour_active = false; self.active_preset_idx = 2.min(self.presets.len() - 1); self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone()); }
+                        KeyCode::Digit4 if pressed => { self.tour_active = false; self.active_preset_idx = 3.min(self.presets.len() - 1); self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone()); }
+                        KeyCode::Digit5 if pressed => { self.tour_active = false; self.active_preset_idx = 4.min(self.presets.len() - 1); self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone()); }
+                        KeyCode::Digit6 if pressed => { self.tour_active = false; self.active_preset_idx = 5.min(self.presets.len() - 1); self.camera = make_camera_from_preset(self.presets[self.active_preset_idx].clone()); }
                         _ => {}
                     }
                 }
@@ -290,12 +327,22 @@ impl ApplicationHandler for InteractiveApp {
                 let dt = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.1);
                 self.last_frame_time = now;
                 self.governor.record_frame_seconds(dt);
-                let (px, pz) = (self.camera.position_x, self.camera.position_z);
-                let ground_y = self.manifest.terrain_height(px as f32, pz as f32) as f64;
-                self.camera = camera_step_movement(self.camera.clone(), dt as f64, ground_y);
-                if self.camera.position_x != px || self.camera.position_z != pz {
-                    let min_y = (self.manifest.terrain_height(self.camera.position_x as f32, self.camera.position_z as f32) + 0.14) as f64;
-                    self.camera.position_y = self.camera.position_y.max(min_y);
+                if self.tour_active && !self.keyframes.is_empty() {
+                    self.tour_elapsed = (self.tour_elapsed + dt) % 72.0;
+                    self.camera = evaluate_camera_keyframes(&self.keyframes, (self.tour_elapsed / 72.0) as f64);
+                } else {
+                    let (px, pz) = (self.camera.position_x, self.camera.position_z);
+                    let ground_y = self.scene.as_ref().map(|s| s.surface_height(&self.manifest, px as f32, pz as f32)).unwrap_or_else(|| self.manifest.terrain_height(px as f32, pz as f32)) as f64;
+                    self.camera = camera_step_movement(self.camera.clone(), dt as f64, ground_y);
+                    if let Some(scene) = self.scene.as_ref() {
+                        let p = scene.resolve_camera_collision(
+                            &self.manifest,
+                            glam::Vec3::new(self.camera.position_x as f32, self.camera.position_y as f32, self.camera.position_z as f32),
+                        );
+                        self.camera.position_x = p.x as f64;
+                        self.camera.position_y = p.y as f64;
+                        self.camera.position_z = p.z as f64;
+                    }
                 }
 
                 if let (Some(surface), Some(device), Some(queue), Some(targets), Some(renderer_3d), Some(renderer_2d), Some(ibl), Some(scene)) = (
@@ -311,16 +358,23 @@ impl ApplicationHandler for InteractiveApp {
                         _ => return,
                     };
                     let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    if self.hud_enabled {
+                    let cur_yaw = self.camera.yaw as f32;
+                    let hud_stale = now.duration_since(self.last_hud_render).as_millis() >= 100
+                        || (cur_yaw - self.last_hud_yaw).abs() > 0.008
+                        || self.last_hud_preset != self.camera.active_preset_name;
+                    if self.hud_enabled && hud_stale {
                         let telemetry = HudTelemetry {
                             preset_name: &self.camera.active_preset_name,
                             fps: self.governor.smoothed_fps(),
                             frame_ms: self.governor.smoothed_frame_ms(),
                             width: targets.width,
                             height: targets.height,
-                            yaw_radians: self.camera.yaw as f32,
+                            yaw_radians: cur_yaw,
                         };
                         let _ = renderer_2d.render(device, queue, &targets.overlay_2d_view, &telemetry);
+                        self.last_hud_render = now;
+                        self.last_hud_yaw = cur_yaw;
+                        self.last_hud_preset = self.camera.active_preset_name.clone();
                     }
                     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("interactive.frame_encoder") });
                     renderer_3d.encode_frame(device, queue, &mut encoder, targets, &view, ibl, scene, &self.camera, self.start_time.elapsed().as_secs_f32(), self.hud_enabled);

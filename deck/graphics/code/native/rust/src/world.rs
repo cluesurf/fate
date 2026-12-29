@@ -146,6 +146,16 @@ impl WorldManifest {
     }
 }
 
+pub const WATER_SIM_W: u32 = 256;
+pub const WATER_SIM_H: u32 = 512;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SolidCollider {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub is_rock: bool,
+}
+
 pub struct DrawBatch {
     pub asset_index: usize, pub primitive_index: usize,
     pub instance_buffer: wgpu::Buffer, pub shadow_c0_buffer: wgpu::Buffer, pub shadow_c1_buffer: wgpu::Buffer,
@@ -159,8 +169,11 @@ pub struct WorldScene {
     pub terrain_primitive: GpuMeshPrimitive, pub terrain_material: GpuMaterial, pub terrain_instance_buffer: wgpu::Buffer,
     pub valley_skirt_primitive: GpuMeshPrimitive, pub valley_skirt_material: GpuMaterial,
     pub water_primitive: Option<GpuMeshPrimitive>, pub water_material: Option<GpuMaterial>,
+    pub water_bed_texture: wgpu::Texture, pub water_bed_view: wgpu::TextureView,
+    pub solid_colliders: Vec<SolidCollider>,
     pub massif_primitive: Option<GpuMeshPrimitive>, pub massif_material: Option<GpuMaterial>,
     pub massif_dem_texture: wgpu::Texture, pub massif_dem_view: wgpu::TextureView, pub massif_dem_dims: (u32, u32),
+    pub massif_dem_grid: Vec<f32>,
     pub massif_params: [f32; 6], pub terrain_params: [f32; 4],
     pub campfire_primitive: Option<GpuMeshPrimitive>, pub campfire_material: Option<GpuMaterial>,
     pub batches: Vec<DrawBatch>,
@@ -233,12 +246,31 @@ fn make_world_material(
     GpuMaterial { name: name.to_string(), bind_group, is_alpha_masked: false, double_sided, _textures: owned_textures, _uniform_buffer: uniform_buffer }
 }
 
+fn resolve_pbr_directory(raw: &str) -> Result<std::path::PathBuf> {
+    let direct = resolve_asset_path(raw)?;
+    if direct.exists() {
+        return Ok(direct);
+    }
+    let stem = Path::new(raw).file_name().and_then(|s| s.to_str()).unwrap_or("forest_ground_04");
+    for cand in [
+        format!("/Users/lancepollard/base/land/asset/polyhaven/textures/{stem}"),
+        "/Users/lancepollard/base/land/asset/polyhaven/textures/forest_ground_04".to_string(),
+        "/Users/lancepollard/base/land/asset/polyhaven/textures/rocks_ground_01".to_string(),
+    ] {
+        let p = std::path::PathBuf::from(&cand);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    Ok(direct)
+}
+
 fn build_manifest_terrain(
     device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout,
     defaults: &DefaultTextures, manifest: &WorldManifest,
 ) -> Result<(GpuMeshPrimitive, GpuMaterial)> {
     let tr = &manifest.terrain;
-    let pbr_dir = resolve_asset_path(&tr.pbr_directory)?;
+    let pbr_dir = resolve_pbr_directory(&tr.pbr_directory)?;
     let stem = pbr_dir.file_name().and_then(|s| s.to_str()).unwrap_or("forest_ground_04");
     let mesh = crate::build_manifest_terrain_mesh(
         tr.half_extent as f64, tr.grid_resolution.max(64) as i64, tr.uv_repeat as f64, &manifest.fate_terrain(), &manifest.fate_hydrology(),
@@ -295,7 +327,7 @@ fn build_manifest_valley_skirt(
     defaults: &DefaultTextures, manifest: &WorldManifest,
 ) -> Result<(GpuMeshPrimitive, GpuMaterial)> {
     let tr = &manifest.terrain;
-    let pbr_dir = resolve_asset_path(&tr.pbr_directory)?;
+    let pbr_dir = resolve_pbr_directory(&tr.pbr_directory)?;
     let stem = pbr_dir.file_name().and_then(|s| s.to_str()).unwrap_or("forest_ground_04");
     let mesh = crate::build_world_valley_skirt(4500.0, 126.0, 192, 1.0, &manifest.fate_terrain());
     let (vertices, indices, min_b, max_b) = unpack_world_vertex_mesh(&mesh);
@@ -337,7 +369,7 @@ fn upload_dem_r32f_texture(device: &wgpu::Device, queue: &wgpu::Queue, width: u3
 fn build_manifest_massif(
     device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout,
     defaults: &DefaultTextures, massif: &MassifManifest,
-) -> Result<(GpuMeshPrimitive, GpuMaterial, wgpu::Texture, wgpu::TextureView, (u32, u32))> {
+) -> Result<(GpuMeshPrimitive, GpuMaterial, wgpu::Texture, wgpu::TextureView, (u32, u32), Vec<f32>)> {
     let (w, h, grid) = load_binary_dem(&resolve_asset_path(&massif.dem_path)?)?;
     let (dem_tex, dem_view) = upload_dem_r32f_texture(device, queue, w as u32, h as u32, &grid);
     let grid_f64: Vec<f64> = grid.iter().map(|&v| v as f64).collect();
@@ -371,7 +403,7 @@ fn build_manifest_massif(
         device, queue, material_bgl, defaults, "world.massif", "world_dem_ortho_massif", &uniform, false,
         ov.as_ref(), nv.as_ref(), None, None, &clamp_sampler, [ortho_tex, normal_tex].into_iter().flatten().collect(),
     );
-    Ok((primitive, material, dem_tex, dem_view, (w as u32, h as u32)))
+    Ok((primitive, material, dem_tex, dem_view, (w as u32, h as u32), grid))
 }
 
 fn build_manifest_campfire(
@@ -417,12 +449,12 @@ impl WorldScene {
         let (water_primitive, water_material) = if manifest.hydrology.active {
             let (p, m) = build_manifest_water(device, queue, material_bgl, defaults, manifest); (Some(p), Some(m))
         } else { (None, None) };
-        let (massif_primitive, massif_material, massif_dem_texture, massif_dem_view, massif_dem_dims) = if manifest.massif.enabled {
-            let (p, m, dt, dv, dims) = build_manifest_massif(device, queue, material_bgl, defaults, &manifest.massif)?;
-            (Some(p), Some(m), dt, dv, dims)
+        let (massif_primitive, massif_material, massif_dem_texture, massif_dem_view, massif_dem_dims, massif_dem_grid) = if manifest.massif.enabled {
+            let (p, m, dt, dv, dims, grid) = build_manifest_massif(device, queue, material_bgl, defaults, &manifest.massif)?;
+            (Some(p), Some(m), dt, dv, dims, grid)
         } else {
             let (dt, dv) = upload_dem_r32f_texture(device, queue, 2, 2, &[0.0f32; 4]);
-            (None, None, dt, dv, (2, 2))
+            (None, None, dt, dv, (2, 2), vec![0.0f32; 4])
         };
         let massif_params = [
             manifest.massif.center_x, manifest.massif.center_z,
@@ -462,14 +494,111 @@ impl WorldScene {
             grouped.entry((p.asset_index, mesh_idx)).or_default().push((InstanceRaw::from_matrix(model, Vec3::from(p.tint)), cols));
         }
 
+        // Pure-Fate deterministic 3D ground clutter (submerged riverbed cobbles, wet-bank stones,
+        // fallen conifer branches, damp cushion moss, and organically clumped bunchgrass)
+        let find_asset = |id: &str| manifest.assets.iter().position(|a| a.identifier == id);
+        let clutter_assets = [
+            find_asset("volcanic-creek-cobble"),
+            find_asset("lichen-river-stone"),
+            find_asset("fallen-conifer-branches"),
+            find_asset("cushion-moss"),
+            find_asset("montane-bunchgrass"),
+            find_asset("fine-montane-grass"),
+        ];
+        if manifest.hydrology.active {
+            let clutter = crate::build_world_ground_clutter(
+                manifest.campfire.position[0] as f64,
+                manifest.campfire.position[2] as f64,
+                &fate_hydrology,
+            );
+            let kinds = &clutter.kinds;
+            let px = &clutter.positions_x;
+            let pz = &clutter.positions_z;
+            let sinks = &clutter.sink_offsets;
+            let yaws = &clutter.yaws;
+            let sx = &clutter.scales_x;
+            let sy = &clutter.scales_y;
+            let sz = &clutter.scales_z;
+            let tr = &clutter.tints_r;
+            let tg = &clutter.tints_g;
+            let tb = &clutter.tints_b;
+            for i in 0..kinds.len() {
+                let kind = kinds[i] as usize;
+                let Some(asset_idx) = clutter_assets.get(kind).copied().flatten() else { continue };
+                if asset_idx >= assets.len() || assets[asset_idx].mesh_min_y.is_empty() { continue; }
+                let asset = &assets[asset_idx];
+                let mesh_idx = i % asset.mesh_min_y.len();
+                let cols_rc = crate::compute_placement_transform_columns(
+                    px[i], pz[i], asset.mesh_min_y[mesh_idx] as f64, sinks[i],
+                    sx[i], sy[i], sz[i], yaws[i], 0.0, 0.0, &fate_terrain, &fate_hydrology,
+                );
+                let cols: Vec<f64> = cols_rc.borrow().clone();
+                let mut m = [0.0f32; 16];
+                for (dst, &src) in m.iter_mut().zip(cols.iter()) { *dst = src as f32; }
+                let model = Mat4::from_cols_array(&m);
+                let tint = Vec3::new(tr[i] as f32, tg[i] as f32, tb[i] as f32);
+                grouped.entry((asset_idx, mesh_idx)).or_default().push((InstanceRaw::from_matrix(model, tint), cols));
+            }
+        }
+
         let mut keys: Vec<(usize, usize)> = grouped.keys().copied().collect();
         keys.sort_unstable();
         let mut batches = Vec::new();
+        let mut solid_colliders: Vec<SolidCollider> = Vec::new();
         for (asset_index, mesh_index) in keys {
             let entries = &grouped[&(asset_index, mesh_index)];
             if entries.is_empty() { continue; }
             let asset = &assets[asset_index];
             let (start, end) = asset.mesh_primitive_ranges[mesh_index];
+            let id_lower = manifest.assets.get(asset_index).map(|a| a.identifier.to_ascii_lowercase()).unwrap_or_default();
+            let is_rock = id_lower.contains("rock") || id_lower.contains("stone") || id_lower.contains("boulder") || id_lower.contains("cobble");
+            let is_wood = id_lower.contains("log") || id_lower.contains("stump");
+            let is_tree = id_lower.contains("pine") || id_lower.contains("fir") || id_lower.contains("cedar") || id_lower.contains("oak") || id_lower.contains("spruce") || id_lower.contains("tree");
+            if (is_rock || is_wood || is_tree) && start < end {
+                let mut lmin = Vec3::splat(f32::INFINITY);
+                let mut lmax = Vec3::splat(f32::NEG_INFINITY);
+                for prim_idx in start..end {
+                    lmin = lmin.min(asset.primitives[prim_idx].min_bounds);
+                    lmax = lmax.max(asset.primitives[prim_idx].max_bounds);
+                }
+                if lmin.is_finite() && lmax.is_finite() {
+                    let corners = [
+                        Vec3::new(lmin.x, lmin.y, lmin.z), Vec3::new(lmax.x, lmin.y, lmin.z),
+                        Vec3::new(lmin.x, lmax.y, lmin.z), Vec3::new(lmax.x, lmax.y, lmin.z),
+                        Vec3::new(lmin.x, lmin.y, lmax.z), Vec3::new(lmax.x, lmin.y, lmax.z),
+                        Vec3::new(lmin.x, lmax.y, lmax.z), Vec3::new(lmax.x, lmax.y, lmax.z),
+                    ];
+                    for (inst, _) in entries {
+                        let mat = Mat4::from_cols_array_2d(&[inst.model_col_0, inst.model_col_1, inst.model_col_2, inst.model_col_3]);
+                        let mut wmin = Vec3::splat(f32::INFINITY);
+                        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+                        for &c in &corners {
+                            let wc = mat.transform_point3(c);
+                            wmin = wmin.min(wc);
+                            wmax = wmax.max(wc);
+                        }
+                        if is_tree {
+                            let span = wmax - wmin;
+                            let trunk_r = (span.x.min(span.z) * 0.08).clamp(0.16, 0.48);
+                            let hy = (span.y * 0.42).max(0.5);
+                            solid_colliders.push(SolidCollider {
+                                center: Vec3::new(0.5 * (wmin.x + wmax.x), wmin.y + hy, 0.5 * (wmin.z + wmax.z)),
+                                half_extents: Vec3::new(trunk_r, hy, trunk_r),
+                                is_rock: false,
+                            });
+                        } else {
+                            let he = (wmax - wmin) * 0.42;
+                            if he.x.max(he.y).max(he.z) >= 0.14 {
+                                solid_colliders.push(SolidCollider {
+                                    center: (wmin + wmax) * 0.5,
+                                    half_extents: he,
+                                    is_rock: is_rock || is_wood,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             let raw_instances: Vec<InstanceRaw> = entries.iter().map(|e| e.0).collect();
             let buf_size = (raw_instances.len() * std::mem::size_of::<InstanceRaw>()) as u64;
             let mk_buf = |lbl: &str| {
@@ -501,13 +630,134 @@ impl WorldScene {
             }
         }
 
+        // Rasterize creek bathymetry + solid rock obstacle mask (256x512 RGBA32F)
+        // for the 2D Shallow-Water Equations liquid compute simulator (`cs_water_sim`).
+        let creek_obstacles: Vec<SolidCollider> = solid_colliders.iter().copied().filter(|c| {
+            c.is_rock && c.center.z >= -32.0 && c.center.z <= 20.0
+                && (c.center.x - manifest.creek_center_x(c.center.z)).abs() <= 4.2
+        }).collect();
+        let mut bed_pixels = vec![[0.0f32; 4]; (WATER_SIM_W * WATER_SIM_H) as usize];
+        for iy in 0..WATER_SIM_H {
+            let v = (iy as f32 + 0.5) / (WATER_SIM_H as f32);
+            let z = v * 48.0 - 30.0;
+            let cx = manifest.creek_center_x(z);
+            let base_water_y = 0.5 * (manifest.terrain_height(cx - 2.0, z) + manifest.terrain_height(cx + 2.0, z)) - manifest.hydrology.water_surface_drop;
+            for ix in 0..WATER_SIM_W {
+                let u = (ix as f32 + 0.5) / (WATER_SIM_W as f32);
+                let x = cx + (u * 6.4 - 3.2);
+                let bed_y = manifest.terrain_height(x, z);
+                let mut rock_mask = 0.0f32;
+                for obs in &creek_obstacles {
+                    let dx = (x - obs.center.x) / obs.half_extents.x.max(0.08);
+                    let dz = (z - obs.center.z) / obs.half_extents.z.max(0.08);
+                    if dx * dx + dz * dz <= 1.0
+                        && obs.half_extents.x.max(obs.half_extents.z) >= 0.20
+                        && obs.center.y + obs.half_extents.y > base_water_y + 0.04
+                        && obs.center.y - obs.half_extents.y < base_water_y + 0.16
+                    {
+                        rock_mask = 1.0;
+                        break;
+                    }
+                }
+                let bank_mask = if bed_y >= base_water_y - 0.004 { 1.0 } else { 0.0 };
+                bed_pixels[(iy * WATER_SIM_W + ix) as usize] = [bed_y, rock_mask, base_water_y, bank_mask];
+            }
+        }
+        let water_bed_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world.water_bed_rgba32f"),
+            size: wgpu::Extent3d { width: WATER_SIM_W, height: WATER_SIM_H, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &water_bed_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&bed_pixels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WATER_SIM_W * 16), rows_per_image: Some(WATER_SIM_H) },
+            wgpu::Extent3d { width: WATER_SIM_W, height: WATER_SIM_H, depth_or_array_layers: 1 },
+        );
+        let water_bed_view = water_bed_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
         Ok(Self {
             lighting: manifest.lighting.clone(), campfire: manifest.campfire.clone(), campfire_world_pos,
             asset_cast_far_shadow, assets, terrain_primitive, terrain_material, terrain_instance_buffer,
             valley_skirt_primitive, valley_skirt_material,
-            water_primitive, water_material, massif_primitive, massif_material,
-            massif_dem_texture, massif_dem_view, massif_dem_dims, massif_params, terrain_params,
+            water_primitive, water_material, water_bed_texture, water_bed_view, solid_colliders,
+            massif_primitive, massif_material,
+            massif_dem_texture, massif_dem_view, massif_dem_dims, massif_dem_grid, massif_params, terrain_params,
             campfire_primitive, campfire_material, batches,
         })
+    }
+
+    /// Solid sphere-vs-world collision resolver preventing the camera from ever
+    /// passing through boulders, logs, tree trunks, or underneath the terrain.
+    pub fn resolve_camera_collision(&self, manifest: &WorldManifest, mut pos: Vec3) -> Vec3 {
+        let cam_r = 0.14f32;
+        for _ in 0..3 {
+            for col in &self.solid_colliders {
+                let bmin = col.center - col.half_extents;
+                let bmax = col.center + col.half_extents;
+                if pos.x < bmin.x - cam_r || pos.x > bmax.x + cam_r
+                    || pos.y < bmin.y - cam_r || pos.y > bmax.y + cam_r
+                    || pos.z < bmin.z - cam_r || pos.z > bmax.z + cam_r
+                {
+                    continue;
+                }
+                let q = pos.clamp(bmin, bmax);
+                let diff = pos - q;
+                let d2 = diff.length_squared();
+                if d2 < cam_r * cam_r {
+                    if d2 > 1e-8 {
+                        pos = q + diff / d2.sqrt() * cam_r;
+                    } else {
+                        let rel = pos - col.center;
+                        let pen_x = col.half_extents.x - rel.x.abs();
+                        let pen_y = col.half_extents.y - rel.y.abs();
+                        let pen_z = col.half_extents.z - rel.z.abs();
+                        if pen_y <= pen_x && pen_y <= pen_z {
+                            pos.y = col.center.y + col.half_extents.y + cam_r;
+                        } else if pen_x <= pen_z {
+                            let s = if rel.x >= 0.0 { 1.0 } else { -1.0 };
+                            pos.x = col.center.x + s * (col.half_extents.x + cam_r);
+                        } else {
+                            let s = if rel.z >= 0.0 { 1.0 } else { -1.0 };
+                            pos.z = col.center.z + s * (col.half_extents.z + cam_r);
+                        }
+                    }
+                }
+            }
+            let min_y = self.surface_height(manifest, pos.x, pos.z) + 0.15;
+            if pos.y < min_y {
+                pos.y = min_y;
+            }
+        }
+        pos
+    }
+
+    /// Exact ground elevation across the clearing, 9 km valley skirt, and USGS 3DEP Mount Shasta DEM.
+    pub fn surface_height(&self, manifest: &WorldManifest, x: f32, z: f32) -> f32 {
+        let mut y = manifest.terrain_height(x, z);
+        let (dw, dh) = (self.massif_dem_dims.0 as usize, self.massif_dem_dims.1 as usize);
+        if dw > 2 && dh > 2 && self.massif_dem_grid.len() >= dw * dh {
+            let [cx, cz, sx, sz, base_y, relief] = self.massif_params;
+            let u = (x - (cx - sx * 0.5)) / sx.max(1.0);
+            let v = (z - (cz - sz * 0.5)) / sz.max(1.0);
+            if u > 0.002 && u < 0.998 && v > 0.002 && v < 0.998 {
+                let fx = (u * ((dw - 1) as f32)).clamp(0.0, (dw - 2) as f32);
+                let fy = (v * ((dh - 1) as f32)).clamp(0.0, (dh - 2) as f32);
+                let (ix, iy) = (fx.floor() as usize, fy.floor() as usize);
+                let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+                let h00 = self.massif_dem_grid[iy * dw + ix];
+                let h10 = self.massif_dem_grid[iy * dw + ix + 1];
+                let h01 = self.massif_dem_grid[(iy + 1) * dw + ix];
+                let h11 = self.massif_dem_grid[(iy + 1) * dw + ix + 1];
+                let h0 = h00 + (h10 - h00) * tx;
+                let h1 = h01 + (h11 - h01) * tx;
+                let dem_y = base_y + (h0 + (h1 - h0) * ty) * relief;
+                y = y.max(dem_y);
+            }
+        }
+        y
     }
 }

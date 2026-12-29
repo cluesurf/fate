@@ -56,6 +56,10 @@ pub struct RenderGraphTargets {
     pub hdr_resolve_view: wgpu::TextureView,
     pub depth_texture: wgpu::Texture,
     pub depth_view: wgpu::TextureView,
+    pub scene_color_copy_texture: wgpu::Texture,
+    pub scene_color_copy_view: wgpu::TextureView,
+    pub scene_depth_copy_texture: wgpu::Texture,
+    pub scene_depth_copy_view: wgpu::TextureView,
     pub shadow_texture: wgpu::Texture,
     pub shadow_array_view: wgpu::TextureView,
     pub shadow_cascade_views: [wgpu::TextureView; 2],
@@ -75,7 +79,7 @@ impl RenderGraphTargets {
             size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: MSAA_SAMPLE_COUNT, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
         let hdr_resolve_view = hdr_resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -83,9 +87,29 @@ impl RenderGraphTargets {
             label: Some("rdg.depth_main"),
             size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: MSAA_SAMPLE_COUNT, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+            format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let scene_color_copy_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rdg.scene_color_copy"),
+            size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        });
+        let scene_color_copy_view = scene_color_copy_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let scene_depth_copy_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rdg.scene_depth_copy"),
+            size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        });
+        let scene_depth_copy_view = scene_depth_copy_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("rdg.scene_depth_copy_view"), aspect: wgpu::TextureAspect::DepthOnly, ..Default::default()
+        });
 
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rdg.shadow_cascades"),
@@ -117,7 +141,8 @@ impl RenderGraphTargets {
 
         Self {
             width, height, render_width, render_height, hdr_resolve_texture, hdr_resolve_view,
-            depth_texture, depth_view, shadow_texture, shadow_array_view,
+            depth_texture, depth_view, scene_color_copy_texture, scene_color_copy_view,
+            scene_depth_copy_texture, scene_depth_copy_view, shadow_texture, shadow_array_view,
             shadow_cascade_views: [shadow_cascade_0, shadow_cascade_1], overlay_2d_texture, overlay_2d_view,
         }
     }

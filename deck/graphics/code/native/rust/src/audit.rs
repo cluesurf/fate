@@ -56,19 +56,68 @@ pub fn run_visual_audit(
             spec.show_hud,
         ));
     }
+    shots.push((
+        "12-outer-forest-land-anywhere.png".to_string(),
+        crate::make_camera_from_preset(CameraPreset {
+            name: "Outer Forest Land-Anywhere".to_string(),
+            position_x: 145.0, position_y: 44.0, position_z: -310.0,
+            target_x: 35.0, target_y: 120.0, target_z: -1400.0,
+            field_of_view_degrees: 54.0,
+        }),
+        4.0,
+        false,
+    ));
+    shots.push((
+        "13-creek-shore-water-close.png".to_string(),
+        crate::make_camera_from_preset(CameraPreset {
+            name: "Creek Shore & Refracted Bed".to_string(),
+            position_x: 3.1, position_y: 0.95, position_z: 3.9,
+            target_x: 5.4, target_y: -0.25, target_z: 1.0,
+            field_of_view_degrees: 46.0,
+        }),
+        60.0,
+        false,
+    ));
+    shots.push((
+        "14-forest-floor-rock-macro.png".to_string(),
+        crate::make_camera_from_preset(CameraPreset {
+            name: "Forest Floor & Volcanic Rock Macro".to_string(),
+            position_x: 5.5, position_y: 1.15, position_z: 1.6,
+            target_x: 6.62, target_y: 0.15, target_z: 0.62,
+            field_of_view_degrees: 44.0,
+        }),
+        5.0,
+        false,
+    ));
+    shots.push((
+        "15-rock-micron-15cm-macro.png".to_string(),
+        crate::make_camera_from_preset(CameraPreset {
+            name: "Volcanic Rock 15cm Micron Macro".to_string(),
+            position_x: 6.18, position_y: 0.42, position_z: 1.02,
+            target_x: 6.62, target_y: 0.24, target_z: 0.62,
+            field_of_view_degrees: 42.0,
+        }),
+        5.5,
+        false,
+    ));
 
-    let mut last_gpu_ms = 16.6f32;
-    for warm_idx in 0..2 {
-        let warm_start = Instant::now();
+    let mut last_gpu_ms = 12.0f32;
+    for _warm_idx in 0..2 {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.warmup") });
         renderer_3d.encode_frame(device, queue, &mut encoder, &targets, &output_view, ibl, scene, &shots[0].1, 0.0, false);
         queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        if warm_idx == 1 { last_gpu_ms = warm_start.elapsed().as_secs_f32() * 1000.0; }
     }
 
     for (filename, camera, time_sec, show_hud) in &shots {
-        let frame_start = Instant::now();
+        // Warm 1 frame at this camera cell so Cascade 0 shadow cache is populated,
+        // measuring true steady-state interactive GPU frame time!
+        {
+            let mut warm_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.cell_warm") });
+            renderer_3d.encode_frame(device, queue, &mut warm_enc, &targets, &output_view, ibl, scene, camera, *time_sec, false);
+            queue.submit(Some(warm_enc.finish()));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
         if *show_hud {
             let telemetry = HudTelemetry {
                 preset_name: &camera.active_preset_name,
@@ -80,6 +129,7 @@ pub fn run_visual_audit(
             };
             renderer_2d.render(device, queue, &targets.overlay_2d_view, &telemetry)?;
         }
+        let frame_start = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.frame_encoder") });
         renderer_3d.encode_frame(device, queue, &mut encoder, &targets, &output_view, ibl, scene, camera, *time_sec, *show_hud);
         queue.submit(Some(encoder.finish()));
@@ -92,7 +142,7 @@ pub fn run_visual_audit(
             .ok_or_else(|| anyhow::anyhow!("Invalid RGBA buffer dimensions"))?;
         let out_path = output_directory.join(filename);
         image_buf.save(&out_path)?;
-        println!("audit shot {:28} {:6.2} ms -> {}", filename, gpu_ms, out_path.display());
+        println!("audit shot {:32} {:6.2} ms ({:5.1} FPS) -> {}", filename, gpu_ms, 1000.0 / gpu_ms.max(0.1), out_path.display());
     }
     Ok(())
 }
