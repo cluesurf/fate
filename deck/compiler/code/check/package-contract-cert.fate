@@ -1,0 +1,801 @@
+# Package-Boundary `.tproof-min` Contract Certificate Bundler and Offline Verifier.
+#
+# Lives strictly outside the frozen proof kernels (`deck/proof/code/kernel/`
+# and `deck/compiler/code/check/kernel/`). Elaborates exported package
+# contract claims and per-file SHA-256 `import-seals` (`deck:<pkg>/<rel-path>`)
+# into a canonical `micro-module` (`@fate/proof/kernel/ast`), seals it with
+# `frozen-kernel-lock-digest()` via `export-micro.fate`, and replays it
+# offline through Checker A (`@fate/proof/kernel/base`) and standalone Rust
+# Checker B (`fate-verify-min`) plus `@fate/proof/minimal-replay` for paired
+# `deck.proof` bundles.
+
+load @fate/base/bytes
+  find bytes
+  find length, name package-cert-bytes-length
+  find slice, name package-cert-bytes-slice
+  find to-hex, name package-cert-bytes-to-hex
+  find from-text, name package-cert-bytes-from-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find ends-with
+  find rune-code-at
+  find starts-with
+  find substring
+  find trim
+
+load @fate/proof/kernel/ast
+  find append-term
+  find import-seal, name package-cert-import-seal
+  find kernel-declaration, name package-cert-declaration
+  find kernel-expression, name package-cert-expression
+  find kernel-module, name package-cert-module
+  find make-node
+  find pair-terms
+  find trust-manifest
+  find verify-policy
+
+load @fate/compiler/check/kernel/arena
+  find kernel-arena
+  find kernel-environment, name package-cert-arena-environment
+
+load @fate/compiler/check/kernel/export-micro
+  find export-arena-to-tproof-min
+  find frozen-kernel-lock-digest
+  find serialize-micro-module
+
+load @fate/compiler/check/kernel/independent-verifier
+  find dual-check-report
+  find independently-verify-micro-artifact
+
+load @fate/proof/minimal-replay
+  find minimal-replay-report
+  find verify-proof-bundle-against-files
+
+# ---- Public Forms ----
+
+form package-contract-claim
+  link name, like text
+  link module-path, like text
+  link signature-digest, like text
+  link proven, like boolean
+  link open-claim, like boolean
+    fall false
+  link oracle-used, like boolean
+    fall false
+  link axiom-names, like list text
+    fall make list
+
+form package-contract-input
+  link package-name, like text
+  link file-hashes, like hash text, text
+  link claims, like list package-contract-claim
+  link declared-axioms, like list text
+    fall make list
+  link declared-open-claims, like list text
+    fall make list
+  link declared-oracles, like list text
+    fall make list
+  link lock-digest, like text
+    fall ''
+
+form package-contract-artifact
+  link ok, like boolean
+    fall false
+  link package-name, like text
+    fall ''
+  link lock-digest, like text
+    fall ''
+  link artifact-digest, like text
+    fall ''
+  link raw-bytes, like bytes
+    fall package-cert-bytes-from-text('')
+  link import-seal-count, like number
+    fall 0
+  link claim-count, like number
+    fall 0
+  link error-message, like text
+    fall ''
+
+form package-contract-verify-report
+  link ok, like boolean
+    fall false
+  link artifact-digest, like text
+    fall ''
+  link verified-claims, like number
+    fall 0
+  link import-seal-count, like number
+    fall 0
+  link checker-a-ok, like boolean
+    fall false
+  link checker-b-invoked, like boolean
+    fall false
+  link checkers-agree, like boolean
+    fall false
+  link axioms, like list text
+    fall make list
+  link open-claims, like list text
+    fall make list
+  link oracles, like list text
+    fall make list
+  link error-code, like text
+    fall ''
+  link failure-reasons, like list text
+    fall make list
+
+# ---- Path, Seal, and Digest Helpers ----
+
+task sorted-unique-texts
+  mark private
+  take items, like list text
+  like list text
+
+  flex seen, like hash text, boolean
+    make hash
+
+  flex unique-items, like list text
+    make list
+
+  walk items
+    take item
+
+    firm cleaned, trim(item)
+
+    case and(is-present(cleaned), not(seen.has(cleaned)))
+      seen.set(cleaned, true)
+      unique-items.push(cleaned)
+
+  back sort(unique-items, from-texts)
+
+task normalize-relative-source-path
+  mark private
+  take relative-path, like text
+  like text
+
+  flex cleaned, trim(relative-path)
+  firm limit, cleaned.length
+  flex step, 0
+
+  walk case, is-below(step, limit)
+    case not(starts-with(cleaned, './'))
+      halt
+
+    save cleaned, cleaned.substring(2, cleaned.length)
+    save step, add(step, 1)
+
+  back cleaned
+
+# True iff `relative-path` is a package source file covered by package-boundary
+# `.tproof-min` import seals (excludes manifests, lockfiles, tests, and build dirs).
+task is-sealed-package-source-path
+  take relative-path, like text
+  like boolean
+
+  firm cleaned, normalize-relative-source-path(relative-path)
+
+  case is-absent(cleaned)
+    back false
+
+  firm excluded-prefix
+    or
+      starts-with(cleaned, '.')
+      starts-with(cleaned, 'test/')
+      starts-with(cleaned, 'tmp/')
+      starts-with(cleaned, 'host/')
+      starts-with(cleaned, 'link/')
+      starts-with(cleaned, 'node_modules/')
+
+  case excluded-prefix
+    back false
+
+  firm excluded-file
+    or
+      is-same(cleaned, 'deck.fate')
+      is-same(cleaned, 'deck.term')
+      is-same(cleaned, 'deck.tree')
+      is-same(cleaned, 'lock.fate')
+      is-same(cleaned, 'lock.term')
+      is-same(cleaned, 'lock.tree')
+      is-same(cleaned, 'role.fate')
+      is-same(cleaned, 'role.term')
+      is-same(cleaned, 'role.tree')
+      is-same(cleaned, 'base/role.fate')
+      is-same(cleaned, 'base/role.term')
+      is-same(cleaned, 'base/role.tree')
+
+  case excluded-file
+    back false
+
+  back
+    or
+      ends-with(cleaned, '.fate')
+      ends-with(cleaned, '.term')
+      ends-with(cleaned, '.tree')
+
+# Canonical package import-seal key: `deck:<pkg>/<rel-path>`.
+task package-import-seal-key
+  take package-name, like text
+  take relative-path, like text
+  like text
+
+  firm cleaned-package, trim(package-name)
+  firm cleaned-path, normalize-relative-source-path(relative-path)
+
+  case is-present(cleaned-package)
+    back 'deck:{cleaned-package}/{cleaned-path}'
+
+  back 'deck:{cleaned-path}'
+
+task normalize-sha256-hex
+  take raw-digest, like text
+  like text
+
+  flex cleaned, trim(raw-digest)
+
+  case is-absent(cleaned)
+    back ''
+
+  case starts-with(cleaned, 'sha256:')
+    save cleaned, cleaned.substring(7, cleaned.length)
+
+  case is-same(cleaned.length, 64)
+    back cleaned
+
+  back digest-sha256-text(cleaned)
+
+# Canonical pinned digest string (`sha256:<64-hex>`) for a `.tproof-min` artifact.
+task tproof-min-sha256-digest
+  take raw-bytes, like bytes
+  like text
+
+  firm hex-digest, digest-sha256-bytes-text(raw-bytes)
+  back 'sha256:{hex-digest}'
+
+task is-tproof-min-magic
+  take raw-bytes, like bytes
+  like boolean
+
+  case is-below(package-cert-bytes-length(raw-bytes), 4)
+    back false
+
+  firm header
+    package-cert-bytes-slice
+      bind value, raw-bytes
+      bind start, 0
+      bind end, 4
+
+  firm header-hex, package-cert-bytes-to-hex(header)
+  back is-same(header-hex, '54504d4e')
+
+# Build canonical `expected-import-seals` (`deck:<pkg>/<rel-path> -> sha256-hex`)
+# from a map of relative file paths to SHA-256 hex digests.
+task build-expected-package-import-seals
+  take package-name, like text
+  take file-hashes, like hash text, text
+  like hash text, text
+
+  flex expected, like hash text, text
+    make hash
+
+  firm sorted-paths, sort(file-hashes.keys(), from-texts)
+
+  walk sorted-paths
+    take relative-path
+
+    firm digest-hex, normalize-sha256-hex(file-hashes.get-or(relative-path, ''))
+
+    case is-present(digest-hex)
+      firm seal-key, package-import-seal-key(package-name, relative-path)
+      expected.set(seal-key, digest-hex)
+
+  back expected
+
+# ---- Micro-Kernel Claim Encoding & Emission ----
+
+task claim-witness-bit
+  mark private
+  take digest-hex, like text
+  take position, like number
+  like package-cert-expression
+
+  flex bit-tag, 16
+
+  case is-below(position, digest-hex.length)
+    firm code, rune-code-at(digest-hex, position)
+
+    case is-same(modulo(code, 2), 1)
+      save bit-tag, 17
+
+  back make-node(bit-tag, make list)
+
+task make-claim-theorem-declaration
+  mark private
+  take declaration-name, like text
+  take commitment-digest, like text
+  like package-cert-declaration
+
+  firm bit-type, make-node(15, make list)
+  firm sigma-bits, make-node(6, pair-terms(bit-type, bit-type))
+  firm first-bit, claim-witness-bit(commitment-digest, 0)
+  firm second-bit, claim-witness-bit(commitment-digest, 1)
+
+  firm witness-pair
+    make-node
+      bind tag, 7
+      bind children, append-term(pair-terms(first-bit, second-bit), sigma-bits)
+
+  firm expected-type
+    make-node
+      bind tag, 22
+      bind children, append-term(pair-terms(sigma-bits, witness-pair), witness-pair)
+
+  firm proof-term, make-node(23, pair-terms(sigma-bits, witness-pair))
+
+  back
+    make package-cert-declaration
+      bind kind, 1
+      bind name, declaration-name
+      bind expected-type
+      bind value, proof-term
+      bind axiom-flags, 0
+
+# Build a canonical `micro-module` encoding all exported package contracts,
+# trust-ledger items, and sorted per-file SHA-256 `import-seals`.
+task build-package-contract-module
+  take input, like package-contract-input
+  like package-cert-module
+
+  flex effective-lock, trim(input.lock-digest)
+
+  case is-absent(effective-lock)
+    save effective-lock, frozen-kernel-lock-digest()
+
+  firm module
+    make package-cert-module
+      bind lock-digest, effective-lock
+
+  firm sorted-files, sort(input.file-hashes.keys(), from-texts)
+
+  walk sorted-files
+    take relative-path
+
+    firm digest-hex, normalize-sha256-hex(input.file-hashes.get-or(relative-path, ''))
+
+    case is-present(digest-hex)
+      firm seal-key, package-import-seal-key(input.package-name, relative-path)
+
+      module.import-seals.push
+        make package-cert-import-seal
+          bind module-path, seal-key
+          bind digest, digest-hex
+
+  flex axioms, like list text
+    make list
+
+  flex open-claims, like list text
+    make list
+
+  flex oracles, like list text
+    make list
+
+  walk input.declared-axioms
+    take axiom-name
+
+    axioms.push(axiom-name)
+
+  walk input.declared-open-claims
+    take open-name
+
+    open-claims.push(open-name)
+
+  walk input.declared-oracles
+    take oracle-name
+
+    oracles.push(oracle-name)
+
+  flex seen-names, like hash text, number
+    make hash
+
+  walk input.claims
+    take claim
+
+    walk claim.axiom-names
+      take claim-axiom
+
+      axioms.push(claim-axiom)
+
+    case claim.open-claim
+      open-claims.push(claim.name)
+
+    case claim.oracle-used
+      oracles.push(claim.name)
+
+    firm claim-has-blocker
+      or
+        claim.open-claim
+        claim.oracle-used
+        not(claim.proven)
+
+    case claim-has-blocker
+      case and(not(claim.proven), not(claim.open-claim))
+        open-claims.push(claim.name)
+
+      turn next
+
+    firm clean-module, normalize-relative-source-path(claim.module-path)
+    firm base-name, 'contract::{clean-module}::{claim.name}'
+    flex final-name, base-name
+
+    case seen-names.has(base-name)
+      firm next-ordinal, add(seen-names.get-or(base-name, 0), 1)
+      seen-names.set(base-name, next-ordinal)
+      save final-name, '{base-name}#{next-ordinal}'
+
+    case not(seen-names.has(base-name))
+      seen-names.set(base-name, 1)
+
+    firm commitment
+      digest-sha256-text
+        '{input.package-name}|{clean-module}|{claim.name}|{claim.signature-digest}'
+
+    firm declaration, make-claim-theorem-declaration(final-name, commitment)
+    module.declarations.push(declaration)
+
+  save module.declared-axioms, sorted-unique-texts(axioms)
+  save module.declared-open-claims, sorted-unique-texts(open-claims)
+  save module.declared-oracles, sorted-unique-texts(oracles)
+
+  back module
+
+# Emit a sealed canonical `.tproof-min` package contract certificate.
+task emit-package-contract-certificate
+  take input, like package-contract-input
+  like package-contract-artifact
+
+  firm file-keys, input.file-hashes.keys()
+
+  case is-same(file-keys.length, 0)
+    back
+      make package-contract-artifact
+        bind ok, false
+        bind package-name, input.package-name
+        bind error-message, 'package contract certificate requires at least one sealed file hash'
+
+  flex effective-lock, trim(input.lock-digest)
+
+  case is-absent(effective-lock)
+    save effective-lock, frozen-kernel-lock-digest()
+
+  firm module, build-package-contract-module(input)
+
+  case is-same(module.import-seals.length, 0)
+    back
+      make package-contract-artifact
+        bind ok, false
+        bind package-name, input.package-name
+        bind lock-digest, effective-lock
+        bind error-message, 'package contract certificate produced zero valid import seals'
+
+  firm raw-bytes, serialize-micro-module(module, effective-lock)
+  firm artifact-digest, tproof-min-sha256-digest(raw-bytes)
+
+  back
+    make package-contract-artifact
+      bind ok, true
+      bind package-name, input.package-name
+      bind lock-digest, effective-lock
+      bind artifact-digest
+      bind raw-bytes
+      bind import-seal-count, module.import-seals.length
+      bind claim-count, module.declarations.length
+
+# Lower a live `kernel-arena` + `kernel-environment` via `export-arena-to-tproof-min`,
+# attach canonical per-file package `import-seals`, and re-seal to `.tproof-min`.
+task emit-arena-package-contract-certificate
+  take arena, like kernel-arena
+  take environment, like package-cert-arena-environment
+  take package-name, like text
+  take file-hashes, like hash text, text
+  take lock-digest, like text
+    fall ''
+  like package-contract-artifact
+
+  flex effective-lock, trim(lock-digest)
+
+  case is-absent(effective-lock)
+    save effective-lock, frozen-kernel-lock-digest()
+
+  firm exported
+    export-arena-to-tproof-min
+      bind arena
+      bind environment
+      bind lock-digest, effective-lock
+
+  case not(exported.ok)
+    back
+      make package-contract-artifact
+        bind ok, false
+        bind package-name
+        bind lock-digest, effective-lock
+        bind error-message, exported.error-message
+
+  firm expected-seals, build-expected-package-import-seals(package-name, file-hashes)
+
+  case is-same(expected-seals.keys().length, 0)
+    back
+      make package-contract-artifact
+        bind ok, false
+        bind package-name
+        bind lock-digest, effective-lock
+        bind error-message, 'package contract certificate requires at least one sealed file hash'
+
+  firm module, exported.module
+  firm sorted-seal-keys, sort(expected-seals.keys(), from-texts)
+
+  walk sorted-seal-keys
+    take seal-key
+
+    firm digest-hex, expected-seals.get-or(seal-key, '')
+
+    module.import-seals.push
+      make package-cert-import-seal
+        bind module-path, seal-key
+        bind digest, digest-hex
+
+  firm raw-bytes, serialize-micro-module(module, effective-lock)
+  firm artifact-digest, tproof-min-sha256-digest(raw-bytes)
+
+  back
+    make package-contract-artifact
+      bind ok, true
+      bind package-name
+      bind lock-digest, effective-lock
+      bind artifact-digest
+      bind raw-bytes
+      bind import-seal-count, module.import-seals.length
+      bind claim-count, module.declarations.length
+
+# ---- Offline Dual-Kernel Replay Verification ----
+
+task make-failed-cert-report
+  mark private
+  take artifact-digest, like text
+  take error-code, like text
+  take reason, like text
+  like package-contract-verify-report
+
+  flex reasons, like list text
+    make list
+
+  reasons.push(reason)
+
+  back
+    make package-contract-verify-report
+      bind ok, false
+      bind artifact-digest
+      bind error-code
+      bind failure-reasons, reasons
+
+# Verify a package-boundary `.tproof-min` artifact offline against live package
+# file SHA-256 hashes through Checker A (frozen micro-kernel) and Rust Checker B
+# (`fate-verify-min`), enforcing zero open claims, zero oracles, exact import
+# seal match, and strict axiom policy.
+task verify-package-contract-certificate
+  take raw-bytes, like bytes
+  take package-name, like text
+  take live-file-hashes, like hash text, text
+  take expected-lock-digest, like text
+    fall ''
+  take allowed-axioms, like list text
+    fall make list
+  take require-external-checker, like boolean
+    fall true
+  like package-contract-verify-report
+
+  firm artifact-digest, tproof-min-sha256-digest(raw-bytes)
+
+  case not(is-tproof-min-magic(raw-bytes))
+    back
+      make-failed-cert-report
+        bind artifact-digest
+        bind error-code, 'invalid-tproof-min-header'
+        bind reason, 'artifact does not carry the canonical TPMN .tproof-min header'
+
+  firm expected-seals, build-expected-package-import-seals(package-name, live-file-hashes)
+
+  case is-same(expected-seals.keys().length, 0)
+    back
+      make-failed-cert-report
+        bind artifact-digest
+        bind error-code, 'missing-live-package-hashes'
+        bind reason, 'offline package certificate verification requires at least one live package file hash'
+
+  flex effective-lock, trim(expected-lock-digest)
+
+  case is-absent(effective-lock)
+    save effective-lock, frozen-kernel-lock-digest()
+
+  firm policy
+    make verify-policy
+      bind expected-lock-digest, effective-lock
+      bind expected-import-seals, expected-seals
+      bind enforce-pure-constructive, true
+      bind allowed-axioms
+
+  firm dual
+    independently-verify-micro-artifact
+      bind raw-micro-bytes, raw-bytes
+      bind policy
+      bind require-external-checker
+
+  firm checker-a, dual.checker-a-manifest
+
+  flex reasons, like list text
+    make list
+
+  flex final-code, dual.error-code
+
+  case not(dual.ok)
+    fork
+      case is-present(dual.error-message)
+        reasons.push('package .tproof-min verification failed: {dual.error-message}')
+      miss
+        reasons.push('package .tproof-min verification failed: {dual.error-code}')
+
+  case and(dual.checker-b-invoked, not(dual.checkers-agree))
+    reasons.push('package .tproof-min verification failed: Checker A and Rust Checker B disagreed')
+
+    case is-absent(final-code)
+      save final-code, 'dual-checker-disagreement'
+
+  case is-above(checker-a.open-claims.length, 0)
+    reasons.push
+      'package .tproof-min rejected: {checker-a.open-claims.length} open claim(s) present'
+
+    case is-absent(final-code)
+      save final-code, 'open-claims-forbidden'
+
+  case is-above(checker-a.oracles.length, 0)
+    reasons.push
+      'package .tproof-min rejected: {checker-a.oracles.length} oracle dependency(ies) present'
+
+    case is-absent(final-code)
+      save final-code, 'oracles-forbidden'
+
+  case and(is-same(allowed-axioms.length, 0), is-above(checker-a.axioms.length, 0))
+    reasons.push
+      'package .tproof-min rejected: {checker-a.axioms.length} unlisted axiom(s) present'
+
+    case is-absent(final-code)
+      save final-code, 'axiom-not-allowed'
+
+  case and(checker-a.ok, is-same(checker-a.verified-count, 0))
+    reasons.push('package .tproof-min rejected: certificate verified 0 contract claims')
+
+    case is-absent(final-code)
+      save final-code, 'zero-verified-claims'
+
+  # Reject any undeclared or mismatched import seals inside the certificate.
+  walk checker-a.import-seals
+    take seal
+
+    fork
+      case not(expected-seals.has(seal.module-path))
+        reasons.push
+          'package .tproof-min import seal "{seal.module-path}" does not match any live package file'
+
+        case is-absent(final-code)
+          save final-code, 'unexpected-import-seal'
+      miss
+        firm expected-digest, expected-seals.get-or(seal.module-path, '')
+
+        case is-different(seal.digest, expected-digest)
+          reasons.push
+            'package .tproof-min import seal drift for "{seal.module-path}"'
+
+          case is-absent(final-code)
+            save final-code, 'import-seal-mismatch'
+
+  firm all-ok
+    and
+      dual.ok
+      checker-a.ok
+      is-same(reasons.length, 0)
+
+  back
+    make package-contract-verify-report
+      bind ok, all-ok
+      bind artifact-digest
+      bind verified-claims, checker-a.verified-count
+      bind import-seal-count, checker-a.import-seals.length
+      bind checker-a-ok, checker-a.ok
+      bind checker-b-invoked, dual.checker-b-invoked
+      bind checkers-agree, dual.checkers-agree
+      bind axioms, checker-a.axioms
+      bind open-claims, checker-a.open-claims
+      bind oracles, checker-a.oracles
+      bind error-code, final-code
+      bind failure-reasons, reasons
+
+# Verify both a `deck.proof` JSON bundle (via `@fate/proof/minimal-replay`) and
+# its paired `deck.tproof-min` binary certificate against live file hashes,
+# enforcing any pinned `expected-tproof-min-digest`.
+task verify-package-proof-pair
+  take bundle-json, like text
+  take tproof-min-bytes, like bytes
+  take package-name, like text
+  take live-file-hashes, like hash text, text
+  take expected-tproof-min-digest, like text
+    fall ''
+  take expected-lock-digest, like text
+    fall ''
+  take allowed-axioms, like list text
+    fall make list
+  take require-external-checker, like boolean
+    fall true
+  like minimal-replay-report
+
+  firm bundle-report, verify-proof-bundle-against-files(bundle-json, live-file-hashes)
+
+  firm cert-report
+    verify-package-contract-certificate
+      bind raw-bytes, tproof-min-bytes
+      bind package-name
+      bind live-file-hashes
+      bind expected-lock-digest
+      bind allowed-axioms
+      bind require-external-checker
+
+  flex reasons, like list text
+    make list
+
+  walk bundle-report.failure-reasons
+    take reason
+
+    reasons.push(reason)
+
+  walk cert-report.failure-reasons
+    take reason
+
+    reasons.push(reason)
+
+  flex digest-ok, true
+  firm cleaned-pin, trim(expected-tproof-min-digest)
+
+  case and(is-present(cleaned-pin), is-different(cleaned-pin, cert-report.artifact-digest))
+    save digest-ok, false
+    reasons.push
+      'tproof-min digest mismatch: pinned "{cleaned-pin}", actual "{cert-report.artifact-digest}"'
+
+  firm combined-ok
+    and
+      bundle-report.ok
+      cert-report.ok
+      digest-ok
+      is-same(reasons.length, 0)
+
+  back
+    make minimal-replay-report
+      bind ok, combined-ok
+      bind bundle-verified, bundle-report.bundle-verified
+      bind tproof-verified, and(cert-report.ok, digest-ok)
+      bind replayed-count, add(bundle-report.replayed-count, cert-report.verified-claims)
+      bind skipped-count, bundle-report.skipped-count
+      bind assumed-count, bundle-report.assumed-count
+      bind failure-reasons, reasons

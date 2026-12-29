@@ -207,6 +207,14 @@ load ./native-value
   find field-text
   find field-boolean
 
+load ./rlib-cache
+  find count-non-base-rust-units
+  find direct-rustc-enabled
+  find fast-linker-rustc-arguments
+  find prepare-rlib-direct-plan
+  find rlib-direct-plan
+  find should-escalate-multi-crate-cargo
+
 load @fate/compiler/parser/token
   find token-source
 
@@ -4990,6 +4998,255 @@ task build-native
 
   back build-native-typed(asked)
 
+task empty-rlib-direct-plan, mark private
+  like rlib-direct-plan
+
+  flex empty-extern, like list text
+    make list
+
+  flex empty-link, like list text
+    make list
+
+  back
+    make rlib-direct-plan
+      bind ready, false
+      bind cache-key, ''
+      bind cache-directory, ''
+      bind dependencies-directory, ''
+      bind runtime-rlib-path, ''
+      bind extern-arguments, empty-extern
+      bind link-arguments, empty-link
+      bind reason, ''
+
+task resolve-direct-fast-linker-arguments, mark private
+  take triple, like text
+  like list text
+
+  # Fast host linker flags apply to host-target builds only;
+  # cross-target builds keep their configured target linker.
+  case is-present(triple)
+    flex empty-flags, like list text
+      make list
+
+    back empty-flags
+
+  firm fast-linker, detect-fast-linker()
+  firm platform, read-platform()
+  flex detected-darwin-directory, ''
+
+  case
+    and
+      is-same(fast-linker, 'lld')
+      is-same(platform, 'darwin')
+      not(or(have('ld64.lld'), probe-tool-version('ld64.lld')))
+
+    save detected-darwin-directory, darwin-lld-directory()
+
+  back
+    fast-linker-rustc-arguments
+      bind fast-linker
+      bind platform
+      bind darwin-linker-directory, detected-darwin-directory
+
+# Direct `rustc` invocation fast path supporting Layer 1
+# `libterm_runtime.rlib` offloading, Layer 2 cached stdlib `.rlib`
+# externs and native link flags, host fast-linker arguments, and
+# `--emit=metadata` check-only mode.
+task run-direct-rustc-build, mark private
+  take input, like native-build-ask
+  take stem, like text
+  take host-project-root, like text
+  take full, like text
+  take main, like text
+  take has-units, like boolean
+  take ordered-unit-files, like list list(text)
+  take profile, like text
+  take triple, like text
+  take direct-plan, like rlib-direct-plan
+  like built
+
+  firm is-dev, is-same(profile, 'dev')
+  firm is-standard, is-same(profile, 'standard')
+
+  firm can-offload-runtime
+    and
+      is-present(direct-plan.runtime-rlib-path)
+      path-exists(direct-plan.runtime-rlib-path)
+
+  flex used-runtime-rlib, false
+  flex rust-entry-file, '{stem}.rs'
+
+  fork
+    case has-units
+      firm units-directory, '{stem}-units'
+
+      make-folder(units-directory)
+
+      flex unit-main-name, input.unit-main
+
+      case is-absent(unit-main-name)
+        save unit-main-name, 'main.rs'
+
+      walk ordered-unit-files
+        take one, like list text
+
+        firm unit-name, get(one, 0)
+        flex unit-text, get(one, 1)
+
+        case and(can-offload-runtime, has-rust-runtime-block(unit-text))
+          save unit-text, strip-rust-runtime-for-crate(unit-text)
+          save used-runtime-rlib, true
+
+        fork
+          case is-same(unit-name, unit-main-name)
+            write-text-if-changed path-join(units-directory, 'main.rs')
+              '{unit-text}\n{main}\n'
+          miss
+            write-text-if-changed(path-join(units-directory, unit-name), unit-text)
+
+      save rust-entry-file, path-join(units-directory, 'main.rs')
+    miss
+      flex entry-source, full
+
+      case and(can-offload-runtime, has-rust-runtime-block(entry-source))
+        save entry-source, strip-rust-runtime-for-crate(entry-source)
+        save used-runtime-rlib, true
+
+      write-text-if-changed(rust-entry-file, entry-source)
+
+  firm incremental-directory, '{stem}-rustc-inc'
+
+  make-folder(incremental-directory)
+
+  firm temporary-binary, '{stem}.tmp.{read-process().id}'
+  flex arguments, like list text
+    make list
+
+  arguments.push('--edition')
+  arguments.push('2021')
+  arguments.push('--crate-name')
+  arguments.push(rust-crate-ident(input.name))
+
+  fork
+    case is-dev
+      arguments.push('-C')
+      arguments.push('opt-level=0')
+      arguments.push('-C')
+      arguments.push('codegen-units=16')
+      arguments.push('-C')
+      arguments.push('incremental={incremental-directory}')
+    case is-standard
+      arguments.push('-C')
+      arguments.push('opt-level=1')
+      arguments.push('-C')
+      arguments.push('codegen-units=16')
+      arguments.push('-C')
+      arguments.push('incremental={incremental-directory}')
+    miss
+      arguments.push('-O')
+      arguments.push('-C')
+      arguments.push('incremental={incremental-directory}')
+
+  arguments.push('-C')
+  arguments.push('panic=abort')
+  arguments.push('-A')
+  arguments.push('warnings')
+
+  case used-runtime-rlib
+    arguments.push('--extern')
+    arguments.push('term_runtime={direct-plan.runtime-rlib-path}')
+
+  walk direct-plan.extern-arguments
+    take extern-argument
+
+    arguments.push(extern-argument)
+
+  walk direct-plan.link-arguments
+    take link-argument
+
+    arguments.push(link-argument)
+
+  case is-present(triple)
+    arguments.push('--target')
+    arguments.push(triple)
+
+  walk resolve-direct-fast-linker-arguments(triple)
+    take linker-argument
+
+    arguments.push(linker-argument)
+
+  firm rustc-host-flags
+    collect-active-host-link-flags(host-project-root, triple)
+
+  walk rustc-host-flags.rustc-args
+    take rustc-link-argument
+
+    arguments.push(rustc-link-argument)
+
+  firm rustc-check-only
+    or
+      input.check-only
+      cargo-flag-enabled('TERM_CARGO_CHECK_ONLY')
+
+  case rustc-check-only
+    firm metadata-output, '{stem}.rmeta'
+
+    arguments.push('--emit=metadata')
+    arguments.push('-o')
+    arguments.push(metadata-output)
+    arguments.push(rust-entry-file)
+
+    firm metadata-failed
+      run-tool
+        bind command, 'rustc'
+        bind args, arguments
+        bind cwd, ''
+
+    case is-present(metadata-failed)
+      back refused-build(metadata-failed)
+
+    flex check-command, like list text
+      make list
+
+    check-command.push('rustc')
+
+    walk arguments
+      take argument
+
+      check-command.push(argument)
+
+    back built-ok(check-command, metadata-output)
+
+  arguments.push('-o')
+  arguments.push(temporary-binary)
+  arguments.push(rust-entry-file)
+
+  firm failed
+    run-tool
+      bind command, 'rustc'
+      bind args, arguments
+      bind cwd, ''
+
+  case is-present(failed)
+    remove-quietly(temporary-binary)
+    back refused-build(failed)
+
+  case or(is-absent(triple), text-holds(triple, '-apple-darwin'))
+    sign-binary-darwin(temporary-binary)
+
+  case not(rename-path(temporary-binary, stem))
+    copy-path(temporary-binary, stem)
+    remove-quietly(temporary-binary)
+
+    case or(is-absent(triple), text-holds(triple, '-apple-darwin'))
+      sign-binary-darwin(stem)
+
+  flex command, like list text
+    make list
+
+  command.push(stem)
+  back built-ok(command, stem)
+
 task build-native-typed
   take input, like native-build-ask
   like built
@@ -5136,13 +5393,64 @@ task build-native-typed
 
       firm use-external-runtime, and(is-fast-profile, not(emit-only))
 
+      firm cargo-available, have('cargo')
+      firm direct-triple, cargo-target-triple()
+      firm direct-enabled, direct-rustc-enabled()
+
       firm wants-multi-crate-cargo
         and
           has-units
           use-workspace-runtime
-          is-above(ordered-unit-files.length, 2)
+          should-escalate-multi-crate-cargo(ordered-unit-files, force-multi-crate)
           not(single-crate-mode)
-          or emit-only, have('cargo')
+          or emit-only, cargo-available
+
+      firm can-try-direct-rustc
+        and
+          direct-enabled
+          not(emit-only)
+          not(force-multi-crate)
+          not(locked-mode)
+          not(wants-multi-crate-cargo)
+
+      case can-try-direct-rustc
+        firm needs-runtime-rlib
+          or
+            has-rust-runtime-block(full)
+            has-rust-runtime-block(combined-source)
+
+        firm direct-plan
+          prepare-rlib-direct-plan
+            bind profile
+            bind target-triple, direct-triple
+            bind needs-runtime-rlib
+            bind requested-crate-lines, crates
+            bind stdlib-cargo-toml
+            bind cargo-available
+
+        case direct-plan.ready
+          firm direct-built
+            run-direct-rustc-build
+              bind input
+              bind stem
+              bind host-project-root
+              bind full
+              bind main
+              bind has-units
+              bind ordered-unit-files
+              bind profile
+              bind triple, direct-triple
+              bind direct-plan
+
+          case direct-built.ok
+            back direct-built
+
+          # Fail closed back to Cargo when external crates were
+          # requested and Cargo is installed; report direct rustc
+          # errors immediately when zero external crates exist or
+          # Cargo is absent.
+          case or(is-same(crates.length, 0), not(cargo-available))
+            back direct-built
 
       # a program that names a crate, emit-only mode, or a
       # multi-unit workspace build runs through Cargo
@@ -5747,149 +6055,18 @@ task build-native-typed
 
           back built-ok(command, artifact)
 
-      flex rust-entry-file, '{stem}.rs'
-
-      fork test, has-units
-        hold
-          firm units-dir, '{stem}-units'
-
-          make-folder(units-dir)
-
-          flex umain, input.unit-main
-
-          fork test, is-equal(umain, '')
-            hold
-              save umain, 'main.rs'
-
-          walk ordered-unit-files
-            take one, like list text
-
-            firm uname, get(one, 0)
-            firm utext, get(one, 1)
-
-            fork test, is-equal(uname, umain)
-              hold
-                write-text-if-changed path-join(units-dir, 'main.rs')
-                  '{utext}\n{main}\n'
-              miss
-                write-text-if-changed(path-join(units-dir, uname), utext)
-
-          save rust-entry-file, path-join(units-dir, 'main.rs')
-        miss
-          write-text-if-changed(rust-entry-file, full)
-
-      firm inc-dir, '{stem}-rustc-inc'
-
-      make-folder(inc-dir)
-
-      firm triple, cargo-target-triple()
-      firm tmp-bin, '{stem}.tmp.{read-process().id}'
-      flex args, make list
-
-      args.push('--edition')
-      args.push('2021')
-      args.push('--crate-name')
-      args.push(rust-crate-ident(input.name))
-
-      fork test, is-dev
-        hold
-          args.push('-C')
-          args.push('opt-level=0')
-          args.push('-C')
-          args.push('codegen-units=16')
-          args.push('-C')
-          args.push('incremental={inc-dir}')
-        miss
-          args.push('-O')
-          args.push('-C')
-          args.push('incremental={inc-dir}')
-
-      args.push('-C')
-      args.push('panic=abort')
-      args.push('-A')
-      args.push('warnings')
-
-      fork test, is-unequal(triple, '')
-        hold
-          args.push('--target')
-          args.push(triple)
-
-      firm rustc-host-flags
-        collect-active-host-link-flags(host-project-root, triple)
-
-      walk rustc-host-flags.rustc-args
-        take rustc-link-arg
-
-        args.push(rustc-link-arg)
-
-      firm rustc-check-only
-        or
-          input.check-only
-          cargo-flag-enabled('TERM_CARGO_CHECK_ONLY')
-
-      case rustc-check-only
-        firm metadata-output, '{stem}.rmeta'
-
-        args.push('--emit=metadata')
-        args.push('-o')
-        args.push(metadata-output)
-        args.push(rust-entry-file)
-
-        firm metadata-failed
-          run-tool
-            bind command, 'rustc'
-            bind args
-            bind cwd, ''
-
-        case is-present(metadata-failed)
-          back refused-build(metadata-failed)
-
-        flex check-command, like list text
-          make list
-
-        check-command.push('rustc')
-
-        walk args
-          take argument
-
-          check-command.push(argument)
-
-        back built-ok(check-command, metadata-output)
-
-      args.push('-o')
-      args.push(tmp-bin)
-      args.push(rust-entry-file)
-
-      firm failed, run-tool('rustc', args, '')
-
-      fork test, is-unequal(failed, '')
-        hold
-          remove-quietly(tmp-bin)
-          back refused-build(failed)
-
-      fork test
-        or
-          is-equal(triple, '')
-          text-holds(triple, '-apple-darwin')
-        hold
-          sign-binary-darwin(tmp-bin)
-
-      fork test, not(rename-path(tmp-bin, stem))
-        hold
-          copy-path(tmp-bin, stem)
-          remove-quietly(tmp-bin)
-
-          fork test
-            or
-              is-equal(triple, '')
-              text-holds(triple, '-apple-darwin')
-            hold
-              sign-binary-darwin(stem)
-
-      flex command, make list
-      command.push stem
-
-      back built-ok(command, stem)
+      back
+        run-direct-rustc-build
+          bind input
+          bind stem
+          bind host-project-root
+          bind full
+          bind main
+          bind has-units
+          bind ordered-unit-files
+          bind profile
+          bind triple, direct-triple
+          bind direct-plan, empty-rlib-direct-plan()
 
   fork test, is-equal(target, 'swift')
     hold

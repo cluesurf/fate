@@ -78,11 +78,19 @@ load @fate/compiler/check/universal
 load ./facts
   find forget
   find drop-fields
+  find drop-fields-framed
   find drop-element-paths
   find without-state
   find mentions-atom
   find is-state-atom
   find key-root
+
+load @fate/compiler/check/ownership-frame
+  find collect-alias-family
+  find empty-ownership-disjointness-facts
+  find is-root-preserved-across-call
+  find ownership-disjointness-facts
+  find written-field-target
 
 load ./state
   find hold-state
@@ -97,6 +105,7 @@ load @fate/compiler/check/holding
 load @fate/compiler/check/purity
   find subtree
   find calls-impure
+  find read-names
   find written-names
   find root-name
   find immutable-kinds
@@ -197,6 +206,9 @@ form hold-walk
     like hash
       like text
       like boolean
+  link ownership, like ownership-disjointness-facts
+    need false
+    fall empty-ownership-disjointness-facts()
 
 # ---- small makers ----
 task handles
@@ -1694,12 +1706,117 @@ task forget-mutable-globals
 
   back forget(current, mutable-globals)
 
+task mark-touched-with-aliases
+  mark private
+  take ownership, like ownership-disjointness-facts
+  take names, like list, like text
+  take touched, like hash text, boolean
+  like hash text, boolean
+
+  walk names
+    take root-name
+
+    case is-present(root-name)
+      touched.set(root-name, true)
+
+      firm family-ok
+        collect-alias-family
+          bind facts, ownership
+          bind start-root, root-name
+          bind out, touched
+
+      case not(family-ok)
+        touched.set(everything(), true)
+
+  back touched
+
+# Collect all variable roots reachable from impure call arguments/receivers or
+# nested closures/functions in `start` (expanded with alias families).
+task call-and-closure-touched-roots
+  mark private
+  take start, like list, like node-handle
+  take walk, like hold-walk
+  like hash text, boolean
+
+  flex touched, like hash text, boolean
+    make hash
+
+  firm stack, handles()
+
+  walk start
+    take one
+
+    stack.push(one)
+
+  walk case, is-above(stack.length, 0)
+    firm handle, stack.pop()
+
+    sift handle
+      case expression-handle
+        firm expr-node, node
+
+        sift expr-node
+          case call
+            take callee
+            take args
+
+            case callee-impure(expr-node, walk)
+              save touched
+                mark-touched-with-aliases
+                  bind ownership, walk.ownership
+                  bind names, read-names(expression-parts(callee))
+                  bind touched
+
+              walk args
+                take arg
+
+                save touched
+                  mark-touched-with-aliases
+                    bind ownership, walk.ownership
+                    bind names, read-names(expression-parts(arg))
+                    bind touched
+
+          case closure
+            take body, name closure-body
+
+            save touched
+              mark-touched-with-aliases
+                bind ownership, walk.ownership
+                bind names, read-names(block-parts(closure-body))
+                bind touched
+
+          miss firm nothing, 0
+
+      case statement-handle
+        sift node
+          case function
+            take body, name fn-body
+
+            save touched
+              mark-touched-with-aliases
+                bind ownership, walk.ownership
+                bind names, read-names(block-parts(fn-body))
+                bind touched
+
+          miss firm nothing, 0
+
+      miss firm nothing, 0
+
+    walk node-children(handle, skip-plain())
+      take child
+
+      stack.push(child)
+
+  back touched
+
 # what a statement's (or expression's) impure calls leave of the
 # facts: mutable globals are always forgotten; a call that
 # changes no length and no field leaves all but what was known
 # through a list position. Any other impure call may change any
 # state, except that one which cannot reach a local list leaves
-# FRESH unaliased local containers alone
+# FRESH unaliased local containers alone, and exclusive (`mark sole` /
+# `loan-mutable`) or immutable-loan (`loan`) roots unreachable from
+# call arguments, closures, and globals are preserved.
 task impure-effect
   take state, like hold-state
   take current, like list, like inequality
@@ -1725,6 +1842,8 @@ task impure-effect
       miss firm nothing, 0
 
   firm reached, reaches-lists(start, walk)
+  firm touched-roots, call-and-closure-touched-roots(start, walk)
+  firm overflowed-touched, touched-roots.has(everything())
   flex out, make list
 
   walk current
@@ -1734,23 +1853,40 @@ task impure-effect
       out.push(q)
       turn next
 
-    case reached
-      turn next
-
     flex keep, true
 
     walk q.linear.terms.keys()
       take key
 
-      case
-        and
-          is-state-atom(key)
-          starts-with(key, '@')
-          not(walk.fresh.has(key-root(key)))
+      case is-state-atom(key)
+        firm is-direct-path
+          or
+            starts-with(key, '@field:')
+            starts-with(key, '@length:')
 
-        save keep, false
+        fork
+          case is-direct-path
+            firm atom-root, key-root(key)
 
-        halt
+            firm kept-by-fresh
+              and
+                not(reached)
+                walk.fresh.has(atom-root)
+
+            firm kept-by-ownership
+              and
+                not(overflowed-touched)
+                is-root-preserved-across-call
+                  bind facts, walk.ownership
+                  bind root-name, atom-root
+                  bind touched-roots
+
+            case not(or(kept-by-fresh, kept-by-ownership))
+              save keep, false
+              halt
+          miss
+            save keep, false
+            halt
 
     case keep
       out.push(q)
@@ -1761,7 +1897,41 @@ task impure-effect
 form written-fields, mark shared
   link names, like list, like text
   link fields, like list, like text
+  link targets, like list, like written-field-target
   link everything-written, like boolean
+
+# Ownership-framed variant of `forget-writes`: records `(written-root, written-field)`
+# targets and preserves `@field:<other>.<f>` / `@length:<other>` when
+# `are-roots-disjoint(ownership, written-root, other)` is proven true.
+task forget-writes-framed
+  take current, like list, like inequality
+  take start, like list, like node-handle
+  take ownership, like ownership-disjointness-facts
+  like list, like inequality
+
+  flex empty-targets, like list, like written-field-target
+    make list
+
+  firm found
+    make written-fields
+      bind names, texts()
+      bind fields, texts()
+      bind targets, empty-targets
+      bind everything-written, false
+
+  walk start
+    take one
+
+    visit-writes(one, found)
+
+  case found.everything-written
+    back without-state(forget(current, found.names))
+
+  back
+    drop-fields-framed
+      bind current, forget(current, found.names)
+      bind writes, found.targets
+      bind ownership
 
 # WHAT A BODY WRITES, split by what it can change. A name
 # written is forgotten whole. A FIELD written through a plain
@@ -1774,20 +1944,11 @@ task forget-writes
   take start, like list, like node-handle
   like list, like inequality
 
-  firm found
-    make written-fields
-      bind names, texts()
-      bind fields, texts()
-      bind everything-written, false
-
-  walk start
-    take one
-    visit-writes(one, found)
-
-  case found.everything-written
-    back without-state(forget(current, found.names))
-
-  back drop-fields(forget(current, found.names), found.fields)
+  back
+    forget-writes-framed
+      bind current
+      bind start
+      bind ownership, empty-ownership-disjointness-facts()
 
 task visit-writes, mark private
   take handle, like node-handle
@@ -1811,11 +1972,13 @@ task visit-writes, mark private
               take target, name member-target
               take name, name member-name
               flex plain, false
+              flex written-root, ''
 
               sift plain-path(target)
                 case some
                   take path
                   save plain, true
+                  save written-root, get(split(path, '.'), 0)
                 case none
                   firm nothing, 0
 
@@ -1827,6 +1990,10 @@ task visit-writes, mark private
                     plain
 
                   found.fields.push(member-name)
+                  found.targets.push
+                    make written-field-target
+                      bind root, written-root
+                      bind field, member-name
                 miss
                   save found.everything-written, true
 

@@ -17,6 +17,13 @@
 # the old text channel by name.
 mark stable
 
+load @fate/base/clock
+  find now-monotonic
+
+load @fate/base/list
+  find get
+  find list
+
 load @fate/base/maybe
   find maybe
 
@@ -26,7 +33,13 @@ load ./result
 load @fate/base/exception
   find outage
 
+load @fate/base/native/{platform}/job
+  find job-cancel
+  find job-settle-within
+  find job-spawn
+
 load @fate/base/native/{platform}/channel
+  find gate-handle
   find mailbox-make
   find mailbox-send
   find mailbox-send-now
@@ -36,8 +49,56 @@ load @fate/base/native/{platform}/channel
   find mailbox-is-closed
   find mailbox-delivery-ok
   find mailbox-delivery-item
+  find mailbox-make-gate
+  find mailbox-wait-gate
+  find mailbox-wake-gate
+  find mailbox-watch
   find channel-handle
   find channel-delivery
+
+# Shared one-shot readiness observer handle used by zero-lost-message
+# multi-channel `select`.
+form channel-gate
+  link raw, like gate-handle
+
+task channel-make-gate
+  like channel-gate
+
+  back
+    make channel-gate
+      bind raw, mailbox-make-gate()
+
+task channel-wake-gate
+  take gate, like channel-gate
+  like boolean
+
+  back mailbox-wake-gate(gate.raw)
+
+task channel-wait-gate, mark async
+  take gate, like channel-gate
+
+  mailbox-wait-gate gate.raw, wait true
+
+task channel-wait-gate-within, mark async
+  take gate, like channel-gate
+  take milliseconds, like number
+  like boolean
+
+  firm waiter
+    job-spawn
+      task await-select-gate, mark async
+        like unknown
+
+        mailbox-wait-gate gate.raw, wait true
+        back true
+  firm settled, job-settle-within(waiter, milliseconds, wait true)
+
+  case not(settled)
+    mailbox-wake-gate(gate.raw)
+    job-cancel(waiter)
+    back false
+
+  back true
 
 form channel-error
   case closed
@@ -158,6 +219,14 @@ form channel
 
     back mailbox-is-closed(self.dock)
 
+  # Register a one-shot readiness observer gate without consuming
+  # any buffered message.
+  task watch
+    take self
+    take gate, like channel-gate
+
+    mailbox-watch(self.dock, gate.raw)
+
 # make a new channel. Its message type comes from how it is used
 task make-channel
   suit t
@@ -170,3 +239,597 @@ task make-text-channel
   like channel text
 
   back make-channel()
+
+# ---- Zero-lost-message async multi-channel `select` ----
+
+form async-select-outcome
+  suit t
+  case received
+    link index, like number
+    link value, like t
+  case all-closed
+  case timed-out
+  case would-block
+
+form select-two-outcome
+  suit a
+  suit b
+  case first
+    link value, like a
+  case second
+    link value, like b
+  case all-closed
+  case timed-out
+
+form select-three-outcome
+  suit a
+  suit b
+  suit c
+  case first
+    link value, like a
+  case second
+    link value, like b
+  case third
+    link value, like c
+  case all-closed
+  case timed-out
+
+# Non-blocking fair round-robin poll across `channels` starting at
+# `start-offset`. Never loses messages or spawns waiter tasks.
+task try-select
+  suit t
+  take channels, like list, like channel t
+  take start-offset, like number
+    fall 0
+  like async-select-outcome t
+
+  firm total, channels.length
+
+  case is-equal(total, 0)
+    back make async-select-outcome.all-closed
+
+  flex offset, start-offset
+
+  case is-below(offset, 0)
+    save offset, 0
+
+  firm normalized-start, modulo(offset, total)
+  flex closed-count, 0
+  flex step, 0
+
+  walk case, is-below(step, total)
+    firm arm-index, modulo(add(normalized-start, step), total)
+    firm source, get(channels, arm-index)
+    firm got, source.try-receive()
+
+    sift got
+      case some
+        take value
+        back
+          make async-select-outcome.received
+            bind index, arm-index
+            bind value, value
+      case none
+        case source.is-closed()
+          save closed-count, add(closed-count, 1)
+
+    save step, add(step, 1)
+
+  case is-equal(closed-count, total)
+    back make async-select-outcome.all-closed
+
+  back make async-select-outcome.would-block
+
+# Async fair round-robin multi-channel `select` using ONE shared
+# `AsyncGate` readiness observer + `try-receive()` polling.
+# Zero lost messages: no `receive()` task is ever raced or dropped.
+# roam-reason: suspends asynchronously until a channel delivers or all channels close
+task select
+  mark async
+  mark roam
+  suit t
+  take channels, like list, like channel t
+  take start-offset, like number
+    fall 0
+  like async-select-outcome t
+
+  flex cursor, start-offset
+
+  walk case, true
+    firm polled, try-select(channels, cursor)
+
+    sift polled
+      case received
+        back polled
+      case all-closed
+        back polled
+      case timed-out
+        back polled
+      case would-block
+        firm gate, channel-make-gate()
+
+        walk channels
+          take source
+
+          case not(source.is-closed())
+            source.watch(gate)
+
+        channel-wait-gate gate, wait true
+        save cursor, add(cursor, 1)
+
+  back make async-select-outcome.all-closed
+
+# Async fair round-robin multi-channel `select` with a bounded
+# timeout in milliseconds. Guarantees zero lost messages.
+# roam-reason: suspends asynchronously until delivery, close, or deadline expiry
+task select-within
+  mark async
+  mark roam
+  suit t
+  take channels, like list, like channel t
+  take timeout-milliseconds, like number
+  take start-offset, like number
+    fall 0
+  like async-select-outcome t
+
+  firm immediate, try-select(channels, start-offset)
+
+  sift immediate
+    case received
+      back immediate
+    case all-closed
+      back immediate
+    case timed-out
+      back immediate
+    case would-block
+      case is-maximum(timeout-milliseconds, 0)
+        back make async-select-outcome.timed-out
+
+  firm deadline, add(now-monotonic().to-milliseconds(), timeout-milliseconds)
+  flex cursor, add(start-offset, 1)
+
+  walk case, true
+    firm remaining, subtract(deadline, now-monotonic().to-milliseconds())
+
+    case is-maximum(remaining, 0)
+      firm final-poll, try-select(channels, cursor)
+
+      sift final-poll
+        case received
+          back final-poll
+        case all-closed
+          back final-poll
+        case timed-out
+          back final-poll
+        case would-block
+          back make async-select-outcome.timed-out
+
+    firm gate, channel-make-gate()
+
+    walk channels
+      take source
+
+      case not(source.is-closed())
+        source.watch(gate)
+
+    firm woke, channel-wait-gate-within(gate, remaining, wait true)
+    firm polled, try-select(channels, cursor)
+
+    sift polled
+      case received
+        back polled
+      case all-closed
+        back polled
+      case timed-out
+        back polled
+      case would-block
+        case not(woke)
+          back make async-select-outcome.timed-out
+
+    save cursor, add(cursor, 1)
+
+  back make async-select-outcome.timed-out
+
+task poll-select-two, mark private
+  suit a
+  suit b
+  take first-channel, like channel a
+  take second-channel, like channel b
+  take start-offset, like number
+  like maybe
+    like select-two-outcome
+      like a
+      like b
+
+  firm prefer-second, is-equal(modulo(start-offset, 2), 1)
+
+  fork
+    case prefer-second
+      sift second-channel.try-receive()
+        case some
+          take value
+          back
+            make some
+              bind value
+                make select-two-outcome.second
+                  bind value, value
+        case none
+          sift first-channel.try-receive()
+            case some
+              take value
+              back
+                make some
+                  bind value
+                    make select-two-outcome.first
+                      bind value, value
+            case none
+              firm both-closed
+                and
+                  first-channel.is-closed()
+                  second-channel.is-closed()
+
+              case both-closed
+                back
+                  make some
+                    bind value, make select-two-outcome.all-closed
+    miss
+      sift first-channel.try-receive()
+        case some
+          take value
+          back
+            make some
+              bind value
+                make select-two-outcome.first
+                  bind value, value
+        case none
+          sift second-channel.try-receive()
+            case some
+              take value
+              back
+                make some
+                  bind value
+                    make select-two-outcome.second
+                      bind value, value
+            case none
+              firm both-closed
+                and
+                  first-channel.is-closed()
+                  second-channel.is-closed()
+
+              case both-closed
+                back
+                  make some
+                    bind value, make select-two-outcome.all-closed
+
+  back make none
+
+# Heterogeneous typed 2-channel async `select` using ONE shared
+# readiness observer gate with zero lost messages.
+# roam-reason: suspends asynchronously until either channel delivers or both close
+task select-two
+  mark async
+  mark roam
+  suit a
+  suit b
+  take first-channel, like channel a
+  take second-channel, like channel b
+  take start-offset, like number
+    fall 0
+  like select-two-outcome
+    like a
+    like b
+
+  flex cursor, start-offset
+
+  walk case, true
+    firm polled
+      poll-select-two
+        bind first-channel, first-channel
+        bind second-channel, second-channel
+        bind start-offset, cursor
+
+    sift polled
+      case some
+        take outcome
+        back outcome
+      case none
+        firm gate, channel-make-gate()
+
+        case not(first-channel.is-closed())
+          first-channel.watch(gate)
+
+        case not(second-channel.is-closed())
+          second-channel.watch(gate)
+
+        channel-wait-gate gate, wait true
+        save cursor, add(cursor, 1)
+
+  back make select-two-outcome.all-closed
+
+# Heterogeneous typed 2-channel async `select` with timeout.
+# roam-reason: suspends asynchronously until delivery, close, or deadline expiry
+task select-two-within
+  mark async
+  mark roam
+  suit a
+  suit b
+  take first-channel, like channel a
+  take second-channel, like channel b
+  take timeout-milliseconds, like number
+  take start-offset, like number
+    fall 0
+  like select-two-outcome
+    like a
+    like b
+
+  firm immediate
+    poll-select-two
+      bind first-channel, first-channel
+      bind second-channel, second-channel
+      bind start-offset, start-offset
+
+  sift immediate
+    case some
+      take outcome
+      back outcome
+    case none
+      case is-maximum(timeout-milliseconds, 0)
+        back make select-two-outcome.timed-out
+
+  firm deadline, add(now-monotonic().to-milliseconds(), timeout-milliseconds)
+  flex cursor, add(start-offset, 1)
+
+  walk case, true
+    firm remaining, subtract(deadline, now-monotonic().to-milliseconds())
+
+    case is-maximum(remaining, 0)
+      firm final-poll
+        poll-select-two
+          bind first-channel, first-channel
+          bind second-channel, second-channel
+          bind start-offset, cursor
+
+      sift final-poll
+        case some
+          take outcome
+          back outcome
+        case none
+          back make select-two-outcome.timed-out
+
+    firm gate, channel-make-gate()
+
+    case not(first-channel.is-closed())
+      first-channel.watch(gate)
+
+    case not(second-channel.is-closed())
+      second-channel.watch(gate)
+
+    firm woke, channel-wait-gate-within(gate, remaining, wait true)
+    firm polled
+      poll-select-two
+        bind first-channel, first-channel
+        bind second-channel, second-channel
+        bind start-offset, cursor
+
+    sift polled
+      case some
+        take outcome
+        back outcome
+      case none
+        case not(woke)
+          back make select-two-outcome.timed-out
+
+    save cursor, add(cursor, 1)
+
+  back make select-two-outcome.timed-out
+
+task poll-select-three, mark private
+  suit a
+  suit b
+  suit c
+  take first-channel, like channel a
+  take second-channel, like channel b
+  take third-channel, like channel c
+  take start-offset, like number
+  like maybe
+    like select-three-outcome
+      like a
+      like b
+      like c
+
+  flex normalized, start-offset
+
+  case is-below(normalized, 0)
+    save normalized, 0
+
+  firm start-slot, modulo(normalized, 3)
+  flex step, 0
+
+  walk case, is-below(step, 3)
+    firm slot, modulo(add(start-slot, step), 3)
+
+    fork
+      case is-equal(slot, 0)
+        sift first-channel.try-receive()
+          case some
+            take value
+            back
+              make some
+                bind value
+                  make select-three-outcome.first
+                    bind value, value
+          case none
+            save step, step
+      case is-equal(slot, 1)
+        sift second-channel.try-receive()
+          case some
+            take value
+            back
+              make some
+                bind value
+                  make select-three-outcome.second
+                    bind value, value
+          case none
+            save step, step
+      miss
+        sift third-channel.try-receive()
+          case some
+            take value
+            back
+              make some
+                bind value
+                  make select-three-outcome.third
+                    bind value, value
+          case none
+            save step, step
+
+    save step, add(step, 1)
+
+  firm all-done
+    and
+      first-channel.is-closed()
+      second-channel.is-closed()
+      third-channel.is-closed()
+
+  case all-done
+    back
+      make some
+        bind value, make select-three-outcome.all-closed
+
+  back make none
+
+# Heterogeneous typed 3-channel async `select` using ONE shared
+# readiness observer gate with zero lost messages.
+# roam-reason: suspends asynchronously until one of three channels delivers or all close
+task select-three
+  mark async
+  mark roam
+  suit a
+  suit b
+  suit c
+  take first-channel, like channel a
+  take second-channel, like channel b
+  take third-channel, like channel c
+  take start-offset, like number
+    fall 0
+  like select-three-outcome
+    like a
+    like b
+    like c
+
+  flex cursor, start-offset
+
+  walk case, true
+    firm polled
+      poll-select-three
+        bind first-channel, first-channel
+        bind second-channel, second-channel
+        bind third-channel, third-channel
+        bind start-offset, cursor
+
+    sift polled
+      case some
+        take outcome
+        back outcome
+      case none
+        firm gate, channel-make-gate()
+
+        case not(first-channel.is-closed())
+          first-channel.watch(gate)
+
+        case not(second-channel.is-closed())
+          second-channel.watch(gate)
+
+        case not(third-channel.is-closed())
+          third-channel.watch(gate)
+
+        channel-wait-gate gate, wait true
+        save cursor, add(cursor, 1)
+
+  back make select-three-outcome.all-closed
+
+# Heterogeneous typed 3-channel async `select` with timeout.
+# roam-reason: suspends asynchronously until delivery, close, or deadline expiry
+task select-three-within
+  mark async
+  mark roam
+  suit a
+  suit b
+  suit c
+  take first-channel, like channel a
+  take second-channel, like channel b
+  take third-channel, like channel c
+  take timeout-milliseconds, like number
+  take start-offset, like number
+    fall 0
+  like select-three-outcome
+    like a
+    like b
+    like c
+
+  firm immediate
+    poll-select-three
+      bind first-channel, first-channel
+      bind second-channel, second-channel
+      bind third-channel, third-channel
+      bind start-offset, start-offset
+
+  sift immediate
+    case some
+      take outcome
+      back outcome
+    case none
+      case is-maximum(timeout-milliseconds, 0)
+        back make select-three-outcome.timed-out
+
+  firm deadline, add(now-monotonic().to-milliseconds(), timeout-milliseconds)
+  flex cursor, add(start-offset, 1)
+
+  walk case, true
+    firm remaining, subtract(deadline, now-monotonic().to-milliseconds())
+
+    case is-maximum(remaining, 0)
+      firm final-poll
+        poll-select-three
+          bind first-channel, first-channel
+          bind second-channel, second-channel
+          bind third-channel, third-channel
+          bind start-offset, cursor
+
+      sift final-poll
+        case some
+          take outcome
+          back outcome
+        case none
+          back make select-three-outcome.timed-out
+
+    firm gate, channel-make-gate()
+
+    case not(first-channel.is-closed())
+      first-channel.watch(gate)
+
+    case not(second-channel.is-closed())
+      second-channel.watch(gate)
+
+    case not(third-channel.is-closed())
+      third-channel.watch(gate)
+
+    firm woke, channel-wait-gate-within(gate, remaining, wait true)
+    firm polled
+      poll-select-three
+        bind first-channel, first-channel
+        bind second-channel, second-channel
+        bind third-channel, third-channel
+        bind start-offset, cursor
+
+    sift polled
+      case some
+        take outcome
+        back outcome
+      case none
+        case not(woke)
+          back make select-three-outcome.timed-out
+
+    save cursor, add(cursor, 1)
+
+  back make select-three-outcome.timed-out

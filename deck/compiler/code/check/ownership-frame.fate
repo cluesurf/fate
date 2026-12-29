@@ -1,0 +1,2083 @@
+# Ownership-Driven Disjointness Analysis for Verification Condition Framing.
+#
+# Consumes program `record-type` ownership qualifiers (`mark sole`,
+# `mark shared`), `sole/holding.fate` field ownership inventory, task
+# parameter and local `loan` / `loan-mutable` declarations, explicit
+# reborrow and alias links, and optional `frontier/borrow-lifetime.fate`
+# active borrows to compute conservative, sound per-task
+# `ownership-disjointness-facts`.
+#
+# Soundness invariants:
+# - NEVER marks a `mark shared` binding (or any type that transitively
+#   contains a `mark shared` field or type argument) as exclusive or
+#   disjoint.
+# - NEVER marks a `dynamic`, `unknown`, module global, closure-captured,
+#   or volatile binding as disjoint.
+# - NEVER marks a reborrowed loan or alias pair `(child, parent)` — nor
+#   two siblings sharing an alias ancestor — as disjoint.
+# - Every traversal budget / depth guard fails closed (`false` for
+#   disjointness, `true` for potential sharing).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find starts-with
+  find trim
+
+load @fate/compiler/compile/node
+  find closure-param
+  find expression
+  find expression-type
+  find field-value
+  find function-param
+  find statement
+  find type
+
+load @fate/compiler/check/alias
+  find through-alias
+  find transparent-aliases
+  find type-alias
+
+load @fate/compiler/check/sole/holding
+  find collect-sole-field-inventory
+  find sole-field-inventory
+
+load @fate/compiler/check/frontier/borrow-lifetime
+  find active-borrow
+  find borrow-environment
+  find borrow-mutability
+
+# ---- Public Forms ----
+
+# A plain field write `root.field = ...` recorded for ownership-framed
+# fact preservation (`drop-fields-framed`).
+form written-field-target
+  link root, like text
+  link field, like text
+
+# Program-level form ownership index computed once per `check-holds` run.
+form program-ownership-index
+  link sole-forms, like hash text, boolean
+  link shared-forms, like hash text, boolean
+  link transitively-shared-forms, like hash text, boolean
+  link form-field-types, like hash text, list(type)
+  link aliases, like hash text, type-alias
+  link field-inventory, like sole-field-inventory
+
+# Per-task sound disjointness facts threaded through `hold-walk`.
+form ownership-disjointness-facts
+  link exclusive-roots, like hash text, boolean
+  link immutable-loan-roots, like hash text, boolean
+  link shared-roots, like hash text, boolean
+  link opaque-roots, like hash text, boolean
+  link global-roots, like hash text, boolean
+  link volatile-roots, like hash text, boolean
+  link closure-captured-roots, like hash text, boolean
+  link alias-links, like hash text, list(text)
+  link reverse-alias-links, like hash text, list(text)
+
+# ---- Constructors ----
+
+task empty-ownership-disjointness-facts
+  like ownership-disjointness-facts
+
+  back
+    make ownership-disjointness-facts
+      bind exclusive-roots, make hash
+      bind immutable-loan-roots, make hash
+      bind shared-roots, make hash
+      bind opaque-roots, make hash
+      bind global-roots, make hash
+      bind volatile-roots, make hash
+      bind closure-captured-roots, make hash
+      bind alias-links, make hash
+      bind reverse-alias-links, make hash
+
+task empty-program-ownership-index
+  like program-ownership-index
+
+  flex empty-program, like list statement
+    make list
+
+  back
+    make program-ownership-index
+      bind sole-forms, make hash
+      bind shared-forms, make hash
+      bind transitively-shared-forms, make hash
+      bind form-field-types, make hash
+      bind aliases, make hash
+      bind field-inventory, collect-sole-field-inventory(empty-program)
+
+# ---- Internal Helpers ----
+
+task push-unique-edge
+  mark private
+  take table, like hash text, list(text)
+  take source, like text
+  take target, like text
+
+  case or(is-absent(source), is-absent(target), is-same(source, target))
+    back
+
+  case not(table.has(source))
+    flex created, like list text
+      make list
+
+    created.push(target)
+    table.set(source, created)
+    back
+
+  firm existing, table.get(source)
+
+  walk existing
+    take item
+
+    case is-same(item, target)
+      back
+
+  existing.push(target)
+
+task record-alias-link
+  take facts, like ownership-disjointness-facts
+  take child, like text
+  take parent, like text
+
+  case or(is-absent(child), is-absent(parent), is-same(child, parent))
+    back
+
+  push-unique-edge
+    bind table, facts.alias-links
+    bind source, child
+    bind target, parent
+
+  push-unique-edge
+    bind table, facts.reverse-alias-links
+    bind source, parent
+    bind target, child
+
+task is-value-container-name
+  mark private
+  take form-name, like text
+  like boolean
+
+  sift form-name
+    case 'list'
+    case 'maybe'
+    case 'result'
+    case 'pair'
+    case 'once'
+    case 'loan'
+    case 'loan-mutable'
+      back true
+    miss back false
+
+task is-loan-mutable-type-node
+  mark private
+  take index, like program-ownership-index
+  take given, like type
+  like boolean
+
+  firm resolved, through-alias(given, index.aliases).type
+
+  sift resolved
+    case named
+      take name, name named-type
+      back is-same(named-type, 'loan-mutable')
+    case number
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case unknown
+      back false
+    case error
+      back false
+    case dynamic
+      back false
+    case bytes
+      back false
+    case array
+      back false
+    case map
+      back false
+    case function
+      back false
+    case variable
+      back false
+
+task is-immutable-loan-type-node
+  mark private
+  take index, like program-ownership-index
+  take given, like type
+  like boolean
+
+  firm resolved, through-alias(given, index.aliases).type
+
+  sift resolved
+    case named
+      take name, name named-type
+      back is-same(named-type, 'loan')
+    case number
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case unknown
+      back false
+    case error
+      back false
+    case dynamic
+      back false
+    case bytes
+      back false
+    case array
+      back false
+    case map
+      back false
+    case function
+      back false
+    case variable
+      back false
+
+task is-sole-type-node
+  mark private
+  take index, like program-ownership-index
+  take given, like type
+  like boolean
+
+  firm resolved, through-alias(given, index.aliases).type
+
+  sift resolved
+    case named
+      take name, name named-type
+      back index.sole-forms.has(named-type)
+    case number
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case unknown
+      back false
+    case error
+      back false
+    case dynamic
+      back false
+    case bytes
+      back false
+    case array
+      back false
+    case map
+      back false
+    case function
+      back false
+    case variable
+      back false
+
+task is-opaque-type-node
+  mark private
+  take index, like program-ownership-index
+  take given, like type
+  like boolean
+
+  firm resolved, through-alias(given, index.aliases).type
+
+  sift resolved
+    case unknown
+      back true
+    case error
+      back true
+    case dynamic
+      back true
+    case variable
+      back true
+    case function
+      back true
+    case number
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case bytes
+      back false
+    case array
+      back false
+    case map
+      back false
+    case named
+      back false
+
+# Conservative transitive check: returns `true` whenever `given` is `mark shared`,
+# transitively contains a `mark shared` field/variant/argument, is opaque
+# (`dynamic`/`unknown`/`function`), or exceeds recursion depth.
+# roam-reason: bounded by explicit `depth` cap (fails closed as shared at depth > 32)
+task type-may-contain-shared
+  mark roam
+  take index, like program-ownership-index
+  take given, like type
+  take visited, like hash text, boolean
+  take depth, like number
+  like boolean
+
+  # fail-closed: depth cap conservatively classifies deep recursive types as shared
+  case is-above(depth, 32)
+    back true
+
+  firm resolved, through-alias(given, index.aliases).type
+  firm next-depth, add(depth, 1)
+
+  sift resolved
+    case number
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case bytes
+      back false
+    case unknown
+      back true
+    case error
+      back true
+    case dynamic
+      back true
+    case variable
+      back true
+    case function
+      back true
+    case array
+      take element
+      back
+        type-may-contain-shared
+          bind index
+          bind given, element
+          bind visited
+          bind depth, next-depth
+    case map
+      take key
+      take value
+
+      firm key-shared
+        type-may-contain-shared
+          bind index
+          bind given, key
+          bind visited
+          bind depth, next-depth
+
+      case key-shared
+        back true
+
+      back
+        type-may-contain-shared
+          bind index
+          bind given, value
+          bind visited
+          bind depth, next-depth
+    case named
+      take name, name named-type
+      take args, name type-args
+
+      case or(index.shared-forms.has(named-type), index.transitively-shared-forms.has(named-type))
+        back true
+
+      case or(is-same(named-type, 'loan'), is-same(named-type, 'loan-mutable'))
+        case is-same(type-args.length, 0)
+          back true
+
+        back
+          type-may-contain-shared
+            bind index
+            bind given, type-args.get(0)
+            bind visited
+            bind depth, next-depth
+
+      walk type-args
+        take arg-type
+
+        firm arg-shared
+          type-may-contain-shared
+            bind index
+            bind given, arg-type
+            bind visited
+            bind depth, next-depth
+
+        case arg-shared
+          back true
+
+      case is-value-container-name(named-type)
+        back false
+
+      case visited.has(named-type)
+        back true
+
+      case not(index.form-field-types.has(named-type))
+        back true
+
+      visited.set(named-type, true)
+
+      flex has-shared-field, false
+
+      walk index.form-field-types.get(named-type)
+        take field-type
+
+        firm field-shared
+          type-may-contain-shared
+            bind index
+            bind given, field-type
+            bind visited
+            bind depth, next-depth
+
+        case field-shared
+          save has-shared-field, true
+
+      visited.remove(named-type)
+      back has-shared-field
+
+# ---- Program Ownership Index ----
+
+task collect-program-ownership-index
+  take program, like list statement
+  like program-ownership-index
+
+  flex sole-forms, like hash text, boolean
+    make hash
+
+  flex shared-forms, like hash text, boolean
+    make hash
+
+  flex form-field-types, like hash text, list(type)
+    make hash
+
+  walk program
+    take stmt
+
+    sift stmt
+      case record-type
+        take name, name form-name
+        take sole, name form-sole
+        take shared, name form-shared
+        take fields, name form-fields
+        take variants, name form-variants
+
+        case form-sole
+          sole-forms.set(form-name, true)
+
+        case form-shared
+          shared-forms.set(form-name, true)
+
+        flex field-types, like list type
+          make list
+
+        walk form-fields
+          take field
+
+          field-types.push(field.type)
+
+        walk form-variants
+          take variant
+
+          walk variant.fields
+            take variant-field
+
+            field-types.push(variant-field.type)
+
+        form-field-types.set(form-name, field-types)
+
+      case let
+        void
+      case assign
+        void
+      case expression
+        void
+      case if
+        void
+      case while
+        void
+      case match
+        void
+      case for-each
+        void
+      case break
+        void
+      case continue
+        void
+      case return
+        void
+      case exit
+        void
+      case debug
+        void
+      case probe
+        void
+      case guard
+        void
+      case throw
+        void
+      case hold
+        void
+      case function
+        void
+      case mask
+        void
+      case instance
+        void
+      case native
+        void
+      case bind
+        void
+      case view
+        void
+      case dock
+        void
+      case roll
+        void
+      case tell
+        void
+
+  firm aliases, transparent-aliases(program)
+  firm field-inventory, collect-sole-field-inventory(program)
+
+  flex transitively-shared, like hash text, boolean
+    make hash
+
+  walk shared-forms.keys()
+    take shared-name
+
+    transitively-shared.set(shared-name, true)
+
+  firm partial-index
+    make program-ownership-index
+      bind sole-forms
+      bind shared-forms
+      bind transitively-shared-forms, transitively-shared
+      bind form-field-types
+      bind aliases
+      bind field-inventory
+
+  # Fixed-point transitive shared-containment closure over all declared forms.
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+
+    walk form-field-types.keys()
+      take form-name
+
+      case transitively-shared.has(form-name)
+        turn next
+
+      flex visited, like hash text, boolean
+        make hash
+
+      visited.set(form-name, true)
+
+      walk form-field-types.get(form-name)
+        take field-type
+
+        firm is-shared
+          type-may-contain-shared
+            bind index, partial-index
+            bind given, field-type
+            bind visited
+            bind depth, 0
+
+        case is-shared
+          transitively-shared.set(form-name, true)
+          save changed, true
+          halt
+
+  back partial-index
+
+# ---- Expression / Statement Alias & Capture Scanners (100% Exhaustive) ----
+
+# Extract the base variable root of a variable or member-access expression.
+# roam-reason: bounded by AST expression depth
+task expression-root-name
+  mark roam
+  take expr, like expression
+  like text
+
+  sift expr
+    case variable
+      take name, name variable-name
+      back variable-name
+    case member
+      take target
+      back expression-root-name(target)
+    case integer
+      back ''
+    case float
+      back ''
+    case boolean
+      back ''
+    case string
+      back ''
+    case template
+      back ''
+    case unit
+      back ''
+    case null
+      back ''
+    case binary
+      back ''
+    case unary
+      back ''
+    case call
+      back ''
+    case array
+      back ''
+    case map
+      back ''
+    case record
+      back ''
+    case await
+      back ''
+    case closure
+      back ''
+    case conditional
+      back ''
+    case hole
+      back ''
+
+task is-loan-call-name
+  mark private
+  take called-name, like text
+  like boolean
+
+  sift called-name
+    case 'loan'
+    case 'loan-mutable'
+    case 'borrow'
+    case 'borrow-mut'
+    case 'reborrow'
+    case 'reborrow-mut'
+      back true
+    miss back false
+
+task is-mutable-loan-call-name
+  mark private
+  take called-name, like text
+  like boolean
+
+  sift called-name
+    case 'loan-mutable'
+    case 'borrow-mut'
+    case 'reborrow-mut'
+      back true
+    miss back false
+
+form init-alias-info
+  mark private
+  link is-loan, like boolean
+    fall false
+  link is-mutable-loan, like boolean
+    fall false
+  link is-fresh-sole-record, like boolean
+    fall false
+  link is-shared-record, like boolean
+    fall false
+  link source-roots, like list text
+    fall make list
+
+task push-source-root
+  mark private
+  take roots, like list text
+  take root-name, like text
+
+  case is-absent(root-name)
+    back
+
+  walk roots
+    take existing
+
+    case is-same(existing, root-name)
+      back
+
+  roots.push(root-name)
+
+# Collect all variable roots referenced anywhere inside an expression.
+# roam-reason: structural recursion over finite AST expression
+task collect-expression-roots
+  mark roam
+  take expr, like expression
+  take out, like list text
+
+  sift expr
+    case variable
+      take name, name variable-name
+      push-source-root(out, variable-name)
+    case member
+      take target
+      take index, name member-index
+
+      collect-expression-roots(target, out)
+
+      sift member-index
+        case some
+          take index-expr
+          collect-expression-roots(index-expr, out)
+        case none
+          void
+    case binary
+      take left
+      take right
+
+      collect-expression-roots(left, out)
+      collect-expression-roots(right, out)
+    case unary
+      take operand
+      collect-expression-roots(operand, out)
+    case call
+      take callee
+      take args
+      take lace-into
+
+      collect-expression-roots(callee, out)
+
+      walk args
+        take arg
+
+        collect-expression-roots(arg, out)
+
+      sift lace-into
+        case some
+          take writer-expr
+          collect-expression-roots(writer-expr, out)
+        case none
+          void
+    case array
+      take items
+
+      walk items
+        take item
+
+        collect-expression-roots(item, out)
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        collect-expression-roots(entry.key, out)
+        collect-expression-roots(entry.value, out)
+    case record
+      take fields
+      take positional
+      take base, name base-expr
+
+      walk fields
+        take field
+
+        collect-expression-roots(field.value, out)
+
+      walk positional
+        take item
+
+        collect-expression-roots(item, out)
+
+      sift base-expr
+        case some
+          take spread-source
+          collect-expression-roots(spread-source, out)
+        case none
+          void
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name part-expr
+            collect-expression-roots(part-expr, out)
+          case chunk
+            void
+    case await
+      take expr, name awaited
+      collect-expression-roots(awaited, out)
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        collect-expression-roots(branch.cond, out)
+        collect-expression-roots(branch.value, out)
+
+      sift otherwise
+        case some
+          take fallback
+          collect-expression-roots(fallback, out)
+        case none
+          void
+    case closure
+      take body, name closure-body
+      collect-block-roots(closure-body, out)
+    case integer
+      void
+    case float
+      void
+    case boolean
+      void
+    case string
+      void
+    case unit
+      void
+    case null
+      void
+    case hole
+      void
+
+# roam-reason: structural recursion over finite AST statements
+task collect-statement-roots
+  mark roam
+  take stmt, like statement
+  take out, like list text
+
+  sift stmt
+    case let
+      take init
+      collect-expression-roots(init, out)
+    case assign
+      take target
+      take value
+
+      collect-expression-roots(target, out)
+      collect-expression-roots(value, out)
+    case expression
+      take expr
+      collect-expression-roots(expr, out)
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        collect-expression-roots(branch.cond, out)
+        collect-block-roots(branch.body, out)
+
+      sift otherwise
+        case some
+          take fallback
+          collect-block-roots(fallback, out)
+        case none
+          void
+    case while
+      take cond
+      take body
+
+      collect-expression-roots(cond, out)
+      collect-block-roots(body, out)
+    case match
+      take subject
+      take cases
+      take otherwise
+
+      collect-expression-roots(subject, out)
+
+      walk cases
+        take arm
+
+        sift arm.guard
+          case some
+            take guard-expr
+            collect-expression-roots(guard-expr, out)
+          case none
+            void
+
+        collect-block-roots(arm.body, out)
+
+      sift otherwise
+        case some
+          take fallback
+          collect-block-roots(fallback, out)
+        case none
+          void
+    case for-each
+      take iterable
+      take body
+
+      collect-expression-roots(iterable, out)
+      collect-block-roots(body, out)
+    case return
+      take value
+
+      sift value
+        case some
+          take returned
+          collect-expression-roots(returned, out)
+        case none
+          void
+    case throw
+      take value
+      collect-expression-roots(value, out)
+    case guard
+      take body
+      take catches
+      take finally
+
+      collect-block-roots(body, out)
+
+      walk catches
+        take clause
+
+        collect-block-roots(clause.body, out)
+
+      sift finally
+        case some
+          take finally-body
+          collect-block-roots(finally-body, out)
+        case none
+          void
+    case hold
+      take expr
+      collect-expression-roots(expr, out)
+    case function
+      take body
+      collect-block-roots(body, out)
+    case break
+      void
+    case continue
+      void
+    case exit
+      void
+    case debug
+      void
+    case probe
+      void
+    case record-type
+      void
+    case mask
+      void
+    case instance
+      void
+    case native
+      void
+    case bind
+      void
+    case view
+      void
+    case dock
+      void
+    case roll
+      void
+    case tell
+      void
+
+# roam-reason: mutual structural recursion over finite AST blocks
+task collect-block-roots
+  mark roam
+  take body, like list statement
+  take out, like list text
+
+  walk body
+    take stmt
+
+    collect-statement-roots(stmt, out)
+
+# Inspect an initializer or RHS expression for loan/reborrow/alias/fresh origins.
+# roam-reason: bounded by AST expression depth
+task inspect-init-alias-info
+  mark roam
+  mark private
+  take index, like program-ownership-index
+  take expr, like expression
+  like init-alias-info
+
+  flex sources, like list text
+    make list
+
+  sift expr
+    case variable
+      take name, name variable-name
+      push-source-root(sources, variable-name)
+
+      back
+        make init-alias-info
+          bind source-roots, sources
+
+    case member
+      take target
+      push-source-root(sources, expression-root-name(target))
+
+      back
+        make init-alias-info
+          bind source-roots, sources
+
+    case record
+      take name, name record-name
+      take fields
+      take positional
+      take base, name base-expr
+
+      case or(is-same(record-name, 'loan'), is-same(record-name, 'loan-mutable'))
+        walk fields
+          take field
+
+          push-source-root(sources, expression-root-name(field.value))
+
+        walk positional
+          take item
+
+          push-source-root(sources, expression-root-name(item))
+
+        back
+          make init-alias-info
+            bind is-loan, true
+            bind is-mutable-loan, is-same(record-name, 'loan-mutable')
+            bind source-roots, sources
+
+      sift base-expr
+        case some
+          take spread-source
+          push-source-root(sources, expression-root-name(spread-source))
+        case none
+          void
+
+      firm record-is-shared
+        or
+          index.shared-forms.has(record-name)
+          index.transitively-shared-forms.has(record-name)
+
+      firm record-is-fresh-sole
+        and
+          index.sole-forms.has(record-name)
+          not(record-is-shared)
+
+      back
+        make init-alias-info
+          bind is-fresh-sole-record, record-is-fresh-sole
+          bind is-shared-record, record-is-shared
+          bind source-roots, sources
+
+    case call
+      take callee
+      take args
+
+      flex called-name, ''
+
+      sift callee
+        case variable
+          take name, name fn-name
+          save called-name, fn-name
+        case member
+          take target, name receiver
+          take name, name method-name
+          save called-name, method-name
+          push-source-root(sources, expression-root-name(receiver))
+        case integer
+          void
+        case float
+          void
+        case boolean
+          void
+        case string
+          void
+        case template
+          void
+        case unit
+          void
+        case null
+          void
+        case binary
+          void
+        case unary
+          void
+        case call
+          void
+        case array
+          void
+        case map
+          void
+        case record
+          void
+        case await
+          void
+        case closure
+          void
+        case conditional
+          void
+        case hole
+          void
+
+      case is-loan-call-name(called-name)
+        walk args
+          take arg
+
+          push-source-root(sources, expression-root-name(arg))
+
+        back
+          make init-alias-info
+            bind is-loan, true
+            bind is-mutable-loan, is-mutable-loan-call-name(called-name)
+            bind source-roots, sources
+
+      # Any call returning a loan/reference may reborrow from its arguments.
+      sift expression-type(expr)
+        case some
+          take result-type
+
+          firm returns-mut-loan, is-loan-mutable-type-node(index, result-type)
+          firm returns-immut-loan, is-immutable-loan-type-node(index, result-type)
+
+          case or(returns-mut-loan, returns-immut-loan)
+            walk args
+              take arg
+
+              collect-expression-roots(arg, sources)
+
+            back
+              make init-alias-info
+                bind is-loan, true
+                bind is-mutable-loan, returns-mut-loan
+                bind source-roots, sources
+
+        case none
+          void
+
+      back
+        make init-alias-info
+          bind source-roots, sources
+
+    case conditional
+      take branches
+      take otherwise
+
+      flex any-loan, false
+      flex any-mut-loan, false
+      flex any-shared, false
+
+      walk branches
+        take branch
+
+        firm branch-info, inspect-init-alias-info(index, branch.value)
+
+        case branch-info.is-loan
+          save any-loan, true
+
+        case branch-info.is-mutable-loan
+          save any-mut-loan, true
+
+        case branch-info.is-shared-record
+          save any-shared, true
+
+        walk branch-info.source-roots
+          take root-name
+
+          push-source-root(sources, root-name)
+
+      sift otherwise
+        case some
+          take fallback
+
+          firm fallback-info, inspect-init-alias-info(index, fallback)
+
+          case fallback-info.is-loan
+            save any-loan, true
+
+          case fallback-info.is-mutable-loan
+            save any-mut-loan, true
+
+          case fallback-info.is-shared-record
+            save any-shared, true
+
+          walk fallback-info.source-roots
+            take root-name
+
+            push-source-root(sources, root-name)
+
+        case none
+          void
+
+      back
+        make init-alias-info
+          bind is-loan, any-loan
+          bind is-mutable-loan, any-mut-loan
+          bind is-shared-record, any-shared
+          bind source-roots, sources
+
+    case integer
+      back make init-alias-info
+    case float
+      back make init-alias-info
+    case boolean
+      back make init-alias-info
+    case string
+      back make init-alias-info
+    case template
+      back make init-alias-info
+    case unit
+      back make init-alias-info
+    case null
+      back make init-alias-info
+    case binary
+      back make init-alias-info
+    case unary
+      back make init-alias-info
+    case array
+      back make init-alias-info
+    case map
+      back make init-alias-info
+    case await
+      back make init-alias-info
+    case closure
+      back make init-alias-info
+    case hole
+      back make init-alias-info
+
+task classify-binding-type
+  mark private
+  take index, like program-ownership-index
+  take facts, like ownership-disjointness-facts
+  take binding-name, like text
+  take declared-type, like maybe type
+
+  sift declared-type
+    case none
+      facts.opaque-roots.set(binding-name, true)
+    case some
+      take resolved-type
+
+      flex visited, like hash text, boolean
+        make hash
+
+      firm contains-shared
+        type-may-contain-shared
+          bind index
+          bind given, resolved-type
+          bind visited
+          bind depth, 0
+
+      case is-opaque-type-node(index, resolved-type)
+        facts.opaque-roots.set(binding-name, true)
+        back
+
+      case contains-shared
+        facts.shared-roots.set(binding-name, true)
+        back
+
+      case is-loan-mutable-type-node(index, resolved-type)
+        facts.exclusive-roots.set(binding-name, true)
+        back
+
+      case is-immutable-loan-type-node(index, resolved-type)
+        facts.immutable-loan-roots.set(binding-name, true)
+        back
+
+      case is-sole-type-node(index, resolved-type)
+        facts.exclusive-roots.set(binding-name, true)
+
+task mark-closure-captures
+  mark private
+  take facts, like ownership-disjointness-facts
+  take bound-locals, like hash text, boolean
+  take body, like list statement
+
+  flex mentioned, like list text
+    make list
+
+  collect-block-roots(body, mentioned)
+
+  walk mentioned
+    take root-name
+
+    case not(bound-locals.has(root-name))
+      facts.closure-captured-roots.set(root-name, true)
+
+# roam-reason: structural recursion over finite AST expression
+task scan-closures-in-expression
+  mark roam
+  mark private
+  take facts, like ownership-disjointness-facts
+  take expr, like expression
+
+  sift expr
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+
+      flex closure-locals, like hash text, boolean
+        make hash
+
+      walk closure-params
+        take param
+
+        closure-locals.set(param.name, true)
+
+      mark-closure-captures
+        bind facts
+        bind bound-locals, closure-locals
+        bind body, closure-body
+
+    case binary
+      take left
+      take right
+
+      scan-closures-in-expression(facts, left)
+      scan-closures-in-expression(facts, right)
+    case unary
+      take operand
+      scan-closures-in-expression(facts, operand)
+    case call
+      take callee
+      take args
+      take lace-into
+
+      scan-closures-in-expression(facts, callee)
+
+      walk args
+        take arg
+
+        scan-closures-in-expression(facts, arg)
+
+      sift lace-into
+        case some
+          take writer-expr
+          scan-closures-in-expression(facts, writer-expr)
+        case none
+          void
+    case array
+      take items
+
+      walk items
+        take item
+
+        scan-closures-in-expression(facts, item)
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        scan-closures-in-expression(facts, entry.key)
+        scan-closures-in-expression(facts, entry.value)
+    case record
+      take fields
+      take positional
+      take base, name base-expr
+
+      walk fields
+        take field
+
+        scan-closures-in-expression(facts, field.value)
+
+      walk positional
+        take item
+
+        scan-closures-in-expression(facts, item)
+
+      sift base-expr
+        case some
+          take spread-source
+          scan-closures-in-expression(facts, spread-source)
+        case none
+          void
+    case member
+      take target
+      take index, name member-index
+
+      scan-closures-in-expression(facts, target)
+
+      sift member-index
+        case some
+          take index-expr
+          scan-closures-in-expression(facts, index-expr)
+        case none
+          void
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name part-expr
+            scan-closures-in-expression(facts, part-expr)
+          case chunk
+            void
+    case await
+      take expr, name awaited
+      scan-closures-in-expression(facts, awaited)
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        scan-closures-in-expression(facts, branch.cond)
+        scan-closures-in-expression(facts, branch.value)
+
+      sift otherwise
+        case some
+          take fallback
+          scan-closures-in-expression(facts, fallback)
+        case none
+          void
+    case integer
+      void
+    case float
+      void
+    case boolean
+      void
+    case string
+      void
+    case unit
+      void
+    case null
+      void
+    case variable
+      void
+    case hole
+      void
+
+# roam-reason: structural recursion over finite task AST statements
+task scan-ownership-statement
+  mark roam
+  mark private
+  take index, like program-ownership-index
+  take facts, like ownership-disjointness-facts
+  take stmt, like statement
+
+  sift stmt
+    case let
+      take name, name binding-name
+      take init
+      take type, name declared-type
+
+      scan-closures-in-expression(facts, init)
+
+      flex chosen-type, declared-type
+
+      sift chosen-type
+        case none
+          save chosen-type, expression-type(init)
+        case some
+          void
+
+      firm alias-info, inspect-init-alias-info(index, init)
+
+      walk alias-info.source-roots
+        take parent-root
+
+        record-alias-link
+          bind facts
+          bind child, binding-name
+          bind parent, parent-root
+
+        case facts.shared-roots.has(parent-root)
+          facts.shared-roots.set(binding-name, true)
+
+        case facts.opaque-roots.has(parent-root)
+          facts.opaque-roots.set(binding-name, true)
+
+        case facts.global-roots.has(parent-root)
+          facts.global-roots.set(binding-name, true)
+
+      case alias-info.is-shared-record
+        facts.shared-roots.set(binding-name, true)
+
+      case alias-info.is-fresh-sole-record
+        facts.exclusive-roots.set(binding-name, true)
+
+      case alias-info.is-loan
+        firm blocked-source
+          or
+            facts.shared-roots.has(binding-name)
+            facts.opaque-roots.has(binding-name)
+            facts.global-roots.has(binding-name)
+
+        case not(blocked-source)
+          fork
+            case alias-info.is-mutable-loan
+              facts.exclusive-roots.set(binding-name, true)
+            miss
+              facts.immutable-loan-roots.set(binding-name, true)
+
+      case and(not(alias-info.is-loan), not(alias-info.is-fresh-sole-record), not(alias-info.is-shared-record))
+        classify-binding-type
+          bind index
+          bind facts
+          bind binding-name
+          bind declared-type, chosen-type
+
+    case assign
+      take target
+      take value
+
+      scan-closures-in-expression(facts, target)
+      scan-closures-in-expression(facts, value)
+
+      sift target
+        case variable
+          take name, name target-name
+
+          firm rhs-info, inspect-init-alias-info(index, value)
+
+          walk rhs-info.source-roots
+            take parent-root
+
+            record-alias-link
+              bind facts
+              bind child, target-name
+              bind parent, parent-root
+
+          case not(rhs-info.is-fresh-sole-record)
+            facts.exclusive-roots.remove(target-name)
+            facts.immutable-loan-roots.remove(target-name)
+
+          case rhs-info.is-shared-record
+            facts.shared-roots.set(target-name, true)
+
+        case member
+          void
+        case integer
+          void
+        case float
+          void
+        case boolean
+          void
+        case string
+          void
+        case template
+          void
+        case unit
+          void
+        case null
+          void
+        case binary
+          void
+        case unary
+          void
+        case call
+          void
+        case array
+          void
+        case map
+          void
+        case record
+          void
+        case await
+          void
+        case closure
+          void
+        case conditional
+          void
+        case hole
+          void
+
+    case expression
+      take expr
+      scan-closures-in-expression(facts, expr)
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        scan-closures-in-expression(facts, branch.cond)
+        scan-ownership-block
+          bind index
+          bind facts
+          bind body, branch.body
+
+      sift otherwise
+        case some
+          take fallback
+          scan-ownership-block
+            bind index
+            bind facts
+            bind body, fallback
+        case none
+          void
+    case while
+      take cond
+      take body
+
+      scan-closures-in-expression(facts, cond)
+      scan-ownership-block
+        bind index
+        bind facts
+        bind body
+    case match
+      take subject
+      take cases
+      take otherwise
+
+      scan-closures-in-expression(facts, subject)
+
+      walk cases
+        take arm
+
+        sift arm.guard
+          case some
+            take guard-expr
+            scan-closures-in-expression(facts, guard-expr)
+          case none
+            void
+
+        scan-ownership-block
+          bind index
+          bind facts
+          bind body, arm.body
+
+      sift otherwise
+        case some
+          take fallback
+          scan-ownership-block
+            bind index
+            bind facts
+            bind body, fallback
+        case none
+          void
+    case for-each
+      take iterable
+      take body
+
+      scan-closures-in-expression(facts, iterable)
+      scan-ownership-block
+        bind index
+        bind facts
+        bind body
+    case return
+      take value
+
+      sift value
+        case some
+          take returned
+          scan-closures-in-expression(facts, returned)
+        case none
+          void
+    case throw
+      take value
+      scan-closures-in-expression(facts, value)
+    case guard
+      take body
+      take catches
+      take finally
+
+      scan-ownership-block
+        bind index
+        bind facts
+        bind body
+
+      walk catches
+        take clause
+
+        scan-ownership-block
+          bind index
+          bind facts
+          bind body, clause.body
+
+      sift finally
+        case some
+          take finally-body
+          scan-ownership-block
+            bind index
+            bind facts
+            bind body, finally-body
+        case none
+          void
+    case hold
+      take expr
+      scan-closures-in-expression(facts, expr)
+    case function
+      take params, name nested-params
+      take body, name nested-body
+
+      flex nested-locals, like hash text, boolean
+        make hash
+
+      walk nested-params
+        take param
+
+        nested-locals.set(param.name, true)
+
+      mark-closure-captures
+        bind facts
+        bind bound-locals, nested-locals
+        bind body, nested-body
+
+    case break
+      void
+    case continue
+      void
+    case exit
+      void
+    case debug
+      void
+    case probe
+      void
+    case record-type
+      void
+    case mask
+      void
+    case instance
+      void
+    case native
+      void
+    case bind
+      void
+    case view
+      void
+    case dock
+      void
+    case roll
+      void
+    case tell
+      void
+
+# roam-reason: mutual structural recursion over finite task AST blocks
+task scan-ownership-block
+  mark roam
+  mark private
+  take index, like program-ownership-index
+  take facts, like ownership-disjointness-facts
+  take body, like list statement
+
+  walk body
+    take stmt
+
+    scan-ownership-statement
+      bind index
+      bind facts
+      bind stmt
+
+# Compute per-task sound ownership-disjointness facts from the program index,
+# task parameters, body, module globals, volatile names, and fresh names.
+task compute-task-ownership-facts
+  take index, like program-ownership-index
+  take params, like list function-param
+  take body, like list statement
+  take globals, like hash text, boolean
+  take volatile, like hash text, boolean
+  like ownership-disjointness-facts
+
+  firm facts, empty-ownership-disjointness-facts()
+
+  walk globals.keys()
+    take global-name
+
+    facts.global-roots.set(global-name, true)
+
+  walk volatile.keys()
+    take volatile-name
+
+    facts.volatile-roots.set(volatile-name, true)
+
+  walk params
+    take param
+
+    # A parameter shadows any top-level global of the same name.
+    facts.global-roots.remove(param.name)
+
+    classify-binding-type
+      bind index
+      bind facts
+      bind binding-name, param.name
+      bind declared-type, param.type
+
+  scan-ownership-block
+    bind index
+    bind facts
+    bind body
+
+  back facts
+
+# Fold active borrows from `frontier/borrow-lifetime.fate` into disjointness facts.
+task merge-borrow-environment-into-ownership
+  take facts, like ownership-disjointness-facts
+  take environment, like borrow-environment
+
+  walk environment.active-borrows
+    take borrow
+
+    firm place-root, borrow.place-path
+
+    case is-absent(place-root)
+      turn next
+
+    firm is-blocked
+      or
+        facts.shared-roots.has(place-root)
+        facts.opaque-roots.has(place-root)
+        facts.global-roots.has(place-root)
+
+    case is-blocked
+      turn next
+
+    sift borrow.mutability
+      case mutable
+        facts.exclusive-roots.set(place-root, true)
+      case shared
+        facts.immutable-loan-roots.set(place-root, true)
+
+# ---- Sound Disjointness & Call-Preservation Queries ----
+
+task is-root-disqualified
+  mark private
+  take facts, like ownership-disjointness-facts
+  take root-name, like text
+  like boolean
+
+  back
+    or
+      is-absent(root-name)
+      facts.shared-roots.has(root-name)
+      facts.opaque-roots.has(root-name)
+      facts.global-roots.has(root-name)
+      facts.volatile-roots.has(root-name)
+
+# Collect transitive alias ancestors of `start-root` (including itself).
+# Returns `false` if the traversal budget is exceeded (fail-closed!).
+task collect-alias-ancestors
+  mark private
+  take facts, like ownership-disjointness-facts
+  take start-root, like text
+  take out, like hash text, boolean
+  like boolean
+
+  flex queue, like list text
+    make list
+
+  queue.push(start-root)
+  out.set(start-root, true)
+
+  flex cursor, 0
+  flex steps, 0
+
+  walk case, is-below(cursor, queue.length)
+    case is-above(steps, 128)
+      back false
+
+    save steps, add(steps, 1)
+
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case facts.alias-links.has(current)
+      walk facts.alias-links.get(current)
+        take parent
+
+        case not(out.has(parent))
+          out.set(parent, true)
+          queue.push(parent)
+
+  back true
+
+# Collect full alias family (ancestors + descendants) of `start-root`.
+task collect-alias-family
+  take facts, like ownership-disjointness-facts
+  take start-root, like text
+  take out, like hash text, boolean
+  like boolean
+
+  flex queue, like list text
+    make list
+
+  queue.push(start-root)
+  out.set(start-root, true)
+
+  flex cursor, 0
+  flex steps, 0
+
+  walk case, is-below(cursor, queue.length)
+    case is-above(steps, 256)
+      back false
+
+    save steps, add(steps, 1)
+
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case facts.alias-links.has(current)
+      walk facts.alias-links.get(current)
+        take parent
+
+        case not(out.has(parent))
+          out.set(parent, true)
+          queue.push(parent)
+
+    case facts.reverse-alias-links.has(current)
+      walk facts.reverse-alias-links.get(current)
+        take child
+
+        case not(out.has(child))
+          out.set(child, true)
+          queue.push(child)
+
+  back true
+
+# Sound disjointness predicate: true ONLY when `root-a != root-b`, at least one
+# is in `exclusive-roots` (or `root-b` is in `immutable-loan-roots`), neither
+# (nor any alias ancestor) is `mark shared` / `dynamic` / global / volatile,
+# and neither is an ancestor/descendant/sibling in `alias-links`.
+task are-roots-disjoint
+  take facts, like ownership-disjointness-facts
+  take root-a, like text
+  take root-b, like text
+  like boolean
+
+  case or(is-absent(root-a), is-absent(root-b), is-same(root-a, root-b))
+    back false
+
+  case or(is-root-disqualified(facts, root-a), is-root-disqualified(facts, root-b))
+    back false
+
+  flex ancestors-a, like hash text, boolean
+    make hash
+
+  firm ok-a
+    collect-alias-ancestors
+      bind facts
+      bind start-root, root-a
+      bind out, ancestors-a
+
+  case not(ok-a)
+    back false
+
+  flex ancestors-b, like hash text, boolean
+    make hash
+
+  firm ok-b
+    collect-alias-ancestors
+      bind facts
+      bind start-root, root-b
+      bind out, ancestors-b
+
+  case not(ok-b)
+    back false
+
+  walk ancestors-a.keys()
+    take ancestor
+
+    case or(ancestors-b.has(ancestor), is-root-disqualified(facts, ancestor))
+      back false
+
+  walk ancestors-b.keys()
+    take ancestor
+
+    case is-root-disqualified(facts, ancestor)
+      back false
+
+  firm a-exclusive, facts.exclusive-roots.has(root-a)
+  firm b-exclusive, facts.exclusive-roots.has(root-b)
+  firm b-immutable, facts.immutable-loan-roots.has(root-b)
+
+  back or(a-exclusive, b-exclusive, b-immutable)
+
+# True iff state facts rooted at `root-name` are soundly preserved across an
+# impure call whose argument/receiver/closure roots are in `touched-roots`.
+task is-root-preserved-across-call
+  take facts, like ownership-disjointness-facts
+  take root-name, like text
+  take touched-roots, like hash text, boolean
+  like boolean
+
+  case is-root-disqualified(facts, root-name)
+    back false
+
+  case facts.closure-captured-roots.has(root-name)
+    back false
+
+  case touched-roots.has(root-name)
+    back false
+
+  firm has-ownership-guarantee
+    or
+      facts.exclusive-roots.has(root-name)
+      facts.immutable-loan-roots.has(root-name)
+
+  case not(has-ownership-guarantee)
+    back false
+
+  flex family, like hash text, boolean
+    make hash
+
+  firm family-ok
+    collect-alias-family
+      bind facts
+      bind start-root, root-name
+      bind out, family
+
+  case not(family-ok)
+    back false
+
+  walk family.keys()
+    take member-root
+
+    firm member-tainted
+      or
+        touched-roots.has(member-root)
+        facts.closure-captured-roots.has(member-root)
+        is-root-disqualified(facts, member-root)
+
+    case member-tainted
+      back false
+
+  back true
+
+# Deterministic fingerprint for hold-walk memo keys so changing a form between
+# `mark sole` and `mark shared` always invalidates cached task walks.
+task ownership-facts-fingerprint
+  take facts, like ownership-disjointness-facts
+  like text
+
+  firm excl, join(sort(facts.exclusive-roots.keys(), from-texts), ',')
+  firm immut, join(sort(facts.immutable-loan-roots.keys(), from-texts), ',')
+  firm shared, join(sort(facts.shared-roots.keys(), from-texts), ',')
+  firm opaque, join(sort(facts.opaque-roots.keys(), from-texts), ',')
+  firm captured, join(sort(facts.closure-captured-roots.keys(), from-texts), ',')
+
+  flex alias-parts, like list text
+    make list
+
+  walk sort(facts.alias-links.keys(), from-texts)
+    take child
+
+    firm parents, join(sort(facts.alias-links.get(child), from-texts), '+')
+    alias-parts.push('{child}->{parents}')
+
+  firm aliases-text, join(alias-parts, ',')
+
+  back 'own|e:{excl}|i:{immut}|s:{shared}|o:{opaque}|c:{captured}|a:{aliases-text}'

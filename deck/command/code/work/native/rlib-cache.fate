@@ -1,0 +1,2135 @@
+# Precompiled `.rlib` stdlib and `term_runtime` cache for the
+# zero-Cargo direct `rustc` build path.
+#
+# Layout under `~/.base/@fate/code/rlib/<cache-key>/` (or
+# `$FATE_RLIB_CACHE_DIR/<cache-key>/` when overridden):
+#
+# - `libterm_runtime.rlib` (Layer 1): compiled directly via
+#   `rustc --crate-name term_runtime --crate-type rlib` from
+#   `rust-runtime-crate-source()` with atomic temp + rename.
+# - `deps/` (Layer 2): precompiled stdlib crate `.rlib`s and
+#   proc-macro dynamic libraries extracted via lazy one-time
+#   `cargo build --message-format=json` into `cargo-target/`.
+# - `manifest.json`: atomic content-verified index mapping crate
+#   names to `{ rlib_path, link_search, link_libs }`.
+#
+# Every read is fail-closed: cache-key mismatch, corrupt JSON,
+# schema mismatch, or any missing `.rlib` file returns a miss so
+# callers fall back cleanly to Cargo or re-seed.
+
+load @fate/base/bytes
+  find to-text, name rlib-bytes-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name rlib-sha256-text
+
+load @fate/base/environment
+  find has-variable, name rlib-has-variable
+  find variable, name rlib-variable
+
+load @fate/base/file/blocking
+  find exists, name rlib-file-exists
+  find read, name rlib-read-file
+  find rename-path, name rlib-rename-path
+  find stat, name rlib-file-stat
+  find write-path, name rlib-write-path
+
+load @fate/base/file/copy
+  find copy-path, name rlib-copy-path
+
+load @fate/base/file/create
+  find make-folder, name rlib-make-folder
+
+load @fate/base/file/remove
+  find remove-all, name rlib-remove-all
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item, name rlib-json-array-item
+  find array-size, name rlib-json-array-size
+  find as-text, name rlib-json-as-text
+  find format, name rlib-json-format
+  find from-text, name rlib-json-from-text
+  find get-field, name rlib-json-get-field
+  find is-array, name rlib-json-is-array
+  find is-object, name rlib-json-is-object
+  find is-text, name rlib-json-is-text
+  find make-array, name rlib-json-make-array
+  find make-object, name rlib-json-make-object
+  find object-keys, name rlib-json-object-keys
+  find parse, name rlib-json-parse
+  find push-item, name rlib-json-push-item
+  find set-field, name rlib-json-set-field
+
+load @fate/base/list
+  find list
+  find sort, name rlib-sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts, name rlib-order-texts
+
+load @fate/base/path
+  find directory, name rlib-path-directory
+  find file-name, name rlib-path-file-name
+  find join, name rlib-path-join
+
+load @fate/base/process/current
+  find is-single-executable, name rlib-is-single-executable
+  find read, name rlib-current-process
+
+load @fate/base/process/run-wait
+  find run-wait, name rlib-run-wait
+
+load @fate/base/system/lock
+  find file-lock
+  find is-lock-stale, name rlib-lock-is-stale
+  find lock-mode
+  find reclaim-stale-lock, name rlib-lock-reclaim-stale
+  find release-file-lock, name rlib-lock-release
+  find try-acquire-file-lock, name rlib-lock-try-acquire
+
+load @fate/base/text
+  find contains, name rlib-text-contains
+  find ends-with, name rlib-text-ends-with
+  find index-of, name rlib-text-index-of
+  find replace-all, name rlib-text-replace-all
+  find split, name rlib-text-split
+  find starts-with, name rlib-text-starts-with
+  find substring, name rlib-text-substring
+  find to-lower-case, name rlib-text-to-lower-case
+  find trim, name rlib-text-trim
+
+load @fate/command/work/need/running-install
+  find find-running-cli, name rlib-find-running-cli
+
+load @fate/command/work/small/home-folder
+  find read-env, name rlib-read-env
+  find user-home, name rlib-user-home
+
+load @fate/compiler/compile/rust/assemble
+  find rust-runtime-crate-source, name rlib-runtime-crate-source
+
+load @fate/compiler/package/paths-disk
+  find stdlib-base-from, name rlib-stdlib-base-from
+
+firm rlib-manifest-schema-version, 'rlib-manifest-v1'
+firm rlib-cache-key-version, 'rlib-cache-v1'
+firm auto-rust-multi-unit-threshold, 16
+
+task is-base-rust-unit-name, mark private
+  take unit-name, like text
+  like boolean
+
+  back
+    or
+      rlib-text-starts-with(unit-name, 'u_base_')
+      rlib-text-starts-with(unit-name, 'u_fate_base_')
+      rlib-text-starts-with(unit-name, 'u_term_base_')
+      rlib-text-contains(unit-name, '_deck_base_')
+
+# Decide whether a Rust build should automatically split into
+# multiple compilation units (and potentially a multi-crate Cargo
+# workspace): only when non-stdlib user module count exceeds 16 or
+# when multi-crate mode is explicitly forced.
+task should-auto-split-rust-units
+  take user-module-count, like number
+  take force-multi-crate, like boolean
+  like boolean
+
+  case force-multi-crate
+    back is-minimum(user-module-count, 2)
+
+  back is-above(user-module-count, auto-rust-multi-unit-threshold)
+
+# Count non-stdlib user Rust compilation units so small programs
+# importing `@fate/base/*` do not blindly escalate into multi-crate
+# Cargo workspaces.
+task count-non-base-rust-units
+  take ordered-unit-files, like list list(text)
+  like number
+
+  flex count, 0
+
+  walk ordered-unit-files
+    take one, like list text
+
+    case is-above(one.length, 0)
+      firm unit-name, one.get(0)
+
+      case and(is-present(unit-name), not(is-base-rust-unit-name(unit-name)))
+        save count, add(count, 1)
+
+  back count
+
+# Decide whether a multi-unit Rust build should escalate into a
+# multi-crate Cargo workspace (forced via `FATE_RUST_MULTI_CRATE=1`
+# / `TERM_RUST_MULTI_CRATE=1` or when non-base user unit count
+# exceeds 16).
+task should-escalate-multi-crate-cargo
+  take ordered-unit-files, like list list(text)
+  take force-multi-crate, like boolean
+  like boolean
+
+  case force-multi-crate
+    back is-above(ordered-unit-files.length, 1)
+
+  back is-above(count-non-base-rust-units(ordered-unit-files), auto-rust-multi-unit-threshold)
+
+# Process-level memo for `rustc --version --verbose` so repeated
+# builds never respawn `rustc` just to compute the cache key.
+form rlib-probe-memo, mark shared
+  link cached-rustc-version, like text
+  link probed-rustc-version, like boolean
+
+firm rlib-probe-state
+  make rlib-probe-memo
+    bind cached-rustc-version, ''
+    bind probed-rustc-version, false
+
+# Inputs hashed deterministically into the SHA-256 `rlib-cache-key`.
+form rlib-cache-key-input
+  link rustc-version-verbose, like text
+  link target-triple, like text
+  link profile, like text
+  link panic-mode, like text
+  link lto-mode, like text
+  link stdlib-cargo-toml, like text
+  link stdlib-cargo-lock, like text
+  link runtime-crate-source, like text
+
+# One precompiled stdlib crate entry stored in `manifest.json`.
+form rlib-crate-entry
+  link crate-name, like text
+  link rlib-path, like text
+  link link-search, like list text
+  link link-libraries, like list text
+
+# Verified on-disk `.rlib` cache manifest (`<cache-dir>/manifest.json`).
+form rlib-cache-manifest
+  link schema-version, like text
+  link cache-key, like text
+  link rustc-version, like text
+  link target-triple, like text
+  link profile, like text
+  link runtime-rlib-path, like text
+  link dependencies-directory, like text
+  link crates, like hash text, rlib-crate-entry
+
+# Fail-closed result of reading and validating `manifest.json`.
+form rlib-manifest-result
+  case okay
+    link manifest, like rlib-cache-manifest
+  case miss
+    link reason, like text
+
+# Result of ensuring Layer 1 (`libterm_runtime.rlib`).
+form rlib-runtime-result
+  case ready
+    link rlib-path, like text
+  case unavailable
+    link reason, like text
+
+# Pure eligibility check inputs for the zero-Cargo direct `rustc` path.
+form direct-rustc-eligibility-input
+  link direct-enabled, like boolean
+  link emit-only, like boolean
+  link force-multi-crate, like boolean
+  link locked-mode, like boolean
+  link wants-multi-crate-cargo, like boolean
+  link requested-crates, like list text
+  link manifest, like maybe rlib-cache-manifest
+
+# Resolved direct `rustc` invocation plan produced by `rlib-cache`.
+form rlib-direct-plan
+  link ready, like boolean
+  link cache-key, like text
+  link cache-directory, like text
+  link dependencies-directory, like text
+  link runtime-rlib-path, like text
+  link extern-arguments, like list text
+  link link-arguments, like list text
+  link reason, like text
+
+task rlib-noop, mark private
+  back
+
+# Normalize a Cargo crate or package name to Rust's underscore
+# crate identifier (`num-bigint` -> `num_bigint`).
+task normalize-rlib-crate-name
+  take raw-name, like text
+  like text
+
+  firm trimmed, rlib-text-trim(raw-name)
+  firm equals-position, rlib-text-index-of(trimmed, '=')
+  flex base-name, trimmed
+
+  case is-minimum(equals-position, 0)
+    save base-name
+      rlib-text-trim
+        rlib-text-substring
+          bind value, trimmed
+          bind start-index, 0
+          bind end-index, equals-position
+
+  back
+    rlib-text-replace-all
+      bind value, base-name
+      bind search, '-'
+      bind replacement, '_'
+
+# Return true when the zero-Cargo direct `rustc` fast path is
+# enabled (default true; disable with `FATE_DIRECT_RUSTC=0` or
+# `FATE_DIRECT_RUSTC=false`).
+task direct-rustc-enabled
+  like boolean
+
+  sift rlib-read-env('DIRECT_RUSTC')
+    case some
+      take raw-value
+
+      firm normalized, rlib-text-to-lower-case(rlib-text-trim(raw-value))
+
+      case
+        or
+          is-same(normalized, '0')
+          is-same(normalized, 'false')
+          is-same(normalized, 'no')
+          is-same(normalized, 'off')
+
+        back false
+
+      back true
+
+    case none
+      back true
+
+# Return true when automatic lazy one-time Cargo bootstrapping of
+# missing stdlib `.rlib`s is enabled (default true; disable with
+# `FATE_RLIB_AUTO_SEED=0`).
+task rlib-auto-seed-enabled, mark private
+  like boolean
+
+  sift rlib-read-env('RLIB_AUTO_SEED')
+    case some
+      take raw-value
+
+      firm normalized, rlib-text-to-lower-case(rlib-text-trim(raw-value))
+
+      case
+        or
+          is-same(normalized, '0')
+          is-same(normalized, 'false')
+          is-same(normalized, 'no')
+          is-same(normalized, 'off')
+
+        back false
+
+      back true
+
+    case none
+      back true
+
+# Root directory for precompiled `.rlib` caches:
+# `$FATE_RLIB_CACHE_DIR` when set, else `~/.base/@fate/code/rlib`.
+task rlib-cache-root
+  # roam-reason: delegates to home-folder user-home directory settlement
+  mark roam
+  like text
+
+  sift rlib-read-env('RLIB_CACHE_DIR')
+    case some
+      take override-directory
+
+      firm trimmed, rlib-text-trim(override-directory)
+
+      case is-present(trimmed)
+        back trimmed
+
+    case none
+      rlib-noop()
+
+  flex parts, like list text
+    make list
+
+  parts.push('rlib')
+  back rlib-user-home(parts)
+
+# Content-addressed cache directory `<rlib-cache-root>/<cache-key>`.
+task rlib-cache-directory
+  # roam-reason: delegates to home-folder user-home directory settlement
+  mark roam
+  take cache-key, like text
+  like text
+
+  sift rlib-read-env('RLIB_CACHE_DIR')
+    case some
+      take override-directory
+
+      firm trimmed, rlib-text-trim(override-directory)
+
+      case is-present(trimmed)
+        back rlib-path-join(trimmed, cache-key)
+
+    case none
+      rlib-noop()
+
+  flex parts, like list text
+    make list
+
+  parts.push('rlib')
+  parts.push(cache-key)
+  back rlib-user-home(parts)
+
+# Deterministic SHA-256 `rlib-cache-key` over toolchain version,
+# target triple, build profile, panic/LTO flags, stdlib Cargo
+# manifests, and `term_runtime` source.
+task compute-rlib-cache-key
+  take input, like rlib-cache-key-input
+  like text
+
+  firm triple-label, rlib-text-trim(input.target-triple)
+  flex normalized-triple, 'host'
+
+  case is-present(triple-label)
+    save normalized-triple, triple-label
+
+  firm toml-digest, rlib-sha256-text(input.stdlib-cargo-toml)
+  firm lock-digest, rlib-sha256-text(input.stdlib-cargo-lock)
+  firm runtime-digest, rlib-sha256-text(input.runtime-crate-source)
+
+  flex payload-parts, like list text
+    make list
+
+  payload-parts.push(rlib-cache-key-version)
+  payload-parts.push('rustc:{rlib-text-trim(input.rustc-version-verbose)}')
+  payload-parts.push('triple:{normalized-triple}')
+  payload-parts.push('profile:{rlib-text-trim(input.profile)}')
+  payload-parts.push('panic:{rlib-text-trim(input.panic-mode)}')
+  payload-parts.push('lto:{rlib-text-trim(input.lto-mode)}')
+  payload-parts.push('cargo-toml:{toml-digest}')
+  payload-parts.push('cargo-lock:{lock-digest}')
+  payload-parts.push('runtime:{runtime-digest}')
+
+  back rlib-sha256-text(payload-parts.join('\n'))
+
+# Read `rustc --version --verbose` once per process.
+task read-rustc-version-verbose
+  like text
+
+  case rlib-probe-state.probed-rustc-version
+    back rlib-probe-state.cached-rustc-version
+
+  flex arguments, like list text
+    make list
+
+  arguments.push('--version')
+  arguments.push('--verbose')
+
+  flex detected, ''
+
+  fork
+    mark unsafe
+    firm ran
+      rlib-run-wait
+        bind command, 'rustc'
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, ''
+
+    case is-same(ran.code, 0)
+      save detected, rlib-text-trim(rlib-bytes-to-text(ran.output))
+
+  halt take
+    take ignored-problem
+
+    rlib-noop()
+
+  save rlib-probe-state.cached-rustc-version, detected
+  save rlib-probe-state.probed-rustc-version, true
+  back detected
+
+task rlib-running-stdlib-base
+  mark private
+  # roam-reason: delegates to paths-disk stdlib-base-from
+  mark roam
+  like maybe, like text
+
+  flex found, like maybe, like text
+    make none
+
+  fork
+    mark unsafe
+    firm cli, rlib-find-running-cli()
+
+    case is-present(cli)
+      save found, rlib-stdlib-base-from('file://{cli}')
+
+  halt take
+    take ignored-problem
+
+    rlib-noop()
+
+  back found
+
+# Read stdlib `Cargo.toml` or `Cargo.lock` from `rlib-running-stdlib-base()`.
+task read-stdlib-rust-file
+  mark private
+  # roam-reason: delegates to rlib-running-stdlib-base
+  mark roam
+  take relative-name, like text
+  like text
+
+  sift rlib-running-stdlib-base()
+    case some
+      take stdlib-root
+
+      case is-present(stdlib-root)
+        firm full-path
+          rlib-path-join
+            bind first, stdlib-root
+            bind second, 'code/native/rust/{relative-name}'
+
+        case rlib-file-exists(full-path)
+          fork
+            mark unsafe
+            back rlib-read-file(full-path)
+
+          halt take
+            take ignored-problem
+
+            rlib-noop()
+
+    case none
+      rlib-noop()
+
+  back ''
+
+# Resolve LTO mode string matching `building.fate` profile defaults.
+task rlib-lto-mode-for-profile
+  take profile, like text
+  like text
+
+  case
+    or
+      is-same(profile, 'dev')
+      is-same(profile, 'debug')
+      is-same(profile, 'standard')
+
+    back 'false'
+
+  back 'thin'
+
+# Compute the live `rlib-cache-key` for the current host `rustc`,
+# target triple, build profile, and stdlib manifest/runtime sources.
+task resolve-rlib-cache-key
+  # roam-reason: reads live rustc version and stdlib Cargo files
+  mark roam
+  take profile, like text
+  take target-triple, like text
+  take panic-mode, like text
+    fall 'abort'
+  take lto-mode, like text
+    fall ''
+  like text
+
+  flex effective-lto, rlib-text-trim(lto-mode)
+
+  case is-absent(effective-lto)
+    save effective-lto, rlib-lto-mode-for-profile(profile)
+
+  firm rustc-version-verbose, read-rustc-version-verbose()
+  firm stdlib-cargo-toml, read-stdlib-rust-file('Cargo.toml')
+  firm stdlib-cargo-lock, read-stdlib-rust-file('Cargo.lock')
+  firm runtime-crate-source, rlib-runtime-crate-source()
+
+  back
+    compute-rlib-cache-key
+      make rlib-cache-key-input
+        bind rustc-version-verbose
+        bind target-triple
+        bind profile
+        bind panic-mode
+        bind lto-mode, effective-lto
+        bind stdlib-cargo-toml
+        bind stdlib-cargo-lock
+        bind runtime-crate-source
+
+# ---- Lockfile hygiene and atomic file helpers ----
+
+task rlib-try-acquire-cache-lock, mark private
+  take cache-directory, like text
+  like maybe file-lock
+
+  firm lock-path, rlib-path-join(cache-directory, 'rlib-cache.lock')
+
+  fork
+    mark unsafe
+    rlib-make-folder(cache-directory)
+
+  halt take
+    take ignored-problem
+
+    rlib-noop()
+
+  firm attempt
+    rlib-lock-try-acquire
+      bind path, lock-path
+      bind mode, make lock-mode.exclusive
+
+  sift attempt
+    case okay
+      take value, name held-lock
+
+      back make some, held-lock
+
+    case error
+      take value, name failure
+
+      sift failure
+        case busy
+          case
+            and
+              not(rlib-is-single-executable())
+              rlib-lock-is-stale(lock-path)
+
+            firm reclaimed, rlib-lock-reclaim-stale(lock-path)
+
+            sift reclaimed
+              case okay
+                firm retry
+                  rlib-lock-try-acquire
+                    bind path, lock-path
+                    bind mode, make lock-mode.exclusive
+
+                sift retry
+                  case okay
+                    take value, name retry-lock
+
+                    back make some, retry-lock
+                  case error
+                    back make none
+
+              case error
+                back make none
+
+          back make none
+
+        miss
+          back make none
+
+task rlib-release-cache-lock, mark private
+  take maybe-lock, like maybe file-lock
+
+  sift maybe-lock
+    case some
+      take held-lock
+
+      fork
+        mark unsafe
+        rlib-lock-release(held-lock)
+
+      halt take
+        take ignored-problem
+
+        rlib-noop()
+
+    case none
+      rlib-noop()
+
+task rlib-remove-quietly, mark private
+  take path, like text
+
+  fork
+    mark unsafe
+    case rlib-file-exists(path)
+      rlib-remove-all(path)
+
+  halt take
+    take ignored-problem
+
+    rlib-noop()
+
+task rlib-write-file-atomic, mark private
+  take target-path, like text
+  take body, like text
+  like boolean
+
+  rlib-make-folder(rlib-path-directory(target-path))
+
+  firm process-id, rlib-current-process().id
+  firm temporary-path, '{target-path}.tmp.{process-id}'
+
+  case not(rlib-write-path(temporary-path, body))
+    rlib-remove-quietly(temporary-path)
+    back false
+
+  case not(rlib-rename-path(temporary-path, target-path))
+    rlib-remove-quietly(temporary-path)
+    back false
+
+  back true
+
+task rlib-copy-file-atomic, mark private
+  take source-path, like text
+  take destination-path, like text
+  like boolean
+
+  rlib-make-folder(rlib-path-directory(destination-path))
+
+  firm process-id, rlib-current-process().id
+  firm temporary-path, '{destination-path}.tmp.{process-id}'
+
+  fork
+    mark unsafe
+    rlib-copy-path(source-path, temporary-path)
+
+  halt take
+    take ignored-problem
+
+    rlib-remove-quietly(temporary-path)
+    back false
+
+  case not(rlib-rename-path(temporary-path, destination-path))
+    rlib-remove-quietly(temporary-path)
+    back false
+
+  back true
+
+task rlib-is-non-empty-file, mark private
+  take path, like text
+  like boolean
+
+  case not(rlib-file-exists(path))
+    back false
+
+  fork
+    mark unsafe
+    firm stats, rlib-file-stat(path)
+
+    back is-above(stats.size, 0)
+
+  halt take
+    take ignored-problem
+
+    back false
+
+# ---- Manifest JSON encoding, decoding, and fail-closed validation ----
+
+task rlib-encode-text-array, mark private
+  take items, like list text
+  like unknown
+
+  flex array-node, rlib-json-make-array()
+
+  walk items
+    take item
+
+    firm text-node, rlib-json-from-text(item)
+    save array-node, rlib-json-push-item(array-node, text-node)
+
+  back array-node
+
+task rlib-decode-text-array, mark private
+  take value, like unknown
+  like maybe list(text)
+
+  case not(rlib-json-is-array(value))
+    back make none
+
+  firm count, rlib-json-array-size(value)
+
+  flex items, like list text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm element, rlib-json-array-item(value, index)
+
+    case not(rlib-json-is-text(element))
+      back make none
+
+    items.push(rlib-json-as-text(element))
+    save index, add(index, 1)
+
+  back make some, items
+
+# Serialize an `rlib-cache-manifest` to canonical deterministic JSON.
+task encode-rlib-manifest-json
+  take manifest, like rlib-cache-manifest
+  like text
+
+  flex root, rlib-json-make-object()
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'schema_version'
+      bind field, rlib-json-from-text(manifest.schema-version)
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'cache_key'
+      bind field, rlib-json-from-text(manifest.cache-key)
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'rustc_version'
+      bind field, rlib-json-from-text(manifest.rustc-version)
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'target_triple'
+      bind field, rlib-json-from-text(manifest.target-triple)
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'profile'
+      bind field, rlib-json-from-text(manifest.profile)
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'runtime_rlib_path'
+      bind field, rlib-json-from-text(manifest.runtime-rlib-path)
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'dependencies_directory'
+      bind field, rlib-json-from-text(manifest.dependencies-directory)
+
+  flex crates-object, rlib-json-make-object()
+  firm sorted-names, rlib-sort(manifest.crates.keys(), rlib-order-texts)
+
+  walk sorted-names
+    take crate-name
+
+    firm entry, manifest.crates.get(crate-name)
+    flex entry-object, rlib-json-make-object()
+
+    save entry-object
+      rlib-json-set-field
+        bind value, entry-object
+        bind key, 'rlib_path'
+        bind field, rlib-json-from-text(entry.rlib-path)
+
+    save entry-object
+      rlib-json-set-field
+        bind value, entry-object
+        bind key, 'link_search'
+        bind field, rlib-encode-text-array(entry.link-search)
+
+    save entry-object
+      rlib-json-set-field
+        bind value, entry-object
+        bind key, 'link_libs'
+        bind field, rlib-encode-text-array(entry.link-libraries)
+
+    save crates-object
+      rlib-json-set-field
+        bind value, crates-object
+        bind key, crate-name
+        bind field, entry-object
+
+  save root
+    rlib-json-set-field
+      bind value, root
+      bind key, 'crates'
+      bind field, crates-object
+
+  back '{rlib-json-format(root)}\n'
+
+task rlib-read-required-text-field, mark private
+  take object-value, like unknown
+  take key, like text
+  like maybe text
+
+  firm field-value, rlib-json-get-field(object-value, key)
+
+  case not(rlib-json-is-text(field-value))
+    back make none
+
+  firm text-value, rlib-json-as-text(field-value)
+  back make some, text-value
+
+# Strictly parse and validate a raw JSON manifest string. Returns
+# `none` on any malformed JSON, missing field, or schema mismatch.
+task decode-rlib-manifest-json
+  # roam-reason: calls @fate/base/json parse over finite manifest text
+  mark roam
+  take raw-json, like text
+  like maybe rlib-cache-manifest
+
+  flex parsed, rlib-json-make-object()
+  flex parsed-ok, false
+
+  fork
+    mark unsafe
+    save parsed, rlib-json-parse(raw-json)
+    save parsed-ok, true
+
+  halt take
+    take ignored-problem
+
+    save parsed-ok, false
+
+  case or(not(parsed-ok), not(rlib-json-is-object(parsed)))
+    back make none
+
+  flex schema-version, ''
+
+  sift rlib-read-required-text-field(parsed, 'schema_version')
+    case some
+      take found-schema
+      save schema-version, found-schema
+    case none
+      back make none
+
+  case is-different(schema-version, rlib-manifest-schema-version)
+    back make none
+
+  flex cache-key, ''
+
+  sift rlib-read-required-text-field(parsed, 'cache_key')
+    case some
+      take found-key
+      save cache-key, found-key
+    case none
+      back make none
+
+  flex rustc-version, ''
+
+  sift rlib-read-required-text-field(parsed, 'rustc_version')
+    case some
+      take found-version
+      save rustc-version, found-version
+    case none
+      back make none
+
+  flex target-triple, ''
+
+  sift rlib-read-required-text-field(parsed, 'target_triple')
+    case some
+      take found-triple
+      save target-triple, found-triple
+    case none
+      back make none
+
+  flex profile, ''
+
+  sift rlib-read-required-text-field(parsed, 'profile')
+    case some
+      take found-profile
+      save profile, found-profile
+    case none
+      back make none
+
+  flex runtime-rlib-path, ''
+
+  sift rlib-read-required-text-field(parsed, 'runtime_rlib_path')
+    case some
+      take found-runtime
+      save runtime-rlib-path, found-runtime
+    case none
+      back make none
+
+  flex dependencies-directory, ''
+
+  sift rlib-read-required-text-field(parsed, 'dependencies_directory')
+    case some
+      take found-dependencies
+      save dependencies-directory, found-dependencies
+    case none
+      back make none
+
+  firm crates-node, rlib-json-get-field(parsed, 'crates')
+
+  case not(rlib-json-is-object(crates-node))
+    back make none
+
+  flex crates, like hash text, rlib-crate-entry
+    make hash
+
+  walk rlib-json-object-keys(crates-node)
+    take crate-key
+
+    firm entry-node, rlib-json-get-field(crates-node, crate-key)
+
+    case not(rlib-json-is-object(entry-node))
+      back make none
+
+    flex entry-rlib-path, ''
+
+    sift rlib-read-required-text-field(entry-node, 'rlib_path')
+      case some
+        take found-rlib
+        save entry-rlib-path, found-rlib
+      case none
+        back make none
+
+    flex entry-link-search, like list text
+      make list
+
+    sift rlib-decode-text-array(rlib-json-get-field(entry-node, 'link_search'))
+      case some
+        take found-search
+        save entry-link-search, found-search
+      case none
+        back make none
+
+    flex entry-link-libraries, like list text
+      make list
+
+    sift rlib-decode-text-array(rlib-json-get-field(entry-node, 'link_libs'))
+      case some
+        take found-libraries
+        save entry-link-libraries, found-libraries
+      case none
+        back make none
+
+    firm normalized-key, normalize-rlib-crate-name(crate-key)
+
+    crates.set
+      bind key, normalized-key
+      bind value
+        make rlib-crate-entry
+          bind crate-name, normalized-key
+          bind rlib-path, entry-rlib-path
+          bind link-search, entry-link-search
+          bind link-libraries, entry-link-libraries
+
+  firm decoded-manifest
+    make rlib-cache-manifest
+      bind schema-version
+      bind cache-key
+      bind rustc-version
+      bind target-triple
+      bind profile
+      bind runtime-rlib-path
+      bind dependencies-directory
+      bind crates
+
+  back make some, decoded-manifest
+
+# Atomically persist `<cache-directory>/manifest.json`.
+task write-rlib-manifest-atomic
+  take cache-directory, like text
+  take manifest, like rlib-cache-manifest
+  like boolean
+
+  firm manifest-path, rlib-path-join(cache-directory, 'manifest.json')
+  firm encoded, encode-rlib-manifest-json(manifest)
+
+  back rlib-write-file-atomic(manifest-path, encoded)
+
+# Fail-closed read and verification of `<cache-directory>/manifest.json`.
+# Verifies JSON syntax, schema version, exact `expected-cache-key`,
+# `runtime-rlib-path` presence on disk, and every listed `.rlib` path
+# on disk before accepting the manifest.
+task read-verified-rlib-manifest
+  # roam-reason: delegates to finite JSON manifest decoder
+  mark roam
+  take cache-directory, like text
+  take expected-cache-key, like text
+  like rlib-manifest-result
+
+  firm manifest-path, rlib-path-join(cache-directory, 'manifest.json')
+
+  case not(rlib-file-exists(manifest-path))
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'rlib manifest absent'
+
+  flex raw-json, ''
+  flex read-ok, false
+
+  fork
+    mark unsafe
+    save raw-json, rlib-read-file(manifest-path)
+    save read-ok, true
+
+  halt take
+    take ignored-problem
+
+    save read-ok, false
+
+  case not(read-ok)
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'rlib manifest unreadable'
+
+  sift decode-rlib-manifest-json(raw-json)
+    case none
+      back
+        make rlib-manifest-result.miss
+          bind reason, 'rlib manifest corrupt or invalid schema'
+
+    case some
+      take manifest
+
+      case is-different(manifest.cache-key, expected-cache-key)
+        back
+          make rlib-manifest-result.miss
+            bind reason, 'rlib manifest cache-key mismatch'
+
+      case
+        and
+          is-present(manifest.runtime-rlib-path)
+          not(rlib-is-non-empty-file(manifest.runtime-rlib-path))
+
+        back
+          make rlib-manifest-result.miss
+            bind reason, 'cached libterm_runtime.rlib missing on disk'
+
+      firm crate-names, manifest.crates.keys()
+
+      case
+        and
+          is-above(crate-names.length, 0)
+          or
+            is-absent(manifest.dependencies-directory)
+            not(rlib-file-exists(manifest.dependencies-directory))
+
+        back
+          make rlib-manifest-result.miss
+            bind reason, 'cached rlib dependencies directory missing on disk'
+
+      walk crate-names
+        take crate-name
+
+        firm entry, manifest.crates.get(crate-name)
+
+        case
+          or
+            is-absent(entry.rlib-path)
+            not(rlib-is-non-empty-file(entry.rlib-path))
+
+          back
+            make rlib-manifest-result.miss
+              bind reason, 'cached rlib missing for crate {crate-name}'
+
+      back
+        make rlib-manifest-result.okay
+          bind manifest
+
+# ---- Eligibility and fast-linker argument helpers ----
+
+# Pure fail-closed eligibility gate for bypassing Cargo with direct
+# `rustc`: returns true only when direct mode is enabled, neither
+# `emit-only`, `force-multi-crate`, `locked-mode`, nor
+# `wants-multi-crate-cargo` is active, and either zero crates are
+# requested OR every requested crate exists in the verified manifest
+# with an existing non-empty `.rlib` file on disk.
+task direct-rustc-eligible
+  take input, like direct-rustc-eligibility-input
+  like boolean
+
+  case not(input.direct-enabled)
+    back false
+  case input.emit-only
+    back false
+  case input.force-multi-crate
+    back false
+  case input.locked-mode
+    back false
+  case input.wants-multi-crate-cargo
+    back false
+
+  case is-same(input.requested-crates.length, 0)
+    back true
+
+  sift input.manifest
+    case none
+      back false
+
+    case some
+      take verified-manifest
+
+      case
+        or
+          is-absent(verified-manifest.dependencies-directory)
+          not(rlib-file-exists(verified-manifest.dependencies-directory))
+
+        back false
+
+      walk input.requested-crates
+        take raw-crate
+
+        firm crate-name, normalize-rlib-crate-name(raw-crate)
+
+        case not(verified-manifest.crates.has(crate-name))
+          back false
+
+        firm entry, verified-manifest.crates.get(crate-name)
+
+        case
+          or
+            is-absent(entry.rlib-path)
+            not(rlib-is-non-empty-file(entry.rlib-path))
+
+          back false
+
+      back true
+
+# Format `rustc` CLI flags for a detected fast linker (`mold` or
+# `lld` on Linux, `ld64.lld` on macOS) so direct `rustc` gets the
+# exact same fast linker as Cargo `.cargo/config.toml`.
+task fast-linker-rustc-arguments
+  take fast-linker, like text
+  take platform, like text
+  take darwin-linker-directory, like text
+    fall ''
+  like list text
+
+  flex arguments, like list text
+    make list
+
+  case is-same(platform, 'linux')
+    case is-same(fast-linker, 'mold')
+      arguments.push('-C')
+      arguments.push('linker=clang')
+      arguments.push('-C')
+      arguments.push('link-arg=-fuse-ld=mold')
+      back arguments
+
+    case is-same(fast-linker, 'lld')
+      arguments.push('-C')
+      arguments.push('link-arg=-fuse-ld=lld')
+      back arguments
+
+    back arguments
+
+  case is-same(platform, 'darwin')
+    case is-same(fast-linker, 'lld')
+      case is-present(darwin-linker-directory)
+        arguments.push('-C')
+        arguments.push('link-arg=-B{darwin-linker-directory}')
+
+      arguments.push('-C')
+      arguments.push('link-arg=-fuse-ld=lld')
+      back arguments
+
+    back arguments
+
+  back arguments
+
+# ---- Layer 1: precompiled `libterm_runtime.rlib` ----
+
+# Ensure `<cache-directory>/libterm_runtime.rlib` is compiled and
+# ready via direct `rustc --crate-name term_runtime --crate-type rlib`.
+task ensure-runtime-rlib
+  take cache-directory, like text
+  take profile, like text
+  take target-triple, like text
+  like rlib-runtime-result
+
+  firm target-rlib, rlib-path-join(cache-directory, 'libterm_runtime.rlib')
+
+  case rlib-is-non-empty-file(target-rlib)
+    back
+      make rlib-runtime-result.ready
+        bind rlib-path, target-rlib
+
+  firm held-lock, rlib-try-acquire-cache-lock(cache-directory)
+
+  case rlib-is-non-empty-file(target-rlib)
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-runtime-result.ready
+        bind rlib-path, target-rlib
+
+  rlib-make-folder(cache-directory)
+
+  firm runtime-source-path, rlib-path-join(cache-directory, 'term_runtime.rs')
+  firm runtime-source, rlib-runtime-crate-source()
+
+  flex source-current, false
+
+  case rlib-file-exists(runtime-source-path)
+    fork
+      mark unsafe
+      save source-current
+        is-same(rlib-read-file(runtime-source-path), runtime-source)
+
+    halt take
+      take ignored-problem
+
+      save source-current, false
+
+  case not(source-current)
+    case not(rlib-write-file-atomic(runtime-source-path, runtime-source))
+      rlib-release-cache-lock(held-lock)
+
+      back
+        make rlib-runtime-result.unavailable
+          bind reason, 'failed writing term_runtime.rs into rlib cache'
+
+  firm process-id, rlib-current-process().id
+  firm temporary-rlib, '{target-rlib}.tmp.{process-id}'
+
+  flex arguments, like list text
+    make list
+
+  arguments.push('--crate-name')
+  arguments.push('term_runtime')
+  arguments.push('--crate-type')
+  arguments.push('rlib')
+  arguments.push('--edition')
+  arguments.push('2021')
+  arguments.push('-C')
+  arguments.push('panic=abort')
+  arguments.push('-A')
+  arguments.push('warnings')
+
+  fork
+    case or(is-same(profile, 'dev'), is-same(profile, 'debug'))
+      arguments.push('-C')
+      arguments.push('opt-level=0')
+    case is-same(profile, 'standard')
+      arguments.push('-C')
+      arguments.push('opt-level=1')
+    miss
+      arguments.push('-O')
+
+  case is-present(rlib-text-trim(target-triple))
+    arguments.push('--target')
+    arguments.push(rlib-text-trim(target-triple))
+
+  arguments.push('-o')
+  arguments.push(temporary-rlib)
+  arguments.push(runtime-source-path)
+
+  flex compiled-ok, false
+  flex compile-error, ''
+
+  fork
+    mark unsafe
+    firm ran
+      rlib-run-wait
+        bind command, 'rustc'
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, cache-directory
+
+    fork
+      case is-same(ran.code, 0)
+        save compiled-ok, true
+      miss
+        save compile-error, rlib-bytes-to-text(ran.error)
+
+  halt take
+    take problem
+
+    save compiled-ok, false
+    save compile-error, '{problem}'
+
+  case or(not(compiled-ok), not(rlib-is-non-empty-file(temporary-rlib)))
+    rlib-remove-quietly(temporary-rlib)
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-runtime-result.unavailable
+        bind reason, 'rustc failed compiling libterm_runtime.rlib: {compile-error}'
+
+  case not(rlib-rename-path(temporary-rlib, target-rlib))
+    rlib-remove-quietly(temporary-rlib)
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-runtime-result.unavailable
+        bind reason, 'failed atomic rename of libterm_runtime.rlib'
+
+  rlib-release-cache-lock(held-lock)
+
+  back
+    make rlib-runtime-result.ready
+      bind rlib-path, target-rlib
+
+# ---- Layer 2: lazy one-time Cargo bootstrap for stdlib `.rlib`s ----
+
+task rlib-lean-dependency-line, mark private
+  take line, like text
+  like text
+
+  case rlib-text-starts-with(line, 'reqwest = ')
+    back 'reqwest = \{ version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "charset", "http2"] \}'
+  case rlib-text-starts-with(line, 'tokio-rustls = ')
+    back 'tokio-rustls = \{ version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] \}'
+  case rlib-text-starts-with(line, 'notify = ')
+    back 'notify = \{ version = "7", default-features = false, features = ["macos_kqueue"] \}'
+
+  back line
+
+task rlib-extract-stdlib-dependency-lines, mark private
+  take stdlib-cargo-toml, like text
+  take requested-crate-lines, like list text
+  like list text
+
+  flex lines-by-crate, like hash text, text
+    make hash
+
+  firm sections, rlib-text-split(stdlib-cargo-toml, '[dependencies]')
+
+  case is-above(sections.length, 1)
+    firm table, rlib-text-split(sections.get(1), '\n[').get(0)
+
+    walk rlib-text-split(table, '\n')
+      take raw-line
+
+      firm trimmed, rlib-text-trim(raw-line)
+
+      case
+        and
+          is-present(trimmed)
+          not(rlib-text-starts-with(trimmed, '#'))
+          rlib-text-contains(trimmed, '=')
+
+        firm crate-name, normalize-rlib-crate-name(trimmed)
+        lines-by-crate.set(crate-name, rlib-lean-dependency-line(trimmed))
+
+  walk requested-crate-lines
+    take requested-line
+
+    firm trimmed, rlib-text-trim(requested-line)
+
+    case
+      and
+        is-present(trimmed)
+        rlib-text-contains(trimmed, '=')
+
+      firm crate-name, normalize-rlib-crate-name(trimmed)
+      lines-by-crate.set(crate-name, rlib-lean-dependency-line(trimmed))
+
+  flex chosen, like list text
+    make list
+
+  walk requested-crate-lines
+    take requested-line
+
+    firm crate-name, normalize-rlib-crate-name(requested-line)
+
+    case lines-by-crate.has(crate-name)
+      chosen.push(lines-by-crate.get(crate-name))
+
+  back rlib-sort(chosen, rlib-order-texts)
+
+task rlib-seed-cargo-manifest-text, mark private
+  take dependency-lines, like list text
+  take profile, like text
+  like text
+
+  firm dependencies-body, dependency-lines.join('\n')
+
+  case or(is-same(profile, 'dev'), is-same(profile, 'debug'))
+    back '[package]\nname = "fate-rlib-seed"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "src/lib.rs"\n\n[dependencies]\n{dependencies-body}\n\n[profile.dev]\nopt-level = 0\nlto = false\ncodegen-units = 16\ndebug = 0\npanic = "abort"\n'
+
+  case is-same(profile, 'standard')
+    back '[package]\nname = "fate-rlib-seed"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "src/lib.rs"\n\n[dependencies]\n{dependencies-body}\n\n[profile.standard]\ninherits = "dev"\nopt-level = 1\nlto = false\ncodegen-units = 16\ndebug = 0\npanic = "abort"\n'
+
+  case is-same(profile, 'distro')
+    back '[package]\nname = "fate-rlib-seed"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "src/lib.rs"\n\n[dependencies]\n{dependencies-body}\n\n[profile.release]\nopt-level = "s"\nlto = "thin"\ncodegen-units = 1\npanic = "abort"\nstrip = "symbols"\n'
+
+  back '[package]\nname = "fate-rlib-seed"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "src/lib.rs"\n\n[dependencies]\n{dependencies-body}\n\n[profile.release]\nopt-level = 3\nlto = "thin"\ncodegen-units = 16\npanic = "abort"\nstrip = "symbols"\n'
+
+task rlib-is-copyable-artifact, mark private
+  take filename, like text
+  like boolean
+
+  back
+    or
+      rlib-text-ends-with(filename, '.rlib')
+      rlib-text-ends-with(filename, '.dylib')
+      rlib-text-ends-with(filename, '.so')
+      rlib-text-ends-with(filename, '.dll')
+      rlib-text-ends-with(filename, '.lib')
+      rlib-text-ends-with(filename, '.a')
+
+form rlib-unique-bucket, mark shared
+  link items, like list text
+  link seen, like hash text, boolean
+
+task make-rlib-unique-bucket, mark private
+  like rlib-unique-bucket
+
+  flex items, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  back
+    make rlib-unique-bucket
+      bind items
+      bind seen
+
+task rlib-push-unique, mark private
+  take bucket, like rlib-unique-bucket
+  take item, like text
+
+  case
+    and
+      is-present(item)
+      not(bucket.seen.has(item))
+
+    bucket.seen.set(item, true)
+    bucket.items.push(item)
+
+# Lazily bootstrap requested stdlib crates via one-time Cargo JSON
+# build into `<cache-directory>/cargo-target`, copy all emitted
+# `.rlib` and proc-macro artifacts into `<cache-directory>/deps/`,
+# extract native link flags, and atomically write `manifest.json`.
+task seed-stdlib-rlib-cache
+  # roam-reason: parses finite newline-delimited Cargo JSON build messages
+  mark roam
+  take cache-directory, like text
+  take cache-key, like text
+  take profile, like text
+  take target-triple, like text
+  take requested-crate-lines, like list text
+  take stdlib-cargo-toml, like text
+  take stdlib-cargo-lock, like text
+  like rlib-manifest-result
+
+  firm held-lock, rlib-try-acquire-cache-lock(cache-directory)
+  firm existing-check, read-verified-rlib-manifest(cache-directory, cache-key)
+
+  flex merged-crates, like hash text, rlib-crate-entry
+    make hash
+
+  flex all-present, false
+
+  sift existing-check
+    case okay
+      take existing-manifest
+
+      save all-present, true
+
+      walk existing-manifest.crates.keys()
+        take existing-name
+
+        merged-crates.set(existing-name, existing-manifest.crates.get(existing-name))
+
+      walk requested-crate-lines
+        take requested-line
+
+        firm needed-name, normalize-rlib-crate-name(requested-line)
+
+        case not(existing-manifest.crates.has(needed-name))
+          save all-present, false
+
+      case all-present
+        rlib-release-cache-lock(held-lock)
+        back existing-check
+
+    case miss
+      save all-present, false
+
+  firm dependencies-directory, rlib-path-join(cache-directory, 'deps')
+  firm seed-project, rlib-path-join(cache-directory, 'cargo-seed')
+  firm seed-source-directory, rlib-path-join(seed-project, 'src')
+  firm cargo-target-directory, rlib-path-join(cache-directory, 'cargo-target')
+
+  rlib-make-folder(dependencies-directory)
+  rlib-make-folder(seed-source-directory)
+  rlib-make-folder(cargo-target-directory)
+
+  firm dependency-lines
+    rlib-extract-stdlib-dependency-lines(stdlib-cargo-toml, requested-crate-lines)
+
+  case is-same(dependency-lines.length, 0)
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'no stdlib dependency lines resolved for rlib seed'
+
+  firm seed-manifest-text, rlib-seed-cargo-manifest-text(dependency-lines, profile)
+
+  case not(rlib-write-file-atomic(rlib-path-join(seed-project, 'Cargo.toml'), seed-manifest-text))
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'failed writing rlib seed Cargo.toml'
+
+  case not(rlib-write-file-atomic(rlib-path-join(seed-source-directory, 'lib.rs'), '#![allow(unused)]\n'))
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'failed writing rlib seed src/lib.rs'
+
+  case is-present(stdlib-cargo-lock)
+    firm lock-destination, rlib-path-join(seed-project, 'Cargo.lock')
+
+    case not(rlib-file-exists(lock-destination))
+      rlib-write-file-atomic(lock-destination, stdlib-cargo-lock)
+
+  flex cargo-arguments, like list text
+    make list
+
+  cargo-arguments.push('build')
+  cargo-arguments.push('--message-format=json')
+  cargo-arguments.push('--target-dir')
+  cargo-arguments.push(cargo-target-directory)
+
+  fork
+    case is-same(profile, 'standard')
+      cargo-arguments.push('--profile')
+      cargo-arguments.push('standard')
+    case not(or(is-same(profile, 'dev'), is-same(profile, 'debug')))
+      cargo-arguments.push('--release')
+
+  firm clean-triple, rlib-text-trim(target-triple)
+
+  case is-present(clean-triple)
+    cargo-arguments.push('--target')
+    cargo-arguments.push(clean-triple)
+
+  flex cargo-ok, false
+  flex cargo-stdout, ''
+  flex cargo-stderr, ''
+
+  fork
+    mark unsafe
+    firm ran
+      rlib-run-wait
+        bind command, 'cargo'
+        bind argument-list, cargo-arguments
+        bind input, ''
+        bind directory, seed-project
+
+    save cargo-stdout, rlib-bytes-to-text(ran.output)
+    save cargo-stderr, rlib-bytes-to-text(ran.error)
+    save cargo-ok, is-same(ran.code, 0)
+
+  halt take
+    take problem
+
+    save cargo-ok, false
+    save cargo-stderr, '{problem}'
+
+  case not(cargo-ok)
+    rlib-release-cache-lock(held-lock)
+
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'cargo rlib bootstrap failed: {cargo-stderr}'
+
+  flex search-by-package, like hash text, list(text)
+    make hash
+
+  flex libraries-by-package, like hash text, list(text)
+    make hash
+
+  firm global-search, make-rlib-unique-bucket()
+  firm global-libraries, make-rlib-unique-bucket()
+
+  flex artifact-package-by-crate, like hash text, text
+    make hash
+
+  walk rlib-text-split(cargo-stdout, '\n')
+    take raw-line
+
+    firm trimmed-line, rlib-text-trim(raw-line)
+
+    case or(is-absent(trimmed-line), not(rlib-text-starts-with(trimmed-line, '\{')))
+      turn next
+
+    flex message-node, rlib-json-make-object()
+    flex message-ok, false
+
+    fork
+      mark unsafe
+      save message-node, rlib-json-parse(trimmed-line)
+      save message-ok, true
+
+    halt take
+      take ignored-problem
+
+      save message-ok, false
+
+    case or(not(message-ok), not(rlib-json-is-object(message-node)))
+      turn next
+
+    firm reason-field, rlib-json-get-field(message-node, 'reason')
+
+    case not(rlib-json-is-text(reason-field))
+      turn next
+
+    firm reason-text, rlib-json-as-text(reason-field)
+
+    case is-same(reason-text, 'build-script-executed')
+      flex package-id, ''
+      firm package-node, rlib-json-get-field(message-node, 'package_id')
+
+      case rlib-json-is-text(package-node)
+        save package-id, rlib-json-as-text(package-node)
+
+      firm package-search, make-rlib-unique-bucket()
+
+      sift rlib-decode-text-array(rlib-json-get-field(message-node, 'linked_paths'))
+        case some
+          take linked-paths
+
+          walk linked-paths
+            take linked-path
+
+            rlib-push-unique(package-search, linked-path)
+            rlib-push-unique(global-search, linked-path)
+
+        case none
+          rlib-noop()
+
+      firm package-libraries, make-rlib-unique-bucket()
+
+      sift rlib-decode-text-array(rlib-json-get-field(message-node, 'linked_libs'))
+        case some
+          take linked-libraries
+
+          walk linked-libraries
+            take linked-library
+
+            rlib-push-unique(package-libraries, linked-library)
+            rlib-push-unique(global-libraries, linked-library)
+
+        case none
+          rlib-noop()
+
+      case is-present(package-id)
+        search-by-package.set(package-id, package-search.items)
+        libraries-by-package.set(package-id, package-libraries.items)
+
+      turn next
+
+    case is-same(reason-text, 'compiler-artifact')
+      firm target-node, rlib-json-get-field(message-node, 'target')
+
+      case not(rlib-json-is-object(target-node))
+        turn next
+
+      firm target-name-node, rlib-json-get-field(target-node, 'name')
+
+      case not(rlib-json-is-text(target-name-node))
+        turn next
+
+      firm crate-name, normalize-rlib-crate-name(rlib-json-as-text(target-name-node))
+
+      case is-same(crate-name, 'fate_rlib_seed')
+        turn next
+
+      flex package-id, ''
+      firm package-node, rlib-json-get-field(message-node, 'package_id')
+
+      case rlib-json-is-text(package-node)
+        save package-id, rlib-json-as-text(package-node)
+
+      sift rlib-decode-text-array(rlib-json-get-field(message-node, 'filenames'))
+        case some
+          take filenames
+
+          flex primary-rlib, ''
+
+          walk filenames
+            take artifact-path
+
+            case and(rlib-is-copyable-artifact(artifact-path), rlib-file-exists(artifact-path))
+              firm base-file, rlib-path-file-name(artifact-path)
+              firm destination-file, rlib-path-join(dependencies-directory, base-file)
+
+              case not(rlib-file-exists(destination-file))
+                rlib-copy-file-atomic(artifact-path, destination-file)
+
+              case
+                and
+                  rlib-text-ends-with(artifact-path, '.rlib')
+                  rlib-is-non-empty-file(destination-file)
+
+                save primary-rlib, destination-file
+
+          case is-present(primary-rlib)
+            artifact-package-by-crate.set(crate-name, package-id)
+
+            flex empty-search, like list text
+              make list
+
+            flex empty-libraries, like list text
+              make list
+
+            merged-crates.set
+              bind key, crate-name
+              bind value
+                make rlib-crate-entry
+                  bind crate-name
+                  bind rlib-path, primary-rlib
+                  bind link-search, empty-search
+                  bind link-libraries, empty-libraries
+
+        case none
+          rlib-noop()
+
+  # Attach native link search paths and libraries collected from
+  # build scripts to every cached crate entry so direct `rustc`
+  # links native dependencies cleanly.
+  walk merged-crates.keys()
+    take crate-name
+
+    firm existing-entry, merged-crates.get(crate-name)
+
+    firm entry-search, make-rlib-unique-bucket()
+    firm entry-libraries, make-rlib-unique-bucket()
+
+    walk existing-entry.link-search
+      take item
+
+      rlib-push-unique(entry-search, item)
+
+    walk existing-entry.link-libraries
+      take item
+
+      rlib-push-unique(entry-libraries, item)
+
+    case artifact-package-by-crate.has(crate-name)
+      firm package-id, artifact-package-by-crate.get(crate-name)
+
+      case search-by-package.has(package-id)
+        walk search-by-package.get(package-id)
+          take item
+
+          rlib-push-unique(entry-search, item)
+
+      case libraries-by-package.has(package-id)
+        walk libraries-by-package.get(package-id)
+          take item
+
+          rlib-push-unique(entry-libraries, item)
+
+    walk global-search.items
+      take item
+
+      rlib-push-unique(entry-search, item)
+
+    walk global-libraries.items
+      take item
+
+      rlib-push-unique(entry-libraries, item)
+
+    merged-crates.set
+      bind key, crate-name
+      bind value
+        make rlib-crate-entry
+          bind crate-name, existing-entry.crate-name
+          bind rlib-path, existing-entry.rlib-path
+          bind link-search, entry-search.items
+          bind link-libraries, entry-libraries.items
+
+  rlib-release-cache-lock(held-lock)
+
+  flex runtime-rlib-path, ''
+
+  firm built-runtime-outcome
+    ensure-runtime-rlib
+      bind cache-directory
+      bind profile
+      bind target-triple
+
+  sift built-runtime-outcome
+    case ready
+      take built-runtime
+
+      save runtime-rlib-path, built-runtime
+    case unavailable
+      take ignored-reason
+
+      rlib-noop()
+
+  firm final-lock, rlib-try-acquire-cache-lock(cache-directory)
+
+  firm next-manifest
+    make rlib-cache-manifest
+      bind schema-version, rlib-manifest-schema-version
+      bind cache-key
+      bind rustc-version, read-rustc-version-verbose()
+      bind target-triple, clean-triple
+      bind profile
+      bind runtime-rlib-path
+      bind dependencies-directory
+      bind crates, merged-crates
+
+  firm wrote-manifest, write-rlib-manifest-atomic(cache-directory, next-manifest)
+
+  rlib-release-cache-lock(final-lock)
+
+  case not(wrote-manifest)
+    back
+      make rlib-manifest-result.miss
+        bind reason, 'failed writing rlib manifest.json'
+
+  back read-verified-rlib-manifest(cache-directory, cache-key)
+
+# ---- End-to-end direct `rustc` plan builder ----
+
+task build-direct-plan-from-manifest, mark private
+  take cache-key, like text
+  take cache-directory, like text
+  take runtime-rlib-path, like text
+  take requested-crate-lines, like list text
+  take manifest, like rlib-cache-manifest
+  like rlib-direct-plan
+
+  flex extern-arguments, like list text
+    make list
+
+  flex link-arguments, like list text
+    make list
+
+  flex search-seen, like hash text, boolean
+    make hash
+
+  flex library-seen, like hash text, boolean
+    make hash
+
+  flex extern-seen, like hash text, boolean
+    make hash
+
+  case is-above(requested-crate-lines.length, 0)
+    case
+      or
+        is-absent(manifest.dependencies-directory)
+        not(rlib-file-exists(manifest.dependencies-directory))
+
+      back
+        make rlib-direct-plan
+          bind ready, false
+          bind cache-key
+          bind cache-directory
+          bind dependencies-directory, ''
+          bind runtime-rlib-path, ''
+          bind extern-arguments
+          bind link-arguments
+          bind reason, 'rlib dependencies directory missing'
+
+    link-arguments.push('-L')
+    link-arguments.push('dependency={manifest.dependencies-directory}')
+
+  walk requested-crate-lines
+    take requested-line
+
+    firm crate-name, normalize-rlib-crate-name(requested-line)
+
+    case not(manifest.crates.has(crate-name))
+      back
+        make rlib-direct-plan
+          bind ready, false
+          bind cache-key
+          bind cache-directory
+          bind dependencies-directory, manifest.dependencies-directory
+          bind runtime-rlib-path
+          bind extern-arguments
+          bind link-arguments
+          bind reason, 'crate {crate-name} absent from rlib manifest'
+
+    firm entry, manifest.crates.get(crate-name)
+
+    case not(rlib-is-non-empty-file(entry.rlib-path))
+      back
+        make rlib-direct-plan
+          bind ready, false
+          bind cache-key
+          bind cache-directory
+          bind dependencies-directory, manifest.dependencies-directory
+          bind runtime-rlib-path
+          bind extern-arguments
+          bind link-arguments
+          bind reason, 'rlib file missing for crate {crate-name}'
+
+    case not(extern-seen.has(crate-name))
+      extern-seen.set(crate-name, true)
+      extern-arguments.push('--extern')
+      extern-arguments.push('{crate-name}={entry.rlib-path}')
+
+    walk entry.link-search
+      take search-path
+
+      case and(is-present(search-path), not(search-seen.has(search-path)))
+        search-seen.set(search-path, true)
+        link-arguments.push('-L')
+        link-arguments.push(search-path)
+
+    walk entry.link-libraries
+      take library-flag
+
+      case and(is-present(library-flag), not(library-seen.has(library-flag)))
+        library-seen.set(library-flag, true)
+        link-arguments.push('-l')
+        link-arguments.push(library-flag)
+
+  back
+    make rlib-direct-plan
+      bind ready, true
+      bind cache-key
+      bind cache-directory
+      bind dependencies-directory, manifest.dependencies-directory
+      bind runtime-rlib-path
+      bind extern-arguments
+      bind link-arguments
+      bind reason, ''
+
+# Prepare a complete direct `rustc` plan for a Rust build.
+#
+# - Zero-crate programs: builds or reuses Layer 1
+#   `libterm_runtime.rlib` via direct `rustc` (never invokes Cargo).
+# - Stdlib-crate programs: validates `<cache-dir>/manifest.json`
+#   first; on cache miss and when `cargo-available` + auto-seed are
+#   true, performs the lazy one-time Cargo bootstrap and re-validates.
+# - Fails closed (`ready: false`) on any verification failure so
+#   `building.fate` falls back cleanly to Cargo.
+task prepare-rlib-direct-plan
+  # roam-reason: resolves cache directory, verifies manifest JSON, and optionally seeds via Cargo
+  mark roam
+  take profile, like text
+  take target-triple, like text
+  take needs-runtime-rlib, like boolean
+  take requested-crate-lines, like list text
+  take stdlib-cargo-toml, like text
+  take cargo-available, like boolean
+  like rlib-direct-plan
+
+  firm cache-key
+    resolve-rlib-cache-key
+      bind profile
+      bind target-triple
+      bind panic-mode, 'abort'
+      bind lto-mode, rlib-lto-mode-for-profile(profile)
+
+  firm cache-directory, rlib-cache-directory(cache-key)
+
+  flex empty-extern, like list text
+    make list
+
+  flex empty-link, like list text
+    make list
+
+  flex runtime-rlib-path, ''
+
+  case needs-runtime-rlib
+    firm runtime-attempt
+      ensure-runtime-rlib
+        bind cache-directory
+        bind profile
+        bind target-triple
+
+    sift runtime-attempt
+      case ready
+        take built-runtime
+
+        save runtime-rlib-path, built-runtime
+      case unavailable
+        take ignored-reason
+
+        rlib-noop()
+
+  case is-same(requested-crate-lines.length, 0)
+    back
+      make rlib-direct-plan
+        bind ready, true
+        bind cache-key
+        bind cache-directory
+        bind dependencies-directory, rlib-path-join(cache-directory, 'deps')
+        bind runtime-rlib-path
+        bind extern-arguments, empty-extern
+        bind link-arguments, empty-link
+        bind reason, ''
+
+  firm verified, read-verified-rlib-manifest(cache-directory, cache-key)
+
+  sift verified
+    case okay
+      take manifest
+
+      firm hit-plan
+        build-direct-plan-from-manifest
+          bind cache-key
+          bind cache-directory
+          bind runtime-rlib-path
+          bind requested-crate-lines
+          bind manifest
+
+      case hit-plan.ready
+        back hit-plan
+
+    case miss
+      take ignored-miss
+
+      rlib-noop()
+
+  case or(not(cargo-available), not(rlib-auto-seed-enabled()))
+    back
+      make rlib-direct-plan
+        bind ready, false
+        bind cache-key
+        bind cache-directory
+        bind dependencies-directory, ''
+        bind runtime-rlib-path
+        bind extern-arguments, empty-extern
+        bind link-arguments, empty-link
+        bind reason, 'rlib cache miss and cargo bootstrap unavailable'
+
+  firm stdlib-cargo-lock, read-stdlib-rust-file('Cargo.lock')
+
+  firm seeded
+    seed-stdlib-rlib-cache
+      bind cache-directory
+      bind cache-key
+      bind profile
+      bind target-triple
+      bind requested-crate-lines
+      bind stdlib-cargo-toml
+      bind stdlib-cargo-lock
+
+  sift seeded
+    case okay
+      take seeded-manifest
+
+      flex resolved-runtime, runtime-rlib-path
+
+      case
+        and
+          is-absent(resolved-runtime)
+          is-present(seeded-manifest.runtime-rlib-path)
+          rlib-is-non-empty-file(seeded-manifest.runtime-rlib-path)
+
+        save resolved-runtime, seeded-manifest.runtime-rlib-path
+
+      back
+        build-direct-plan-from-manifest
+          bind cache-key
+          bind cache-directory
+          bind runtime-rlib-path, resolved-runtime
+          bind requested-crate-lines
+          bind manifest, seeded-manifest
+
+    case miss
+      take seed-reason
+
+      back
+        make rlib-direct-plan
+          bind ready, false
+          bind cache-key
+          bind cache-directory
+          bind dependencies-directory, ''
+          bind runtime-rlib-path
+          bind extern-arguments, empty-extern
+          bind link-arguments, empty-link
+          bind reason, seed-reason

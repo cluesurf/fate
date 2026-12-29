@@ -25,6 +25,10 @@ load @fate/base/list
 load @fate/base/maybe
   find maybe
 
+load @fate/base/text
+  find index-of
+  find substring
+
 load ./cert-tcb
   find verification-verdict
 
@@ -152,6 +156,9 @@ form task-contract-spec
   link known-paths, like list, like text
   link termination, like maybe, like vc-termination-check
   link body, like list, like vc-statement
+  link disjoint-roots, like list, like text
+    need false
+    fall make list
 
 form vc-contract-registry, mark shared
   link tasks
@@ -1400,6 +1407,113 @@ form wp-state, mark shared
   link read-violations, like list, like text
   link side-obligations, like list, like vc-obligation-result
   link termination-ok, like boolean
+  link disjoint-roots
+    like hash
+      like text
+      like boolean
+  link havoc-counter, like number
+
+task vc-path-root
+  mark private
+  take path-name, like text
+  like text
+
+  firm dot-index, index-of(path-name, '.')
+
+  case is-below(dot-index, 0)
+    back path-name
+
+  back path-name.substring(0, dot-index)
+
+task vc-path-field
+  mark private
+  take path-name, like text
+  like text
+
+  firm dot-index, index-of(path-name, '.')
+
+  case is-below(dot-index, 0)
+    back ''
+
+  back path-name.substring(add(dot-index, 1), path-name.length)
+
+# Two distinct root paths sharing the same field suffix (e.g. `a.x` and `b.x`)
+# may alias unless at least one root is in `state.disjoint-roots` (`mark sole` /
+# `loan-mutable` ownership separation). Distinct fields on the same root never
+# alias each other.
+task vc-paths-may-alias
+  mark private
+  take state, like wp-state
+  take first-path, like text
+  take second-path, like text
+  like boolean
+
+  case is-same(first-path, second-path)
+    back true
+
+  firm first-root, vc-path-root(first-path)
+  firm second-root, vc-path-root(second-path)
+
+  case is-same(first-root, second-root)
+    back false
+
+  firm first-field, vc-path-field(first-path)
+  firm second-field, vc-path-field(second-path)
+
+  case or(is-absent(first-field), is-different(first-field, second-field))
+    back false
+
+  firm first-disjoint, state.disjoint-roots.has(first-root)
+  firm second-disjoint, state.disjoint-roots.has(second-root)
+
+  back not(or(first-disjoint, second-disjoint))
+
+task vc-remap-path-root
+  mark private
+  take path-name, like text
+  take formal-name, like text
+  take actual-root, like text
+  like text
+
+  firm path-root, vc-path-root(path-name)
+
+  case is-different(path-root, formal-name)
+    back path-name
+
+  firm path-field, vc-path-field(path-name)
+
+  case is-absent(path-field)
+    back actual-root
+
+  back '{actual-root}.{path-field}'
+
+task havoc-aliased-known-paths
+  mark private
+  take state, like wp-state
+  take mutated-path, like text
+  take post, like vc-expression
+  like vc-expression
+
+  flex updated, post
+
+  walk state.contract.known-paths
+    take known-path
+
+    case and(is-different(known-path, mutated-path), vc-paths-may-alias(state, mutated-path, known-path))
+      firm havoc-id, state.havoc-counter
+      save state.havoc-counter, add(havoc-id, 1)
+
+      firm fresh-symbol
+        make vc-expression.vc-var
+          bind name, '__alias_havoc_{havoc-id}_{known-path}'
+
+      save updated
+        vc-subst-var
+          bind expr, updated
+          bind target-name, known-path
+          bind replacement, fresh-symbol
+
+  back updated
 
 task record-side-obligation, mark private
   take state, like wp-state
@@ -1522,11 +1636,17 @@ task wp-statement, mark roam
       case not(allowed)
         state.frame-violations.push 'Unauthorized mutation of "{target-path}" outside flex frame'
 
-      back
+      firm after-direct
         vc-subst-var
           bind expr, normal-post
           bind target-name, target-path
           bind replacement, value
+
+      back
+        havoc-aliased-known-paths
+          bind state
+          bind mutated-path, target-path
+          bind post, after-direct
 
     case vc-let
       collect-expr-reads(state, value)
@@ -1663,12 +1783,37 @@ task wp-statement, mark roam
       firm callee, state.registry.tasks.get(callee-name)
 
       # Verify callee's flex frame is contained in caller's flex
-      # frame.
+      # frame (remapping formal parameter roots to actual argument roots).
+      flex effective-callee-flex, like list, like text
+        make list
+
       walk callee.flex-frame
         take callee-path
 
-        case not(state.permitted-flex.has(callee-path))
-          state.frame-violations.push 'Call to "{callee-name}" mutates "{callee-path}" outside caller flex frame'
+        flex remapped-path, callee-path
+        flex remap-idx, 0
+
+        walk case, is-below(remap-idx, argument-names.length)
+          case is-below(remap-idx, argument-values.length)
+            firm formal-param, argument-names.get(remap-idx)
+            firm actual-expr, argument-values.get(remap-idx)
+
+            sift actual-expr
+              case vc-var
+                take name, name actual-var-name
+                save remapped-path
+                  vc-remap-path-root
+                    bind path-name, remapped-path
+                    bind formal-name, formal-param
+                    bind actual-root, actual-var-name
+              miss void
+
+          save remap-idx, add(remap-idx, 1)
+
+        effective-callee-flex.push(remapped-path)
+
+        case not(state.permitted-flex.has(remapped-path))
+          state.frame-violations.push 'Call to "{callee-name}" mutates "{remapped-path}" outside caller flex frame'
 
       # Substitute formal arguments into callee preconditions
       # (`lead`) and postconditions (`land`).
@@ -1685,9 +1830,22 @@ task wp-statement, mark roam
 
         save arg-idx, add(arg-idx, 1)
 
+      # Havoc any non-disjoint known path that may alias a callee-mutated path;
+      # paths proven disjoint via `disjoint-roots` are automatically preserved.
+      flex framed-normal-post, normal-post
+
+      walk effective-callee-flex
+        take mutated-path
+
+        save framed-normal-post
+          havoc-aliased-known-paths
+            bind state
+            bind mutated-path
+            bind post, framed-normal-post
+
       # Bind callee result variable in `callee-post` and
       # continue with
-      # `callee-pre and (callee-post -> normal-post)`.
+      # `callee-pre and (callee-post -> framed-normal-post)`.
       firm named-callee-post
         vc-subst-result callee-post, make vc-expression.vc-var, bind name, result-name
 
@@ -1696,7 +1854,7 @@ task wp-statement, mark roam
       firm continuation
         make vc-expression.vc-implies
           bind premise, named-callee-post
-          bind conclusion, normal-post
+          bind conclusion, framed-normal-post
 
       back
         make vc-expression.vc-and
@@ -1775,6 +1933,13 @@ task verify-task-contract
     take param-name
     local-names.set(param-name, true)
 
+  flex disjoint-root-set, make hash
+
+  walk contract.disjoint-roots
+    take root-name
+
+    disjoint-root-set.set(root-name, true)
+
   firm state
     make wp-state
       bind registry, registry
@@ -1787,6 +1952,8 @@ task verify-task-contract
       bind read-violations, make list
       bind side-obligations, make list
       bind termination-ok, true
+      bind disjoint-roots, disjoint-root-set
+      bind havoc-counter, 0
 
   # Pure qualifier forbids declaring any `flex` mutation paths.
   sift contract.qualifier
@@ -1809,7 +1976,8 @@ task verify-task-contract
       save state.termination-ok, state.termination-ok
 
   # Auto-generate framing equalities `p = past(p)` for every
-  # known path NOT in `flex-frame`.
+  # known path NOT in `flex-frame` and NOT potentially aliased
+  # with any path in `flex-frame`.
   flex framing-eq-exprs, like list, like vc-expression
     make list
   flex framing-eq-texts, like list, like text
@@ -1819,11 +1987,31 @@ task verify-task-contract
     take path-name
 
     case not(permitted-flex.has(path-name))
-      framing-eq-texts.push('{path-name} = past({path-name})')
-      framing-eq-exprs.push
-        make vc-expression.vc-eq
-          bind left, make vc-expression.vc-var, bind name, path-name
-          bind right, make vc-expression.vc-past, bind path, path-name
+      flex may-be-aliased, false
+
+      walk contract.flex-frame
+        take flex-path
+
+        firm aliased
+          vc-paths-may-alias
+            bind state
+            bind first-path, flex-path
+            bind second-path, path-name
+
+        case aliased
+          save may-be-aliased, true
+          halt
+
+      case not(may-be-aliased)
+        framing-eq-texts.push('{path-name} = past({path-name})')
+        framing-eq-exprs.push
+          make vc-expression.vc-eq
+            bind left
+              make vc-expression.vc-var
+                bind name, path-name
+            bind right
+              make vc-expression.vc-past
+                bind path, path-name
 
   # Build full normal postcondition (`land` + auto-framing) and
   # exceptional postcondition (`hold halt`).

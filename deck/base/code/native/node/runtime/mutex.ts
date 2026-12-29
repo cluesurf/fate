@@ -1,17 +1,16 @@
 // Minimal one-shot async gate shim for Node channel and mutex suspension.
-// FIFO queues, lock flags, and close state run in pure Term (`native/shared/{channel,mutex}.term`).
-type AsyncGate = { promise: Promise<void>; wake: () => void }
+type AsyncGate = { promise: Promise<void>; wake: () => void; woken: boolean }
 
 const mutex = {
   makeGate: (): AsyncGate => {
     let wake = (): void => {}
-    const promise = new Promise<void>(resolve => {
-      wake = resolve
-    })
-    return { promise, wake }
+    const promise = new Promise<void>(resolve => { wake = resolve })
+    return { promise, wake, woken: false }
   },
   waitGate: (gate: AsyncGate): Promise<void> => gate.promise,
   wakeGate: (gate: AsyncGate): boolean => {
+    if (gate.woken) return false
+    gate.woken = true
     gate.wake()
     return true
   },

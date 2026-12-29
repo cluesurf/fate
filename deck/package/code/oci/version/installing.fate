@@ -104,6 +104,9 @@ load @fate/base/boolean
 load @fate/base/bytes
   find length, name length-of
 
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
 load @fate/base/hash
   find hash
 
@@ -183,6 +186,8 @@ form version-expect
   link key, like text
     need false
   link version, like text
+    need false
+  link proof, like text
     need false
 
 # a version read and verified: the manifest's digest and bytes
@@ -741,6 +746,71 @@ task write-entries, mark private
         make-folder(path-directory(place))
         link-file-from-store(place, entry.bytes, entry.executable)
 
+# Request passed to the cycle-free OCI pre-rename `.tproof-min` verifier hook.
+form archive-proof-verify-request
+  link package-name, like text
+  link pinned-proof, like text
+  link entries, like list, like archive-entry
+
+# Pre-rename proof verification barrier: fails closed BEFORE staging rename
+# if `pinned-proof` is set and `deck.tproof-min` is missing (blocks
+# proof-stripping downgrade), if its SHA-256 digest mismatches `pinned-proof`,
+# or if the caller-provided dual-kernel replay hook returns any violations.
+task verify-archive-proof-pin
+  take package-name, like text
+  take pinned-proof, like text
+  take entries, like list, like archive-entry
+  take proof-check
+    like maybe
+      like task
+        take request, like archive-proof-verify-request
+        like list, like text
+    need false
+    fall make none
+
+  halt oci-failure
+
+  flex has-tproof-min, false
+  flex actual-digest, ''
+
+  walk entries
+    take entry, like archive-entry
+
+    case and(is-same(entry.kind, 'file'), is-same(entry.path, 'deck.tproof-min'))
+      save has-tproof-min, true
+      save actual-digest, 'sha256:{digest-sha256-bytes-text(entry.bytes)}'
+
+  case and(is-present(pinned-proof), not(has-tproof-min))
+    halt oci-failure
+      bind thing
+        '{package-name}: proof-stripping downgrade blocked (lock.fate pins {pinned-proof}, archive lacks deck.tproof-min)'
+
+  case and(is-present(pinned-proof), is-different(actual-digest, pinned-proof))
+    halt oci-failure
+      bind thing
+        '{package-name}: proof digest mismatch (lock.fate pins {pinned-proof}, archive has {actual-digest})'
+
+  case or(is-present(pinned-proof), has-tproof-min)
+    sift proof-check
+      case some
+        take verifier
+
+        firm request
+          make archive-proof-verify-request
+            bind package-name
+            bind pinned-proof
+            bind entries
+
+        firm violations, verifier(request)
+
+        case is-above(violations.length, 0)
+          firm first-reason, violations.get(0)
+          halt oci-failure
+            bind thing
+              '{package-name}: deck.tproof-min offline replay failed before staging rename ({first-reason})'
+      case none
+        void
+
 # the unpacked files written into `staging`, the marker last,
 # then `staging` renamed onto `dest` (with EXDEV recursive copy
 # fallback). On a failure the staging folder is removed before
@@ -750,11 +820,29 @@ task try-install, mark private
   take digest, like text
   take staging, like text
   take dest, like text
+  take package-name, like text
+    need false
+    fall ''
+  take pinned-proof, like text
+    need false
+    fall ''
+  take proof-check
+    like maybe
+      like task
+        take request, like archive-proof-verify-request
+        like list, like text
+    need false
+    fall make none
   like void
 
   fork
     mark unsafe
     write-entries(staging, entries)
+    verify-archive-proof-pin
+      bind package-name
+      bind pinned-proof
+      bind entries
+      bind proof-check
     write-text(path-join(staging, archive-marker()), '{digest}\n')
     make-folder(path-directory(dest))
     remove-all(dest)
@@ -869,6 +957,90 @@ task install-oci-version
 
   # keep what an offline install reads: the config, the archive
   # and the tagged manifest
+  sift cache
+    case some
+      take store
+      firm listed, version.manifest.config
+
+      store.put-blob
+        make blob-upload
+          bind repository, repository
+          bind digest, text-of(json-field(listed, 'digest'))
+          bind bytes, version.config-bytes
+      store.put-blob
+        make blob-upload
+          bind repository, repository
+          bind digest, text-of(json-field(signed, 'digest'))
+          bind bytes, archive-bytes
+      store.put-manifest
+        make manifest-upload
+          bind repository, repository
+          bind reference, text-of(json-field(config, 'tag'))
+          bind bytes, version.manifest-bytes
+          bind media-type, manifest-media-type()
+
+    case none
+      firm uncached, 0
+
+  back
+    make install-outcome
+      bind fetched, true
+      bind bytes, length-of(archive-bytes)
+      bind files, entries.length
+
+# Install an OCI package version while enforcing lockfile `proof` pins and
+# running an offline dual-kernel `.tproof-min` replay hook BEFORE staging
+# rename onto `dest`.
+task install-oci-version-with-proofs
+  take transport, like oci-transport
+  take repository, like text
+  take version, like oci-version
+  take dest, like text
+  take pinned-proof, like text
+  take proof-check
+    like maybe
+      like task
+        take request, like archive-proof-verify-request
+        like list, like text
+  take cache, like maybe, like oci-transport
+    need false
+    fall make none
+  like install-outcome
+
+  firm digest, version.digest
+  firm config, version.config
+  firm named, shown(json-field(config, 'package'))
+  firm signed-version, shown(json-field(config, 'version'))
+  firm signed, json-field(config, 'archive')
+  firm room, archive-limit()
+  firm size, whole-or-none(json-field(signed, 'size'))
+
+  case is-above(size, room)
+    halt oci-failure
+      bind thing
+        'the archive of {named}@{signed-version} is {size} bytes, over the limit of {room}'
+
+  firm archive-bytes
+    get-described
+      bind transport, transport
+      bind repository, repository
+      bind descriptor, signed
+      bind limit, room
+
+  check-archive-layer(archive-bytes, config)
+
+  firm entries, unpack-archive(archive-bytes, unpacked-limit())
+  firm staging, '{dest}.tmp-{version4()}'
+
+  try-install
+    bind entries, entries
+    bind digest, digest
+    bind staging, staging
+    bind dest, dest
+    bind package-name, named
+    bind pinned-proof, pinned-proof
+    bind proof-check, proof-check
+
   sift cache
     case some
       take store

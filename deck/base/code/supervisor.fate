@@ -1,73 +1,112 @@
-# Supervision: a tree of running tasks that restarts what fails,
-# by OTP's protocol (lib/stdlib/src/supervisor.erl), with what
-# OTP checks at start-up, or only documents, decided before the
-# program runs instead.
-#
-# strategy which children restart when one stops: `one-for-one`
-# the one, `one-for-all` all of them, `rest-for-one` it and
-# every child after it. A variant form, so a strategy that does
-# not exist cannot
-#               be written (OTP refuses one at start-up, supervisor.erl:2066-2088)
-# restart per child: `permanent` restarts whenever it stops,
-# `transient` only when it raises, `temporary` never intensity
-# more than `intensity` restarts within `period` milliseconds
-# stops the supervisor, which raises `overload` naming it, so a
-# crash loop is bounded and escalates. `make-supervisor` owes
-# `intensity >= 0` and `period > 0` at every call site, so the
-# prover refuses a tree that could not mean anything. There is
-# no default: OTP's is 1 in 5 s and Elixir's 3 in 5 s, so one
-# tree means two things (supervisor.erl:445,
-#               elixir supervisor.ex:802)
-# nested a child that is itself a supervisor. It has no
-# `shutdown` to set, so the rule that a child supervisor's
-# shutdown is unbounded (supervisor.erl:249-253, a warning in
-# OTP's documentation) holds by construction
-#
-# `term make` refuses a `transient` worker whose work cannot raise
-# (check/supervise.ts): it can never restart, so it is a
-# `temporary` with a misleading name. Design 4.
-mark unstable
+# Unified OTP-style supervision (`@fate/base/supervisor`):
+# live async supervision trees (`one-for-one`, `one-for-all`,
+# `rest-for-one`) with prover-enforced intensity/period bounds,
+# clamped exponential backoff, bounded graceful shutdown timeouts,
+# optional monitor event notifications, and a deterministic
+# `supervisor-state` transition machine (`record-failure`).
+mark stable
 
-load @fate/base/task
-  find spawn
-  find handle
+load @fate/base/channel
+  find channel
 
 load @fate/base/clock
   find now-monotonic
+  find sleep, name clock-sleep
+
+load @fate/base/compute/error
+  find compute-error
 
 load @fate/base/exception
   find overload
 
-load @fate/base/native/{platform}/job
-  find job-settle-any
-  find job-state
-  find job-cancel
+load @fate/base/list
+  find get
+  find list
 
-# which children restart when one stops
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/task
+  find handle
+  find spawn
+
+load @fate/base/native/{platform}/job
+  find job-cancel
+  find job-settle-any
+  find job-settle-within
+  find job-spawn
+  find job-state
+
+# Which children restart when one stops.
 form strategy
   case one-for-one
   case one-for-all
   case rest-for-one
 
-# when one child restarts
+# When one child restarts.
 form restart
   case permanent
   case transient
   case temporary
 
-# one child of a supervisor: a worker running `work`, or a
-# nested supervisor
+# Lifecycle status of a supervised child.
+form child-status
+  case running
+  case restarting
+  case stopped
+  case failed
+
+# Clamped exponential backoff and sliding-window intensity policy.
+form backoff-policy
+  link initial-delay-milliseconds, like number
+  link maximum-delay-milliseconds, like number
+  link multiplier, like number
+  link maximum-restarts, like number
+  link window-milliseconds, like number
+
+# Deterministic supervisor transition decision produced by
+# `record-failure`.
+form supervisor-action
+  case restart-children
+    link names, like list, like text
+    link delay-milliseconds, like number
+  case ignore-temporary
+  case escalate-overload
+    link reason, like text
+
+# Monitor event emitted to an optional `events` channel during
+# live supervision.
+form supervisor-event
+  case child-started
+    link name, like text
+  case child-stopped
+    link name, like text
+    link status, like child-status
+  case child-restarting
+    link name, like text
+    link attempt, like number
+    link delay-milliseconds, like number
+  case escalated
+    link name, like text
+    link reason, like text
+
+# One child of a live supervisor: a worker running `work`, or a
+# nested supervisor.
 form child
   case worker
     link name, like text
     link restart, like restart
-    # async, so a worker's own work and a nested supervisor's run
-    # both fit it and `spawn`
     link work
       like task
         mark async
         like text
         halt exception
+    link shutdown-milliseconds, like number
+      need false
+      fall 0
   case nested
     link tree, like supervisor
 
@@ -77,35 +116,465 @@ form supervisor
   link intensity, like number
   link period, like number
   link children, like list, like child
+  link backoff, like maybe, like backoff-policy
+    need false
+    fall make none
+  link events
+    like maybe
+      like channel
+        like supervisor-event
+    need false
+    fall make none
 
-# a supervisor. The two `have` lines are what OTP validates when
-# the supervisor starts, owed here by every caller
+# Build a validated exponential backoff and restart-intensity
+# policy.
+task make-backoff-policy
+  take initial-delay-milliseconds, like number
+  take maximum-delay-milliseconds, like number
+  take multiplier, like number
+  take maximum-restarts, like number
+  take window-milliseconds, like number
+  like result
+    like backoff-policy
+    like compute-error
+
+  firm invalid-policy
+    or
+      is-below(initial-delay-milliseconds, 0)
+      is-below(maximum-delay-milliseconds, initial-delay-milliseconds)
+      is-below(multiplier, 1)
+      is-below(maximum-restarts, 0)
+      is-maximum(window-milliseconds, 0)
+
+  case invalid-policy
+    back
+      make error
+        bind value
+          make compute-error.invalid-argument
+            bind reason, 'invalid supervisor backoff policy parameters'
+
+  back
+    make okay
+      bind value
+        make backoff-policy
+          bind initial-delay-milliseconds, initial-delay-milliseconds
+          bind maximum-delay-milliseconds, maximum-delay-milliseconds
+          bind multiplier, multiplier
+          bind maximum-restarts, maximum-restarts
+          bind window-milliseconds, window-milliseconds
+
+# Compute clamped exponential backoff delay for a 1-based
+# restart `attempt`.
+task compute-backoff-delay
+  take policy, like backoff-policy
+  take attempt, like number
+  like number
+
+  case is-maximum(attempt, 1)
+    back policy.initial-delay-milliseconds
+
+  flex delay, policy.initial-delay-milliseconds
+  flex step, 1
+  firm limit, attempt
+
+  walk case, is-below(step, limit)
+    firm next-delay, multiply(delay, policy.multiplier)
+
+    case is-minimum(next-delay, policy.maximum-delay-milliseconds)
+      back policy.maximum-delay-milliseconds
+
+    save delay, next-delay
+    save step, add(step, 1)
+
+  back delay
+
+# Build a supervised worker child specification wired to a live
+# async task with optional graceful `shutdown-milliseconds`.
+task make-worker-child
+  take name, like text
+  take restart-mode, like restart
+  take work
+    like task
+      mark async
+      like text
+      halt exception
+  take shutdown-milliseconds, like number
+    fall 0
+  like child
+
+  lead is-minimum(shutdown-milliseconds, 0)
+
+  back
+    make child.worker
+      bind name, name
+      bind restart, restart-mode
+      bind work, work
+      bind shutdown-milliseconds, shutdown-milliseconds
+
+# Build a live supervision tree. Prover enforces `intensity >= 0`
+# and `period > 0` at every call site.
 task make-supervisor
   take name, like text
   take strategy, like strategy
   take intensity, like number
   take period, like number
   take children, like list, like child
+  take backoff, like maybe, like backoff-policy
+    fall make none
+  take events
+    like maybe
+      like channel
+        like supervisor-event
+    fall make none
 
-  have call is-minimum, read(intensity), code 0
-  have call is-above, read(period), code 0
+  lead is-minimum(intensity, 0)
+  lead is-above(period, 0)
 
   like supervisor
 
   back
     make supervisor
-      bind name, read name
+      bind name, name
       bind strategy, strategy
       bind intensity, intensity
       bind period, period
       bind children, children
+      bind backoff, backoff
+      bind events, events
 
-# the work a child runs: a worker's own, or a nested supervisor
-# supervised in turn. A nested supervisor that stops itself (its
-# intensity exceeded) raises, so its parent sees a failed child
-# and applies its own strategy, which is how a failure escalates
-# up the tree. The work may raise anything: a supervisor exists to
-# run work that fails
+# ---- Deterministic supervisor state machine ----
+
+form supervised-child-spec
+  link name, like text
+  link restart-mode, like restart
+  link shutdown-milliseconds, like number
+
+form supervised-child-entry, mark shared
+  link specification, like supervised-child-spec
+  link status, like child-status
+  link restart-count, like number
+    fall 0
+  link last-delay-milliseconds, like number
+    fall 0
+
+task make-supervised-child-spec
+  take name, like text
+  take restart-mode, like restart
+  take shutdown-milliseconds, like number
+    fall 5000
+  like supervised-child-spec
+
+  back
+    make supervised-child-spec
+      bind name, name
+      bind restart-mode, restart-mode
+      bind shutdown-milliseconds, shutdown-milliseconds
+
+form supervisor-state, mark shared
+  link name, like text
+  link strategy, like strategy
+  link policy, like backoff-policy
+  link children, like list, like supervised-child-entry
+  link restart-timestamps, like list, like number
+  link escalated, like boolean
+    fall false
+
+  task is-escalated
+    take self
+    like boolean
+
+    back self.escalated
+
+  task child-count
+    take self
+    like number
+
+    back self.children.length
+
+  task add-child
+    take self
+    take specification, like supervised-child-spec
+
+    firm entry
+      make supervised-child-entry
+        bind specification, specification
+        bind status, make child-status.running
+        bind restart-count, 0
+        bind last-delay-milliseconds, 0
+
+    self.children.push(entry)
+
+  task find-child-index, mark private
+    take self
+    take child-name, like text
+    like maybe, like number
+
+    flex index, 0
+    firm total, self.children.length
+
+    walk case, is-below(index, total)
+      firm entry, get(self.children, index)
+
+      case is-equal(entry.specification.name, child-name)
+        back
+          make some
+            bind value, index
+
+      save index, add(index, 1)
+
+    back make none
+
+  task child-status-of
+    take self
+    take child-name, like text
+    like maybe, like child-status
+
+    firm found, self.find-child-index(child-name)
+
+    sift found
+      case none
+        back make none
+      case some
+        take value, name target-index
+        firm entry, get(self.children, target-index)
+
+        back
+          make some
+            bind value, entry.status
+
+  task running-count
+    take self
+    like number
+
+    flex count, 0
+    flex index, 0
+    firm total, self.children.length
+
+    walk case, is-below(index, total)
+      firm entry, get(self.children, index)
+
+      sift entry.status
+        case running
+          save count, add(count, 1)
+        case restarting
+          save count, count
+        case stopped
+          save count, count
+        case failed
+          save count, count
+
+      save index, add(index, 1)
+
+    back count
+
+  task mark-recovered
+    take self
+    take child-name, like text
+    like boolean
+
+    firm found, self.find-child-index(child-name)
+
+    sift found
+      case none
+        back false
+      case some
+        take value, name target-index
+        firm entry, get(self.children, target-index)
+
+        save entry.status, make child-status.running
+        back true
+
+  task retain-window-timestamps, mark private
+    take self
+    take timestamp-milliseconds, like number
+
+    firm cutoff, subtract(timestamp-milliseconds, self.policy.window-milliseconds)
+    flex kept, make list
+    flex index, 0
+    firm total, self.restart-timestamps.length
+
+    walk case, is-below(index, total)
+      firm recorded, get(self.restart-timestamps, index)
+
+      case is-above(recorded, cutoff)
+        kept.push(recorded)
+
+      save index, add(index, 1)
+
+    save self.restart-timestamps, kept
+
+  task record-failure
+    take self
+    take child-name, like text
+    take timestamp-milliseconds, like number
+    take is-abnormal, like boolean
+    like result
+      like supervisor-action
+      like compute-error
+
+    case self.escalated
+      back
+        make error
+          bind value
+            make compute-error.overloaded
+              bind reason, 'supervisor has already escalated'
+
+    firm found, self.find-child-index(child-name)
+
+    sift found
+      case none
+        back
+          make error
+            bind value
+              make compute-error.invalid-argument
+                bind reason, 'unknown supervised child name'
+      case some
+        take value, name target-index
+        firm target-entry, get(self.children, target-index)
+        flex should-restart, false
+
+        sift target-entry.specification.restart-mode
+          case permanent
+            save should-restart, true
+          case transient
+            save should-restart, is-abnormal
+          case temporary
+            save should-restart, false
+
+        case not(should-restart)
+          save target-entry.status, make child-status.stopped
+          back
+            make okay
+              bind value, make supervisor-action.ignore-temporary
+
+        self.retain-window-timestamps(timestamp-milliseconds)
+        self.restart-timestamps.push(timestamp-milliseconds)
+
+        case is-above(self.restart-timestamps.length, self.policy.maximum-restarts)
+          save self.escalated, true
+
+          flex stop-index, 0
+          firm total-children, self.children.length
+
+          walk case, is-below(stop-index, total-children)
+            firm item, get(self.children, stop-index)
+
+            save item.status, make child-status.failed
+            save stop-index, add(stop-index, 1)
+
+          back
+            make okay
+              bind value
+                make supervisor-action.escalate-overload
+                  bind reason, 'restart intensity exceeded within policy window'
+
+        firm next-attempt, add(target-entry.restart-count, 1)
+        firm delay, compute-backoff-delay(self.policy, next-attempt)
+        flex affected-names, make list
+        flex start-index, target-index
+        flex end-index, add(target-index, 1)
+
+        sift self.strategy
+          case one-for-one
+            save start-index, target-index
+            save end-index, add(target-index, 1)
+          case one-for-all
+            save start-index, 0
+            save end-index, self.children.length
+          case rest-for-one
+            save start-index, target-index
+            save end-index, self.children.length
+
+        flex cursor, start-index
+
+        walk case, is-below(cursor, end-index)
+          firm entry, get(self.children, cursor)
+
+          save entry.status, make child-status.restarting
+          save entry.restart-count, add(entry.restart-count, 1)
+          save entry.last-delay-milliseconds, delay
+          affected-names.push(entry.specification.name)
+          save cursor, add(cursor, 1)
+
+        back
+          make okay
+            bind value
+              make supervisor-action.restart-children
+                bind names, affected-names
+                bind delay-milliseconds, delay
+
+# Construct a deterministic supervisor state machine.
+task make-supervisor-state
+  take name, like text
+  take strategy, like strategy
+  take policy, like backoff-policy
+  like supervisor-state
+
+  flex children, make list
+  flex timestamps, make list
+
+  back
+    make supervisor-state
+      bind name, name
+      bind strategy, strategy
+      bind policy, policy
+      bind children, children
+      bind restart-timestamps, timestamps
+      bind escalated, false
+
+# Standalone deterministic failure-recording helper delegating to
+# `supervisor-state.record-failure`.
+task record-failure
+  take state, like supervisor-state
+  take child-name, like text
+  take timestamp-milliseconds, like number
+  take is-abnormal, like boolean
+  like result
+    like supervisor-action
+    like compute-error
+
+  back
+    state.record-failure
+      bind child-name, child-name
+      bind timestamp-milliseconds, timestamp-milliseconds
+      bind is-abnormal, is-abnormal
+
+# ---- Live supervision execution ----
+
+task child-name, mark private
+  take one, like child
+  like text
+
+  sift one
+    case worker
+      take name
+      back name
+    case nested
+      take tree
+      back tree.name
+
+task child-shutdown-milliseconds, mark private
+  take one, like child
+  like number
+
+  sift one
+    case worker
+      take shutdown-milliseconds
+      back shutdown-milliseconds
+    case nested
+      back 0
+
+task emit-supervisor-event, mark private
+  take tree, like supervisor
+  take event, like supervisor-event
+
+  sift tree.events
+    case some
+      take monitor
+      monitor.try-send(event)
+    case none
+      firm ignored-monitor, 0
+
 task child-work
   take one, like child
   like task
@@ -115,16 +584,16 @@ task child-work
 
   sift one
     case worker
+      take work
       back work
     case nested
+      take tree
       back
         task run-nested, mark async
           like text
 
-          back supervise(read(tree))
+          back supervise(tree, wait true)
 
-# whether a child that stopped in `state` (`done` or `failed`)
-# is started again
 task restarts
   take one, like child
   take state, like text
@@ -132,6 +601,7 @@ task restarts
 
   sift one
     case worker
+      take restart
       sift restart
         case permanent
           back true
@@ -139,19 +609,42 @@ task restarts
           back is-equal(state, 'failed')
         case temporary
           back false
-
     case nested
-      # a nested supervisor is permanent: it stops only by
-      # raising, and that is the case to restart
       back true
 
-# run a supervision tree until every child has stopped for good.
-# Answers the supervisor's name when it ends that way. Raises
-# `overload` naming the supervisor when more than `intensity`
-# restarts land within `period` milliseconds, after cancelling
-# every child it still runs. A supervisor that restarts
-# permanent children runs until that happens or forever, so it
-# is marked to run forever
+task stop-child, mark async
+  mark private
+  take one, like child
+  take running, like handle text
+
+  firm shutdown, child-shutdown-milliseconds(one)
+
+  job-cancel(running.dock)
+
+  case is-above(shutdown, 0)
+    job-settle-within running.dock, shutdown, wait true
+
+task spawn-child, mark private
+  take one, like child
+  like handle text
+
+  firm child-task, child-work(one)
+
+  back
+    make handle
+      bind dock
+        job-spawn
+          task run-supervised-child, mark async
+            like unknown
+
+            back child-task(wait true)
+
+# Run a supervision tree until every child has stopped for good.
+# Applies configured exponential backoff delays, bounded graceful
+# shutdown timeouts, and optional `supervisor-event` monitor
+# notifications. Raises `overload` when restart intensity exceeds
+# `tree.intensity` within `tree.period` milliseconds.
+# roam-reason: supervises permanent/restarting children indefinitely until all stop or overload escalates
 task supervise
   mark async
   mark roam
@@ -160,19 +653,19 @@ task supervise
 
   flex handles, make list
   flex alive, make list
+  flex attempts, make list
 
-  walk
-    read tree.children
-    take site, name one
-    firm child-task, child-work(one)
+  walk tree.children
+    take one
 
-    handles.push
-      spawn
-        task run-initial-child, mark async
-          like text
-
-          back child-task(wait true)
+    handles.push(spawn-child(one))
     alive.push(true)
+    attempts.push(0)
+    emit-supervisor-event
+      bind tree, tree
+      bind event
+        make supervisor-event.child-started
+          bind name, child-name(one)
 
   flex restarted, make list
 
@@ -185,62 +678,117 @@ task supervise
         is-below(watch-index, handles.length)
         is-below(watch-index, alive.length)
 
-      case read alive.{watch-index}
-        firm watched, read handles.{watch-index}
+      case get(alive, watch-index)
+        firm watched, get(handles, watch-index)
 
         docks.push(watched.dock)
 
-      save watch-index, increment(watch-index)
+      save watch-index, add(watch-index, 1)
 
     case is-equal(docks.length, 0)
-      back read tree.name
+      back tree.name
 
     job-settle-any docks, wait true
 
-    # one child per turn, by index: the condition bounds every
-    # list the turn reads, each the same length by
-    # construction (one entry pushed per child), and is asked
-    # again each turn
     flex at, 0
 
     walk case
       and
-        is-below(at, read tree.children.length)
+        is-below(at, tree.children.length)
         is-below(at, handles.length)
         is-below(at, alive.length)
 
-      firm one, read tree.children.{at}
-      firm started, read handles.{at}
-      firm running, read alive.{at}
+      firm one, get(tree.children, at)
+      firm started, get(handles, at)
+      firm running, get(alive, at)
       firm state, job-state(started.dock)
+      firm stopped-now
+        and
+          running
+          not(is-equal(state, 'running'))
 
-      case and(running, not(is-equal(state, 'running')))
+      case stopped-now
+        flex exit-status, make child-status.stopped
+
+        case is-equal(state, 'failed')
+          save exit-status, make child-status.failed
+
+        emit-supervisor-event
+          bind tree, tree
+          bind event
+            make supervisor-event.child-stopped
+              bind name, child-name(one)
+              bind status, exit-status
+
         fork
           case restarts(one, state)
-            save restarted, within(restarted, read tree.period)
+            save restarted, within(restarted, tree.period)
 
-            case is-minimum(restarted.length, read tree.intensity)
-              walk handles
-                take site, name running
-                job-cancel(running.dock)
+            case is-minimum(restarted.length, tree.intensity)
+              flex stop-index, 0
 
-              halt overload, bind thing, read tree.name
+              walk case
+                and
+                  is-below(stop-index, handles.length)
+                  is-below(stop-index, tree.children.length)
+
+                stop-child
+                  bind one, get(tree.children, stop-index)
+                  bind running, get(handles, stop-index)
+                  wait true
+
+                save stop-index, add(stop-index, 1)
+
+              emit-supervisor-event
+                bind tree, tree
+                bind event
+                  make supervisor-event.escalated
+                    bind name, tree.name
+                    bind reason, 'restart intensity exceeded within period'
+
+              halt overload
+                bind thing, tree.name
 
             restarted.push(now-monotonic().to-milliseconds())
-            restart-children read(tree), handles, alive, at, halt kink
+            firm next-attempt, add(get(attempts, at), 1)
+
+            attempts.set(at, next-attempt)
+            flex delay-milliseconds, 0
+
+            sift tree.backoff
+              case some
+                take policy
+                save delay-milliseconds, compute-backoff-delay(policy, next-attempt)
+              case none
+                save delay-milliseconds, 0
+
+            emit-supervisor-event
+              bind tree, tree
+              bind event
+                make supervisor-event.child-restarting
+                  bind name, child-name(one)
+                  bind attempt, next-attempt
+                  bind delay-milliseconds, delay-milliseconds
+
+            case is-above(delay-milliseconds, 0)
+              clock-sleep delay-milliseconds, wait true
+
+            restart-children
+              bind tree, tree
+              bind handles, handles
+              bind alive, alive
+              bind at, at
+              wait true
+              halt kink
           miss
-            # `restarts` and the state read ran in
-            # between, so the bound is asked where the
-            # write is
             case is-below(at, alive.length)
               alive.set(at, false)
 
-      save at, increment(at)
+      save at, add(at, 1)
 
-  back read tree.name
+  back tree.name
 
-# the restart times still inside the window: the last `period`
-# milliseconds
+# The restart times still inside the sliding `period` window.
 task within
   take times, like list, like number
   take period, like number
@@ -250,16 +798,16 @@ task within
   flex kept, make list
 
   walk times
-    take site, name time
+    take time
 
     case is-above(time, cutoff)
       kept.push(time)
 
   back kept
 
-# start the children the strategy names again, after child `at`
-# stopped: that one, all of them, or it and the rest
-task restart-children
+# Stop and restart the children selected by `tree.strategy` after
+# child `at` stopped.
+task restart-children, mark async
   take tree, like supervisor
   take handles, like list, like handle text
   take alive, like list, like boolean
@@ -267,10 +815,9 @@ task restart-children
 
   flex first, at
   flex last, at
-  firm end, subtract(read(tree.children.length), 1)
+  firm end, subtract(tree.children.length, 1)
 
-  sift
-    read tree.strategy
+  sift tree.strategy
     case one-for-one
       save last, at
     case one-for-all
@@ -279,59 +826,56 @@ task restart-children
     case rest-for-one
       save last, end
 
-  # the count is taken once: a restart runs a child's work,
-  # which may do anything, so the walk ends by this local count
-  firm count, read tree.children.length
+  firm count, tree.children.length
   flex place, 0
 
-  walk test, must call is-minimum, read(place), code 0
-    must call is-maximum, read(place), read count
-    down call subtract, read(count), read place
-    hook test
+  walk case
+    and
+      is-below(place, count)
+      is-below(place, tree.children.length)
+      is-below(place, handles.length)
+      is-below(place, alive.length)
+
+    firm in-range
       and
-        is-below(place, count)
-        is-below(place, read tree.children.length)
-        is-below(place, handles.length)
-        is-below(place, alive.length)
-    hook hold
-      case
+        is-minimum(place, first)
+        is-maximum(place, last)
+
+    case in-range
+      firm one, get(tree.children, place)
+      firm stopped, get(handles, place)
+
+      stop-child
+        bind one, one
+        bind running, stopped
+        wait true
+
+      firm fresh, spawn-child(one)
+
+      firm within-bounds
         and
-          is-minimum(place, first)
-          is-maximum(place, last)
+          is-below(place, handles.length)
+          is-below(place, alive.length)
 
-        firm one, read tree.children.{place}
-        firm stopped, read handles.{place}
+      case within-bounds
+        handles.set(place, fresh)
+        alive.set(place, true)
 
-        job-cancel(stopped.dock)
+      emit-supervisor-event
+        bind tree, tree
+        bind event
+          make supervisor-event.child-started
+            bind name, child-name(one)
 
-        firm child-task, child-work(one)
-        firm fresh
-          spawn
-            task run-restarted-child, mark async
-              like text
+    save place, add(place, 1)
 
-              back child-task(wait true)
-
-        # the new child's work has started, and may have done
-        # anything, so the bounds are asked where they are
-        # used
-        case
-          and
-            is-below(place, handles.length)
-            is-below(place, alive.length)
-
-          handles.set(place, fresh)
-          alive.set(place, true)
-
-      save place, increment(place)
-
-# whether any child is still meant to run
+# Whether any child is still meant to run.
 task any-alive
   take alive, like list, like boolean
   like boolean
 
   walk alive
-    take site, name one
+    take one
 
     case one
       back true

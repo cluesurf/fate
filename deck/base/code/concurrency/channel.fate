@@ -15,8 +15,30 @@ load @fate/base/atomic
   find make-atomic
 
 load @fate/base/channel
+  find async-select-outcome
   find channel
+  find channel-gate
+  find channel-make-gate
+  find channel-wait-gate
+  find channel-wait-gate-within
+  find channel-wake-gate
   find make-channel
+  find select
+  find select-three
+  find select-three-outcome
+  find select-three-within
+  find select-two
+  find select-two-outcome
+  find select-two-within
+  find select-within
+  find try-select
+
+load @fate/base/clock
+  find now-monotonic
+
+load @fate/base/list
+  find get
+  find list
 
 load @fate/base/list/deque
   find deque
@@ -27,6 +49,18 @@ load @fate/base/maybe
 
 load @fate/base/exception
   find outage
+
+bear async-select-outcome
+bear channel-gate
+bear select
+bear select-three
+bear select-three-outcome
+bear select-three-within
+bear select-two
+bear select-two-outcome
+bear select-two-within
+bear select-within
+bear try-select
 
 # Write-only endpoint of a typed channel carrying messages of
 # type `t`.
@@ -64,6 +98,14 @@ form sender
     like boolean
 
     back self.inner.is-closed()
+
+  # Register a one-shot readiness observer gate without consuming
+  # any buffered message.
+  task watch
+    take self
+    take gate, like channel-gate
+
+    self.inner.watch(gate)
 
 # Read-only endpoint of a typed channel carrying messages of
 # type `t`.
@@ -108,6 +150,14 @@ form receiver
     like boolean
 
     back self.inner.is-closed()
+
+  # Register a one-shot readiness observer gate without consuming
+  # any buffered message.
+  task watch
+    take self
+    take gate, like channel-gate
+
+    self.inner.watch(gate)
 
 # Paired `sender t` and `receiver t` endpoints returned by
 # `split-channel`.
@@ -169,7 +219,48 @@ form bounded-channel
     like deque
       like sender-waiter
         like t
+  link observers
+    like deque
+      like channel-gate
   link closed, like atomic
+
+  # Wake the next live readiness observer (skipping stale gates).
+  task notify-observer, mark private
+    take self
+    like void
+
+    firm count, self.observers.length()
+    flex index, 0
+
+    walk case, is-below(index, count)
+      sift self.observers.pop-front()
+        case none
+          halt
+        case some
+          take value, name gate
+
+          case channel-wake-gate(gate)
+            halt
+
+      save index, add(index, 1)
+
+  # Wake every registered readiness observer (used on close).
+  task notify-all-observers, mark private
+    take self
+    like void
+
+    firm count, self.observers.length()
+    flex index, 0
+
+    walk case, is-below(index, count)
+      sift self.observers.pop-front()
+        case none
+          halt
+        case some
+          take value, name gate
+          channel-wake-gate(gate)
+
+      save index, add(index, 1)
 
   # Promote the next blocked sender into a freed buffer slot
   # atomically.
@@ -185,6 +276,7 @@ form bounded-channel
           take value, name waiting
           self.buffer.push-back(waiting.item)
           waiting.reply.try-send(true)
+          self.notify-observer()
         case none
           channel-noop()
 
@@ -211,6 +303,7 @@ form bounded-channel
 
     case is-below(self.buffer.length(), self.capacity)
       self.buffer.push-back(item)
+      self.notify-observer()
       back
 
     firm reply, like channel boolean
@@ -221,6 +314,7 @@ form bounded-channel
         bind reply, reply
 
     self.senders.push-back(entry)
+    self.notify-observer()
 
     firm accepted, call reply.receive-maybe, wait true
 
@@ -261,6 +355,7 @@ form bounded-channel
     fork
       case is-below(self.buffer.length(), self.capacity)
         self.buffer.push-back(item)
+        self.notify-observer()
         back true
       miss
         back false
@@ -357,6 +452,8 @@ form bounded-channel
 
     self.closed.store(1)
 
+    self.notify-all-observers()
+
     firm receiver-count, self.receivers.length()
     flex receiver-index, 0
 
@@ -395,6 +492,24 @@ form bounded-channel
 
     back is-equal(self.closed.load(), 1)
 
+  # Register a one-shot readiness observer gate without consuming
+  # any buffered message.
+  task watch
+    take self
+    take gate, like channel-gate
+
+    firm ready
+      or
+        is-above(self.buffer.length(), 0)
+        is-above(self.senders.length(), 0)
+        is-equal(self.closed.load(), 1)
+
+    case ready
+      channel-wake-gate(gate)
+      back
+
+    self.observers.push-back(gate)
+
 # Create a typed bounded channel holding at most `capacity`
 # buffered items before `send` applies backpressure.
 # Initialization is O(1) regardless of capacity.
@@ -412,4 +527,247 @@ task make-bounded-channel, mark async
       bind buffer, make-deque()
       bind receivers, make-deque()
       bind senders, make-deque()
+      bind observers, make-deque()
       bind closed, make-atomic(0)
+
+# Unified readable source for zero-lost-message async `select`
+# across plain channels, split receivers, and bounded channels.
+form select-source
+  suit t
+  case from-channel
+    link source, like channel t
+  case from-receiver
+    link source, like receiver t
+  case from-bounded
+    link source, like bounded-channel t
+
+task watch-channel
+  suit t
+  take source, like channel t
+  like select-source t
+
+  back
+    make select-source.from-channel
+      bind source, source
+
+task watch-receiver
+  suit t
+  take source, like receiver t
+  like select-source t
+
+  back
+    make select-source.from-receiver
+      bind source, source
+
+task watch-bounded
+  suit t
+  take source, like bounded-channel t
+  like select-source t
+
+  back
+    make select-source.from-bounded
+      bind source, source
+
+task source-try-receive, mark private
+  suit t
+  take item, like select-source t
+  like maybe, like t
+
+  sift item
+    case from-channel
+      take source
+      back source.try-receive()
+    case from-receiver
+      take source
+      back source.try-receive()
+    case from-bounded
+      take source
+      back source.try-receive()
+
+task source-is-closed, mark private
+  suit t
+  take item, like select-source t
+  like boolean
+
+  sift item
+    case from-channel
+      take source
+      back source.is-closed()
+    case from-receiver
+      take source
+      back source.is-closed()
+    case from-bounded
+      take source
+      back source.is-closed()
+
+task source-watch, mark private
+  suit t
+  take item, like select-source t
+  take gate, like channel-gate
+
+  sift item
+    case from-channel
+      take source
+      source.watch(gate)
+    case from-receiver
+      take source
+      source.watch(gate)
+    case from-bounded
+      take source
+      source.watch(gate)
+
+# Non-blocking fair round-robin poll across `sources` (channels,
+# split receivers, and bounded channels) starting at `start-offset`.
+task try-select-sources
+  suit t
+  take sources, like list, like select-source t
+  take start-offset, like number
+    fall 0
+  like async-select-outcome t
+
+  firm total, sources.length
+
+  case is-equal(total, 0)
+    back make async-select-outcome.all-closed
+
+  flex offset, start-offset
+
+  case is-below(offset, 0)
+    save offset, 0
+
+  firm normalized-start, modulo(offset, total)
+  flex closed-count, 0
+  flex step, 0
+
+  walk case, is-below(step, total)
+    firm arm-index, modulo(add(normalized-start, step), total)
+    firm item, get(sources, arm-index)
+    firm got, source-try-receive(item)
+
+    sift got
+      case some
+        take value
+        back
+          make async-select-outcome.received
+            bind index, arm-index
+            bind value, value
+      case none
+        case source-is-closed(item)
+          save closed-count, add(closed-count, 1)
+
+    save step, add(step, 1)
+
+  case is-equal(closed-count, total)
+    back make async-select-outcome.all-closed
+
+  back make async-select-outcome.would-block
+
+# Async fair round-robin `select` across mixed channels, split
+# receivers, and bounded channels using ONE shared `AsyncGate`
+# readiness observer. Zero lost messages.
+# roam-reason: suspends asynchronously until one source delivers or all close
+task select-sources
+  mark async
+  mark roam
+  suit t
+  take sources, like list, like select-source t
+  take start-offset, like number
+    fall 0
+  like async-select-outcome t
+
+  flex cursor, start-offset
+
+  walk case, true
+    firm polled, try-select-sources(sources, cursor)
+
+    sift polled
+      case received
+        back polled
+      case all-closed
+        back polled
+      case timed-out
+        back polled
+      case would-block
+        firm gate, channel-make-gate()
+
+        walk sources
+          take item
+
+          case not(source-is-closed(item))
+            source-watch(item, gate)
+
+        channel-wait-gate gate, wait true
+        save cursor, add(cursor, 1)
+
+  back make async-select-outcome.all-closed
+
+# Async fair round-robin `select` with timeout across mixed
+# channels, split receivers, and bounded channels.
+# roam-reason: suspends asynchronously until delivery, close, or deadline expiry
+task select-sources-within
+  mark async
+  mark roam
+  suit t
+  take sources, like list, like select-source t
+  take timeout-milliseconds, like number
+  take start-offset, like number
+    fall 0
+  like async-select-outcome t
+
+  firm immediate, try-select-sources(sources, start-offset)
+
+  sift immediate
+    case received
+      back immediate
+    case all-closed
+      back immediate
+    case timed-out
+      back immediate
+    case would-block
+      case is-maximum(timeout-milliseconds, 0)
+        back make async-select-outcome.timed-out
+
+  firm deadline, add(now-monotonic().to-milliseconds(), timeout-milliseconds)
+  flex cursor, add(start-offset, 1)
+
+  walk case, true
+    firm remaining, subtract(deadline, now-monotonic().to-milliseconds())
+
+    case is-maximum(remaining, 0)
+      firm final-poll, try-select-sources(sources, cursor)
+
+      sift final-poll
+        case received
+          back final-poll
+        case all-closed
+          back final-poll
+        case timed-out
+          back final-poll
+        case would-block
+          back make async-select-outcome.timed-out
+
+    firm gate, channel-make-gate()
+
+    walk sources
+      take item
+
+      case not(source-is-closed(item))
+        source-watch(item, gate)
+
+    firm woke, channel-wait-gate-within(gate, remaining, wait true)
+    firm polled, try-select-sources(sources, cursor)
+
+    sift polled
+      case received
+        back polled
+      case all-closed
+        back polled
+      case timed-out
+        back polled
+      case would-block
+        case not(woke)
+          back make async-select-outcome.timed-out
+
+    save cursor, add(cursor, 1)
+
+  back make async-select-outcome.timed-out

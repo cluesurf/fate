@@ -1,0 +1,2925 @@
+# Static region-escape analysis and zero-`unsafe` scoped
+# `u32` bump-arena lowering for recursive algebraic data types
+# in the Rust backend.
+#
+# Identifies non-generic recursive enum forms constructed inside
+# a lexical scope or loop iteration (such as `make-tree` +
+# `check-tree` workloads), read strictly by borrowed/read-only
+# consumers, and provably non-escaping. Qualifying scopes hoist
+# a `Vec<<Form>ArenaNode>` slab outside loops, reset it with
+# O(1) `.clear()` per iteration, and lower leaf variants to
+# `u32::MAX` with zero Rust `'a` lifetimes and zero `unsafe`.
+# Any escaping call site falls back fail-closed to standard
+# `Box`/`Rc` representation.
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find expression
+  find expression-type
+  find statement
+  find type
+  find unary-op
+
+load @fate/compiler/compile/node/children
+  find block-handles
+  find node-children
+  find node-handle
+
+load @fate/compiler/compile/node/query
+  find expression-handle-of
+  find variable-name-of
+
+load @fate/compiler/compile/emit-helpers
+  find type-and-span
+
+load @fate/compiler/check/arm
+  find arm-locals-mapped
+
+load @fate/compiler/base/collection-helpers
+  find has-number
+  find has-text
+  find join-texts
+
+load ./names
+  find pascal
+  find snake
+  find vname
+
+form arena-form-descriptor
+  link form-name, like text
+  link leaf-variant, like text
+  link branch-variant, like text
+  link leaf-sentinel-mode, like boolean
+  link record-statement, like statement
+
+form arena-builder-descriptor
+  link task-name, like text
+  link form-name, like text
+  link function-statement, like statement
+
+form arena-consumer-descriptor
+  link task-name, like text
+  link form-name, like text
+  link form-param-indices, like list number
+  link function-statement, like statement
+
+form rust-arena-plan
+  link forms, like hash text, arena-form-descriptor
+  link builders, like hash text, arena-builder-descriptor
+  link consumers, like hash text, arena-consumer-descriptor
+  link loop-arenas, like hash text, list(text)
+  link loop-arena-locals
+    like hash
+      like text
+      like hash
+        like text
+        like text
+  link function-arenas, like hash text, list(text)
+  link function-arena-locals
+    like hash
+      like text
+      like hash
+        like text
+        like text
+
+task empty-rust-arena-plan
+  like rust-arena-plan
+
+  back
+    make rust-arena-plan
+      bind forms, make hash
+      bind builders, make hash
+      bind consumers, make hash
+      bind loop-arenas, make hash
+      bind loop-arena-locals, make hash
+      bind function-arenas, make hash
+      bind function-arena-locals, make hash
+
+task arena-loop-key
+  take function-name, like text
+  take loop-span, like span
+  like text
+
+  back '{function-name}@{loop-span.start.line}:{loop-span.start.column}-{loop-span.end.line}:{loop-span.end.column}'
+
+task arena-variable-name
+  take form-name, like text
+  like text
+
+  back '__arena_{snake(form-name)}'
+
+task arena-type-name
+  take form-name, like text
+  like text
+
+  back '{pascal(form-name)}Arena'
+
+task arena-node-type-name
+  take form-name, like text
+  like text
+
+  back '{pascal(form-name)}ArenaNode'
+
+task arena-helper-name
+  take task-name, like text
+  like text
+
+  back '{vname(task-name)}_arena'
+
+task is-copy-scalar-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case number
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    miss back false
+
+task is-copy-scalar-or-unit-maybe, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case number
+          back true
+        case float
+          back true
+        case boolean
+          back true
+        case unit
+          back true
+        miss back false
+
+    case none
+      back true
+
+task is-copy-scalar-maybe, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+      back is-copy-scalar-type(known)
+    case none
+      back false
+
+task bare-named-type, mark private
+  take given, like type
+  like text
+
+  sift given
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case is-equal(type-args.length, 0)
+        back type-name
+
+      back ''
+
+    miss back ''
+
+task maybe-named-type, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take known
+      back bare-named-type(known)
+    case none
+      back ''
+
+task spell-arena-scalar-type, mark private
+  take given, like type
+  like text
+
+  sift given
+    case number
+      back 'i64'
+    case float
+      back 'f64'
+    case boolean
+      back 'bool'
+    case unit
+      back '()'
+    miss back 'i64'
+
+task spell-arena-scalar-maybe, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take known
+      back spell-arena-scalar-type(known)
+    case none
+      back '()'
+
+task spell-arena-field-type, mark private
+  take field-type, like type
+  take form-name, like text
+  like text
+
+  case is-equal(bare-named-type(field-type), form-name)
+    back 'u32'
+
+  back spell-arena-scalar-type(field-type)
+
+task has-fill-or-melt-call, mark private
+  mark roam
+  take handle, like node-handle
+  like boolean
+
+  sift handle
+    case expression-handle
+      take node
+
+      sift node
+        case call
+          take callee
+          firm callee-name, variable-name-of(callee)
+
+          case
+            or
+              is-equal(callee-name, 'fill-form')
+              is-equal(callee-name, 'melt-form')
+
+            back true
+
+        miss firm idle, 0
+
+    miss firm idle, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    case has-fill-or-melt-call(child)
+      back true
+
+  back false
+
+task classify-arena-form, mark private
+  take node, like statement
+  take excluded, like hash text, boolean
+  like maybe, like arena-form-descriptor
+
+  sift node
+    case record-type
+      take name, name form-name
+      take params, name form-params
+      take variants, name form-variants
+      take shared, name form-shared
+      take sole, name form-sole
+      take hold, name form-hold
+
+      case
+        or
+          is-above(form-params.length, 0)
+          is-below(form-variants.length, 2)
+          form-shared
+          form-sole
+          form-hold
+          excluded.has(form-name)
+
+        back make none
+
+      flex has-recursive-field, false
+      flex leaf-count, 0
+      flex branch-count, 0
+      flex leaf-variant, ''
+      flex branch-variant, ''
+
+      walk form-variants
+        take variant
+        flex variant-has-recursive, false
+
+        walk variant.fields
+          take field
+          firm named-field, bare-named-type(field.type)
+
+          fork
+            case is-equal(named-field, form-name)
+              save variant-has-recursive, true
+              save has-recursive-field, true
+            case is-copy-scalar-type(field.type)
+              firm ok-scalar, 0
+            miss
+              back make none
+
+        fork
+          case is-equal(variant.fields.length, 0)
+            save leaf-count, add(leaf-count, 1)
+            save leaf-variant, variant.name
+          case variant-has-recursive
+            save branch-count, add(branch-count, 1)
+            save branch-variant, variant.name
+          miss
+            firm other-variant, 0
+
+      case not(has-recursive-field)
+        back make none
+
+      firm use-sentinel
+        and
+          is-equal(form-variants.length, 2)
+          is-equal(leaf-count, 1)
+          is-equal(branch-count, 1)
+
+      back
+        make some
+          make arena-form-descriptor
+            bind form-name
+            bind leaf-variant
+            bind branch-variant
+            bind leaf-sentinel-mode, use-sentinel
+            bind record-statement, node
+
+    miss back make none
+
+task collect-variant-owners, mark private
+  take candidate-forms, like hash text, arena-form-descriptor
+  like hash text, text
+
+  flex owners, make hash
+
+  walk candidate-forms.keys()
+    take form-name
+    firm descriptor, candidate-forms.get(form-name)
+
+    sift descriptor.record-statement
+      case record-type
+        take variants
+
+        walk variants
+          take variant
+          owners.set(variant.name, form-name)
+
+      miss firm idle, 0
+
+  back owners
+
+task is-simple-scalar-expression, mark private
+  mark roam
+  take node, like expression
+  take allowed-callees, like hash text, boolean
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case variable
+      back is-copy-scalar-maybe(expression-type(node))
+    case unary
+      take operand
+      back is-simple-scalar-expression(operand, allowed-callees)
+    case binary
+      take left
+      take right
+      back
+        and
+          is-simple-scalar-expression(left, allowed-callees)
+          is-simple-scalar-expression(right, allowed-callees)
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case not(is-simple-scalar-expression(branch.cond, allowed-callees))
+          back false
+        case not(is-simple-scalar-expression(branch.value, allowed-callees))
+          back false
+
+      sift otherwise
+        case some
+          take fallback
+          back is-simple-scalar-expression(fallback, allowed-callees)
+        case none
+          back false
+
+    case call
+      take callee
+      take args
+      firm callee-name, variable-name-of(callee)
+
+      case or(is-absent(callee-name), not(allowed-callees.has(callee-name)))
+        back false
+      case not(is-copy-scalar-maybe(expression-type(node)))
+        back false
+
+      walk args
+        take argument
+
+        case not(is-simple-scalar-expression(argument, allowed-callees))
+          back false
+
+      back true
+
+    miss back false
+
+task is-valid-builder-expression, mark private
+  mark roam
+  take node, like expression
+  take form-name, like text
+  take variant-owners, like hash text, text
+  take builder-names, like hash text, boolean
+  take scalar-callees, like hash text, boolean
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case variable
+      firm expr-type, expression-type(node)
+      back
+        or
+          is-copy-scalar-maybe(expr-type)
+          is-equal(maybe-named-type(expr-type), form-name)
+
+    case unary
+      take operand
+      back
+        is-valid-builder-expression
+          bind node, operand
+          bind form-name
+          bind variant-owners
+          bind builder-names
+          bind scalar-callees
+
+    case binary
+      take left
+      take right
+      back
+        and
+          is-valid-builder-expression
+            bind node, left
+            bind form-name
+            bind variant-owners
+            bind builder-names
+            bind scalar-callees
+          is-valid-builder-expression
+            bind node, right
+            bind form-name
+            bind variant-owners
+            bind builder-names
+            bind scalar-callees
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case not(is-simple-scalar-expression(branch.cond, scalar-callees))
+          back false
+
+        case
+          not
+            is-valid-builder-expression
+              bind node, branch.value
+              bind form-name
+              bind variant-owners
+              bind builder-names
+              bind scalar-callees
+
+          back false
+
+      sift otherwise
+        case some
+          take fallback
+          back
+            is-valid-builder-expression
+              bind node, fallback
+              bind form-name
+              bind variant-owners
+              bind builder-names
+              bind scalar-callees
+
+        case none
+          back false
+
+    case record
+      take name, name record-name
+      take fields
+      take positional
+      take base
+
+      sift base
+        case some
+          back false
+        case none
+          firm no-base, 0
+
+      case is-above(positional.length, 0)
+        back false
+
+      case not(variant-owners.has(record-name))
+        back false
+      case is-unequal(variant-owners.get(record-name), form-name)
+        back false
+
+      walk fields
+        take field
+
+        case
+          not
+            is-valid-builder-expression
+              bind node, field.value
+              bind form-name
+              bind variant-owners
+              bind builder-names
+              bind scalar-callees
+
+          back false
+
+      back true
+
+    case call
+      take callee
+      take args
+      firm callee-name, variable-name-of(callee)
+
+      case is-absent(callee-name)
+        back false
+
+      case builder-names.has(callee-name)
+        walk args
+          take argument
+
+          case not(is-simple-scalar-expression(argument, scalar-callees))
+            back false
+
+        back true
+
+      case scalar-callees.has(callee-name)
+        walk args
+          take argument
+
+          case not(is-simple-scalar-expression(argument, scalar-callees))
+            back false
+
+        back true
+
+      back false
+
+    miss back false
+
+task is-valid-builder-block, mark private
+  mark roam
+  take statements, like list statement
+  take form-name, like text
+  take variant-owners, like hash text, text
+  take builder-names, like hash text, boolean
+  take scalar-callees, like hash text, boolean
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take init
+        take type, name let-type
+        flex effective-type, expression-type(init)
+
+        sift let-type
+          case some
+            save effective-type, let-type
+          case none
+            firm keep-type, 0
+
+        case
+          not
+            or
+              is-copy-scalar-maybe(effective-type)
+              is-equal(maybe-named-type(effective-type), form-name)
+
+          back false
+
+        case
+          not
+            is-valid-builder-expression
+              bind node, init
+              bind form-name
+              bind variant-owners
+              bind builder-names
+              bind scalar-callees
+
+          back false
+
+      case assign
+        take target
+        take value
+
+        sift target
+          case variable
+            case not(is-copy-scalar-maybe(expression-type(target)))
+              back false
+          miss back false
+
+        case not(is-simple-scalar-expression(value, scalar-callees))
+          back false
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case not(is-simple-scalar-expression(branch.cond, scalar-callees))
+            back false
+
+          case
+            not
+              is-valid-builder-block
+                bind statements, branch.body
+                bind form-name
+                bind variant-owners
+                bind builder-names
+                bind scalar-callees
+
+            back false
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            case
+              not
+                is-valid-builder-block
+                  bind statements, fallback-body
+                  bind form-name
+                  bind variant-owners
+                  bind builder-names
+                  bind scalar-callees
+
+              back false
+
+          case none
+            firm no-else, 0
+
+      case while
+        take cond
+        take body
+
+        case not(is-simple-scalar-expression(cond, scalar-callees))
+          back false
+
+        case
+          not
+            is-valid-builder-block
+              bind statements, body
+              bind form-name
+              bind variant-owners
+              bind builder-names
+              bind scalar-callees
+
+          back false
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+
+            case
+              not
+                is-valid-builder-expression
+                  bind node, returned
+                  bind form-name
+                  bind variant-owners
+                  bind builder-names
+                  bind scalar-callees
+
+              back false
+
+          case none
+            back false
+
+      miss back false
+
+  back true
+
+task is-valid-consumer-expression, mark private
+  mark roam
+  take node, like expression
+  take form-name, like text
+  take consumer-indices, like hash text, list(number)
+  take scalar-callees, like hash text, boolean
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case variable
+      back is-copy-scalar-maybe(expression-type(node))
+    case unary
+      take operand
+      back
+        is-valid-consumer-expression
+          bind node, operand
+          bind form-name
+          bind consumer-indices
+          bind scalar-callees
+
+    case binary
+      take left
+      take right
+      back
+        and
+          is-valid-consumer-expression
+            bind node, left
+            bind form-name
+            bind consumer-indices
+            bind scalar-callees
+          is-valid-consumer-expression
+            bind node, right
+            bind form-name
+            bind consumer-indices
+            bind scalar-callees
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case
+          not
+            is-valid-consumer-expression
+              bind node, branch.cond
+              bind form-name
+              bind consumer-indices
+              bind scalar-callees
+
+          back false
+
+        case
+          not
+            is-valid-consumer-expression
+              bind node, branch.value
+              bind form-name
+              bind consumer-indices
+              bind scalar-callees
+
+          back false
+
+      sift otherwise
+        case some
+          take fallback
+          back
+            is-valid-consumer-expression
+              bind node, fallback
+              bind form-name
+              bind consumer-indices
+              bind scalar-callees
+
+        case none
+          back false
+
+    case call
+      take callee
+      take args
+      firm callee-name, variable-name-of(callee)
+
+      case is-absent(callee-name)
+        back false
+
+      case consumer-indices.has(callee-name)
+        firm form-slots, consumer-indices.get(callee-name)
+        flex argument-index, 0
+
+        walk args
+          take argument
+
+          fork
+            case has-number(form-slots, argument-index)
+              sift argument
+                case variable
+                  case is-unequal(maybe-named-type(expression-type(argument)), form-name)
+                    back false
+                miss back false
+            miss
+              case
+                not
+                  is-valid-consumer-expression
+                    bind node, argument
+                    bind form-name
+                    bind consumer-indices
+                    bind scalar-callees
+
+                back false
+
+          save argument-index, add(argument-index, 1)
+
+        back true
+
+      case scalar-callees.has(callee-name)
+        walk args
+          take argument
+
+          case
+            not
+              is-valid-consumer-expression
+                bind node, argument
+                bind form-name
+                bind consumer-indices
+                bind scalar-callees
+
+            back false
+
+        back true
+
+      back false
+
+    miss back false
+
+task is-valid-consumer-block, mark private
+  mark roam
+  take statements, like list statement
+  take form-name, like text
+  take variant-owners, like hash text, text
+  take consumer-indices, like hash text, list(number)
+  take scalar-callees, like hash text, boolean
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take init
+        take type, name let-type
+        flex effective-type, expression-type(init)
+
+        sift let-type
+          case some
+            save effective-type, let-type
+          case none
+            firm keep-type, 0
+
+        case not(is-copy-scalar-maybe(effective-type))
+          back false
+
+        case
+          not
+            is-valid-consumer-expression
+              bind node, init
+              bind form-name
+              bind consumer-indices
+              bind scalar-callees
+
+          back false
+
+      case assign
+        take target
+        take value
+
+        sift target
+          case variable
+            case not(is-copy-scalar-maybe(expression-type(target)))
+              back false
+          miss back false
+
+        case
+          not
+            is-valid-consumer-expression
+              bind node, value
+              bind form-name
+              bind consumer-indices
+              bind scalar-callees
+
+          back false
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case
+            not
+              is-valid-consumer-expression
+                bind node, branch.cond
+                bind form-name
+                bind consumer-indices
+                bind scalar-callees
+
+            back false
+
+          case
+            not
+              is-valid-consumer-block
+                bind statements, branch.body
+                bind form-name
+                bind variant-owners
+                bind consumer-indices
+                bind scalar-callees
+
+            back false
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            case
+              not
+                is-valid-consumer-block
+                  bind statements, fallback-body
+                  bind form-name
+                  bind variant-owners
+                  bind consumer-indices
+                  bind scalar-callees
+
+              back false
+
+          case none
+            firm no-else, 0
+
+      case while
+        take cond
+        take body
+
+        case
+          not
+            is-valid-consumer-expression
+              bind node, cond
+              bind form-name
+              bind consumer-indices
+              bind scalar-callees
+
+          back false
+
+        case
+          not
+            is-valid-consumer-block
+              bind statements, body
+              bind form-name
+              bind variant-owners
+              bind consumer-indices
+              bind scalar-callees
+
+          back false
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        sift subject
+          case variable
+            case is-unequal(maybe-named-type(expression-type(subject)), form-name)
+              back false
+          miss back false
+
+        walk cases
+          take arm
+
+          sift arm.guard
+            case some
+              back false
+            case none
+              firm no-guard, 0
+
+          case not(variant-owners.has(arm.label))
+            back false
+          case is-unequal(variant-owners.get(arm.label), form-name)
+            back false
+
+          case
+            not
+              is-valid-consumer-block
+                bind statements, arm.body
+                bind form-name
+                bind variant-owners
+                bind consumer-indices
+                bind scalar-callees
+
+            back false
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            case
+              not
+                is-valid-consumer-block
+                  bind statements, fallback-body
+                  bind form-name
+                  bind variant-owners
+                  bind consumer-indices
+                  bind scalar-callees
+
+              back false
+
+          case none
+            firm no-otherwise, 0
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+
+            case
+              not
+                is-valid-consumer-expression
+                  bind node, returned
+                  bind form-name
+                  bind consumer-indices
+                  bind scalar-callees
+
+              back false
+
+          case none
+            firm unit-return, 0
+
+      miss back false
+
+  back true
+
+form region-scan-state, mark shared
+  link local-forms, like hash text, text
+  link declared-counts, like hash text, number
+  link escaped-locals, like hash text, boolean
+  link escaped-forms, like hash text, boolean
+  link used-forms, like hash text, boolean
+
+task mark-local-escaped, mark private
+  take name, like text
+  take state, like region-scan-state
+
+  state.escaped-locals.set(name, true)
+
+  case state.local-forms.has(name)
+    state.escaped-forms.set(state.local-forms.get(name), true)
+
+task disqualify-region-expression, mark private
+  mark roam
+  take node, like expression
+  take state, like region-scan-state
+
+  sift node
+    case variable
+      take name
+      mark-local-escaped(name, state)
+    case binary
+      take left
+      take right
+      disqualify-region-expression(left, state)
+      disqualify-region-expression(right, state)
+    case unary
+      take operand
+      disqualify-region-expression(operand, state)
+    case array
+      take items
+
+      walk items
+        take item
+        disqualify-region-expression(item, state)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        disqualify-region-expression(entry.key, state)
+        disqualify-region-expression(entry.value, state)
+
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+        disqualify-region-expression(field.value, state)
+
+      walk positional
+        take item
+        disqualify-region-expression(item, state)
+
+      sift base
+        case some
+          take base-expr
+          disqualify-region-expression(base-expr, state)
+        case none
+          firm idle, 0
+
+    case member
+      take target
+      take index
+      disqualify-region-expression(target, state)
+
+      sift index
+        case some
+          take index-expr
+          disqualify-region-expression(index-expr, state)
+        case none
+          firm idle, 0
+
+    case call
+      take callee
+      take args
+      disqualify-region-expression(callee, state)
+
+      walk args
+        take argument
+        disqualify-region-expression(argument, state)
+
+    case await
+      take expr
+      disqualify-region-expression(expr, state)
+
+    case closure
+      take body
+      disqualify-region-block(body, state)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        disqualify-region-expression(branch.cond, state)
+        disqualify-region-expression(branch.value, state)
+
+      sift otherwise
+        case some
+          take fallback
+          disqualify-region-expression(fallback, state)
+        case none
+          firm idle, 0
+
+    miss firm idle, 0
+
+task disqualify-region-block, mark private
+  mark roam
+  take statements, like list statement
+  take state, like region-scan-state
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take init
+        disqualify-region-expression(init, state)
+      case assign
+        take target
+        take value
+        disqualify-region-expression(target, state)
+        disqualify-region-expression(value, state)
+      case expression
+        take expr
+        disqualify-region-expression(expr, state)
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          disqualify-region-expression(branch.cond, state)
+          disqualify-region-block(branch.body, state)
+
+        sift otherwise
+          case some
+            take fallback-body
+            disqualify-region-block(fallback-body, state)
+          case none
+            firm idle, 0
+
+      case while
+        take cond
+        take body
+        disqualify-region-expression(cond, state)
+        disqualify-region-block(body, state)
+
+      case for-each
+        take iterable
+        take body
+        disqualify-region-expression(iterable, state)
+        disqualify-region-block(body, state)
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        disqualify-region-expression(subject, state)
+
+        walk cases
+          take arm
+          disqualify-region-block(arm.body, state)
+
+        sift otherwise
+          case some
+            take fallback-body
+            disqualify-region-block(fallback-body, state)
+          case none
+            firm idle, 0
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            disqualify-region-expression(returned, state)
+          case none
+            firm idle, 0
+
+      case throw
+        take value
+        disqualify-region-expression(value, state)
+      case guard
+        take body
+        take catches
+        take finally
+        disqualify-region-block(body, state)
+
+        walk catches
+          take handler
+          disqualify-region-block(handler.body, state)
+
+        sift finally
+          case some
+            take finally-body
+            disqualify-region-block(finally-body, state)
+          case none
+            firm idle, 0
+
+      case function
+        take body
+        disqualify-region-block(body, state)
+
+      miss firm idle, 0
+
+task collect-region-locals, mark private
+  mark roam
+  take statements, like list statement
+  take builders, like hash text, arena-builder-descriptor
+  take state, like region-scan-state
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take name, name let-name
+        take init
+        flex count, 0
+
+        case state.declared-counts.has(let-name)
+          save count, state.declared-counts.get(let-name)
+
+        firm next-count, add(count, 1)
+        state.declared-counts.set(let-name, next-count)
+
+        case is-above(next-count, 1)
+          mark-local-escaped(let-name, state)
+
+        sift init
+          case call
+            take callee
+            firm callee-name, variable-name-of(callee)
+
+            case and(is-present(callee-name), builders.has(callee-name))
+              firm descriptor, builders.get(callee-name)
+              state.local-forms.set(let-name, descriptor.form-name)
+              state.used-forms.set(descriptor.form-name, true)
+
+          miss firm idle, 0
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          collect-region-locals(branch.body, builders, state)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-region-locals(fallback-body, builders, state)
+          case none
+            firm idle, 0
+
+      case while
+        take body
+        collect-region-locals(body, builders, state)
+
+      case for-each
+        take body
+        collect-region-locals(body, builders, state)
+
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+          collect-region-locals(arm.body, builders, state)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-region-locals(fallback-body, builders, state)
+          case none
+            firm idle, 0
+
+      miss firm idle, 0
+
+task scan-region-expression, mark private
+  mark roam
+  take node, like expression
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  take state, like region-scan-state
+
+  sift node
+    case variable
+      take name
+
+      case state.local-forms.has(name)
+        mark-local-escaped(name, state)
+
+    case binary
+      take left
+      take right
+      scan-region-expression(left, builders, consumers, state)
+      scan-region-expression(right, builders, consumers, state)
+
+    case unary
+      take operand
+      scan-region-expression(operand, builders, consumers, state)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take expr
+            scan-region-expression(expr, builders, consumers, state)
+          case chunk
+            firm idle, 0
+
+    case array
+      take items
+
+      walk items
+        take item
+        disqualify-region-expression(item, state)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        disqualify-region-expression(entry.key, state)
+        disqualify-region-expression(entry.value, state)
+
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+        disqualify-region-expression(field.value, state)
+
+      walk positional
+        take item
+        disqualify-region-expression(item, state)
+
+      sift base
+        case some
+          take base-expr
+          disqualify-region-expression(base-expr, state)
+        case none
+          firm idle, 0
+
+    case member
+      take target
+      take index
+      scan-region-expression(target, builders, consumers, state)
+
+      sift index
+        case some
+          take index-expr
+          scan-region-expression(index-expr, builders, consumers, state)
+        case none
+          firm idle, 0
+
+    case call
+      take callee
+      take args
+      take background
+
+      case background
+        disqualify-region-expression(node, state)
+        back
+
+      firm callee-name, variable-name-of(callee)
+
+      case and(is-present(callee-name), consumers.has(callee-name))
+        firm consumer, consumers.get(callee-name)
+        flex argument-index, 0
+
+        walk args
+          take argument
+
+          fork
+            case has-number(consumer.form-param-indices, argument-index)
+              sift argument
+                case variable
+                  take name, name argument-name
+
+                  fork
+                    case
+                      and
+                        state.local-forms.has(argument-name)
+                        is-equal(state.local-forms.get(argument-name), consumer.form-name)
+
+                      state.used-forms.set(consumer.form-name, true)
+                    miss
+                      mark-local-escaped(argument-name, state)
+
+                case call
+                  take callee, name inner-callee
+                  take args, name inner-args
+                  firm inner-name, variable-name-of(inner-callee)
+
+                  fork
+                    case
+                      and
+                        is-present(inner-name)
+                        builders.has(inner-name)
+                        is-equal(builders.get(inner-name).form-name, consumer.form-name)
+
+                      state.used-forms.set(consumer.form-name, true)
+
+                      walk inner-args
+                        take inner-arg
+                        scan-region-expression(inner-arg, builders, consumers, state)
+                    miss
+                      scan-region-expression(argument, builders, consumers, state)
+
+                miss
+                  scan-region-expression(argument, builders, consumers, state)
+
+            miss
+              scan-region-expression(argument, builders, consumers, state)
+
+          save argument-index, add(argument-index, 1)
+
+        back
+
+      case and(is-present(callee-name), builders.has(callee-name))
+        firm builder, builders.get(callee-name)
+        state.escaped-forms.set(builder.form-name, true)
+
+      scan-region-expression(callee, builders, consumers, state)
+
+      walk args
+        take argument
+        scan-region-expression(argument, builders, consumers, state)
+
+    case await
+      take expr
+      disqualify-region-expression(expr, state)
+
+      walk state.local-forms.keys()
+        take local-name
+        mark-local-escaped(local-name, state)
+
+    case closure
+      take body
+      disqualify-region-block(body, state)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        scan-region-expression(branch.cond, builders, consumers, state)
+        scan-region-expression(branch.value, builders, consumers, state)
+
+      sift otherwise
+        case some
+          take fallback
+          scan-region-expression(fallback, builders, consumers, state)
+        case none
+          firm idle, 0
+
+    miss firm idle, 0
+
+task scan-region-block, mark private
+  mark roam
+  take statements, like list statement
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  take state, like region-scan-state
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take name, name let-name
+        take init
+
+        fork
+          case state.local-forms.has(let-name)
+            sift init
+              case call
+                take args, name init-args
+
+                walk init-args
+                  take argument
+                  scan-region-expression(argument, builders, consumers, state)
+              miss firm idle, 0
+          miss
+            scan-region-expression(init, builders, consumers, state)
+
+      case assign
+        take target
+        take value
+
+        sift target
+          case variable
+            take name, name target-name
+
+            case state.local-forms.has(target-name)
+              mark-local-escaped(target-name, state)
+
+          miss scan-region-expression(target, builders, consumers, state)
+
+        scan-region-expression(value, builders, consumers, state)
+
+      case expression
+        take expr
+        scan-region-expression(expr, builders, consumers, state)
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          scan-region-expression(branch.cond, builders, consumers, state)
+          scan-region-block(branch.body, builders, consumers, state)
+
+        sift otherwise
+          case some
+            take fallback-body
+            scan-region-block(fallback-body, builders, consumers, state)
+          case none
+            firm idle, 0
+
+      case while
+        take cond
+        take body
+        scan-region-expression(cond, builders, consumers, state)
+        scan-region-block(body, builders, consumers, state)
+
+      case for-each
+        take iterable
+        take body
+        scan-region-expression(iterable, builders, consumers, state)
+        scan-region-block(body, builders, consumers, state)
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        scan-region-expression(subject, builders, consumers, state)
+
+        walk cases
+          take arm
+          scan-region-block(arm.body, builders, consumers, state)
+
+        sift otherwise
+          case some
+            take fallback-body
+            scan-region-block(fallback-body, builders, consumers, state)
+          case none
+            firm idle, 0
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            disqualify-region-expression(returned, state)
+
+            sift returned
+              case call
+                take callee
+                firm callee-name, variable-name-of(callee)
+
+                case and(is-present(callee-name), builders.has(callee-name))
+                  state.escaped-forms.set(builders.get(callee-name).form-name, true)
+
+              miss firm idle, 0
+
+          case none
+            firm idle, 0
+
+      case throw
+        take value
+        disqualify-region-expression(value, state)
+
+      case guard
+        take body
+        take catches
+        take finally
+        disqualify-region-block(body, state)
+
+        walk catches
+          take handler
+          disqualify-region-block(handler.body, state)
+
+        sift finally
+          case some
+            take finally-body
+            disqualify-region-block(finally-body, state)
+          case none
+            firm idle, 0
+
+      case function
+        take body
+        disqualify-region-block(body, state)
+
+      miss firm idle, 0
+
+task analyze-region-statements, mark private
+  take statements, like list statement
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  like region-scan-state
+
+  firm state
+    make region-scan-state
+      bind local-forms, make hash
+      bind declared-counts, make hash
+      bind escaped-locals, make hash
+      bind escaped-forms, make hash
+      bind used-forms, make hash
+
+  collect-region-locals(statements, builders, state)
+  scan-region-block(statements, builders, consumers, state)
+
+  back state
+
+form loop-arena-collector, mark shared
+  link loop-arenas, like hash text, list(text)
+  link loop-arena-locals
+    like hash
+      like text
+      like hash
+        like text
+        like text
+  link active-forms, like hash text, boolean
+
+task scan-loops-in-block, mark private
+  mark roam
+  take fn-name, like text
+  take statements, like list statement
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  take collector, like loop-arena-collector
+
+  walk statements
+    take item
+
+    sift item
+      case while
+        take body
+        take span, name loop-span
+        firm key, arena-loop-key(fn-name, loop-span)
+        firm region, analyze-region-statements(body, builders, consumers)
+        flex accepted-forms, make list
+        flex accepted-locals, make hash
+
+        walk region.used-forms.keys()
+          take form-name
+
+          case not(region.escaped-forms.has(form-name))
+            accepted-forms.push(form-name)
+            collector.active-forms.set(form-name, true)
+
+        case is-above(accepted-forms.length, 0)
+          walk region.local-forms.keys()
+            take local-name
+            firm local-form, region.local-forms.get(local-name)
+
+            case
+              and
+                not(region.escaped-locals.has(local-name))
+                has-text(accepted-forms, local-form)
+
+              accepted-locals.set(local-name, local-form)
+
+          collector.loop-arenas.set(key, accepted-forms)
+          collector.loop-arena-locals.set(key, accepted-locals)
+
+      case for-each
+        take body
+        take span, name loop-span
+        firm key, arena-loop-key(fn-name, loop-span)
+        firm region, analyze-region-statements(body, builders, consumers)
+        flex accepted-forms, make list
+        flex accepted-locals, make hash
+
+        walk region.used-forms.keys()
+          take form-name
+
+          case not(region.escaped-forms.has(form-name))
+            accepted-forms.push(form-name)
+            collector.active-forms.set(form-name, true)
+
+        case is-above(accepted-forms.length, 0)
+          walk region.local-forms.keys()
+            take local-name
+            firm local-form, region.local-forms.get(local-name)
+
+            case
+              and
+                not(region.escaped-locals.has(local-name))
+                has-text(accepted-forms, local-form)
+
+              accepted-locals.set(local-name, local-form)
+
+          collector.loop-arenas.set(key, accepted-forms)
+          collector.loop-arena-locals.set(key, accepted-locals)
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          scan-loops-in-block
+            bind fn-name
+            bind statements, branch.body
+            bind builders
+            bind consumers
+            bind collector
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            scan-loops-in-block
+              bind fn-name
+              bind statements, fallback-body
+              bind builders
+              bind consumers
+              bind collector
+
+          case none
+            firm idle, 0
+
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+
+          scan-loops-in-block
+            bind fn-name
+            bind statements, arm.body
+            bind builders
+            bind consumers
+            bind collector
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            scan-loops-in-block
+              bind fn-name
+              bind statements, fallback-body
+              bind builders
+              bind consumers
+              bind collector
+
+          case none
+            firm idle, 0
+
+      miss firm idle, 0
+
+# Compute the program-wide scoped `u32` bump-arena plan.
+# Returns an empty plan if no non-escaping arena scope qualifies.
+task analyze-rust-arena-plan
+  take program, like list statement
+  take gated, like list statement
+  take excluded-forms, like hash text, boolean
+  take raising-tasks, like hash text, boolean
+  like rust-arena-plan
+
+  walk block-handles(program)
+    take handle
+
+    case has-fill-or-melt-call(handle)
+      back empty-rust-arena-plan()
+
+  flex candidate-forms, make hash
+
+  walk program
+    take one
+
+    sift classify-arena-form(one, excluded-forms)
+      case some
+        take descriptor
+        candidate-forms.set(descriptor.form-name, descriptor)
+      case none
+        firm skip-form, 0
+
+  case is-equal(candidate-forms.keys().length, 0)
+    back empty-rust-arena-plan()
+
+  firm variant-owners, collect-variant-owners(candidate-forms)
+
+  flex scalar-callees, make hash
+
+  walk gated
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take generics, name fn-generics
+        take result, name fn-result
+        take async, name fn-async
+
+        case
+          and
+            not(fn-async)
+            is-equal(fn-generics.length, 0)
+            not(raising-tasks.has(fn-name))
+            is-copy-scalar-maybe(fn-result)
+
+          flex all-scalar, true
+
+          walk fn-params
+            take param
+
+            case not(is-copy-scalar-maybe(param.type))
+              save all-scalar, false
+
+          case all-scalar
+            scalar-callees.set(fn-name, true)
+
+      miss firm idle, 0
+
+  # Discover eligible builders per candidate form (fixpoint)
+  flex candidate-builders, make hash
+  flex builder-names-by-form
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+    make hash
+
+  walk candidate-forms.keys()
+    take form-name
+    builder-names-by-form.set(form-name, make hash)
+
+  walk gated
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take generics, name fn-generics
+        take result, name fn-result
+        take async, name fn-async
+        firm result-form, maybe-named-type(fn-result)
+
+        case
+          and
+            not(fn-async)
+            is-equal(fn-generics.length, 0)
+            not(raising-tasks.has(fn-name))
+            is-present(result-form)
+            candidate-forms.has(result-form)
+
+          flex all-scalar, true
+
+          walk fn-params
+            take param
+
+            case not(is-copy-scalar-maybe(param.type))
+              save all-scalar, false
+
+          case all-scalar
+            candidate-builders.set
+              fn-name
+              make arena-builder-descriptor
+                bind task-name, fn-name
+                bind form-name, result-form
+                bind function-statement, one
+            builder-names-by-form.get(result-form).set(fn-name, true)
+
+      miss firm idle, 0
+
+  flex builder-changed, true
+
+  walk case, builder-changed
+    save builder-changed, false
+
+    walk candidate-builders.keys()
+      take task-name
+      firm descriptor, candidate-builders.get(task-name)
+
+      sift descriptor.function-statement
+        case function
+          take body
+
+          case
+            not
+              is-valid-builder-block
+                bind statements, body
+                bind form-name, descriptor.form-name
+                bind variant-owners
+                bind builder-names, builder-names-by-form.get(descriptor.form-name)
+                bind scalar-callees
+
+            candidate-builders.delete(task-name)
+            builder-names-by-form.get(descriptor.form-name).delete(task-name)
+            save builder-changed, true
+
+        miss firm idle, 0
+
+  # Discover eligible read-only consumers per candidate form (fixpoint)
+  flex candidate-consumers, make hash
+  flex consumer-indices-by-form
+    like hash
+      like text
+      like hash
+        like text
+        like list number
+    make hash
+
+  walk candidate-forms.keys()
+    take form-name
+    consumer-indices-by-form.set(form-name, make hash)
+
+  walk gated
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take generics, name fn-generics
+        take result, name fn-result
+        take async, name fn-async
+
+        case
+          and
+            not(fn-async)
+            is-equal(fn-generics.length, 0)
+            not(raising-tasks.has(fn-name))
+            is-copy-scalar-or-unit-maybe(fn-result)
+
+          flex matched-form, ''
+          flex form-indices, make list
+          flex valid-signature, true
+          flex parameter-index, 0
+
+          walk fn-params
+            take param
+            firm named-param, maybe-named-type(param.type)
+
+            fork
+              case and(is-present(named-param), candidate-forms.has(named-param))
+                fork
+                  case is-absent(matched-form)
+                    save matched-form, named-param
+                    form-indices.push(parameter-index)
+                  case is-equal(matched-form, named-param)
+                    form-indices.push(parameter-index)
+                  miss
+                    save valid-signature, false
+              case is-copy-scalar-maybe(param.type)
+                firm ok-scalar, 0
+              miss
+                save valid-signature, false
+
+            save parameter-index, add(parameter-index, 1)
+
+          case
+            and
+              valid-signature
+              is-present(matched-form)
+              is-above(form-indices.length, 0)
+
+            candidate-consumers.set
+              fn-name
+              make arena-consumer-descriptor
+                bind task-name, fn-name
+                bind form-name, matched-form
+                bind form-param-indices, form-indices
+                bind function-statement, one
+            consumer-indices-by-form.get(matched-form).set(fn-name, form-indices)
+
+      miss firm idle, 0
+
+  flex consumer-changed, true
+
+  walk case, consumer-changed
+    save consumer-changed, false
+
+    walk candidate-consumers.keys()
+      take task-name
+      firm descriptor, candidate-consumers.get(task-name)
+
+      sift descriptor.function-statement
+        case function
+          take body
+
+          case
+            not
+              is-valid-consumer-block
+                bind statements, body
+                bind form-name, descriptor.form-name
+                bind variant-owners
+                bind consumer-indices, consumer-indices-by-form.get(descriptor.form-name)
+                bind scalar-callees
+
+            candidate-consumers.delete(task-name)
+            consumer-indices-by-form.get(descriptor.form-name).delete(task-name)
+            save consumer-changed, true
+
+        miss firm idle, 0
+
+  # Region-escape analysis over loop bodies and function scopes
+  firm collector
+    make loop-arena-collector
+      bind loop-arenas, make hash
+      bind loop-arena-locals, make hash
+      bind active-forms, make hash
+  flex function-arenas, make hash
+  flex function-arena-locals, make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take body, name fn-body
+        take async, name fn-async
+
+        case
+          and
+            not(fn-async)
+            not(candidate-builders.has(fn-name))
+            not(candidate-consumers.has(fn-name))
+
+          flex before-loop-count, collector.loop-arenas.keys().length
+
+          scan-loops-in-block
+            bind fn-name
+            bind statements, fn-body
+            bind builders, candidate-builders
+            bind consumers, candidate-consumers
+            bind collector
+
+          # If no loop arena fired inside this function, check
+          # function-wide lexical scope
+          case is-equal(collector.loop-arenas.keys().length, before-loop-count)
+            firm region, analyze-region-statements(fn-body, candidate-builders, candidate-consumers)
+            flex accepted-forms, make list
+            flex accepted-locals, make hash
+
+            walk region.used-forms.keys()
+              take form-name
+
+              case not(region.escaped-forms.has(form-name))
+                accepted-forms.push(form-name)
+                collector.active-forms.set(form-name, true)
+
+            case is-above(accepted-forms.length, 0)
+              walk region.local-forms.keys()
+                take local-name
+                firm local-form, region.local-forms.get(local-name)
+
+                case
+                  and
+                    not(region.escaped-locals.has(local-name))
+                    has-text(accepted-forms, local-form)
+
+                  accepted-locals.set(local-name, local-form)
+
+              function-arenas.set(fn-name, accepted-forms)
+              function-arena-locals.set(fn-name, accepted-locals)
+
+      miss firm idle, 0
+
+  flex final-forms, make hash
+  flex final-builders, make hash
+  flex final-consumers, make hash
+
+  walk collector.active-forms.keys()
+    take form-name
+
+    case candidate-forms.has(form-name)
+      final-forms.set(form-name, candidate-forms.get(form-name))
+
+  walk candidate-builders.keys()
+    take task-name
+    firm descriptor, candidate-builders.get(task-name)
+
+    case final-forms.has(descriptor.form-name)
+      final-builders.set(task-name, descriptor)
+
+  walk candidate-consumers.keys()
+    take task-name
+    firm descriptor, candidate-consumers.get(task-name)
+
+    case final-forms.has(descriptor.form-name)
+      final-consumers.set(task-name, descriptor)
+
+  back
+    make rust-arena-plan
+      bind forms, final-forms
+      bind builders, final-builders
+      bind consumers, final-consumers
+      bind loop-arenas, collector.loop-arenas
+      bind loop-arena-locals, collector.loop-arena-locals
+      bind function-arenas
+      bind function-arena-locals
+
+# ---- Zero-unsafe Rust emission for arena slabs and helpers ----
+task emit-arena-binary-op, mark private
+  take op, like binary-op
+  like text
+
+  sift op
+    case plus
+      back '+'
+    case minus
+      back '-'
+    case times
+      back '*'
+    case divide
+      back '/'
+    case remainder
+      back '%'
+    case equal
+      back '=='
+    case unequal
+      back '!='
+    case below
+      back '<'
+    case at-most
+      back '<='
+    case above
+      back '>'
+    case at-least
+      back '>='
+    case both
+      back '&&'
+    case either
+      back '||'
+
+task emit-arena-unary-op, mark private
+  take op, like unary-op
+  like text
+
+  sift op
+    case negate
+      back '-'
+    case not
+      back '!'
+
+task emit-arena-assign-op, mark private
+  take op, like assign-op
+  like text
+
+  sift op
+    case set
+      back '='
+    case add
+      back '+='
+    case subtract
+      back '-='
+    case multiply
+      back '*='
+    case divide
+      back '/='
+
+task emit-arena-indent, mark private
+  take depth, like number
+  like text
+
+  flex pieces, make list
+  flex step, 0
+
+  walk case, is-below(step, depth)
+    pieces.push('    ')
+    save step, add(step, 1)
+
+  back join-texts(pieces, '')
+
+task emit-arena-type-declaration, mark private
+  take descriptor, like arena-form-descriptor
+  like text
+
+  firm form-name, descriptor.form-name
+  firm arena-struct, arena-type-name(form-name)
+  firm node-type, arena-node-type-name(form-name)
+  flex lines, make list
+
+  sift descriptor.record-statement
+    case record-type
+      take variants
+
+      fork
+        case descriptor.leaf-sentinel-mode
+          lines.push('#[derive(Clone, Copy)]')
+          lines.push('pub struct {node-type} \{')
+
+          walk variants
+            take variant
+
+            case is-equal(variant.name, descriptor.branch-variant)
+              walk variant.fields
+                take field
+                firm field-rust, spell-arena-field-type(field.type, form-name)
+                lines.push('    pub {vname(field.name)}: {field-rust},')
+
+          lines.push('\}')
+          lines.push('pub struct {arena-struct} \{')
+          lines.push('    pub nodes: Vec<{node-type}\>,')
+          lines.push('\}')
+          lines.push('impl {arena-struct} \{')
+          lines.push('    pub const LEAF: u32 = u32::MAX;')
+          lines.push('    #[inline]')
+          lines.push('    pub fn new() -> Self \{ Self \{ nodes: Vec::new() \} \}')
+          lines.push('    #[inline]')
+          lines.push('    pub fn alloc(&mut self, node: {node-type}) -> u32 \{')
+          lines.push('        let index = self.nodes.len() as u32;')
+          lines.push('        self.nodes.push(node);')
+          lines.push('        index')
+          lines.push('    \}')
+          lines.push('    #[inline]')
+          lines.push('    pub fn get(&self, index: u32) -> &{node-type} \{ &self.nodes[index as usize] \}')
+          lines.push('    #[inline]')
+          lines.push('    pub fn clear(&mut self) \{ self.nodes.clear(); \}')
+          lines.push('\}')
+
+        miss
+          lines.push('#[derive(Clone, Copy)]')
+          lines.push('pub enum {node-type} \{')
+
+          walk variants
+            take variant
+
+            fork
+              case is-equal(variant.fields.length, 0)
+                lines.push('    {pascal(variant.name)},')
+              miss
+                flex field-parts, make list
+
+                walk variant.fields
+                  take field
+                  firm field-rust, spell-arena-field-type(field.type, form-name)
+                  field-parts.push('{vname(field.name)}: {field-rust}')
+
+                lines.push('    {pascal(variant.name)} \{ {join-texts(field-parts, ', ')} \},')
+
+          lines.push('\}')
+          lines.push('pub struct {arena-struct} \{')
+          lines.push('    pub nodes: Vec<{node-type}\>,')
+          lines.push('\}')
+          lines.push('impl {arena-struct} \{')
+          lines.push('    #[inline]')
+          lines.push('    pub fn new() -> Self \{ Self \{ nodes: Vec::new() \} \}')
+          lines.push('    #[inline]')
+          lines.push('    pub fn alloc(&mut self, node: {node-type}) -> u32 \{')
+          lines.push('        let index = self.nodes.len() as u32;')
+          lines.push('        self.nodes.push(node);')
+          lines.push('        index')
+          lines.push('    \}')
+          lines.push('    #[inline]')
+          lines.push('    pub fn get(&self, index: u32) -> &{node-type} \{ &self.nodes[index as usize] \}')
+          lines.push('    #[inline]')
+          lines.push('    pub fn clear(&mut self) \{ self.nodes.clear(); \}')
+          lines.push('\}')
+
+    miss firm idle, 0
+
+  back join-texts(lines, '\n')
+
+task emit-arena-expr, mark private
+  mark roam
+  take node, like expression
+  take descriptor, like arena-form-descriptor
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  take mode, like text
+  like text
+
+  firm form-name, descriptor.form-name
+  firm arena-struct, arena-type-name(form-name)
+  firm node-type, arena-node-type-name(form-name)
+
+  sift node
+    case integer
+      take value
+      back '{value}_i64'
+    case float
+      take value
+      back '{value}_f64'
+    case boolean
+      take value
+
+      fork
+        case value
+          back 'true'
+        miss
+          back 'false'
+
+    case variable
+      take name
+      back vname(name)
+
+    case unary
+      take op
+      take operand
+      firm inner, emit-arena-expr(operand, descriptor, builders, consumers, mode)
+      back '({emit-arena-unary-op(op)}{inner})'
+
+    case binary
+      take op
+      take left
+      take right
+      firm left-code, emit-arena-expr(left, descriptor, builders, consumers, mode)
+      firm right-code, emit-arena-expr(right, descriptor, builders, consumers, mode)
+      back '({left-code} {emit-arena-binary-op(op)} {right-code})'
+
+    case conditional
+      take branches
+      take otherwise
+      flex parts, make list
+      flex branch-index, 0
+
+      walk branches
+        take branch
+        firm cond-code, emit-arena-expr(branch.cond, descriptor, builders, consumers, mode)
+        firm value-code, emit-arena-expr(branch.value, descriptor, builders, consumers, mode)
+
+        fork
+          case is-equal(branch-index, 0)
+            parts.push('if {cond-code} \{ {value-code} \}')
+          miss
+            parts.push('else if {cond-code} \{ {value-code} \}')
+
+        save branch-index, add(branch-index, 1)
+
+      sift otherwise
+        case some
+          take fallback
+          firm fallback-code, emit-arena-expr(fallback, descriptor, builders, consumers, mode)
+          parts.push('else \{ {fallback-code} \}')
+        case none
+          parts.push('else \{ Default::default() \}')
+
+      back '({join-texts(parts, ' ')})'
+
+    case record
+      take name, name variant-name
+      take fields
+
+      case
+        and
+          descriptor.leaf-sentinel-mode
+          is-equal(variant-name, descriptor.leaf-variant)
+
+        back '{arena-struct}::LEAF'
+
+      flex bindings, make list
+      flex init-fields, make list
+      flex field-index, 0
+
+      walk fields
+        take field
+        firm local-temp, '__arena_field_{field-index}'
+        firm field-value, emit-arena-expr(field.value, descriptor, builders, consumers, mode)
+        bindings.push('let {local-temp} = {field-value};')
+        init-fields.push('{vname(field.name)}: {local-temp}')
+        save field-index, add(field-index, 1)
+
+      fork
+        case descriptor.leaf-sentinel-mode
+          back '\{ {join-texts(bindings, ' ')} __arena.alloc({node-type} \{ {join-texts(init-fields, ', ')} \}) \}'
+        miss
+          fork
+            case is-equal(init-fields.length, 0)
+              back '__arena.alloc({node-type}::{pascal(variant-name)})'
+            miss
+              back '\{ {join-texts(bindings, ' ')} __arena.alloc({node-type}::{pascal(variant-name)} \{ {join-texts(init-fields, ', ')} \}) \}'
+
+    case call
+      take callee
+      take args
+      firm callee-name, variable-name-of(callee)
+      flex emitted-args, make list
+
+      walk args
+        take argument
+        emitted-args.push(emit-arena-expr(argument, descriptor, builders, consumers, mode))
+
+      case
+        and
+          is-equal(mode, 'builder')
+          is-present(callee-name)
+          builders.has(callee-name)
+          is-equal(builders.get(callee-name).form-name, form-name)
+
+        emitted-args.push('__arena')
+        back '{arena-helper-name(callee-name)}({join-texts(emitted-args, ', ')})'
+
+      case
+        and
+          is-equal(mode, 'consumer')
+          is-present(callee-name)
+          consumers.has(callee-name)
+          is-equal(consumers.get(callee-name).form-name, form-name)
+
+        emitted-args.push('__arena')
+        back '{arena-helper-name(callee-name)}({join-texts(emitted-args, ', ')})'
+
+      back '{vname(callee-name)}({join-texts(emitted-args, ', ')})'
+
+    miss back '()'
+
+task variant-field-names, mark private
+  take descriptor, like arena-form-descriptor
+  take variant-name, like text
+  like list text
+
+  flex names, make list
+
+  sift descriptor.record-statement
+    case record-type
+      take variants
+
+      walk variants
+        take variant
+
+        case is-equal(variant.name, variant-name)
+          walk variant.fields
+            take field
+            names.push(field.name)
+
+    miss firm idle, 0
+
+  back names
+
+task emit-arena-block, mark private
+  mark roam
+  take statements, like list statement
+  take descriptor, like arena-form-descriptor
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  take mode, like text
+  take depth, like number
+  like text
+
+  firm indent, emit-arena-indent(depth)
+  firm arena-struct, arena-type-name(descriptor.form-name)
+  firm node-type, arena-node-type-name(descriptor.form-name)
+  flex lines, make list
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take name, name let-name
+        take init
+        take mutable
+        firm init-code, emit-arena-expr(init, descriptor, builders, consumers, mode)
+        flex mut-word, ''
+
+        case mutable
+          save mut-word, 'mut '
+
+        lines.push('{indent}let {mut-word}{vname(let-name)} = {init-code};')
+
+      case assign
+        take target
+        take op
+        take value
+        firm target-code, emit-arena-expr(target, descriptor, builders, consumers, mode)
+        firm value-code, emit-arena-expr(value, descriptor, builders, consumers, mode)
+        lines.push('{indent}{target-code} {emit-arena-assign-op(op)} {value-code};')
+
+      case if
+        take branches
+        take otherwise
+        flex branch-index, 0
+
+        walk branches
+          take branch
+          firm cond-code, emit-arena-expr(branch.cond, descriptor, builders, consumers, mode)
+          firm body-code
+            emit-arena-block
+              bind statements, branch.body
+              bind descriptor
+              bind builders
+              bind consumers
+              bind mode
+              bind depth, add(depth, 1)
+
+          fork
+            case is-equal(branch-index, 0)
+              lines.push('{indent}if {cond-code} \{')
+            miss
+              lines.push('{indent}\} else if {cond-code} \{')
+
+          case is-present(body-code)
+            lines.push(body-code)
+
+          save branch-index, add(branch-index, 1)
+
+        sift otherwise
+          case some
+            take fallback-body
+            firm fallback-code
+              emit-arena-block
+                bind statements, fallback-body
+                bind descriptor
+                bind builders
+                bind consumers
+                bind mode
+                bind depth, add(depth, 1)
+
+            lines.push('{indent}\} else \{')
+
+            case is-present(fallback-code)
+              lines.push(fallback-code)
+
+            lines.push('{indent}\}')
+          case none
+            lines.push('{indent}\}')
+
+      case while
+        take cond
+        take body
+        firm cond-code, emit-arena-expr(cond, descriptor, builders, consumers, mode)
+        firm body-code
+          emit-arena-block
+            bind statements, body
+            bind descriptor
+            bind builders
+            bind consumers
+            bind mode
+            bind depth, add(depth, 1)
+
+        lines.push('{indent}while {cond-code} \{')
+
+        case is-present(body-code)
+          lines.push(body-code)
+
+        lines.push('{indent}\}')
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        firm subject-code, emit-arena-expr(subject, descriptor, builders, consumers, mode)
+
+        fork
+          case descriptor.leaf-sentinel-mode
+            flex leaf-body, ''
+            flex branch-body, ''
+            flex branch-bindings, make list
+
+            walk cases
+              take arm
+
+              fork
+                case is-equal(arm.label, descriptor.leaf-variant)
+                  save leaf-body
+                    emit-arena-block
+                      bind statements, arm.body
+                      bind descriptor
+                      bind builders
+                      bind consumers
+                      bind mode
+                      bind depth, add(depth, 1)
+                case is-equal(arm.label, descriptor.branch-variant)
+                  firm field-names, variant-field-names(descriptor, arm.label)
+                  flex binds, make list
+
+                  walk arm.binds
+                    take item-bind
+                    binds.push(item-bind)
+
+                  flex bind-fields, make list
+
+                  walk arm.bind-fields
+                    take item-field
+                    bind-fields.push(item-field)
+
+                  firm inner-indent, emit-arena-indent(add(depth, 1))
+                  branch-bindings.push('{inner-indent}let __arena_node = *__arena.get({subject-code});')
+
+                  walk arm-locals-mapped(field-names, binds, bind-fields)
+                    take mapped
+                    branch-bindings.push('{inner-indent}let {vname(mapped.local)} = __arena_node.{vname(mapped.field)};')
+
+                  save branch-body
+                    emit-arena-block
+                      bind statements, arm.body
+                      bind descriptor
+                      bind builders
+                      bind consumers
+                      bind mode
+                      bind depth, add(depth, 1)
+                miss firm idle, 0
+
+            lines.push('{indent}if {subject-code} == {arena-struct}::LEAF \{')
+
+            case is-present(leaf-body)
+              lines.push(leaf-body)
+
+            lines.push('{indent}\} else \{')
+
+            case is-above(branch-bindings.length, 0)
+              lines.push(join-texts(branch-bindings, '\n'))
+
+            case is-present(branch-body)
+              lines.push(branch-body)
+
+            lines.push('{indent}\}')
+
+          miss
+            lines.push('{indent}match *__arena.get({subject-code}) \{')
+            firm arm-indent, emit-arena-indent(add(depth, 1))
+
+            walk cases
+              take arm
+              firm field-names, variant-field-names(descriptor, arm.label)
+              flex binds, make list
+
+              walk arm.binds
+                take item-bind
+                binds.push(item-bind)
+
+              flex bind-fields, make list
+
+              walk arm.bind-fields
+                take item-field
+                bind-fields.push(item-field)
+
+              flex pattern-fields, make list
+
+              walk arm-locals-mapped(field-names, binds, bind-fields)
+                take mapped
+
+                fork
+                  case is-equal(vname(mapped.field), vname(mapped.local))
+                    pattern-fields.push(vname(mapped.field))
+                  miss
+                    pattern-fields.push('{vname(mapped.field)}: {vname(mapped.local)}')
+
+              firm arm-body
+                emit-arena-block
+                  bind statements, arm.body
+                  bind descriptor
+                  bind builders
+                  bind consumers
+                  bind mode
+                  bind depth, add(depth, 2)
+
+              fork
+                case is-equal(field-names.length, 0)
+                  lines.push('{arm-indent}{node-type}::{pascal(arm.label)} => \{')
+                miss
+                  lines.push('{arm-indent}{node-type}::{pascal(arm.label)} \{ {join-texts(pattern-fields, ', ')}, .. \} => \{')
+
+              case is-present(arm-body)
+                lines.push(arm-body)
+
+              lines.push('{arm-indent}\}')
+
+            sift otherwise
+              case some
+                take fallback-body
+                firm fallback-code
+                  emit-arena-block
+                    bind statements, fallback-body
+                    bind descriptor
+                    bind builders
+                    bind consumers
+                    bind mode
+                    bind depth, add(depth, 2)
+
+                lines.push('{arm-indent}_ => \{')
+
+                case is-present(fallback-code)
+                  lines.push(fallback-code)
+
+                lines.push('{arm-indent}\}')
+              case none
+                firm no-otherwise, 0
+
+            lines.push('{indent}\}')
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            firm return-code, emit-arena-expr(returned, descriptor, builders, consumers, mode)
+            lines.push('{indent}return {return-code};')
+          case none
+            lines.push('{indent}return;')
+
+      miss firm idle, 0
+
+  back join-texts(lines, '\n')
+
+task emit-arena-builder-function, mark private
+  take builder, like arena-builder-descriptor
+  take descriptor, like arena-form-descriptor
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  like text
+
+  sift builder.function-statement
+    case function
+      take params
+      take body
+      flex param-parts, make list
+
+      walk params
+        take param
+        param-parts.push('{vname(param.name)}: {spell-arena-scalar-maybe(param.type)}')
+
+      param-parts.push('__arena: &mut {arena-type-name(descriptor.form-name)}')
+
+      firm body-code
+        emit-arena-block
+          bind statements, body
+          bind descriptor
+          bind builders
+          bind consumers
+          bind mode, 'builder'
+          bind depth, 1
+
+      back 'pub fn {arena-helper-name(builder.task-name)}({join-texts(param-parts, ', ')}) -> u32 \{\n{body-code}\n\}'
+
+    miss back ''
+
+task emit-arena-consumer-function, mark private
+  take consumer, like arena-consumer-descriptor
+  take descriptor, like arena-form-descriptor
+  take builders, like hash text, arena-builder-descriptor
+  take consumers, like hash text, arena-consumer-descriptor
+  like text
+
+  sift consumer.function-statement
+    case function
+      take params
+      take body
+      take result
+      flex param-parts, make list
+      flex parameter-index, 0
+
+      walk params
+        take param
+
+        fork
+          case has-number(consumer.form-param-indices, parameter-index)
+            param-parts.push('{vname(param.name)}: u32')
+          miss
+            param-parts.push('{vname(param.name)}: {spell-arena-scalar-maybe(param.type)}')
+
+        save parameter-index, add(parameter-index, 1)
+
+      param-parts.push('__arena: &{arena-type-name(descriptor.form-name)}')
+
+      firm return-rust, spell-arena-scalar-maybe(result)
+      flex return-clause, ''
+
+      case is-unequal(return-rust, '()')
+        save return-clause, ' -> {return-rust}'
+
+      firm body-code
+        emit-arena-block
+          bind statements, body
+          bind descriptor
+          bind builders
+          bind consumers
+          bind mode, 'consumer'
+          bind depth, 1
+
+      back 'pub fn {arena-helper-name(consumer.task-name)}({join-texts(param-parts, ', ')}){return-clause} \{\n{body-code}\n\}'
+
+    miss back ''
+
+# Emit all zero-`unsafe` `<Form>ArenaNode` + `<Form>Arena` slab
+# types and specialized `_arena` builder/consumer helpers for
+# every qualifying form in `plan`.
+task emit-arena-declarations
+  take plan, like rust-arena-plan
+  like list text
+
+  flex declarations, make list
+
+  walk plan.forms.keys()
+    take form-name
+    firm descriptor, plan.forms.get(form-name)
+    declarations.push(emit-arena-type-declaration(descriptor))
+
+  walk plan.builders.keys()
+    take task-name
+    firm builder, plan.builders.get(task-name)
+
+    case plan.forms.has(builder.form-name)
+      firm emitted
+        emit-arena-builder-function
+          bind builder
+          bind descriptor, plan.forms.get(builder.form-name)
+          bind builders, plan.builders
+          bind consumers, plan.consumers
+
+      case is-present(emitted)
+        declarations.push(emitted)
+
+  walk plan.consumers.keys()
+    take task-name
+    firm consumer, plan.consumers.get(task-name)
+
+    case plan.forms.has(consumer.form-name)
+      firm emitted
+        emit-arena-consumer-function
+          bind consumer
+          bind descriptor, plan.forms.get(consumer.form-name)
+          bind builders, plan.builders
+          bind consumers, plan.consumers
+
+      case is-present(emitted)
+        declarations.push(emitted)
+
+  back declarations

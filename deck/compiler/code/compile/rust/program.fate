@@ -126,9 +126,15 @@ load @fate/compiler/compile/backend/names
 
 load @fate/compiler/compile/backend/lending
   find list-facts-of
+  find map-facts-of
   find owned-fields
+  find owned-map-fields
   find native-forms
   find owned-locals
+
+load @fate/compiler/compile/ownership
+  find analyze-program-ownership
+  find program-ownership-modes
 
 load @fate/compiler/compile/backend/copies
   find borrowed-texts
@@ -284,6 +290,12 @@ load ./source-map
   find rust-source-map-output
   find build-rust-source-map
 
+load ./arena
+  find rust-arena-plan
+  find empty-rust-arena-plan
+  find analyze-rust-arena-plan
+  find emit-arena-declarations
+
 load @fate/compiler/compile/unit/split
   find mark-unit
   find unmarked
@@ -392,6 +404,27 @@ form rust-pass-cache, mark shared
     like hash
       like text
       like boolean
+  link lend-maps
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  link fresh-maps
+    like hash
+      like text
+      like boolean
+  link field-maps
+    like hash
+      like text
+      like boolean
+  link ownership-mode
+    like hash
+      like text
+      like hash
+        like text
+        like text
+  link arena-plan, like maybe, like rust-arena-plan
   link proven
     like hash
       like number
@@ -449,6 +482,11 @@ task new-rust-pass-cache, mark private
       bind pfacts, make list
       bind codec-wanted, false
       bind field-lists, make hash
+      bind lend-maps, make hash
+      bind fresh-maps, make hash
+      bind field-maps, make hash
+      bind ownership-mode, make hash
+      bind arena-plan, make none
       bind proven, make hash
       bind element-keys, make hash
       bind element-lets, make hash
@@ -1659,6 +1697,10 @@ task module-statics-of
     like hash
       like text
       like boolean
+  take field-maps
+    like hash
+      like text
+      like boolean
   take recursive-fields
     like hash
       like text
@@ -1709,6 +1751,10 @@ task module-statics-of
         flex spellings, make list
         walk fields
           take field
+
+          case field-maps.has('{name}/{field.name}')
+            save whole, false
+
           spellings.push
             field-spelling(field.type, field-lists.has('{name}/{field.name}'), context)
 
@@ -1720,6 +1766,9 @@ task module-statics-of
 
           walk variant.fields
             take field
+
+            case field-maps.has('{variant.name}/{field.name}')
+              save whole, false
 
             case recursive-fields.has('{variant.name}/{field.name}')
               fork
@@ -3343,7 +3392,9 @@ task emit-rust-pass
 
         case
           not
-            or(boxed-forms.has(name), and(is-equal(params.length, 0), not(shared)))
+            or
+              boxed-forms.has(name)
+              not(shared)
 
           turn next
 
@@ -3362,7 +3413,12 @@ task emit-rust-pass
 
               save holds, true
 
-          case and(holds, not(taken.has(struct-name)))
+          flex params-covered, true
+
+          case is-above(params.length, 0)
+            save params-covered, variant-mentions-all-params(variant, params)
+
+          case and(holds, params-covered, not(taken.has(struct-name)))
             flex payload-key, '{name}/{variant.name}'
             save payloads.{payload-key}, struct-name
 
@@ -3566,6 +3622,11 @@ task emit-rust-pass
   flex has-parallel, false
   flex codec-wanted, false
   flex field-lists, make hash
+  flex lend-maps, make hash
+  flex fresh-maps, make hash
+  flex field-maps, make hash
+  flex ownership-mode, make hash
+  flex arena-plan, empty-rust-arena-plan()
   flex proven, make hash
   flex element-keys, make hash
   flex element-lets, make hash
@@ -3594,6 +3655,18 @@ task emit-rust-pass
       save has-parallel, is-above(pfacts.length, 0)
       save codec-wanted, pass-cache.codec-wanted
       save field-lists, pass-cache.field-lists
+      save lend-maps, pass-cache.lend-maps
+      save fresh-maps, pass-cache.fresh-maps
+      save field-maps, pass-cache.field-maps
+      save ownership-mode, pass-cache.ownership-mode
+
+      sift pass-cache.arena-plan
+        case some
+          take cached-arena
+          save arena-plan, cached-arena
+        case none
+          save arena-plan, empty-rust-arena-plan()
+
       save proven, pass-cache.proven
       save element-keys, pass-cache.element-keys
       save context.owned-inner, element-keys
@@ -3608,11 +3681,15 @@ task emit-rust-pass
       save raise-sets, raise-sets-of(program, exception-names)
 
       # F1's facts: the tasks whose signature this backend may
-      # change, the lent and fresh lists
+      # change, the lent and fresh lists and maps
       save gated, gated-tasks(program, keys-of(mask-methods))
       flex list-facts, list-facts-of(program, gated)
       save lend, list-facts.lend
       save fresh, flags-of(list-facts.fresh)
+      flex map-facts, map-facts-of(program, gated)
+      save lend-maps, map-facts.lend
+      save fresh-maps, flags-of(map-facts.fresh)
+      save ownership-mode, program-ownership-modes(analyze-program-ownership(program))
 
       # the place table and its places' identities: on a stamped
       # program every place is a node of its own
@@ -3653,23 +3730,41 @@ task emit-rust-pass
 
           save slot-private.{reused-name}, true
 
-      # ONE LIST SHAPE WHERE A WALKER IS WRITTEN (traps T-0421):
-      # every fill and melt walker reads and builds each list it
-      # meets, `data`'s own hash and array lists, a form's list
-      # fields and the inner lists of a list of lists, as the shared
-      # `Rc<RefCell<Vec>>`. A `fill` or `melt` call keeps every list
-      # shared (owned-fields and owned-elements-of see the call and
-      # own nothing), and the exception codec and parallel walk
-      # bring the same walkers with no such call, so they keep them
-      # shared too
+      # Scoped codec/parallel pinning: only forms reachable from
+      # exception-forms, raise-crossing props, explicit fill/melt
+      # targets, or parallel walks stay pinned to `Rc<RefCell>`.
+      # Ordinary user forms keep unboxed `Vec<T>` and `FateMap<K, V>`
+      # fields even when unrelated tasks raise exceptions.
       save pfacts, parallel-facts(program)
       save has-parallel, is-above(pfacts.length, 0)
       save codec-wanted, turn-can-raise(program)
 
-      # the variant fields that own their lists, held as a plain
-      # `Vec`
-      case not(or(codec-wanted, has-parallel))
-        save field-lists, flags-of(owned-fields(program, fresh, lend, slot-private))
+      firm pinned-forms
+        codec-pinned-forms-of
+          bind program
+          bind forms-by-name
+          bind exception-forms
+          bind codec-wanted
+          bind has-parallel
+      firm pinned-owners
+        pinned-field-owners-of(forms-by-name, pinned-forms)
+
+      flex raw-field-lists, flags-of(owned-fields(program, fresh, lend, slot-private))
+
+      walk raw-field-lists.keys()
+        take field-key
+
+        case not(is-pinned-field-key(field-key, pinned-owners))
+          save field-lists.{field-key}, true
+
+      flex raw-field-maps
+        flags-of(owned-map-fields(program, fresh-maps, lend-maps, slot-private))
+
+      walk raw-field-maps.keys()
+        take field-key
+
+        case not(is-pinned-field-key(field-key, pinned-owners))
+          save field-maps.{field-key}, true
 
       # every `+`, `-` and `*` the interval fact bounds inside the
       # safe integers, with the counted steps
@@ -3719,17 +3814,39 @@ task emit-rust-pass
           back spell(t, context)
       flex elements, owned-elements-of(walked, ids, fresh, lend, key-of, same-node)
 
-      # the codec's and parallel walk's walkers build every inner
-      # list shared, as a fill or melt does (backend-elements.tree
-      # is-walked)
+      # Scope `owned-elements` pinning to exception/codec/parallel
+      # types rather than clearing unrelated user list-of-lists.
       case or(codec-wanted, has-parallel)
-        save elements
-          make owned-elements
-            bind keys, make list
-            bind lets, elements.lets
-            bind walks, elements.walks
-            bind items, elements.items
-            bind moves, make list
+        fork
+          case has-parallel
+            save elements
+              make owned-elements
+                bind keys, make list
+                bind lets, elements.lets
+                bind walks, elements.walks
+                bind items, elements.items
+                bind moves, make list
+          miss
+            flex kept-element-keys, make list
+
+            walk elements.keys
+              take element-key
+
+              case not(element-key-mentions-pinned(element-key, pinned-forms))
+                kept-element-keys.push(element-key)
+
+            flex kept-element-moves, elements.moves
+
+            case is-equal(kept-element-keys.length, 0)
+              save kept-element-moves, make list
+
+            save elements
+              make owned-elements
+                bind keys, kept-element-keys
+                bind lets, elements.lets
+                bind walks, elements.walks
+                bind items, elements.items
+                bind moves, kept-element-moves
 
       save element-keys, flags-of(elements.keys)
       save context.owned-inner, element-keys
@@ -3814,6 +3931,35 @@ task emit-rust-pass
 
       apply-explicit-loan-params(gated, shared-forms, borrow-params, lend)
 
+      flex arena-raising, make hash
+
+      walk raise-sets.raises.keys()
+        take raiser
+
+        case is-above(raise-sets.raises.get(raiser).length, 0)
+          save arena-raising.{raiser}, true
+
+      flex arena-excluded, make hash
+
+      walk exception-forms.keys()
+        take form-name
+        save arena-excluded.{form-name}, true
+
+      walk native-forms(program)
+        take form-name
+        save arena-excluded.{form-name}, true
+
+      walk pinned-forms.keys()
+        take form-name
+        save arena-excluded.{form-name}, true
+
+      save arena-plan
+        analyze-rust-arena-plan
+          bind program
+          bind gated
+          bind excluded-forms, arena-excluded
+          bind raising-tasks, arena-raising
+
       save pass-cache.recursive-async-calls, recursive-async-calls
       save pass-cache.raise-sets, make some, raise-sets
       save pass-cache.gated, gated
@@ -3823,6 +3969,11 @@ task emit-rust-pass
       save pass-cache.pfacts, pfacts
       save pass-cache.codec-wanted, codec-wanted
       save pass-cache.field-lists, field-lists
+      save pass-cache.lend-maps, lend-maps
+      save pass-cache.fresh-maps, fresh-maps
+      save pass-cache.field-maps, field-maps
+      save pass-cache.ownership-mode, ownership-mode
+      save pass-cache.arena-plan, make some, arena-plan
       save pass-cache.proven, proven
       save pass-cache.element-keys, element-keys
       save pass-cache.element-lets, element-lets
@@ -3962,6 +4113,12 @@ task emit-rust-pass
             case fresh.has(name)
               save fresh.{instance}, true
 
+            case lend-maps.has(name)
+              save lend-maps.{instance}, lend-maps.get(name)
+
+            case fresh-maps.has(name)
+              save fresh-maps.{instance}, true
+
             case stack-lists.has(name)
               save stack-lists.{instance}, stack-lists.get(name)
 
@@ -3987,6 +4144,7 @@ task emit-rust-pass
       structs
       context
       field-lists
+      field-maps
       recursive-fields
       boxed-forms
       payloads
@@ -4007,9 +4165,11 @@ task emit-rust-pass
 
   flex binds, collect-binds(program)
 
-  # a form's reused boxes, when it is not generic and has a
-  # field-less case
+  # Concrete forms eligible for TLS pool reuse, plus all
+  # concrete and generic recursive payloaded forms eligible for
+  # direct arm-local Perceus drop-reuse tokens.
   flex reusable, make hash
+  flex arm-reusable, make hash
 
   walk program
     take one
@@ -4020,6 +4180,9 @@ task emit-rust-pass
 
         case is-reusable(name, forms-by-name, payloads, boxed-forms)
           save reusable.{name}, true
+
+        case is-arm-reusable(name, forms-by-name, payloads)
+          save arm-reusable.{name}, true
       miss flex idle, 0
 
   flex keyable-forms
@@ -4034,6 +4197,7 @@ task emit-rust-pass
       bind recursive-fields, recursive-fields
       bind boxed-forms, boxed-forms
       bind field-lists, field-lists
+      bind field-maps, field-maps
       bind phantom, phantom-table
       bind tagged, tagged
       bind equatable, flags-of(traits.equatable)
@@ -4464,6 +4628,12 @@ task emit-rust-pass
       bind lend-params, lend
       bind fresh-lists, fresh
       bind field-lists, field-lists
+      bind lend-map-params, lend-maps
+      bind fresh-maps, fresh-maps
+      bind field-maps, field-maps
+      bind ownership-mode, ownership-mode
+      bind arm-reusable, arm-reusable
+      bind arena-plan, arena-plan
       bind borrow-params, borrow-params
       bind variant-types, variant-types
       bind case-field-types, case-field-types
@@ -4972,6 +5142,14 @@ task emit-rust-pass
 
     case is-present(codec-text)
       form-walk.push(codec-text)
+
+  # Emit zero-`unsafe` scoped `u32` bump-arena slabs and
+  # specialized `_arena` helpers whenever non-escaping recursive
+  # ADT scopes qualify.
+  case is-above(arena-plan.forms.keys().length, 0)
+    walk emit-arena-declarations(arena-plan)
+      take arena-declaration
+      form-walk.push(mark-unit(entry-file, arena-declaration))
 
   # Emit the OOM-safe constant-stack `IntrusiveDropQueue` helper
   # whenever the program defines a recursive form so deep
@@ -5970,6 +6148,292 @@ task is-local-fn
 
     miss back false
 
+task type-mentions-param, mark private
+  mark roam
+  take given, like type
+  take param-name, like text
+  like boolean
+
+  sift given
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case is-equal(type-name, param-name)
+        back true
+
+      walk type-args
+        take argument
+
+        case type-mentions-param(argument, param-name)
+          back true
+
+      back false
+
+    case array
+      take element
+      back type-mentions-param(element, param-name)
+
+    case map
+      take key
+      take value
+      back
+        or
+          type-mentions-param(key, param-name)
+          type-mentions-param(value, param-name)
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+
+      walk fn-params
+        take param
+
+        case type-mentions-param(param, param-name)
+          back true
+
+      back type-mentions-param(fn-result, param-name)
+
+    miss back false
+
+task variant-mentions-all-params, mark private
+  take variant, like form-variant
+  take params, like list text
+  like boolean
+
+  walk params
+    take param-name
+    flex found, false
+
+    walk variant.fields
+      take field
+
+      case type-mentions-param(field.type, param-name)
+        save found, true
+
+    case not(found)
+      back false
+
+  back true
+
+task collect-type-forms-into, mark private
+  mark roam
+  take given, like type
+  take forms-by-name, like hash text, statement
+  take pinned, like hash text, boolean
+
+  sift given
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case and(forms-by-name.has(type-name), not(pinned.has(type-name)))
+        pinned.set(type-name, true)
+        firm form-node, forms-by-name.get(type-name)
+
+        sift form-node
+          case record-type
+            take fields
+            take variants
+            take props
+
+            case and(is-present(props), forms-by-name.has(props), not(pinned.has(props)))
+              pinned.set(props, true)
+
+              sift forms-by-name.get(props)
+                case record-type
+                  take fields, name props-fields
+                  take variants, name props-variants
+
+                  walk props-fields
+                    take field
+                    collect-type-forms-into(field.type, forms-by-name, pinned)
+
+                  walk props-variants
+                    take variant
+
+                    walk variant.fields
+                      take field
+                      collect-type-forms-into(field.type, forms-by-name, pinned)
+
+                miss firm idle, 0
+
+            walk fields
+              take field
+              collect-type-forms-into(field.type, forms-by-name, pinned)
+
+            walk variants
+              take variant
+
+              walk variant.fields
+                take field
+                collect-type-forms-into(field.type, forms-by-name, pinned)
+
+          miss firm idle, 0
+
+      walk type-args
+        take argument
+        collect-type-forms-into(argument, forms-by-name, pinned)
+
+    case array
+      take element
+      collect-type-forms-into(element, forms-by-name, pinned)
+
+    case map
+      take key
+      take value
+      collect-type-forms-into(key, forms-by-name, pinned)
+      collect-type-forms-into(value, forms-by-name, pinned)
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+
+      walk fn-params
+        take param
+        collect-type-forms-into(param, forms-by-name, pinned)
+
+      collect-type-forms-into(fn-result, forms-by-name, pinned)
+
+    miss firm idle, 0
+
+task collect-maybe-type-forms-into, mark private
+  mark roam
+  take given, like maybe, like type
+  take forms-by-name, like hash text, statement
+  take pinned, like hash text, boolean
+
+  sift given
+    case some
+      take known
+      collect-type-forms-into(known, forms-by-name, pinned)
+    case none
+      firm idle, 0
+
+task collect-parallel-forms-visit, mark private
+  mark roam
+  take handle, like node-handle
+  take forms-by-name, like hash text, statement
+  take pinned, like hash text, boolean
+
+  sift handle
+    case expression-handle
+      take expr
+      collect-maybe-type-forms-into(expression-type(expr), forms-by-name, pinned)
+    miss firm idle, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    collect-parallel-forms-visit(child, forms-by-name, pinned)
+
+task codec-pinned-forms-of, mark private
+  take program, like list statement
+  take forms-by-name, like hash text, statement
+  take exception-forms, like hash text, boolean
+  take codec-wanted, like boolean
+  take has-parallel, like boolean
+  like hash text, boolean
+
+  flex pinned, make hash
+
+  case or(codec-wanted, has-parallel)
+    case forms-by-name.has('data')
+      collect-type-forms-into(named-of('data'), forms-by-name, pinned)
+    case forms-by-name.has('data-entry')
+      collect-type-forms-into(named-of('data-entry'), forms-by-name, pinned)
+
+  walk exception-forms.keys()
+    take form-name
+    collect-type-forms-into(named-of(form-name), forms-by-name, pinned)
+
+  case codec-wanted
+    firm crossing, raise-crossing(program)
+
+    walk crossing
+      take form-name
+      collect-type-forms-into(named-of(form-name), forms-by-name, pinned)
+
+    walk props-records-of(program, crossing)
+      take props-name
+
+      case is-present(props-name)
+        collect-type-forms-into(named-of(props-name), forms-by-name, pinned)
+
+  case has-parallel
+    walk statements-in(program)
+      take one
+
+      sift one
+        case for-each
+          take parallel, name is-parallel
+          take iterable
+          take body
+
+          case is-parallel
+            collect-maybe-type-forms-into(expression-type(iterable), forms-by-name, pinned)
+
+            walk block-handles(body)
+              take child
+              collect-parallel-forms-visit(child, forms-by-name, pinned)
+
+        miss firm idle, 0
+
+  back pinned
+
+task pinned-field-owners-of, mark private
+  take forms-by-name, like hash text, statement
+  take pinned-forms, like hash text, boolean
+  like hash text, boolean
+
+  flex owners, make hash
+
+  walk pinned-forms.keys()
+    take form-name
+    owners.set(form-name, true)
+
+    case forms-by-name.has(form-name)
+      sift forms-by-name.get(form-name)
+        case record-type
+          take variants
+
+          walk variants
+            take variant
+            owners.set(variant.name, true)
+
+        miss firm idle, 0
+
+  back owners
+
+task is-pinned-field-key, mark private
+  take field-key, like text
+  take pinned-owners, like hash text, boolean
+  like boolean
+
+  firm slash, index-of(field-key, '/', 0)
+
+  case is-below(slash, 0)
+    back false
+
+  firm owner, substring(field-key, 0, slash)
+  back pinned-owners.has(owner)
+
+task element-key-mentions-pinned, mark private
+  take element-key, like text
+  take pinned-forms, like hash text, boolean
+  like boolean
+
+  case is-minimum(index-of(element-key, 'FateException', 0), 0)
+    back true
+
+  walk pinned-forms.keys()
+    take form-name
+    firm spelled, pascal(form-name)
+
+    case is-minimum(index-of(element-key, spelled, 0), 0)
+      back true
+
+  back false
+
 task is-reusable
   take name, like text
   take forms-by-name
@@ -6016,10 +6480,55 @@ task is-reusable
         case none
           flex idle, 0
 
+      # Boxed payloaded forms reuse via `Box<MaybeUninit<Payload>>`
+      # and never require a field-less sentinel variant.
+      case and(is-equal(params.length, 0), boxed-forms.has(name), reused-ok)
+        back true
+
       back
         and
           and is-equal(params.length, 0), field-less
           or(not(payloaded), reused-ok)
+
+    miss back false
+
+# Direct arm-local Perceus reuse eligibility: any non-shared,
+# non-sole recursive payloaded form (concrete or generic, boxed
+# or Rc, with or without a field-less variant) may allocate a
+# stack reuse token inside a by-value match arm without any
+# static `thread_local!` pool.
+task is-arm-reusable
+  take name, like text
+  take forms-by-name
+    like hash
+      like text
+      like statement
+  take payloads
+    like hash
+      like text
+      like text
+  like boolean
+  mark private
+
+  case not(forms-by-name.has(name))
+    back false
+
+  sift forms-by-name.get(name)
+    case record-type
+      take shared
+      take sole
+      take variants
+
+      case or(shared, sole)
+        back false
+
+      walk variants
+        take variant
+
+        case payloads.has('{name}/{variant.name}')
+          back true
+
+      back false
 
     miss back false
 

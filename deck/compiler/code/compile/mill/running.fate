@@ -160,6 +160,44 @@ form mine-rule
     link site, like maybe, like text
       need false
 
+# Deterministic execution budget for `run-mine-bounded` so
+# third-party declarative package mills can never loop or exhaust
+# memory during mining.
+form mine-budget, mark shared
+  link steps, like number
+  link maximum-steps, like number
+  link nodes, like number
+  link maximum-nodes, like number
+  link maximum-depth, like number
+  link exceeded, like boolean
+  link reason, like text
+
+task default-mine-budget
+  like mine-budget
+
+  back
+    make mine-budget
+      bind steps, 0
+      bind maximum-steps, 2000000
+      bind nodes, 0
+      bind maximum-nodes, 500000
+      bind maximum-depth, 512
+      bind exceeded, false
+      bind reason, ''
+
+task sandbox-mine-budget
+  like mine-budget
+
+  back
+    make mine-budget
+      bind steps, 0
+      bind maximum-steps, 100000
+      bind nodes, 0
+      bind maximum-nodes, 50000
+      bind maximum-depth, 128
+      bind exceeded, false
+      bind reason, ''
+
 form mine-run
   link ok, like boolean
   link match
@@ -170,6 +208,10 @@ form mine-run
   # node
   link started, like boolean
   link at, like maybe, like node
+    need false
+  link budget-exceeded, like boolean
+    need false
+  link budget-reason, like text
     need false
 
 form mill-warning
@@ -642,7 +684,7 @@ task is-present, mark private
       back false
 
 # ---- the mine grammar ----
-# the site a rule group carries (`site <name>` child)
+# the site a rule group carries (`site <name>` or `send <name>` child)
 task site-of, mark private
   take group, like node
   like maybe, like text
@@ -650,7 +692,7 @@ task site-of, mark private
   walk kids-of(group)
     take child
 
-    case head-is(child, 'site')
+    case or(head-is(child, 'site'), head-is(child, 'send'))
       back word-at(kids-of(child), 1)
 
   back make none
@@ -840,15 +882,67 @@ task read-mine-rule, mark private
     back make some, made
 
   case is-equal(kind-text, 'form')
-    # `mine form, like <name>`
+    # `mine form, like <name>` or `mine form, form <name>` or positional `mine form, <name>`
     flex like-name, make none
 
-    sift headed-after(group, 'like', 0)
+    sift headed-after(group, 'like', 2)
       case some
         take like-group
         save like-name, word-at(kids-of(like-group), 1)
       case none
         firm nothing, 0
+
+    sift like-name
+      case some
+        take known
+        firm nothing, 0
+      case none
+        sift headed-after(group, 'form', 2)
+          case some
+            take form-group
+            save like-name, word-at(kids-of(form-group), 1)
+          case none
+            firm nothing, 0
+
+    sift like-name
+      case some
+        take known
+        firm nothing, 0
+      case none
+        flex at-index, 2
+
+        walk case, is-below(at-index, kids.length)
+          firm sibling, get(kids, at-index)
+          flex candidate, make none
+
+          fork
+            case not(is-group-node(sibling))
+              save candidate, word-at(kids, at-index)
+            miss
+              firm sibling-kids, kids-of(sibling)
+
+              case is-equal(sibling-kids.length, 1)
+                save candidate, word-at(sibling-kids, 0)
+
+          sift candidate
+            case some
+              take direct-word
+              firm is-rule-target
+                and
+                  is-unequal(direct-word, '')
+                  is-unequal(direct-word, 'like')
+                  is-unequal(direct-word, 'form')
+                  is-unequal(direct-word, 'site')
+                  is-unequal(direct-word, 'send')
+                  is-unequal(direct-word, 'bind')
+
+              case is-rule-target
+                save like-name, make some, direct-word
+                halt
+            case none
+              firm nothing, 0
+
+          save at-index, add(at-index, 1)
 
     sift like-name
       case some
@@ -865,11 +959,12 @@ task read-mine-rule, mark private
       case none
         firm nothing, 0
 
-    record-mill-warning warnings
-      'unknown-mine-kind'
-      'form'
-      '`mine form` is missing a `like <name>` target'
-      span-of-node(group)
+    record-mill-warning
+      bind warnings, warnings
+      bind kind, 'unknown-mine-kind'
+      bind name, 'form'
+      bind message, '`mine form` is missing a target rule (`like <name>`, `form <name>`, or `<name>`)'
+      bind at-span, span-of-node(group)
 
     back make none
 
@@ -1216,11 +1311,49 @@ task rule-word, mark private
       back word
     miss back make none
 
+task charge-mine-step, mark private
+  take budget, like mine-budget
+  take depth, like number
+  like boolean
+
+  case budget.exceeded
+    back false
+
+  case is-above(depth, budget.maximum-depth)
+    save budget.exceeded, true
+    save budget.reason, 'mill recursion depth exceeded deterministic limit ({budget.maximum-depth})'
+    back false
+
+  save budget.steps, add(budget.steps, 1)
+
+  case is-above(budget.steps, budget.maximum-steps)
+    save budget.exceeded, true
+    save budget.reason, 'mill step budget exceeded deterministic limit ({budget.maximum-steps})'
+    back false
+
+  back true
+
+task charge-mine-node, mark private
+  take budget, like mine-budget
+  like boolean
+
+  case budget.exceeded
+    back false
+
+  save budget.nodes, add(budget.nodes, 1)
+
+  case is-above(budget.nodes, budget.maximum-nodes)
+    save budget.exceeded, true
+    save budget.reason, 'mill captured node budget exceeded deterministic limit ({budget.maximum-nodes})'
+    back false
+
+  back true
+
 # run one rule sequence against a node cursor: the new cursor
-# position, -1 on no match, or -2 past the recursion cap.
-# Captures stage into a local `trial` and commit to `into` only
-# on match success, so failed speculative branches never pollute
-# parent captures.
+# position, -1 on no match, or -2 past the deterministic depth,
+# step, or node budget. Captures stage into a local `trial` and
+# commit to `into` only on match success, so failed speculative
+# branches never pollute parent captures.
 task match-sequence, mark private
   take grammar
     like hash
@@ -1234,9 +1367,10 @@ task match-sequence, mark private
       like text
       like list, like mill-capture
   take depth, like number
+  take budget, like mine-budget
   like number
 
-  case is-above(depth, 512)
+  case not(charge-mine-step(budget, depth))
     back -2
 
   firm trial, empty-match()
@@ -1246,7 +1380,15 @@ task match-sequence, mark private
 
   walk case, is-below(i, rules.length)
     firm rule, get(rules, i)
-    firm next, match-rule(grammar, rule, kids, cursor, trial, depth)
+    firm next
+      match-rule
+        bind grammar, grammar
+        bind rule, rule
+        bind kids, kids
+        bind at, cursor
+        bind into, trial
+        bind depth, depth
+        bind budget, budget
 
     case is-equal(next, -2)
       back -2
@@ -1258,7 +1400,16 @@ task match-sequence, mark private
       # group headed by its own word matches its child rules
       # as a PREFIX of the group, then hands the group's
       # leftover nodes to the REST of the sequence
-      firm spliced-end, splice(grammar, rules, i, kids, cursor, trial, depth)
+      firm spliced-end
+        splice
+          bind grammar, grammar
+          bind rules, rules
+          bind i, i
+          bind kids, kids
+          bind cursor, cursor
+          bind into, trial
+          bind depth, depth
+          bind budget, budget
 
       case is-minimum(spliced-end, 0)
         capture-all(into, trial)
@@ -1285,6 +1436,7 @@ task splice, mark private
       like text
       like list, like mill-capture
   take depth, like number
+  take budget, like mine-budget
   like number
 
   firm rule, get(rules, i)
@@ -1323,7 +1475,14 @@ task splice, mark private
 
       flex inner, empty-match()
       firm inner-end
-        match-sequence(grammar, rule-kids, kids-of(one), 1, inner, add(depth, 1))
+        match-sequence
+          bind grammar, grammar
+          bind rules, rule-kids
+          bind kids, kids-of(one)
+          bind at, 1
+          bind into, inner
+          bind depth, add(depth, 1)
+          bind budget, budget
 
       case is-equal(inner-end, -2)
         back -2
@@ -1349,7 +1508,15 @@ task splice, mark private
 
         save r, add(r, 1)
 
-      firm end, match-sequence(grammar, rest-rules, spliced, 0, after, add(depth, 1))
+      firm end
+        match-sequence
+          bind grammar, grammar
+          bind rules, rest-rules
+          bind kids, spliced
+          bind at, 0
+          bind into, after
+          bind depth, add(depth, 1)
+          bind budget, budget
 
       case is-equal(end, -2)
         back -2
@@ -1358,6 +1525,9 @@ task splice, mark private
         and
           is-unequal(end, -1)
           is-minimum(end, extras.length)
+
+        case not(charge-mine-node(budget))
+          back -2
 
         capture(into, rule-site, word-capture(word, one, cursor))
         capture-all(into, inner)
@@ -1383,9 +1553,10 @@ task match-rule, mark private
       like text
       like list, like mill-capture
   take depth, like number
+  take budget, like mine-budget
   like number
 
-  case is-above(depth, 512)
+  case not(charge-mine-step(budget, depth))
     back -2
 
   firm here, node-at(kids, at)
@@ -1412,12 +1583,14 @@ task match-rule, mark private
               case head-is(one, wanted)
                 firm trial, empty-match()
                 flex inner
-                  match-sequence grammar
-                    term-children
-                    kids-of(one)
-                    1
-                    trial
-                    add(depth, 1)
+                  match-sequence
+                    bind grammar, grammar
+                    bind rules, term-children
+                    bind kids, kids-of(one)
+                    bind at, 1
+                    bind into, trial
+                    bind depth, add(depth, 1)
+                    bind budget, budget
 
                 case is-equal(inner, -2)
                   back -2
@@ -1427,6 +1600,9 @@ task match-rule, mark private
                     is-below(inner, kids-of(one).length)
 
                   back -1
+
+                case not(charge-mine-node(budget))
+                  back -2
 
                 capture-all(into, trial)
                 capture(into, term-site, word-capture(wanted, one, at))
@@ -1443,6 +1619,9 @@ task match-rule, mark private
                     and
                       is-equal(known, wanted)
                       is-equal(term-children.length, 0)
+
+                    case not(charge-mine-node(budget))
+                      back -2
 
                     capture(into, term-site, word-capture(wanted, one, at))
                     back next-at
@@ -1464,6 +1643,10 @@ task match-rule, mark private
               sift word-of(one)
                 case some
                   take known
+
+                  case not(charge-mine-node(budget))
+                    back -2
+
                   capture(into, term-site, word-capture(known, one, at))
 
                   back next-at
@@ -1481,6 +1664,9 @@ task match-rule, mark private
           take one
 
           case is-text-node(one)
+            case not(charge-mine-node(budget))
+              back -2
+
             flex written, text-of(one)
             firm made
               make text
@@ -1509,6 +1695,10 @@ task match-rule, mark private
           sift phrase-of(one)
             case some
               take phrase
+
+              case not(charge-mine-node(budget))
+                back -2
+
               capture(into, path-site, word-capture(phrase, one, at))
 
               back next-at
@@ -1531,6 +1721,9 @@ task match-rule, mark private
               take text, name written
               firm exact, exact-integer(whole, written)
 
+              case not(charge-mine-node(budget))
+                back -2
+
               capture(into, code-site, number-capture(exact, false, one, at))
               back next-at
 
@@ -1539,11 +1732,18 @@ task match-rule, mark private
               take text, name written
               firm exact, exact-integer(whole, written)
 
+              case not(charge-mine-node(budget))
+                back -2
+
               capture(into, code-site, number-capture(exact, false, one, at))
               back next-at
 
             case decimal
               take value, name fraction
+
+              case not(charge-mine-node(budget))
+                back -2
+
               capture(into, code-site, number-capture(fraction, true, one, at))
 
               back next-at
@@ -1582,6 +1782,9 @@ task match-rule, mark private
                 case none
                   firm nothing, 0
 
+              case not(charge-mine-node(budget))
+                back -2
+
               capture(into, word-site, word-capture(written, one, at))
               back next-at
 
@@ -1592,6 +1795,10 @@ task match-rule, mark private
               sift word-of(one)
                 case some
                   take known
+
+                  case not(charge-mine-node(budget))
+                    back -2
+
                   capture(into, word-site, word-capture(known, one, at))
 
                   back next-at
@@ -1626,12 +1833,14 @@ task match-rule, mark private
               # after the group (see `mill-capture`)
               firm trial, empty-match()
               flex inner
-                match-sequence grammar
-                  open-children
-                  kids-of(one)
-                  1
-                  trial
-                  add(depth, 1)
+                match-sequence
+                  bind grammar, grammar
+                  bind rules, open-children
+                  bind kids, kids-of(one)
+                  bind at, 1
+                  bind into, trial
+                  bind depth, add(depth, 1)
+                  bind budget, budget
 
               case is-equal(inner, -2)
                 back -2
@@ -1641,6 +1850,9 @@ task match-rule, mark private
                   is-below(inner, kids-of(one).length)
 
                 back -1
+
+              case not(charge-mine-node(budget))
+                back -2
 
               capture-all(into, stamped-within(trial, at))
               capture(into, open-site, word-capture(head, one, at))
@@ -1656,7 +1868,15 @@ task match-rule, mark private
     case maybe
       take maybe-children
       firm trial, empty-match()
-      firm next, match-sequence(grammar, maybe-children, kids, at, trial, add(depth, 1))
+      firm next
+        match-sequence
+          bind grammar, grammar
+          bind rules, maybe-children
+          bind kids, kids
+          bind at, at
+          bind into, trial
+          bind depth, add(depth, 1)
+          bind budget, budget
 
       case is-equal(next, -2)
         back -2
@@ -1671,9 +1891,19 @@ task match-rule, mark private
       flex cursor, at
 
       walk case, true
+        case not(charge-mine-step(budget, depth))
+          back -2
+
         firm trial, empty-match()
         firm next
-          match-sequence(grammar, list-children, kids, cursor, trial, add(depth, 1))
+          match-sequence
+            bind grammar, grammar
+            bind rules, list-children
+            bind kids, kids
+            bind at, cursor
+            bind into, trial
+            bind depth, add(depth, 1)
+            bind budget, budget
 
         case is-equal(next, -2)
           back -2
@@ -1692,7 +1922,15 @@ task match-rule, mark private
       walk any-children
         take alternative
         firm trial, empty-match()
-        firm next, match-rule(grammar, alternative, kids, at, trial, add(depth, 1))
+        firm next
+          match-rule
+            bind grammar, grammar
+            bind rule, alternative
+            bind kids, kids
+            bind at, at
+            bind into, trial
+            bind depth, add(depth, 1)
+            bind budget, budget
 
         case is-equal(next, -2)
           back -2
@@ -1719,17 +1957,22 @@ task match-rule, mark private
           # so it may consume more than one node. Consuming none
           # is no match
           firm next
-            match-sequence grammar
-              grammar.get(form-like)
-              kids
-              at
-              inner
-              add(depth, 1)
+            match-sequence
+              bind grammar, grammar
+              bind rules, grammar.get(form-like)
+              bind kids, kids
+              bind at, at
+              bind into, inner
+              bind depth, add(depth, 1)
+              bind budget, budget
 
           case is-equal(next, -2)
             back -2
           case or(is-equal(next, -1), is-equal(next, at))
             back -1
+
+          case not(charge-mine-node(budget))
+            back -2
 
           firm made
             make match
@@ -1769,15 +2012,16 @@ task number-capture, mark private
       bind node, one
       bind at, make some, at
 
-# run a grammar's start rule over a whole parse tree (the root's
-# groups)
-task run-mine
+# run a grammar's start rule over a whole parse tree under an
+# explicit deterministic step, depth, and captured-node budget
+task run-mine-bounded
   take grammar
     like hash
       like text
       like list, like mine-rule
   take start, like text
   take tree, like root-node
+  take budget, like mine-budget
   like mine-run
 
   firm match, empty-match()
@@ -1789,9 +2033,29 @@ task run-mine
         bind match, match
         bind started, false
         bind at, make none
+        bind budget-exceeded, false
+        bind budget-reason, ''
 
   firm kids, root-nodes(tree)
-  firm next, match-sequence(grammar, grammar.get(start), kids, 0, match, 0)
+  firm next
+    match-sequence
+      bind grammar, grammar
+      bind rules, grammar.get(start)
+      bind kids, kids
+      bind at, 0
+      bind into, match
+      bind depth, 0
+      bind budget, budget
+
+  case or(budget.exceeded, is-equal(next, -2))
+    back
+      make mine-run
+        bind ok, false
+        bind match, match
+        bind started, true
+        bind at, node-at(kids, 0)
+        bind budget-exceeded, true
+        bind budget-reason, budget.reason
 
   case
     or
@@ -1809,6 +2073,8 @@ task run-mine
         bind match, match
         bind started, true
         bind at, node-at(kids, at)
+        bind budget-exceeded, false
+        bind budget-reason, ''
 
   back
     make mine-run
@@ -1816,6 +2082,26 @@ task run-mine
       bind match, match
       bind started, true
       bind at, make none
+      bind budget-exceeded, false
+      bind budget-reason, ''
+
+# run a grammar's start rule over a whole parse tree (the root's
+# groups) under the default deterministic budget
+task run-mine
+  take grammar
+    like hash
+      like text
+      like list, like mine-rule
+  take start, like text
+  take tree, like root-node
+  like mine-run
+
+  back
+    run-mine-bounded
+      bind grammar, grammar
+      bind start, start
+      bind tree, tree
+      bind budget, default-mine-budget()
 
 # ---- the mint grammar ----
 task read-mint-grammar-checked
@@ -1881,7 +2167,12 @@ task read-mint-grammar-checked
             take site-group
             save site-name, word-at(kids-of(site-group), 1)
           case none
-            firm nothing, 0
+            sift headed-after(child, 'send', 0)
+              case some
+                take send-group
+                save site-name, word-at(kids-of(send-group), 1)
+              case none
+                firm nothing, 0
 
         flex case-valid, false
 
