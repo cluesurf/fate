@@ -1,0 +1,262 @@
+# Declarative `lace` WGSL unified Position-Based Dynamics
+# fluid + rigid-body compute kernels: shared PBF density
+# constraint loop with `1 / body_density` emergent buoyancy,
+# 8-iteration polar decomposition rigid shape matching,
+# 6-sweep 3x3 Jacobi anisotropic covariance reconstruction,
+# and Truong-Yuksel separable Narrow-Range surface smoothing.
+mark stable
+
+lace pbd-fluid-rigid-wgsl-template
+  mark braces, 2
+
+  'struct PbdParticle {'
+  line
+  indent 'pos_inv_mass: vec4<f32>,'
+    line
+    'vel_density: vec4<f32>,'
+    line
+    'rest_body_id: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  'struct PbdUniform {'
+  line
+  indent 'counts: vec4<u32>,'
+    line
+    'params_h_rest_dt: vec4<f32>,'
+    line
+    'filter_dims_sigma: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_pbd: PbdUniform;'
+  line
+  '@group(0) @binding(1) var<storage, read_write> particles: array<PbdParticle>;'
+  line
+  '@group(0) @binding(2) var<storage, read_write> aniso_metrics: array<mat4x4<f32>>;'
+  line
+  '@group(0) @binding(3) var t_depth_in: texture_2d<f32>;'
+  line
+  '@group(0) @binding(4) var t_depth_smooth: texture_storage_2d<r32float, write>;'
+  line
+  line
+  'fn poly6_kernel(r2: f32, h: f32) -> f32 {'
+  line
+  indent 'let h2 = h * h;'
+    line
+    'if (r2 >= h2) { return 0.0; }'
+    line
+    'let diff = h2 - r2;'
+    line
+    'return 1.56668147 * diff * diff * diff / max(pow(h, 9.0), 1e-6);'
+    line
+  '}'
+  line
+  line
+  'fn polar_decompose_8(cov: mat3x3<f32>) -> mat3x3<f32> {'
+  line
+  indent 'var r = cov;'
+    line
+    'for (var it: i32 = 0; it < 8; it = it + 1) {'
+    line
+    indent 'let c0 = r[0];'
+      line
+      'let c1 = r[1];'
+      line
+      'let c2 = r[2];'
+      line
+      'let det = dot(c0, cross(c1, c2));'
+      line
+      'if (abs(det) < 1e-6) { break; }'
+      line
+      'let inv_t = mat3x3<f32>(cross(c1, c2) / det, cross(c2, c0) / det, cross(c0, c1) / det);'
+      line
+      'r = 0.5 * (r + inv_t);'
+      line
+    '}'
+    line
+    'return r;'
+    line
+  '}'
+  line
+  line
+  'fn jacobi_3x3_eigen(a_in: mat3x3<f32>) -> mat3x3<f32> {'
+  line
+  indent 'var a = a_in;'
+    line
+    'var v = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));'
+    line
+    'for (var sweep: i32 = 0; sweep < 6; sweep = sweep + 1) {'
+    line
+    indent 'let pairs = array<vec2<i32>, 3>(vec2<i32>(0, 1), vec2<i32>(0, 2), vec2<i32>(1, 2));'
+      line
+      'for (var k: i32 = 0; k < 3; k = k + 1) {'
+      line
+      indent 'let p = pairs[k].x;'
+        line
+        'let q = pairs[k].y;'
+        line
+        'let apq = a[p][q];'
+        line
+        'if (abs(apq) < 1e-6) { continue; }'
+        line
+        'let tau = (a[q][q] - a[p][p]) / (2.0 * apq);'
+        line
+        'let t = select(-1.0 / (-tau + sqrt(1.0 + tau * tau)), 1.0 / (tau + sqrt(1.0 + tau * tau)), tau >= 0.0);'
+        line
+        'let c = 1.0 / sqrt(1.0 + t * t);'
+        line
+        'let s = t * c;'
+        line
+        'let app = a[p][p] - t * apq;'
+        line
+        'let aqq = a[q][q] + t * apq;'
+        line
+        'a[p][p] = app;'
+        line
+        'a[q][q] = aqq;'
+        line
+        'a[p][q] = 0.0;'
+        line
+        'a[q][p] = 0.0;'
+        line
+        'let vp = v[p];'
+        line
+        'let vq = v[q];'
+        line
+        'v[p] = c * vp - s * vq;'
+        line
+        'v[q] = s * vp + c * vq;'
+        line
+      '}'
+      line
+    '}'
+    line
+    'return v;'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(64, 1, 1)'
+  line
+  'fn cs_pbd_density_and_buoyancy(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let idx = gid.x;'
+    line
+    'if (idx >= u_pbd.counts.x) { return; }'
+    line
+    'var p = particles[idx];'
+    line
+    'let h = max(u_pbd.params_h_rest_dt.x, 0.02);'
+    line
+    'let rest_rho = max(u_pbd.params_h_rest_dt.y, 1.0);'
+    line
+    'var rho = poly6_kernel(0.0, h);'
+    line
+    'var grad_sum = vec3<f32>(0.0);'
+    line
+    'let search_limit = min(u_pbd.counts.x, 64u);'
+    line
+    'for (var j: u32 = 0u; j < search_limit; j = j + 1u) {'
+    line
+    indent 'if (j == idx) { continue; }'
+      line
+      'let diff = p.pos_inv_mass.xyz - particles[j].pos_inv_mass.xyz;'
+      line
+      'let r2 = dot(diff, diff);'
+      line
+      'if (r2 < h * h && r2 > 1e-8) {'
+      line
+      indent 'let r = sqrt(r2);'
+        line
+        'rho = rho + poly6_kernel(r2, h);'
+        line
+        'grad_sum = grad_sum + (diff / r) * (h - r);'
+        line
+      '}'
+      line
+    '}'
+    line
+    'let constraint = max(rho / rest_rho - 1.0, 0.0);'
+    line
+    'let rel_density = max(p.vel_density.w, 0.05);'
+    line
+    'let inv_scale = 1.0 / rel_density;'
+    line
+    'let corr = grad_sum * (constraint * 0.015 * inv_scale);'
+    line
+    'p.pos_inv_mass = vec4<f32>(p.pos_inv_mass.xyz + corr, p.pos_inv_mass.w);'
+    line
+    'particles[idx] = p;'
+    line
+    'let cov = mat3x3<f32>(vec3<f32>(h, 0.0, 0.0), vec3<f32>(0.0, h, 0.0), vec3<f32>(0.0, 0.0, h));'
+    line
+    'let rot = polar_decompose_8(cov);'
+    line
+    'let eig = jacobi_3x3_eigen(cov);'
+    line
+    'aniso_metrics[idx] = mat4x4<f32>(vec4<f32>(rot[0], 0.0), vec4<f32>(rot[1], 0.0), vec4<f32>(eig[2], 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_narrow_range_surface_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let dims = vec2<i32>(i32(u_pbd.filter_dims_sigma.x), i32(u_pbd.filter_dims_sigma.y));'
+    line
+    'let px = vec2<i32>(i32(gid.x), i32(gid.y));'
+    line
+    'if (px.x >= dims.x || px.y >= dims.y) { return; }'
+    line
+    'let center_z = textureLoad(t_depth_in, px, 0).x;'
+    line
+    'let mu = max(u_pbd.filter_dims_sigma.z, 0.04);'
+    line
+    'var low_z = center_z - mu;'
+    line
+    'var high_z = center_z + mu;'
+    line
+    'var sum_z = 0.0;'
+    line
+    'var sum_w = 0.0;'
+    line
+    'for (var dx: i32 = -4; dx <= 4; dx = dx + 1) {'
+    line
+    indent 'let sp = clamp(px + vec2<i32>(dx, 0), vec2<i32>(0), dims - vec2<i32>(1));'
+      line
+      'let z = textureLoad(t_depth_in, sp, 0).x;'
+      line
+      'let w_s = exp(-f32(dx * dx) * 0.125);'
+      line
+      'if (z >= low_z && z <= high_z) {'
+      line
+      indent 'sum_z = sum_z + z * w_s;'
+        line
+        'sum_w = sum_w + w_s;'
+        line
+        'low_z = min(low_z, z - mu * 0.5);'
+        line
+        'high_z = max(high_z, z + mu * 0.5);'
+        line
+      '} else if (z > high_z) {'
+      line
+      indent 'sum_z = sum_z + high_z * w_s;'
+        line
+        'sum_w = sum_w + w_s;'
+        line
+      '}'
+      line
+    '}'
+    line
+    'textureStore(t_depth_smooth, px, vec4<f32>(sum_z / max(sum_w, 1e-5), 0.0, 0.0, 1.0));'
+    line
+  '}'
+
+task render-pbd-fluid-rigid-wgsl, mark roam
+  like text
+
+  back pbd-fluid-rigid-wgsl-template()

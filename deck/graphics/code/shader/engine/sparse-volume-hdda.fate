@@ -1,0 +1,304 @@
+# Declarative `lace` WGSL Sparse Volumetric Tree ReadAccessor +
+# Hierarchical DDA (HDDA) raymarcher (`cs_sparse_volume_hdda`)
+# aligned to the 32-byte-aligned 5-4-3 sparse volume ABI
+# (Root -> Upper 32^3 -> Lower 16^3 -> Leaf 8^3 with XOR dirty-bit
+# accessor caching, 4096 -> 128 -> 8 -> 1 empty-space jumping,
+# and FP8/FP4 per-leaf minimum + quantum decompression).
+mark stable
+
+lace sparse-volume-hdda-wgsl-template
+  mark braces, 2
+
+  'struct VolumeRayUniform {'
+  line
+  indent 'inv_view_proj: mat4x4<f32>,'
+    line
+    'camera_origin: vec4<f32>,'
+    line
+    'sun_dir_density: vec4<f32>,'
+    line
+    'grid_dims_steps: vec4<u32>,'
+    line
+    'tree_offsets: vec4<u32>,'
+    line
+    'bbox_min_voxel: vec4<f32>,'
+    line
+    'bbox_max_sigma: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_vol: VolumeRayUniform;'
+  line
+  '@group(0) @binding(1) var<storage, read> vol_words: array<u32>;'
+  line
+  '@group(0) @binding(2) var t_volume_out: texture_storage_2d<rgba16float, write>;'
+  line
+  line
+  'struct VolumeAccessor {'
+  line
+  indent 'key: vec3<i32>,'
+    line
+    'leaf_word: u32,'
+    line
+    'lower_word: u32,'
+    line
+    'upper_word: u32,'
+    line
+    'leaf_valid: u32,'
+    line
+    'lower_valid: u32,'
+    line
+    'upper_valid: u32,'
+    line
+  '};'
+  line
+  line
+  'fn read_u32(word_idx: u32) -> u32 {'
+  line
+  indent 'let total = arrayLength(&vol_words);'
+    line
+    'if (word_idx >= total) { return 0u; }'
+    line
+    'return vol_words[word_idx];'
+    line
+  '}'
+  line
+  line
+  'fn read_f32(word_idx: u32) -> f32 {'
+  line
+  indent 'return bitcast<f32>(read_u32(word_idx));'
+    line
+  '}'
+  line
+  line
+  'fn test_bitmask_word(base_word: u32, bit_index: u32) -> bool {'
+  line
+  indent 'let w = read_u32(base_word + (bit_index >> 5u));'
+    line
+    'return ((w >> (bit_index & 31u)) & 1u) != 0u;'
+    line
+  '}'
+  line
+  line
+  'fn leaf_voxel_index(ijk: vec3<i32>) -> u32 {'
+  line
+  indent 'let lx = u32(ijk.x & 7);'
+    line
+    'let ly = u32(ijk.y & 7);'
+    line
+    'let lz = u32(ijk.z & 7);'
+    line
+    'return (lx << 6u) + (ly << 3u) + lz;'
+    line
+  '}'
+  line
+  line
+  'fn lower_tile_index(ijk: vec3<i32>) -> u32 {'
+  line
+  indent 'let lx = u32((ijk.x & 127) >> 3);'
+    line
+    'let ly = u32((ijk.y & 127) >> 3);'
+    line
+    'let lz = u32((ijk.z & 127) >> 3);'
+    line
+    'return (lx << 8u) + (ly << 4u) + lz;'
+    line
+  '}'
+  line
+  line
+  'fn upper_tile_index(ijk: vec3<i32>) -> u32 {'
+  line
+  indent 'let ux = u32((ijk.x & 4095) >> 7);'
+    line
+    'let uy = u32((ijk.y & 4095) >> 7);'
+    line
+    'let uz = u32((ijk.z & 4095) >> 7);'
+    line
+    'return (ux << 10u) + (uy << 5u) + uz;'
+    line
+  '}'
+  line
+  line
+  'fn decode_fp8_leaf_voxel(leaf_word: u32, voxel_idx: u32) -> f32 {'
+  line
+  indent 'let minimum = read_f32(leaf_word + 20u);'
+    line
+    'let quantum = read_f32(leaf_word + 21u);'
+    line
+    'let packed = read_u32(leaf_word + 24u + (voxel_idx >> 2u));'
+    line
+    'let shift = (voxel_idx & 3u) * 8u;'
+    line
+    'let code = (packed >> shift) & 255u;'
+    line
+    'return f32(code) * quantum + minimum;'
+    line
+  '}'
+  line
+  line
+  'fn sample_sparse_density(acc: ptr<function, VolumeAccessor>, ijk: vec3<i32>) -> vec2<f32> {'
+  line
+  indent 'let diff = (ijk.x ^ (*acc).key.x) | (ijk.y ^ (*acc).key.y) | (ijk.z ^ (*acc).key.z);'
+    line
+    'if ((*acc).leaf_valid != 0u && (diff & (~7)) == 0) {'
+    line
+    indent 'let vidx = leaf_voxel_index(ijk);'
+      line
+      'if (!test_bitmask_word((*acc).leaf_word + 4u, vidx)) { return vec2<f32>(0.0, 1.0); }'
+      line
+      'return vec2<f32>(decode_fp8_leaf_voxel((*acc).leaf_word, vidx), 1.0);'
+      line
+    '}'
+    line
+    '(*acc).key = ijk;'
+    line
+    '(*acc).leaf_valid = 0u;'
+    line
+    'let upper_base = u_vol.tree_offsets.z;'
+    line
+    'if (upper_base == 0u) { return vec2<f32>(0.0, 4096.0); }'
+    line
+    'let uidx = upper_tile_index(ijk);'
+    line
+    'if (!test_bitmask_word(upper_base + 1032u, uidx)) {'
+    line
+    indent 'let active_tile = test_bitmask_word(upper_base + 8u, uidx);'
+      line
+      'return vec2<f32>(select(0.0, 1.0, active_tile), 128.0);'
+      line
+    '}'
+    line
+    'let lower_rel = read_u32(upper_base + 2064u + uidx * 2u);'
+    line
+    'if (lower_rel == 0u) { return vec2<f32>(0.0, 128.0); }'
+    line
+    'let lower_word = upper_base + (lower_rel >> 2u);'
+    line
+    'let lidx = lower_tile_index(ijk);'
+    line
+    'if (!test_bitmask_word(lower_word + 136u, lidx)) {'
+    line
+    indent 'let active_tile = test_bitmask_word(lower_word + 8u, lidx);'
+      line
+      'return vec2<f32>(select(0.0, 1.0, active_tile), 8.0);'
+      line
+    '}'
+    line
+    'let leaf_rel = read_u32(lower_word + 264u + lidx * 2u);'
+    line
+    'if (leaf_rel == 0u) { return vec2<f32>(0.0, 8.0); }'
+    line
+    'let leaf_word = lower_word + (leaf_rel >> 2u);'
+    line
+    '(*acc).leaf_word = leaf_word;'
+    line
+    '(*acc).leaf_valid = 1u;'
+    line
+    'let vidx = leaf_voxel_index(ijk);'
+    line
+    'if (!test_bitmask_word(leaf_word + 4u, vidx)) { return vec2<f32>(0.0, 1.0); }'
+    line
+    'return vec2<f32>(decode_fp8_leaf_voxel(leaf_word, vidx), 1.0);'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_sparse_volume_hdda(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'if (gid.x >= u_vol.grid_dims_steps.x || gid.y >= u_vol.grid_dims_steps.y) { return; }'
+    line
+    'let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(u_vol.grid_dims_steps.x), f32(u_vol.grid_dims_steps.y));'
+    line
+    'let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);'
+    line
+    'let world_far = u_vol.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);'
+    line
+    'let ray_dir = normalize(world_far.xyz / max(abs(world_far.w), 1e-5) - u_vol.camera_origin.xyz);'
+    line
+    'let inv_dir = vec3<f32>(1.0) / select(ray_dir, vec3<f32>(1e-6), abs(ray_dir) < vec3<f32>(1e-6));'
+    line
+    'let t0 = (u_vol.bbox_min_voxel.xyz - u_vol.camera_origin.xyz) * inv_dir;'
+    line
+    'let t1 = (u_vol.bbox_max_sigma.xyz - u_vol.camera_origin.xyz) * inv_dir;'
+    line
+    'let tmin_v = min(t0, t1);'
+    line
+    'let tmax_v = max(t0, t1);'
+    line
+    'let t_enter = max(max(tmin_v.x, max(tmin_v.y, tmin_v.z)), 0.0);'
+    line
+    'let t_exit = min(tmax_v.x, min(tmax_v.y, tmax_v.z));'
+    line
+    'if (t_exit <= t_enter) {'
+    line
+    indent 'textureStore(t_volume_out, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));'
+      line
+      'return;'
+      line
+    '}'
+    line
+    'let voxel_size = max(u_vol.bbox_min_voxel.w, 0.005);'
+    line
+    'let sigma_t = max(u_vol.bbox_max_sigma.w, 0.01);'
+    line
+    'let density_scale = u_vol.sun_dir_density.w;'
+    line
+    'let max_steps = u_vol.grid_dims_steps.z;'
+    line
+    'var acc = VolumeAccessor(vec3<i32>(0), 0u, 0u, 0u, 0u, 0u, 0u);'
+    line
+    'var t = t_enter;'
+    line
+    'var trans = 1.0;'
+    line
+    'var scatter = vec3<f32>(0.0);'
+    line
+    'let cos_theta = dot(ray_dir, normalize(u_vol.sun_dir_density.xyz));'
+    line
+    'let phase_hg = 0.07957747 * (1.0 - 0.36) / pow(max(1.0 + 0.36 - 1.2 * cos_theta, 0.05), 1.5);'
+    line
+    'for (var s: u32 = 0u; s < max_steps; s = s + 1u) {'
+    line
+    indent 'if (t >= t_exit || trans < 0.01) { break; }'
+      line
+      'let pos = u_vol.camera_origin.xyz + ray_dir * t;'
+      line
+      'let ijk = vec3<i32>(floor((pos - u_vol.bbox_min_voxel.xyz) / voxel_size));'
+      line
+      'let sample = sample_sparse_density(&acc, ijk);'
+      line
+      'let stride_cells = max(sample.y, 1.0);'
+      line
+      'let ds = stride_cells * voxel_size;'
+      line
+      'let rho = max(sample.x, 0.0) * density_scale;'
+      line
+      'if (rho > 1e-4) {'
+      line
+      indent 'let ext = exp(-rho * sigma_t * ds);'
+        line
+        'let d_scatter = trans * (1.0 - ext) * (0.28 + 0.72 * clamp(phase_hg, 0.0, 2.5));'
+        line
+        'scatter = scatter + vec3<f32>(d_scatter * 0.96, d_scatter * 0.98, d_scatter * 1.02);'
+        line
+        'trans = trans * ext;'
+        line
+      '}'
+      line
+      't = t + ds;'
+      line
+    '}'
+    line
+    'textureStore(t_volume_out, vec2<i32>(gid.xy), vec4<f32>(scatter, trans));'
+    line
+  '}'
+  line
+
+task render-sparse-volume-hdda-wgsl
+  like text
+
+  back
+    lace sparse-volume-hdda-wgsl-template()

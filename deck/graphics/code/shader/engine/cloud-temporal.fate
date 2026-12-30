@@ -1,0 +1,849 @@
+# Declarative `lace` WGSL 64-section workgroup-shared cloud beam
+# skipper (`countTrailingZeros`), quarter-resolution Halton
+# checkerboard volumetric cloud marcher, and full-resolution
+# variance-clamped temporal resolve (`cs_cloud_march_quarter`,
+# `cs_cloud_temporal_resolve`).
+mark stable
+
+lace cloud-temporal-wgsl-template
+  mark braces, 2
+
+  'struct CloudTemporalUniform {'
+  line
+  indent 'inv_view_proj: mat4x4<f32>,'
+    line
+    'prev_view_proj: mat4x4<f32>,'
+    line
+    'cam_pos_time: vec4<f32>,'
+    line
+    'sun_dir_intensity: vec4<f32>,'
+    line
+    'sun_color_day: vec4<f32>,'
+    line
+    'fog_color_density: vec4<f32>,'
+    line
+    'dims_frame: vec4<u32>,'
+    line
+    'temporal_params: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_cloud: CloudTemporalUniform;'
+  line
+  '@group(0) @binding(1) var t_billow3d: texture_3d<f32>;'
+  line
+  '@group(0) @binding(2) var t_detail3d: texture_3d<f32>;'
+  line
+  '@group(0) @binding(3) var t_weather2d: texture_2d<f32>;'
+  line
+  '@group(0) @binding(4) var t_cirrus2d: texture_2d<f32>;'
+  line
+  '@group(0) @binding(5) var s_linear: sampler;'
+  line
+  '@group(0) @binding(6) var t_quarter_raw: texture_2d<f32>;'
+  line
+  '@group(0) @binding(7) var t_history_in: texture_2d<f32>;'
+  line
+  '@group(0) @binding(8) var t_quarter_out: texture_storage_2d<rgba16float, write>;'
+  line
+  '@group(0) @binding(9) var t_resolved_out: texture_storage_2d<rgba16float, write>;'
+  line
+  line
+  'var<workgroup> beam_mask: array<atomic<u32>, 2>;'
+  line
+  line
+  'var<private> sub_offsets: array<vec2<f32>, 4> = array<vec2<f32>, 4>('
+  line
+  indent 'vec2<f32>(0.25, 0.25),'
+    line
+    'vec2<f32>(0.75, 0.75),'
+    line
+    'vec2<f32>(0.75, 0.25),'
+    line
+    'vec2<f32>(0.25, 0.75)'
+    line
+  ');'
+  line
+  line
+  'fn cloud_reconstruct_ray(uv: vec2<f32>) -> vec3<f32> {'
+  line
+  indent 'let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);'
+    line
+    'let world_near = u_cloud.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);'
+    line
+    'let world_far = u_cloud.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);'
+    line
+    'let p_near = world_near.xyz / select(world_near.w, 1.0, abs(world_near.w) < 1e-6);'
+    line
+    'let p_far = world_far.xyz / select(world_far.w, 1.0, abs(world_far.w) < 1e-6);'
+    line
+    'return normalize(p_far - p_near);'
+    line
+  '}'
+  line
+  line
+  'fn cloud_hg_phase(cos_theta: f32, g: f32) -> f32 {'
+  line
+  indent 'let g2 = g * g;'
+    line
+    'let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);'
+    line
+    'return (1.0 - g2) / (12.566370614 * pow(denom, 1.5));'
+    line
+  '}'
+  line
+  line
+  'fn cloud_sample_weather(pos: vec3<f32>, time_sec: f32, h_norm: f32, mip_level: f32) -> vec4<f32> {'
+  line
+  indent 'let wind_xz = pos.xz + vec2<f32>(time_sec * 16.0 + h_norm * 240.0, time_sec * 7.5 + h_norm * 110.0);'
+    line
+    'let w_uv = fract(wind_xz * 0.000024);'
+    line
+    'return textureSampleLevel(t_weather2d, s_linear, w_uv, mip_level);'
+    line
+  '}'
+  line
+  line
+  'fn cloud_sample_density(pos: vec3<f32>, time_sec: f32, detail_weight: f32, mip_level: f32) -> vec2<f32> {'
+  line
+  indent 'let earth_r: f32 = 6371000.0;'
+    line
+    'let alt_m = length(pos + vec3<f32>(0.0, earth_r, 0.0)) - earth_r;'
+    line
+    'let h_norm = (alt_m - 2450.0) / 1550.0;'
+    line
+    'if (h_norm <= -0.02 || h_norm >= 1.05) {'
+    line
+    indent 'return vec2<f32>(0.0, 1.0);', line
+    '}'
+    line
+    'let h_clamped = clamp(h_norm, 0.0, 1.0);'
+    line
+    'let weather = cloud_sample_weather(pos, time_sec, h_clamped, mip_level);'
+    line
+    'let coverage = weather.x;'
+    line
+    'let dome_top = max(weather.y, 0.22);'
+    line
+    'let cloud_type = weather.z;'
+    line
+    'let moisture = weather.w;'
+    line
+    'if (coverage < 0.04 || h_norm > dome_top + 0.06) {'
+    line
+    indent 'return vec2<f32>(0.0, 1.0);', line
+    '}'
+    line
+    'let h_rel = clamp(h_norm / dome_top, 0.0, 1.0);'
+    line
+    'let base_grad = smoothstep(0.0, mix(0.12, 0.07, cloud_type), h_rel);'
+    line
+    'let top_grad = 1.0 - smoothstep(mix(0.42, 0.64, cloud_type), 0.96, h_rel);'
+    line
+    'let height_grad = base_grad * top_grad;'
+    line
+    'if (height_grad <= 0.001) {'
+    line
+    indent 'return vec2<f32>(0.0, 1.0);', line
+    '}'
+    line
+    'let wind_pos = pos + vec3<f32>(time_sec * 16.0 + h_clamped * 240.0, 0.0, time_sec * 7.5 + h_clamped * 110.0);'
+    line
+    'let uvw_base = fract(wind_pos * vec3<f32>(0.00034, 0.00052, 0.00034));'
+    line
+    'let billow_tap = textureSampleLevel(t_billow3d, s_linear, uvw_base, mip_level);'
+    line
+    'let shape_val = clamp(billow_tap.x * 0.54 + billow_tap.y * 0.30 + billow_tap.z * 0.16, 0.0, 1.0);'
+    line
+    'var crease_ao = billow_tap.w;'
+    line
+    'let shaped = shape_val * height_grad;'
+    line
+    'let cov_floor = 1.0 - coverage * 0.78;'
+    line
+    'var base_cloud = clamp((shaped - cov_floor) / max(1.0 - cov_floor, 0.08), 0.0, 1.0) * coverage;'
+    line
+    'if (base_cloud <= 0.002) {'
+    line
+    indent 'return vec2<f32>(0.0, crease_ao);', line
+    '}'
+    line
+    'if (detail_weight > 0.05) {'
+    line
+    indent 'let uvw_det = fract(wind_pos * 0.00185 + vec3<f32>(0.0, h_rel * 0.45, 0.0));'
+      line
+      'let det_tap = textureSampleLevel(t_detail3d, s_linear, uvw_det, mip_level);'
+      line
+      'let uvw_fine = fract(wind_pos * 0.00410 + vec3<f32>(0.17, h_rel * 0.78, 0.31));'
+      line
+      'let fine_tap = textureSampleLevel(t_detail3d, s_linear, uvw_fine, mip_level);'
+      line
+      'let det_fbm = det_tap.x * 0.46 + det_tap.y * 0.30 + det_tap.z * 0.14 + fine_tap.y * 0.10;'
+      line
+      'let det_combined = det_fbm * 0.84 + det_tap.w * 0.16;'
+      line
+      'let det_mod = mix(1.0 - det_combined, det_combined, clamp(h_rel * 0.48, 0.0, 1.0));'
+      line
+      'let erode_lo = det_mod * (0.58 * detail_weight);'
+      line
+      'base_cloud = clamp((base_cloud - erode_lo) / max(1.0 - erode_lo, 0.06), 0.0, 1.0);'
+      line
+      'crease_ao = clamp(crease_ao * (0.60 + det_fbm * 0.50), 0.0, 1.0);'
+      line
+    '}'
+    line
+    'let dens = smoothstep(0.04, 0.36, base_cloud) * 0.0125 * moisture;'
+    line
+    'return vec2<f32>(dens, crease_ao);'
+    line
+  '}'
+  line
+  line
+  'fn cloud_sample_shadow_density(pos: vec3<f32>, time_sec: f32, mip_level: f32, use_billow: f32) -> f32 {'
+  line
+  indent 'let earth_r: f32 = 6371000.0;'
+    line
+    'let alt_m = length(pos + vec3<f32>(0.0, earth_r, 0.0)) - earth_r;'
+    line
+    'let h_norm = (alt_m - 2450.0) / 1550.0;'
+    line
+    'if (h_norm <= 0.0 || h_norm >= 1.02) { return 0.0; }'
+    line
+    'let weather = cloud_sample_weather(pos, time_sec, h_norm, mip_level);'
+    line
+    'let coverage = weather.x;'
+    line
+    'let dome_top = max(weather.y, 0.22);'
+    line
+    'let cloud_type = weather.z;'
+    line
+    'let moisture = weather.w;'
+    line
+    'if (coverage < 0.04 || h_norm > dome_top) { return 0.0; }'
+    line
+    'let h_rel = clamp(h_norm / dome_top, 0.0, 1.0);'
+    line
+    'let height_grad = smoothstep(0.0, mix(0.12, 0.07, cloud_type), h_rel) * (1.0 - smoothstep(mix(0.42, 0.64, cloud_type), 0.96, h_rel));'
+    line
+    'var shape_val: f32 = 0.62;'
+    line
+    'if (use_billow > 0.5) {'
+    line
+    indent 'let wind_pos = pos + vec3<f32>(time_sec * 16.0 + h_norm * 240.0, 0.0, time_sec * 7.5 + h_norm * 110.0);'
+      line
+      'let uvw_base = fract(wind_pos * vec3<f32>(0.00034, 0.00052, 0.00034));'
+      line
+      'let billow_tap = textureSampleLevel(t_billow3d, s_linear, uvw_base, mip_level);'
+      line
+      'shape_val = clamp(billow_tap.x * 0.54 + billow_tap.y * 0.30 + billow_tap.z * 0.16, 0.0, 1.0);'
+      line
+    '}'
+    line
+    'let shaped = shape_val * height_grad;'
+    line
+    'let cov_floor = 1.0 - coverage * 0.78;'
+    line
+    'let base_cloud = clamp((shaped - cov_floor) / max(1.0 - cov_floor, 0.08), 0.0, 1.0) * coverage;'
+    line
+    'return smoothstep(0.04, 0.36, base_cloud) * 0.0125 * moisture;'
+    line
+  '}'
+  line
+  line
+  'fn cloud_section_start(sec_idx: u32, t0: f32, t1: f32) -> f32 {'
+  line
+  indent 'let f = f32(sec_idx) * (1.0 / 64.0);'
+    line
+    'return mix(t0, t1, f * f);'
+    line
+  '}'
+  line
+  line
+  'fn cloud_next_occupied_section(cur_sec: u32, mask_lo: u32, mask_hi: u32) -> u32 {'
+  line
+  indent 'if (cur_sec >= 64u) { return 64u; }'
+    line
+    'if (cur_sec < 32u) {'
+    line
+    indent 'let rem_lo = mask_lo >> cur_sec;'
+      line
+      'if (rem_lo != 0u) {'
+      line
+      indent 'return cur_sec + countTrailingZeros(rem_lo);', line
+      '}'
+      line
+      'if (mask_hi != 0u) {'
+      line
+      indent 'return 32u + countTrailingZeros(mask_hi);', line
+      '}'
+      line
+      'return 64u;'
+      line
+    '}'
+    line
+    'let rem_hi = mask_hi >> (cur_sec - 32u);'
+    line
+    'if (rem_hi != 0u) {'
+    line
+    indent 'return cur_sec + countTrailingZeros(rem_hi);', line
+    '}'
+    line
+    'return 64u;'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_cloud_march_quarter('
+  line
+  indent '@builtin(global_invocation_id) gid: vec3<u32>,'
+    line
+    '@builtin(local_invocation_id) lid: vec3<u32>,'
+    line
+    '@builtin(workgroup_id) wgid: vec3<u32>'
+    line
+  ') {'
+  line
+  indent 'let full_w = max(u_cloud.dims_frame.x, 1u);'
+    line
+    'let full_h = max(u_cloud.dims_frame.y, 1u);'
+    line
+    'let quarter_w = max(u_cloud.dims_frame.z, 1u);'
+    line
+    'let quarter_h = max(u_cloud.dims_frame.w, 1u);'
+    line
+    'let local_idx = lid.y * 8u + lid.x;'
+    line
+    'if (local_idx < 2u) {'
+    line
+    indent 'atomicStore(&beam_mask[local_idx], 0u);', line
+    '}'
+    line
+    'workgroupBarrier();'
+    line
+    'let cam_pos = u_cloud.cam_pos_time.xyz;'
+    line
+    'let time_sec = u_cloud.cam_pos_time.w;'
+    line
+    'let earth_r: f32 = 6371000.0;'
+    line
+    'let r_cam = earth_r + max(cam_pos.y, 0.0);'
+    line
+    'let r_bot = earth_r + 2450.0;'
+    line
+    'let r_top = earth_r + 4000.0;'
+    line
+    'let wg_uv = vec2<f32>(min((f32(wgid.x * 8u) + 4.0) / f32(quarter_w), 1.0), min((f32(wgid.y * 8u) + 4.0) / f32(quarter_h), 1.0));'
+    line
+    'let wg_raw_dir = cloud_reconstruct_ray(wg_uv);'
+    line
+    'let wg_top_uv = vec2<f32>(wg_uv.x, max((f32(wgid.y * 8u)) / f32(quarter_h), 0.0));'
+    line
+    'let wg_top_dir = cloud_reconstruct_ray(wg_top_uv);'
+    line
+    'let wg_dy = max(max(wg_raw_dir.y, wg_top_dir.y), 0.015);'
+    line
+    'let wg_dir = normalize(vec3<f32>(wg_raw_dir.x, wg_dy, wg_raw_dir.z));'
+    line
+    'let wg_dy2m1 = wg_dir.y * wg_dir.y - 1.0;'
+    line
+    'let wg_t0 = max(sqrt(max(r_cam * r_cam * wg_dy2m1 + r_bot * r_bot, 0.0)) - r_cam * wg_dir.y, 100.0);'
+    line
+    'let wg_t1 = min(sqrt(max(r_cam * r_cam * wg_dy2m1 + r_top * r_top, 0.0)) - r_cam * wg_dir.y, 95000.0);'
+    line
+    'if (max(wg_raw_dir.y, wg_top_dir.y) > 0.01 && wg_t1 > wg_t0) {'
+    line
+    indent 'let f0 = f32(local_idx) * (1.0 / 64.0);'
+      line
+      'let f1 = f32(local_idx + 1u) * (1.0 / 64.0);'
+      line
+      'let t_mid = mix(wg_t0, wg_t1, 0.5 * (f0 * f0 + f1 * f1));'
+      line
+      'let sec_pos = cam_pos + wg_dir * t_mid;'
+      line
+      'let sec_alt = length(sec_pos + vec3<f32>(0.0, earth_r, 0.0)) - earth_r;'
+      line
+      'let sec_h = (sec_alt - 2450.0) / 1550.0;'
+      line
+      'let cone_pad = clamp(t_mid * 0.000018, 0.05, 0.24);'
+      line
+      'let w_sec = cloud_sample_weather(sec_pos, time_sec, clamp(sec_h, 0.0, 1.0), 2.0);'
+      line
+      'let w_top = max(w_sec.y, 0.25);'
+      line
+      'if (w_sec.x >= 0.035 && sec_h - cone_pad <= w_top + 0.14 && sec_h + cone_pad >= -0.08) {'
+      line
+      indent 'atomicOr(&beam_mask[local_idx >> 5u], 1u << (local_idx & 31u));', line
+      '}'
+      line
+    '}'
+    line
+    'workgroupBarrier();'
+    line
+    'let mask_lo = atomicLoad(&beam_mask[0]);'
+    line
+    'let mask_hi = atomicLoad(&beam_mask[1]);'
+    line
+    'if (gid.x >= quarter_w || gid.y >= quarter_h) { return; }'
+    line
+    'let frame_idx = u32(max(u_cloud.temporal_params.x, 0.0));'
+    line
+    'let sub_off = sub_offsets[frame_idx & 3u];'
+    line
+    'let scale_x = f32(full_w) / f32(quarter_w);'
+    line
+    'let scale_y = f32(full_h) / f32(quarter_h);'
+    line
+    'let full_px = (f32(gid.x) + sub_off.x) * scale_x;'
+    line
+    'let full_py = (f32(gid.y) + sub_off.y) * scale_y;'
+    line
+    'let uv = vec2<f32>(full_px / f32(full_w), full_py / f32(full_h));'
+    line
+    'let dir = cloud_reconstruct_ray(uv);'
+    line
+    'let day_factor = clamp(u_cloud.sun_color_day.w, 0.0, 1.0);'
+    line
+    'if (dir.y <= 0.015 || day_factor <= 0.01) {'
+    line
+    indent 'textureStore(t_quarter_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0, 0.0, 0.0, 1.0));'
+      line
+      'return;'
+      line
+    '}'
+    line
+    'let dy = dir.y;'
+    line
+    'let sun_dir = normalize(u_cloud.sun_dir_intensity.xyz);'
+    line
+    'let day_sun_proj = dot(dir, sun_dir);'
+    line
+    'let r_cirrus = earth_r + 8200.0;'
+    line
+    'let t_cirrus = sqrt(max(r_cam * r_cam * (dy * dy - 1.0) + r_cirrus * r_cirrus, 0.0)) - r_cam * dy;'
+    line
+    'let cir_pos = cam_pos + dir * t_cirrus;'
+    line
+    'let cir_uv = fract(cir_pos.xz * 0.000032 + vec2<f32>(time_sec * 0.00022, time_sec * 0.00010));'
+    line
+    'let cir_tap = textureSampleLevel(t_cirrus2d, s_linear, cir_uv, 0.0);'
+    line
+    'let cir_slant = clamp(0.32 / max(dy, 0.08), 0.65, 2.2);'
+    line
+    'let cir_mie = 0.75 + min(cloud_hg_phase(day_sun_proj, 0.72) * 3.2, 1.4);'
+    line
+    'let cir_fiber = smoothstep(0.24, 0.86, clamp(cir_tap.x * 0.74 + cir_tap.y * 0.36, 0.0, 1.0)) * cir_tap.z;'
+    line
+    'let cir_wisp = clamp(cir_fiber * cir_slant, 0.0, 1.0) * smoothstep(0.03, 0.22, dy) * exp(-t_cirrus * 0.000014);'
+    line
+    'let cir_col = u_cloud.sun_color_day.rgb * (1.28 * cir_mie) + vec3<f32>(0.68, 0.80, 0.96);'
+    line
+    'let cir_alpha = clamp(cir_wisp * 0.16, 0.0, 0.24);'
+    line
+    'let r_cam2 = r_cam * r_cam;'
+    line
+    'let dy2m1 = dy * dy - 1.0;'
+    line
+    'let t_cloud0 = max(sqrt(max(r_cam2 * dy2m1 + r_bot * r_bot, 0.0)) - r_cam * dy, 100.0);'
+    line
+    'let t_cloud1 = min(sqrt(max(r_cam2 * dy2m1 + r_top * r_top, 0.0)) - r_cam * dy, 95000.0);'
+    line
+    'var c_trans: f32 = 1.0;'
+    line
+    'var c_light = vec3<f32>(0.0);'
+    line
+    'var c_depth_sum: f32 = 0.0;'
+    line
+    'var c_weight_sum: f32 = 0.0;'
+    line
+    'let first_sec = cloud_next_occupied_section(0u, mask_lo, mask_hi);'
+    line
+    'if (first_sec < 64u && t_cloud1 > t_cloud0) {'
+    line
+    indent 'let t_beam_start = max(t_cloud0, cloud_section_start(first_sec, wg_t0, wg_t1));'
+      line
+      'var t_cloud = t_beam_start;'
+      line
+      'var t_lo = t_beam_start;'
+      line
+      'var was_outside: f32 = 1.0;'
+      line
+      'var in_cloud_step: f32 = 60.0;'
+      line
+      'var last_lit_t: f32 = -10000.0;'
+      line
+      'var cached_sun = vec3<f32>(0.0);'
+      line
+      'var cached_amb = vec3<f32>(0.0);'
+      line
+      'let hg_fwd0 = cloud_hg_phase(day_sun_proj, 0.82);'
+      line
+      'let hg_back0 = cloud_hg_phase(day_sun_proj, -0.22);'
+      line
+      'let phase0 = min(mix(hg_back0, hg_fwd0, 0.62) * 5.2, 2.4);'
+      line
+      'let hg_fwd1 = cloud_hg_phase(day_sun_proj, 0.45);'
+      line
+      'let hg_back1 = cloud_hg_phase(day_sun_proj, -0.12);'
+      line
+      'let phase1 = mix(hg_back1, hg_fwd1, 0.62) * 5.2;'
+      line
+      'let c_sun_col = u_cloud.sun_color_day.rgb * 2.95;'
+      line
+      'let sunset_warm = 1.0 - smoothstep(0.04, 0.32, sun_dir.y);'
+      line
+      'let c_sky_top = mix(vec3<f32>(0.66, 0.82, 1.06), vec3<f32>(0.96, 0.66, 0.56), sunset_warm);'
+      line
+      'let c_sky_bot = mix(vec3<f32>(0.36, 0.48, 0.70), vec3<f32>(0.28, 0.24, 0.38), sunset_warm);'
+      line
+      'for (var ci: i32 = 0; ci < 48; ci = ci + 1) {'
+      line
+      indent 'if (t_cloud >= t_cloud1 || c_trans < 0.02) { break; }'
+        line
+        'if (was_outside > 0.5 && wg_t1 > wg_t0) {'
+        line
+        indent 'let norm_t = clamp((t_cloud - wg_t0) / max(wg_t1 - wg_t0, 1.0), 0.0, 0.9999);'
+          line
+          'let cur_sec = min(u32(sqrt(norm_t) * 64.0), 63u);'
+          line
+          'let next_sec = cloud_next_occupied_section(cur_sec, mask_lo, mask_hi);'
+          line
+          'if (next_sec >= 64u) { break; }'
+          line
+          'if (next_sec > cur_sec) {'
+          line
+          indent 'let jump_t = cloud_section_start(next_sec, wg_t0, wg_t1);'
+            line
+            'if (jump_t > t_cloud) {'
+            line
+            indent 't_lo = t_cloud;'
+              line
+              't_cloud = jump_t;'
+              line
+              'if (t_cloud >= t_cloud1) { break; }'
+              line
+            '}'
+            line
+          '}'
+          line
+        '}'
+        line
+        'let spent = f32(ci) * (1.0 / 48.0);'
+        line
+        'let base_step = max(48.0, t_cloud * 0.0085);'
+        line
+        'let hurry = base_step * (1.0 + 3.2 * spent * spent);'
+        line
+        'let steps_left = max(42.0 - f32(ci), 1.0);'
+        line
+        'let reach = t_cloud * (pow(t_cloud1 / max(t_cloud, 100.0), 1.0 / steps_left) - 1.0);'
+        line
+        'let step_air = max(hurry, reach * smoothstep(0.55, 0.88, spent));'
+        line
+        'var c_pos = cam_pos + dir * t_cloud;'
+        line
+        'let alt_cur = length(c_pos + vec3<f32>(0.0, earth_r, 0.0)) - earth_r;'
+        line
+        'let h_cur = (alt_cur - 2450.0) / 1550.0;'
+        line
+        'let mip_lod = clamp(log2(max(t_cloud * 0.00018, 1.0)), 0.0, 3.0);'
+        line
+        'let w_pre = cloud_sample_weather(c_pos, time_sec, clamp(h_cur, 0.0, 1.0), mip_lod);'
+        line
+        'let w_cov = w_pre.x;'
+        line
+        'let w_dome_top = max(w_pre.y, 0.25);'
+        line
+        'if (w_cov < 0.04 || h_cur > w_dome_top + 0.04 || h_cur < -0.01) {'
+        line
+        indent 't_lo = t_cloud;'
+          line
+          'was_outside = 1.0;'
+          line
+          't_cloud = t_cloud + step_air * 1.65;'
+          line
+          'continue;'
+          line
+        '}'
+        line
+        'let c_det_w = 1.0 - smoothstep(32000.0, 88000.0, t_cloud);'
+        line
+        'var c_field = cloud_sample_density(c_pos, time_sec, c_det_w, mip_lod);'
+        line
+        'var c_dens = c_field.x;'
+        line
+        'var c_crease = c_field.y;'
+        line
+        'if (c_dens <= 0.00001) {'
+        line
+        indent 't_lo = t_cloud;'
+          line
+          'was_outside = 1.0;'
+          line
+          't_cloud = t_cloud + step_air * 1.35;'
+          line
+          'continue;'
+          line
+        '}'
+        line
+        'if (was_outside > 0.5) {'
+        line
+        indent 'if (t_cloud - t_lo > base_step * 1.15) {'
+          line
+          indent 'var t_a = t_lo;'
+            line
+            'var t_b = t_cloud;'
+            line
+            'var d_a: f32 = -0.0008;'
+            line
+            'var d_b = c_dens;'
+            line
+            'for (var ri: i32 = 0; ri < 3; ri = ri + 1) {'
+            line
+            indent 'let sec_frac = clamp(-d_a / max(d_b - d_a, 1e-5), 0.15, 0.85);'
+              line
+              'let t_mid = select(0.5 * (t_a + t_b), mix(t_a, t_b, sec_frac), ri == 1);'
+              line
+              'let mid_pos = cam_pos + dir * t_mid;'
+              line
+              'let mid_field = cloud_sample_density(mid_pos, time_sec, c_det_w, mip_lod);'
+              line
+              'if (mid_field.x > 0.00001) {'
+              line
+              indent 't_b = t_mid;'
+                line
+                'd_b = mid_field.x;'
+                line
+                'c_field = mid_field;'
+                line
+              '} else {'
+              line
+              indent 't_a = t_mid;'
+                line
+                'd_a = -0.0008;'
+                line
+              '}'
+              line
+            '}'
+            line
+            't_cloud = t_b;'
+            line
+            'c_pos = cam_pos + dir * t_cloud;'
+            line
+            'c_dens = c_field.x;'
+            line
+            'c_crease = c_field.y;'
+            line
+            'in_cloud_step = max(base_step * 0.38, 26.0);'
+            line
+            'was_outside = 0.0;'
+            line
+            'last_lit_t = -10000.0;'
+            line
+          '} else {'
+          line
+          indent 'in_cloud_step = max(base_step * 0.44, 30.0);'
+            line
+            'was_outside = 0.0;'
+            line
+            'last_lit_t = -10000.0;'
+            line
+          '}'
+          line
+        '}'
+        line
+        'let lit_interval = max(in_cloud_step * 1.25, 75.0 + 140.0 * (1.0 - c_trans));'
+        line
+        'if (last_lit_t < -1000.0 || (c_trans > 0.25 && t_cloud - last_lit_t > lit_interval)) {'
+        line
+        indent 'last_lit_t = t_cloud;'
+          line
+          'var sun_od: f32 = 0.0;'
+          line
+          'sun_od = sun_od + cloud_sample_shadow_density(c_pos + sun_dir * 60.0, time_sec, mip_lod + 0.5, 1.0) * 95.0;'
+          line
+          'sun_od = sun_od + cloud_sample_shadow_density(c_pos + sun_dir * 165.0, time_sec, mip_lod + 1.0, 1.0) * 175.0;'
+          line
+          'sun_od = sun_od + cloud_sample_shadow_density(c_pos + sun_dir * 380.0, time_sec, mip_lod + 1.5, 0.0) * 320.0;'
+          line
+          'sun_od = sun_od + cloud_sample_shadow_density(c_pos + sun_dir * 860.0, time_sec, mip_lod + 2.0, 0.0) * 580.0;'
+          line
+          'let beer0 = exp(-sun_od * 1.35);'
+          line
+          'let beer1 = exp(-sun_od * 0.34);'
+          line
+          'let beer2 = exp(-sun_od * 0.09);'
+          line
+          'let powder = 1.0 - 0.58 * exp(-c_dens * 1100.0);'
+          line
+          'let build_up = powder * (0.54 + 0.46 * c_crease);'
+          line
+          'let diffusion = (2.85 * build_up) / (1.0 + 0.15 * sun_od);'
+          line
+          'let scat_total = beer0 * phase0 + beer1 * 0.48 * phase1 + beer2 * 0.20 + diffusion * 0.18;'
+          line
+          'cached_sun = c_sun_col * scat_total;'
+          line
+          'let alt_step = length(c_pos + vec3<f32>(0.0, earth_r, 0.0)) - earth_r;'
+          line
+          'let h_lit = clamp((alt_step - 2450.0) / 1550.0, 0.0, 1.0);'
+          line
+          'cached_amb = mix(c_sky_bot, c_sky_top, h_lit) * (0.28 + h_lit * 0.72) * (0.56 + 0.44 * c_crease);'
+          line
+        '}'
+        line
+        'let step_ds = min(in_cloud_step, max(t_cloud1 - t_cloud, 1.0));'
+        line
+        'let sigma = max(c_dens, 1e-6);'
+        line
+        'let step_t = exp(-sigma * step_ds);'
+        line
+        'let step_a = c_trans * (1.0 - step_t);'
+        line
+        'c_light = c_light + step_a * (cached_sun + cached_amb);'
+        line
+        'c_depth_sum = c_depth_sum + step_a * t_cloud;'
+        line
+        'c_weight_sum = c_weight_sum + step_a;'
+        line
+        'c_trans = c_trans * step_t;'
+        line
+        'if (c_trans < 0.02) { break; }'
+        line
+        't_lo = t_cloud;'
+        line
+        't_cloud = t_cloud + step_ds;'
+        line
+        'in_cloud_step = min(in_cloud_step * 1.12, max(step_air * 0.95, 92.0));'
+        line
+      '}'
+      line
+    '}'
+    line
+    'if (c_trans < 0.02) {'
+    line
+    indent 'c_light = c_light / max(1.0 - c_trans, 1e-4);'
+      line
+      'c_trans = 0.0;'
+      line
+    '}'
+    line
+    'let avg_t = c_depth_sum / max(c_weight_sum, 1e-4);'
+    line
+    'let dist_keep = 1.0 - smoothstep(72000.0, 95000.0, avg_t);'
+    line
+    'let atmo_fade = exp(-avg_t * 0.000014);'
+    line
+    'let c_horizon_fade = smoothstep(0.015, 0.095, dy) * atmo_fade * dist_keep;'
+    line
+    'let c_alpha = (1.0 - c_trans) * c_horizon_fade;'
+    line
+    'let c_col_premul = c_light * c_horizon_fade;'
+    line
+    'let combined_rgb = c_col_premul + (cir_col * cir_alpha) * (1.0 - c_alpha);'
+    line
+    'let combined_trans = clamp((1.0 - c_alpha) * (1.0 - cir_alpha), 0.0, 1.0);'
+    line
+    'textureStore(t_quarter_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(combined_rgb, combined_trans));'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_cloud_temporal_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let full_w = max(u_cloud.dims_frame.x, 1u);'
+    line
+    'let full_h = max(u_cloud.dims_frame.y, 1u);'
+    line
+    'let quarter_w = max(u_cloud.dims_frame.z, 1u);'
+    line
+    'let quarter_h = max(u_cloud.dims_frame.w, 1u);'
+    line
+    'if (gid.x >= full_w || gid.y >= full_h) { return; }'
+    line
+    'let uv = vec2<f32>((f32(gid.x) + 0.5) / f32(full_w), (f32(gid.y) + 0.5) / f32(full_h));'
+    line
+    'let cur_cloud = textureSampleLevel(t_quarter_raw, s_linear, uv, 0.0);'
+    line
+    'let qx = i32(min(u32(f32(gid.x) * f32(quarter_w) / f32(full_w)), quarter_w - 1u));'
+    line
+    'let qy = i32(min(u32(f32(gid.y) * f32(quarter_h) / f32(full_h)), quarter_h - 1u));'
+    line
+    'var m1 = vec4<f32>(0.0);'
+    line
+    'var m2 = vec4<f32>(0.0);'
+    line
+    'var box_min = vec4<f32>(1e9);'
+    line
+    'var box_max = vec4<f32>(-1e9);'
+    line
+    'for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {'
+    line
+    indent 'let sy = clamp(qy + oy, 0, i32(quarter_h) - 1);'
+      line
+      'for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {'
+      line
+      indent 'let sx = clamp(qx + ox, 0, i32(quarter_w) - 1);'
+        line
+        'let s = textureLoad(t_quarter_raw, vec2<i32>(sx, sy), 0);'
+        line
+        'm1 = m1 + s;'
+        line
+        'm2 = m2 + s * s;'
+        line
+        'box_min = min(box_min, s);'
+        line
+        'box_max = max(box_max, s);'
+        line
+      '}'
+      line
+    '}'
+    line
+    'let mean = m1 * (1.0 / 9.0);'
+    line
+    'let variance = max(m2 * (1.0 / 9.0) - mean * mean, vec4<f32>(0.0));'
+    line
+    'let sigma = sqrt(variance);'
+    line
+    'let clamp_lo = max(box_min, mean - sigma * 1.35);'
+    line
+    'let clamp_hi = min(box_max, mean + sigma * 1.35);'
+    line
+    'let dir = cloud_reconstruct_ray(uv);'
+    line
+    'let far_world = u_cloud.cam_pos_time.xyz + dir * 40000.0;'
+    line
+    'let prev_clip = u_cloud.prev_view_proj * vec4<f32>(far_world, 1.0);'
+    line
+    'let safe_w = select(prev_clip.w, 1.0, abs(prev_clip.w) < 1e-6);'
+    line
+    'let prev_ndc = prev_clip.xy / safe_w;'
+    line
+    'let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);'
+    line
+    'let valid_history = prev_clip.w > 0.0 && prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0 && u_cloud.temporal_params.z < 0.5;'
+    line
+    'let history_raw = textureSampleLevel(t_history_in, s_linear, clamp(prev_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);'
+    line
+    'let history_clamped = clamp(history_raw, clamp_lo, clamp_hi);'
+    line
+    'let blend_alpha = select(0.0, clamp(u_cloud.temporal_params.y, 0.0, 0.94), valid_history);'
+    line
+    'let resolved = mix(cur_cloud, history_clamped, blend_alpha);'
+    line
+    'textureStore(t_resolved_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(max(resolved.rgb, vec3<f32>(0.0)), clamp(resolved.a, 0.0, 1.0)));'
+    line
+  '}'
+  line
+
+# Emit the Naga-valid WGSL 64-section beam-skipping volumetric cloud
+# quarter-resolution marcher and temporal resolver.
+task render-cloud-temporal-wgsl
+  like text
+
+  back
+    lace cloud-temporal-wgsl-template()

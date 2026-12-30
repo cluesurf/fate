@@ -4,12 +4,15 @@ include!(concat!(env!("OUT_DIR"), "/fate_world_engine.rs"));
 mod assets;
 mod audit;
 mod bvh;
+mod environment_kernels;
+mod human_verify;
 mod hybrid_realtime;
 mod ibl;
 mod live_daemon;
 mod metal_rt;
 mod oidn_ffi;
 mod path_tracer;
+mod pmtiles;
 mod reference_lab;
 mod render_graph;
 mod renderer_2d;
@@ -167,18 +170,32 @@ impl InteractiveApp {
         .context("Requesting window-compatible GPU adapter")?;
 
         let adapter_limits = adapter.limits();
-        let required_limits = wgpu::Limits {
+        let has_ray_query = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let required_features = if has_ray_query {
+            wgpu::Features::EXPERIMENTAL_RAY_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
+        let experimental_features = if has_ray_query {
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        };
+        let mut required_limits = wgpu::Limits {
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             max_buffer_size: adapter_limits.max_buffer_size,
             max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
             max_texture_array_layers: adapter_limits.max_texture_array_layers,
             ..wgpu::Limits::default()
         };
+        if has_ray_query {
+            required_limits = required_limits.using_acceleration_structure_values(adapter_limits);
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("cluesurf.engine.window_device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))?;
@@ -450,6 +467,12 @@ fn main() -> Result<()> {
         let defaults = DefaultTextures::new(&device, &queue);
         let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
         let scene = WorldScene::from_manifest(&device, &queue, &renderer_3d.material_bgl, &defaults, &manifest)?;
+        let human_pipelines = human_verify::verify_human_shaders_on_device(&device)?;
+        let shasta_map = resolve_shasta_mapterhorn_summary(41.4092, -122.1949, 14);
+        println!(
+            "wave2 verified: {} human Slang compute pipelines on Metal-3 | Mapterhorn Shasta z{} -> {} ({})",
+            human_pipelines, shasta_map.zoom, shasta_map.terrain_archive_name, shasta_map.attribution_summary
+        );
 
         if let Some(ref audit_dir) = audit_directory {
             audit::run_visual_audit(&device, &queue, &renderer_3d, &mut renderer_2d, &ibl, &scene, &presets, &keyframes, audit_dir, width, height)?;

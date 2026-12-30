@@ -1,0 +1,456 @@
+# Pure-Fate per-frame GPU pass uniform and workgroup dispatch
+# planner for `@fate/graphics`. Replaces Rust uniform math in
+# `renderer_3d.rs` for Halton-(2,3) TAA jitter and inverse
+# view-projection, quarter-resolution temporal cloud marching,
+# 4x4 dual-surface Light Points placement/smoothing/resolve, 4m
+# world-locked Cascade 0 shadow caching, and ceiling workgroup
+# dispatch counts.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/render/camera-math
+  find build-texel-snapped-shadow-matrix
+
+load @fate/graphics/render/renderer-3d-plan
+  find invert-matrix-4
+
+load @fate/graphics/render/temporal-upscale-plan
+  find halton-jitter-2d
+
+# Per-frame Halton-(2,3) Temporal Anti-Aliasing uniform and
+# dispatch plan matching `TaaUniform` in `taa-resolve.fate`.
+form taa-jitter-frame-plan
+  link jitter-x, like float
+  link jitter-y, like float
+  link jittered-view-projection, like list float
+  link inverse-jittered-view-projection, like list float
+  link previous-view-projection, like list float
+  link history-weight, like float
+  link reset-flag, like float
+  link clamp-gamma, like float
+  link light-point-ambient-occlusion-strength, like float
+  link workgroup-x, like number
+  link workgroup-y, like number
+
+# Per-frame quarter-resolution volumetric cloud marching and
+# full-resolution temporal resolve dispatch plan matching
+# `CloudTemporalUniform` in `cloud-temporal.fate`.
+form cloud-temporal-frame-plan
+  link render-width, like number
+  link render-height, like number
+  link quarter-width, like number
+  link quarter-height, like number
+  link sub-frame-phase, like number
+  link temporal-blend-alpha, like float
+  link reset-flag, like float
+  link march-workgroup-x, like number
+  link march-workgroup-y, like number
+  link resolve-workgroup-x, like number
+  link resolve-workgroup-y, like number
+
+# Per-frame 4x4 dual-surface Light Points grid and dispatch plan
+# matching `LightPointsUniform` in `light-points.fate`.
+form light-points-frame-plan
+  link render-width, like number
+  link render-height, like number
+  link grid-width, like number
+  link grid-height, like number
+  link record-count, like number
+  link place-workgroup-x, like number
+  link place-workgroup-y, like number
+  link smooth-workgroup-x, like number
+  link smooth-workgroup-y, like number
+  link resolve-workgroup-x, like number
+  link resolve-workgroup-y, like number
+
+# Per-frame 4m-quantized world-locked Cascade 0 shadow cache
+# key, anchor coordinates, refresh decision, and snapped light
+# view-projection matrix (populated when `should-refresh` is
+# true).
+form cascade-0-cache-plan
+  link cell-x, like number
+  link cell-z, like number
+  link anchor-x, like float
+  link anchor-z, like float
+  link should-refresh, like boolean
+  link light-view-projection, like list float
+
+task maximum-dispatch-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task make-empty-matrix-4, mark private
+  like list float
+
+  flex entries, like list float
+    make list
+
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, 16)
+    entries.push(0.0)
+
+    save entry-index, add(entry-index, 1)
+
+  back entries
+
+task copy-matrix-4, mark private
+  take source-columns, like list float
+  like list float
+
+  case is-below(source-columns.length, 16)
+    back make-empty-matrix-4()
+
+  flex copied, like list float
+    make list
+
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, 16)
+    copied.push(source-columns.get(entry-index))
+
+    save entry-index, add(entry-index, 1)
+
+  back copied
+
+task apply-clip-space-jitter-to-view-projection, mark private
+  take unjittered-view-projection, like list float
+  take jitter-x, like float
+  take jitter-y, like float
+  take render-width, like number
+  take render-height, like number
+  like list float
+
+  case is-below(unjittered-view-projection.length, 16)
+    back make-empty-matrix-4()
+
+  firm safe-width, to-decimal(maximum-dispatch-number(render-width, 1))
+  firm safe-height, to-decimal(maximum-dispatch-number(render-height, 1))
+  firm shift-x, divide(multiply(2.0, jitter-x), safe-width)
+
+  firm shift-y
+    subtract(0.0, divide(multiply(2.0, jitter-y), safe-height))
+
+  flex jittered, like list float
+    make list
+
+  # Left-multiply `unjittered-view-projection` by clip-space
+  # translation `J(shift-x, shift-y)`: for each column
+  # `[v0, v1, v2, v3]^T`,
+  # `J * v = [v0 + shift-x * v3, v1 + shift-y * v3, v2, v3]^T`.
+  flex column-index, 0
+
+  walk case, is-below(column-index, 4)
+    firm offset, multiply(column-index, 4)
+    firm entry-0, unjittered-view-projection.get(offset)
+    firm entry-1, unjittered-view-projection.get(add(offset, 1))
+    firm entry-2, unjittered-view-projection.get(add(offset, 2))
+    firm entry-3, unjittered-view-projection.get(add(offset, 3))
+
+    jittered.push(add(entry-0, multiply(shift-x, entry-3)))
+    jittered.push(add(entry-1, multiply(shift-y, entry-3)))
+    jittered.push(entry-2)
+    jittered.push(entry-3)
+
+    save column-index, add(column-index, 1)
+
+  back jittered
+
+# Compute integer ceiling workgroup dispatch count
+# `ceil(item-count / group-size)`, returning `0` when
+# `item-count <= 0`.
+task compute-workgroup-dispatch
+  take item-count, like number
+  take group-size, like number
+  like number
+
+  case is-maximum(item-count, 0)
+    back 0
+
+  firm safe-group, maximum-dispatch-number(group-size, 1)
+  back divide(add(item-count, subtract(safe-group, 1)), safe-group)
+
+# Compute one complete Halton-(2,3) TAA jitter frame plan:
+# sub-pixel jitter offset in `[-0.5, 0.5]`, clip-space jittered
+# view-projection matrix, exact inverse jittered
+# view-projection, history blend weight (`0.88` steady-state,
+# `0.0` on cut or frame 0), variance-clip gamma (`1.25`), Light
+# Points contact ambient-occlusion strength (`0.34`), and 8x8
+# dispatch counts.
+task plan-taa-jitter-frame
+  take frame-index, like number
+  take render-width, like number
+  take render-height, like number
+  take unjittered-view-projection, like list float
+  take previous-view-projection, like list float
+  take camera-cut, like boolean
+  like taa-jitter-frame-plan
+
+  firm safe-width, maximum-dispatch-number(render-width, 1)
+  firm safe-height, maximum-dispatch-number(render-height, 1)
+
+  firm jitter
+    halton-jitter-2d
+      bind frame-index
+      bind jitter-scale, 1.0
+
+  firm jittered-view-projection
+    apply-clip-space-jitter-to-view-projection
+      bind unjittered-view-projection
+      bind jitter-x, jitter.offset-x
+      bind jitter-y, jitter.offset-y
+      bind render-width, safe-width
+      bind render-height, safe-height
+
+  firm inverse-jittered-view-projection
+    invert-matrix-4(jittered-view-projection)
+
+  firm should-reset, or(camera-cut, is-maximum(frame-index, 0))
+
+  flex history-weight, 0.88
+  flex reset-flag, 0.0
+
+  case should-reset
+    save history-weight, 0.0
+    save reset-flag, 1.0
+
+  flex safe-previous, copy-matrix-4(previous-view-projection)
+
+  case
+    or
+      should-reset
+      is-below(previous-view-projection.length, 16)
+
+    save safe-previous, copy-matrix-4(unjittered-view-projection)
+
+  firm workgroup-x
+    compute-workgroup-dispatch
+      bind item-count, safe-width
+      bind group-size, 8
+
+  firm workgroup-y
+    compute-workgroup-dispatch
+      bind item-count, safe-height
+      bind group-size, 8
+
+  back
+    make taa-jitter-frame-plan
+      bind jitter-x, jitter.offset-x
+      bind jitter-y, jitter.offset-y
+      bind jittered-view-projection
+      bind inverse-jittered-view-projection
+      bind previous-view-projection, safe-previous
+      bind history-weight
+      bind reset-flag
+      bind clamp-gamma, 1.25
+      bind light-point-ambient-occlusion-strength, 0.34
+      bind workgroup-x
+      bind workgroup-y
+
+# Compute quarter-resolution volumetric cloud marching and
+# full-resolution temporal resolve dimensions, 8x8 workgroup
+# counts, 4-phase checkerboard index, and temporal blend alpha
+# (`0.84` steady-state, `0.0` on cut or frame 0).
+task plan-cloud-temporal-frame
+  take frame-index, like number
+  take render-width, like number
+  take render-height, like number
+  take camera-cut, like boolean
+  like cloud-temporal-frame-plan
+
+  firm safe-width, maximum-dispatch-number(render-width, 1)
+  firm safe-height, maximum-dispatch-number(render-height, 1)
+
+  firm quarter-width
+    maximum-dispatch-number(divide(add(safe-width, 1), 2), 1)
+
+  firm quarter-height
+    maximum-dispatch-number(divide(add(safe-height, 1), 2), 1)
+
+  flex sub-frame-phase, modulo(frame-index, 4)
+
+  case is-below(sub-frame-phase, 0)
+    save sub-frame-phase, add(sub-frame-phase, 4)
+
+  firm should-reset, or(camera-cut, is-maximum(frame-index, 0))
+
+  flex temporal-blend-alpha, 0.84
+  flex reset-flag, 0.0
+
+  case should-reset
+    save temporal-blend-alpha, 0.0
+    save reset-flag, 1.0
+
+  firm march-workgroup-x
+    compute-workgroup-dispatch
+      bind item-count, quarter-width
+      bind group-size, 8
+
+  firm march-workgroup-y
+    compute-workgroup-dispatch
+      bind item-count, quarter-height
+      bind group-size, 8
+
+  firm resolve-workgroup-x
+    compute-workgroup-dispatch
+      bind item-count, safe-width
+      bind group-size, 8
+
+  firm resolve-workgroup-y
+    compute-workgroup-dispatch
+      bind item-count, safe-height
+      bind group-size, 8
+
+  back
+    make cloud-temporal-frame-plan
+      bind render-width, safe-width
+      bind render-height, safe-height
+      bind quarter-width
+      bind quarter-height
+      bind sub-frame-phase
+      bind temporal-blend-alpha
+      bind reset-flag
+      bind march-workgroup-x
+      bind march-workgroup-y
+      bind resolve-workgroup-x
+      bind resolve-workgroup-y
+
+# Compute the 4x4 dual-surface Light Points tile grid
+# (`grid-width`, `grid-height`, `2 * grid-width * grid-height`
+# records) and exact 8x8 workgroup dispatches for
+# `cs_light_points_place`, `cs_light_points_smooth`, and
+# `cs_light_points_resolve`.
+task plan-light-points-frame
+  take render-width, like number
+  take render-height, like number
+  like light-points-frame-plan
+
+  firm safe-width, maximum-dispatch-number(render-width, 1)
+  firm safe-height, maximum-dispatch-number(render-height, 1)
+
+  firm grid-width
+    compute-workgroup-dispatch
+      bind item-count, safe-width
+      bind group-size, 4
+
+  firm grid-height
+    compute-workgroup-dispatch
+      bind item-count, safe-height
+      bind group-size, 4
+
+  firm record-count, multiply(multiply(grid-width, grid-height), 2)
+
+  firm place-workgroup-x
+    compute-workgroup-dispatch
+      bind item-count, grid-width
+      bind group-size, 8
+
+  firm place-workgroup-y
+    compute-workgroup-dispatch
+      bind item-count, grid-height
+      bind group-size, 8
+
+  firm resolve-workgroup-x
+    compute-workgroup-dispatch
+      bind item-count, safe-width
+      bind group-size, 8
+
+  firm resolve-workgroup-y
+    compute-workgroup-dispatch
+      bind item-count, safe-height
+      bind group-size, 8
+
+  back
+    make light-points-frame-plan
+      bind render-width, safe-width
+      bind render-height, safe-height
+      bind grid-width
+      bind grid-height
+      bind record-count
+      bind place-workgroup-x
+      bind place-workgroup-y
+      bind smooth-workgroup-x, place-workgroup-x
+      bind smooth-workgroup-y, place-workgroup-y
+      bind resolve-workgroup-x
+      bind resolve-workgroup-y
+
+# Compute the 4m world-locked Cascade 0 shadow cache cell,
+# anchor coordinates, invalidation decision (cell move, sun L1
+# drift `>= 0.0001`, invalid cache, or far-cascade refresh), and
+# texel-snapped `34.0m` / `2048x2048` light view-projection
+# matrix on cache miss, matching `renderer_3d.rs`.
+task plan-cascade-0-cache-anchor
+  take camera-x, like float
+  take camera-z, like float
+  take sun-x, like float
+  take sun-y, like float
+  take sun-z, like float
+  take previous-cell-x, like number
+  take previous-cell-z, like number
+  take previous-sun-x, like float
+  take previous-sun-y, like float
+  take previous-sun-z, like float
+  take cache-valid, like boolean
+  take refresh-far-cascade, like boolean
+  like cascade-0-cache-plan
+
+  firm cell-x, to-number(round(divide(camera-x, 4.0)))
+  firm cell-z, to-number(round(divide(camera-z, 4.0)))
+  firm anchor-x, multiply(to-decimal(cell-x), 4.0)
+  firm anchor-z, multiply(to-decimal(cell-z), 4.0)
+
+  firm sun-drift
+    add
+      add absolute(subtract(previous-sun-x, sun-x))
+        absolute(subtract(previous-sun-y, sun-y))
+      absolute(subtract(previous-sun-z, sun-z))
+
+  firm sun-unchanged, is-below(sun-drift, 0.0001)
+
+  firm cache-hit
+    and
+      cache-valid
+      is-same(cell-x, previous-cell-x)
+      is-same(cell-z, previous-cell-z)
+      sun-unchanged
+      not(refresh-far-cascade)
+
+  firm should-refresh, not(cache-hit)
+
+  flex light-view-projection, like list float
+    make list
+
+  case should-refresh
+    save light-view-projection
+      build-texel-snapped-shadow-matrix
+        bind center-x, anchor-x
+        bind center-y, 2.0
+        bind center-z, anchor-z
+        bind sun-x
+        bind sun-y
+        bind sun-z
+        bind half-extent, 34.0
+        bind shadow-map-size, 2048
+
+  back
+    make cascade-0-cache-plan
+      bind cell-x
+      bind cell-z
+      bind anchor-x
+      bind anchor-z
+      bind should-refresh
+      bind light-view-projection

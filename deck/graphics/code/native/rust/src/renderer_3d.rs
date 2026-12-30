@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -22,7 +22,107 @@ const FOREST_GENERATE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/fores
 const FOREST_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_cull.wgsl"));
 const CLOUD_ATLAS_BAKE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cloud_atlas_bake.wgsl"));
 const FOREST_SHADOW_GRID_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_shadow_grid.wgsl"));
+const FOREST_FAR_POINTS_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/forest_far_points.wgsl"));
+const LIGHT_POINTS_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/light_points.wgsl"));
+const CLOUD_TEMPORAL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cloud_temporal.wgsl"));
+const TAA_RESOLVE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/taa_resolve.wgsl"));
+const CONTACT_SHADOWS_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/contact_shadows.wgsl"));
+const PROBE_GI_FIELD_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/probe_gi_field.wgsl"));
+const RAY_SHADOWS_ADAPTIVE_RT_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/ray_shadows_adaptive_rt.wgsl"));
 const MESHLET_CULL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlet_cull.wgsl"));
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct FarTileInfoGpu {
+    base_index: u32,
+    tree_count: u32,
+    origin_x: f32,
+    origin_z: f32,
+    y_base: f32,
+    y_scale: f32,
+    far_min_dist: f32,
+    max_radius: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct FarPointsUniformGpu {
+    view_proj: [[f32; 4]; 4],
+    cam_pos_focal: [f32; 4],
+    viewport_params: [f32; 4],
+    sun_dir_intensity: [f32; 4],
+    sun_color_day: [f32; 4],
+    fog_color_density: [f32; 4],
+    tile_grid: [f32; 4],
+    counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightPointsUniformGpu {
+    inv_view_proj: [[f32; 4]; 4],
+    cam_pos_time: [f32; 4],
+    sun_dir_day: [f32; 4],
+    viewport_dims: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct CloudTemporalUniformGpu {
+    inv_view_proj: [[f32; 4]; 4],
+    prev_view_proj: [[f32; 4]; 4],
+    cam_pos_time: [f32; 4],
+    sun_dir_intensity: [f32; 4],
+    sun_color_day: [f32; 4],
+    fog_color_density: [f32; 4],
+    dims_frame: [u32; 4],
+    temporal_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct TaaUniformGpu {
+    inv_cur_vp: [[f32; 4]; 4],
+    prev_vp: [[f32; 4]; 4],
+    jitter_and_dims: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ContactShadowUniformGpu {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    sun_dir_enabled: [f32; 4],
+    campfire_pos_rad: [f32; 4],
+    cam_pos_thickness: [f32; 4],
+    dims_params: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<ContactShadowUniformGpu>() == 192);
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ProbeGiUniformGpu {
+    inv_view_proj: [[f32; 4]; 4],
+    cam_pos_time: [f32; 4],
+    sun_dir_day: [f32; 4],
+    sun_color_sky: [f32; 4],
+    campfire_pos_rad: [f32; 4],
+    campfire_color_int: [f32; 4],
+    cascade_spacings: [f32; 4],
+    dims_flags: [u32; 4],
+}
+const _: () = assert!(std::mem::size_of::<ProbeGiUniformGpu>() == 176);
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct RtShadowUniformGpu {
+    inv_view_proj: [[f32; 4]; 4],
+    cam_pos_pixel: [f32; 4],
+    sun_dir_reach: [f32; 4],
+    dims_flags: [u32; 4],
+}
+const _: () = assert!(std::mem::size_of::<RtShadowUniformGpu>() == 112);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -181,22 +281,12 @@ const FOREST_MAX_PRIMS_PER_SPECIES: usize = 8;
 const MESHLET_CULL_MAX: u32 = 4096;
 
 fn forest_species_asset_indices(n_assets: usize) -> [usize; IMPOSTOR_SPECIES_COUNT] {
-    if n_assets == 0 { return [0; IMPOSTOR_SPECIES_COUNT]; }
-    [
-        0,
-        1.min(n_assets - 1),
-        if n_assets > 26 { 26 } else { 2.min(n_assets - 1) },
-        3.min(n_assets - 1),
-    ]
+    let list = crate::forest_species_asset_indices(n_assets as i64).to_cloned_vec();
+    std::array::from_fn(|i| list.get(i).copied().unwrap_or(0).max(0) as usize)
 }
 
 fn impostor_species_index(material_name: &str, asset_index: usize) -> usize {
-    let lower = material_name.to_ascii_lowercase();
-    if lower.contains("oak") { 3 }
-    else if lower.contains("cedar") { 2 }
-    else if lower.contains("fir") || lower.contains("douglas") || lower.contains("spruce") { 1 }
-    else if lower.contains("pine") || lower.contains("ponderosa") { 0 }
-    else { asset_index % IMPOSTOR_SPECIES_COUNT }
+    (crate::impostor_species_index(material_name.to_string(), asset_index as i64).max(0) as usize) % IMPOSTOR_SPECIES_COUNT
 }
 
 trait FateF64List { fn to_f64_vec(&self) -> Vec<f64>; }
@@ -289,21 +379,43 @@ pub struct Renderer3d {
     _forest_shadow_tex: wgpu::Texture,
     forest_shadow_view: wgpu::TextureView,
     forest_shadow_sun: Mutex<Option<[f32; 3]>>,
+    far_points_bgl: wgpu::BindGroupLayout,
+    far_points_pack_pipeline: wgpu::ComputePipeline,
+    far_points_splat_depth_pipeline: wgpu::ComputePipeline,
+    far_points_splat_id_pipeline: wgpu::ComputePipeline,
+    far_points_resolve_pipeline: wgpu::ComputePipeline,
+    far_points_uniform_buf: wgpu::Buffer,
+    far_points_records_buf: wgpu::Buffer,
+    far_points_tiles_buf: wgpu::Buffer,
+    far_points_packed: AtomicBool,
+    light_points_bgl: wgpu::BindGroupLayout,
+    light_points_place_pipeline: wgpu::ComputePipeline,
+    light_points_smooth_pipeline: wgpu::ComputePipeline,
+    light_points_resolve_pipeline: wgpu::ComputePipeline,
+    light_points_uniform_buf: wgpu::Buffer,
+    cloud_temporal_bgl: wgpu::BindGroupLayout,
+    cloud_march_quarter_pipeline: wgpu::ComputePipeline,
+    cloud_temporal_resolve_pipeline: wgpu::ComputePipeline,
+    cloud_temporal_uniform_buf: wgpu::Buffer,
+    taa_bgl: wgpu::BindGroupLayout,
+    taa_resolve_pipeline: wgpu::ComputePipeline,
+    taa_uniform_buf: wgpu::Buffer,
+    contact_shadow_bgl: wgpu::BindGroupLayout,
+    contact_shadow_pipeline: wgpu::ComputePipeline,
+    contact_shadow_uniform_buf: wgpu::Buffer,
+    probe_gi_bgl: wgpu::BindGroupLayout,
+    probe_gi_update_pipeline: wgpu::ComputePipeline,
+    probe_gi_eval_pipeline: wgpu::ComputePipeline,
+    probe_gi_uniform_buf: wgpu::Buffer,
+    rt_shadow_bgl: Option<wgpu::BindGroupLayout>,
+    rt_shadow_trace_pipeline: Option<wgpu::ComputePipeline>,
+    rt_shadow_filter_pipeline: Option<wgpu::ComputePipeline>,
+    rt_shadow_uniform_buf: wgpu::Buffer,
+    temporal_state: Mutex<Option<([f32; 3], [f32; 3], Vec<f64>, u64)>>,
     composite_pipeline: wgpu::RenderPipeline,
+    environment_kernels: crate::environment_kernels::EnvironmentKernelPass,
     static_cascade_sun: Mutex<Option<[f32; 3]>>,
     cached_c0: Mutex<Option<([i32; 2], [f32; 3], (u32, u32), [[f32; 4]; 4])>>,
-}
-
-fn hemi_octahedron_decode(ix: u32, iy: u32, grid: u32) -> Vec3 {
-    let span = (grid.saturating_sub(1)).max(1) as f32;
-    let u = (ix as f32) / span;
-    let v = (iy as f32) / span;
-    let rx = u * 2.0 - 1.0;
-    let rz = v * 2.0 - 1.0;
-    let ox = (rx + rz) * 0.5;
-    let oz = (rx - rz) * 0.5;
-    let oy = (1.0 - ox.abs() - oz.abs()).max(0.0);
-    Vec3::new(ox, oy, oz).normalize_or_zero()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,11 +466,13 @@ fn bake_species_atlases_and_forest(
             min_b = Vec3::new(-2.0, 0.0, -2.0);
             max_b = Vec3::new(2.0, 10.0, 2.0);
         }
-        native_heights[sp] = (max_b.y - min_b.y).max(0.25);
-        native_min_ys[sp] = min_b.y;
-        let center = (min_b + max_b) * 0.5;
-        let ext = max_b - min_b;
-        let card_r = (0.5 * ext.x.max(ext.z)).max(0.5 * ext.y).max(0.25) * 1.06;
+        let bake_plan = crate::build_impostor_bake_cell_matrices(
+            min_b.x as f64, min_b.y as f64, min_b.z as f64,
+            max_b.x as f64, max_b.y as f64, max_b.z as f64,
+            IMPOSTOR_GRID as i64,
+        );
+        native_heights[sp] = bake_plan.native_height as f32;
+        native_min_ys[sp] = bake_plan.native_minimum_y as f32;
 
         let bake_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("r3d.imp_bake_uniforms"),
@@ -366,26 +480,17 @@ fn bake_species_atlases_and_forest(
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let cell_mats = bake_plan.cell_matrices.to_f64_vec();
         let mut staged = vec![0u8; uniform_bytes_len];
-        for iy in 0..IMPOSTOR_GRID {
-            for ix in 0..IMPOSTOR_GRID {
-                let dir = hemi_octahedron_decode(ix, iy, IMPOSTOR_GRID);
-                let ref_up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
-                let right = ref_up.cross(dir).normalize_or_zero();
-                let up = dir.cross(right).normalize_or_zero();
-                let eye = center + dir * (card_r * 3.0);
-                let view = Mat4::look_at_rh(eye, center, up);
-                let proj = Mat4::orthographic_rh(-card_r, card_r, -card_r, card_r, 0.05, card_r * 6.5);
-                let vp = proj * view;
-                let u = BakeUniform {
-                    view_proj: vp.to_cols_array_2d(),
-                    bounds_min: [min_b.x, min_b.y, min_b.z, 0.0],
-                    bounds_max: [max_b.x, max_b.y, max_b.z, 0.0],
-                };
-                let cell_idx = (iy * IMPOSTOR_GRID + ix) as usize;
-                let off = cell_idx * BAKE_UNIFORM_STRIDE;
-                staged[off..off + std::mem::size_of::<BakeUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
-            }
+        for cell_idx in 0..cells {
+            let m_off = cell_idx * 16;
+            let u = BakeUniform {
+                view_proj: cols_f64_to_mat4_arr(&cell_mats[m_off..m_off + 16]),
+                bounds_min: [bake_plan.bounds_minimum_x as f32, bake_plan.bounds_minimum_y as f32, bake_plan.bounds_minimum_z as f32, 0.0],
+                bounds_max: [bake_plan.bounds_maximum_x as f32, bake_plan.bounds_maximum_y as f32, bake_plan.bounds_maximum_z as f32, 0.0],
+            };
+            let off = cell_idx * BAKE_UNIFORM_STRIDE;
+            staged[off..off + std::mem::size_of::<BakeUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
         }
         queue.write_buffer(&bake_uniform_buf, 0, &staged);
 
@@ -487,8 +592,8 @@ fn bake_species_atlases_and_forest(
         massif_elev_dem: [mp[4], mp[5], dw as f32, dh as f32],
         terrain_params: tp,
         clearing_params: [4.0, -4.0, 56.0, 0.0],
-        species_radii: [4.6, 4.2, 4.4, 5.0],
-        species_heights: [22.0, 18.5, 19.5, 13.0],
+        species_radii: [3.6, 3.4, 3.8, 4.6],
+        species_heights: [23.5, 22.0, 14.5, 12.5],
         counts: [FOREST_TOTAL_TREES, FOREST_GRID_N, 0, 0],
     };
     queue.write_buffer(forest_gen_uniform_buf, 0, bytemuck::bytes_of(&gen_u));
@@ -777,28 +882,8 @@ impl Renderer3d {
                 bgl_uniform(0, wgpu::ShaderStages::FRAGMENT),
                 bgl_tex_2d(1),
                 bgl_sampler(2, wgpu::SamplerBindingType::Filtering),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                bgl_tex_2d(5),
-                bgl_tex_2d(6),
+                bgl_tex_2d(3),
+                bgl_sampler(4, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1324,6 +1409,352 @@ impl Renderer3d {
         });
         let forest_shadow_view = forest_shadow_tex.create_view(&Default::default());
 
+        // Wave 2 Pass A: SmartImposter 8-byte atomic far-forest micro-splat rasterizer
+        let far_points_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("term.wgsl.forest_far_points"),
+            source: wgpu::ShaderSource::Wgsl(FOREST_FAR_POINTS_WGSL.into()),
+        });
+        let far_points_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.far_points_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                bgl_storage(1, true),
+                bgl_storage(2, false),
+                bgl_storage(3, false),
+                bgl_storage(4, false),
+                bgl_storage(5, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
+        });
+        let far_points_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("r3d.far_points_layout"), bind_group_layouts: &[Some(&far_points_bgl)], immediate_size: 0,
+        });
+        let mk_far_pipe = |lbl: &str, ep: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(lbl), layout: Some(&far_points_layout), module: &far_points_shader, entry_point: Some(ep), compilation_options: Default::default(), cache: None,
+        });
+        let far_points_pack_pipeline = mk_far_pipe("r3d.far_pack", "cs_far_pack_records");
+        let far_points_splat_depth_pipeline = mk_far_pipe("r3d.far_splat_depth", "cs_far_splat_depth");
+        let far_points_splat_id_pipeline = mk_far_pipe("r3d.far_splat_id", "cs_far_splat_id");
+        let far_points_resolve_pipeline = mk_far_pipe("r3d.far_resolve", "cs_far_resolve_color");
+        let far_points_uniform_buf = make_uniform_buf(device, "r3d.far_points_uniform", std::mem::size_of::<FarPointsUniformGpu>() as u64);
+        let far_points_records_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.far_points_records"),
+            size: (FOREST_TOTAL_TREES as u64) * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let far_points_tiles_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r3d.far_points_tiles"),
+            size: 64 * (std::mem::size_of::<FarTileInfoGpu>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Wave 2 Pass B: RaySynapse 4x4 Dual-Surface Light Points + 12x12 LDS Tile Decode
+        let light_points_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("term.wgsl.light_points"),
+            source: wgpu::ShaderSource::Wgsl(LIGHT_POINTS_WGSL.into()),
+        });
+        let light_points_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.light_points_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                bgl_storage(2, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+            ],
+        });
+        let light_points_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("r3d.light_points_layout"), bind_group_layouts: &[Some(&light_points_bgl)], immediate_size: 0,
+        });
+        let mk_lp_pipe = |lbl: &str, ep: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(lbl), layout: Some(&light_points_layout), module: &light_points_shader, entry_point: Some(ep), compilation_options: Default::default(), cache: None,
+        });
+        let light_points_place_pipeline = mk_lp_pipe("r3d.lp_place", "cs_light_points_place");
+        let light_points_smooth_pipeline = mk_lp_pipe("r3d.lp_smooth", "cs_light_points_smooth");
+        let light_points_resolve_pipeline = mk_lp_pipe("r3d.lp_resolve", "cs_light_points_resolve");
+        let light_points_uniform_buf = make_uniform_buf(device, "r3d.light_points_uniform", std::mem::size_of::<LightPointsUniformGpu>() as u64);
+
+        // Wave 2 Pass C: RaySynapse 64-Section Beam-Skipper + Quarter-Res Halton Cloud Temporal Resolve
+        let cloud_temporal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("term.wgsl.cloud_temporal"),
+            source: wgpu::ShaderSource::Wgsl(CLOUD_TEMPORAL_WGSL.into()),
+        });
+        let cloud_temporal_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.cloud_temporal_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+            ],
+        });
+        let cloud_temporal_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("r3d.cloud_temporal_layout"), bind_group_layouts: &[Some(&cloud_temporal_bgl)], immediate_size: 0,
+        });
+        let cloud_march_quarter_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("r3d.cloud_march_quarter"), layout: Some(&cloud_temporal_layout), module: &cloud_temporal_shader,
+            entry_point: Some("cs_cloud_march_quarter"), compilation_options: Default::default(), cache: None,
+        });
+        let cloud_temporal_resolve_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("r3d.cloud_temporal_resolve"), layout: Some(&cloud_temporal_layout), module: &cloud_temporal_shader,
+            entry_point: Some("cs_cloud_temporal_resolve"), compilation_options: Default::default(), cache: None,
+        });
+        let cloud_temporal_uniform_buf = make_uniform_buf(device, "r3d.cloud_temporal_uniform", std::mem::size_of::<CloudTemporalUniformGpu>() as u64);
+
+        // Wave 2 Pass D: Halton-2,3 Jittered TAA + Closest-Depth Reprojection + Far-Forest & Light-Points Composite
+        let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("term.wgsl.taa_resolve"),
+            source: wgpu::ShaderSource::Wgsl(TAA_RESOLVE_WGSL.into()),
+        });
+        let taa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.taa_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
+        });
+        let taa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("r3d.taa_layout"), bind_group_layouts: &[Some(&taa_bgl)], immediate_size: 0,
+        });
+        let taa_resolve_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("r3d.taa_resolve"), layout: Some(&taa_layout), module: &taa_shader,
+            entry_point: Some("cs_taa_resolve"), compilation_options: Default::default(), cache: None,
+        });
+        let taa_uniform_buf = make_uniform_buf(device, "r3d.taa_uniform", std::mem::size_of::<TaaUniformGpu>() as u64);
+
+        // Wave 3 Pass A: Bend Studio single-dispatch screen-space contact shadows (sun + campfire)
+        let contact_shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("term.wgsl.contact_shadows"),
+            source: wgpu::ShaderSource::Wgsl(CONTACT_SHADOWS_WGSL.into()),
+        });
+        let contact_shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.contact_shadow_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+            ],
+        });
+        let contact_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("r3d.contact_shadow_layout"), bind_group_layouts: &[Some(&contact_shadow_bgl)], immediate_size: 0,
+        });
+        let contact_shadow_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("r3d.contact_shadows"), layout: Some(&contact_shadow_layout), module: &contact_shadow_shader,
+            entry_point: Some("cs_contact_shadows"), compilation_options: Default::default(), cache: None,
+        });
+        let contact_shadow_uniform_buf = make_uniform_buf(device, "r3d.contact_shadow_uniform", std::mem::size_of::<ContactShadowUniformGpu>() as u64);
+
+        // Wave 3 Pass B: 4-Cascade world-locked 16x16 octahedral Probe GI + combined shadow packer
+        let probe_gi_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("term.wgsl.probe_gi_field"),
+            source: wgpu::ShaderSource::Wgsl(PROBE_GI_FIELD_WGSL.into()),
+        });
+        let probe_gi_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("r3d.probe_gi_bgl"),
+            entries: &[
+                bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+            ],
+        });
+        let probe_gi_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("r3d.probe_gi_layout"), bind_group_layouts: &[Some(&probe_gi_bgl)], immediate_size: 0,
+        });
+        let probe_gi_update_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("r3d.probe_gi_update"), layout: Some(&probe_gi_layout), module: &probe_gi_shader,
+            entry_point: Some("cs_probe_gi_update"), compilation_options: Default::default(), cache: None,
+        });
+        let probe_gi_eval_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("r3d.probe_gi_eval"), layout: Some(&probe_gi_layout), module: &probe_gi_shader,
+            entry_point: Some("cs_probe_gi_eval"), compilation_options: Default::default(), cache: None,
+        });
+        let probe_gi_uniform_buf = make_uniform_buf(device, "r3d.probe_gi_uniform", std::mem::size_of::<ProbeGiUniformGpu>() as u64);
+
+        // Wave 3 Pass C: Metal-3 hardware `wgpu_ray_query` adaptive sun shadow trace & 5x5 bilateral filter
+        let rt_shadow_uniform_buf = make_uniform_buf(device, "r3d.rt_shadow_uniform", std::mem::size_of::<RtShadowUniformGpu>() as u64);
+        let (rt_shadow_bgl, rt_shadow_trace_pipeline, rt_shadow_filter_pipeline) =
+            if device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                let rt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("term.wgsl.ray_shadows_adaptive_rt"),
+                    source: wgpu::ShaderSource::Wgsl(RAY_SHADOWS_ADAPTIVE_RT_WGSL.into()),
+                });
+                let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("r3d.rt_shadow_bgl"),
+                    entries: &[
+                        bgl_uniform(0, wgpu::ShaderStages::COMPUTE),
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                            count: None,
+                        },
+                    ],
+                });
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("r3d.rt_shadow_layout"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0,
+                });
+                let trace_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("r3d.rt_shadow_trace"), layout: Some(&layout), module: &rt_shader,
+                    entry_point: Some("cs_rt_shadow_trace"), compilation_options: Default::default(), cache: None,
+                });
+                let filter_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("r3d.rt_shadow_filter"), layout: Some(&layout), module: &rt_shader,
+                    entry_point: Some("cs_rt_shadow_filter"), compilation_options: Default::default(), cache: None,
+                });
+                (Some(bgl), Some(trace_pipe), Some(filter_pipe))
+            } else {
+                (None, None, None)
+            };
+
         let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("r3d.composite_layout"),
             bind_group_layouts: &[Some(&composite_bgl)],
@@ -1428,7 +1859,41 @@ impl Renderer3d {
             _forest_shadow_tex: forest_shadow_tex,
             forest_shadow_view,
             forest_shadow_sun: Mutex::new(None),
+            far_points_bgl,
+            far_points_pack_pipeline,
+            far_points_splat_depth_pipeline,
+            far_points_splat_id_pipeline,
+            far_points_resolve_pipeline,
+            far_points_uniform_buf,
+            far_points_records_buf,
+            far_points_tiles_buf,
+            far_points_packed: AtomicBool::new(false),
+            light_points_bgl,
+            light_points_place_pipeline,
+            light_points_smooth_pipeline,
+            light_points_resolve_pipeline,
+            light_points_uniform_buf,
+            cloud_temporal_bgl,
+            cloud_march_quarter_pipeline,
+            cloud_temporal_resolve_pipeline,
+            cloud_temporal_uniform_buf,
+            taa_bgl,
+            taa_resolve_pipeline,
+            taa_uniform_buf,
+            contact_shadow_bgl,
+            contact_shadow_pipeline,
+            contact_shadow_uniform_buf,
+            probe_gi_bgl,
+            probe_gi_update_pipeline,
+            probe_gi_eval_pipeline,
+            probe_gi_uniform_buf,
+            rt_shadow_bgl,
+            rt_shadow_trace_pipeline,
+            rt_shadow_filter_pipeline,
+            rt_shadow_uniform_buf,
+            temporal_state: Mutex::new(None),
             composite_pipeline,
+            environment_kernels: crate::environment_kernels::EnvironmentKernelPass::new(device),
             static_cascade_sun: Mutex::new(None),
             cached_c0: Mutex::new(None),
         }
@@ -1472,42 +1937,75 @@ impl Renderer3d {
             *self.static_cascade_sun.lock().unwrap() = Some([ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z]);
         }
 
+        let unjittered_vp_vec = plan.view_projection.to_f64_vec();
         let inv_vp_cols = plan.inverse_view_projection.borrow();
+        let unjittered_inv_vp_arr = cols_f64_to_mat4_arr(&inv_vp_cols);
         let c1_cols = plan.light_view_projection_1.borrow();
         let c1_arr = cols_f64_to_mat4_arr(&c1_cols);
 
-        // 4m-quantized world-locked Cascade 0 caching: shadows never move when
-        // rotating/zooming/standing still and skip redundant shadow passes.
-        let cell_x = (camera.position_x / 4.0).round() as i32;
-        let cell_z = (camera.position_z / 4.0).round() as i32;
-        let anchor_x = (cell_x as f64) * 4.0;
-        let anchor_z = (cell_z as f64) * 4.0;
+        // Pure-Fate 4m world-locked Cascade 0 cache anchor planning
         let cur_sun = [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z];
         let cur_dims = (targets.width, targets.height);
-        let (refresh_c0, c0_arr, c0_cols_vec) = {
+        let (refresh_c0, anchor_x, anchor_z, c0_arr, c0_cols_vec) = {
             let mut guard = self.cached_c0.lock().unwrap();
-            let hit = guard.as_ref().and_then(|(c, s, d, m)| {
-                let sun_same = (s[0] - cur_sun[0]).abs() + (s[1] - cur_sun[1]).abs() + (s[2] - cur_sun[2]).abs() < 1e-4;
-                if *c == [cell_x, cell_z] && sun_same && *d == cur_dims && !refresh_c1 { Some(*m) } else { None }
-            });
-            if let Some(m) = hit {
-                (false, m, Vec::new())
-            } else {
-                let cols_rc = crate::compute_snapped_shadow_matrix(
-                    anchor_x, 2.0, anchor_z,
-                    ibl.sun_direction.x as f64, ibl.sun_direction.y as f64, ibl.sun_direction.z as f64,
-                    34.0, 2048,
-                );
-                let cols_v = cols_rc.to_f64_vec();
+            let (prev_cx, prev_cz, prev_s, prev_ok, cached_m) = match *guard {
+                Some((c, s, d, m)) if d == cur_dims => (c[0] as i64, c[1] as i64, s, true, m),
+                _ => (0, 0, [0.0; 3], false, [[0.0; 4]; 4]),
+            };
+            let c0_plan = crate::plan_cascade_0_cache_anchor(
+                camera.position_x, camera.position_z,
+                cur_sun[0] as f64, cur_sun[1] as f64, cur_sun[2] as f64,
+                prev_cx, prev_cz,
+                prev_s[0] as f64, prev_s[1] as f64, prev_s[2] as f64,
+                prev_ok, refresh_c1,
+            );
+            if c0_plan.should_refresh {
+                let cols_v = c0_plan.light_view_projection.to_f64_vec();
                 let m = cols_f64_to_mat4_arr(&cols_v);
-                *guard = Some(([cell_x, cell_z], cur_sun, cur_dims, m));
-                (true, m, cols_v)
+                *guard = Some(([c0_plan.cell_x as i32, c0_plan.cell_z as i32], cur_sun, cur_dims, m));
+                (true, c0_plan.anchor_x, c0_plan.anchor_z, m, cols_v)
+            } else {
+                (false, c0_plan.anchor_x, c0_plan.anchor_z, cached_m, Vec::new())
             }
         };
 
+        // Pure-Fate temporal state tracking (Halton TAA jitter + quarter-res cloud temporal resolve)
+        let cur_pos = [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32];
+        let cur_fwd = [fwd.x as f32, fwd.y as f32, fwd.z as f32];
+        let (frame_idx, camera_cut, prev_vp_vec) = {
+            let mut ts = self.temporal_state.lock().unwrap();
+            let (fi, cut, pvp) = match *ts {
+                None => (0u64, true, unjittered_vp_vec.clone()),
+                Some((pp, pf, ref pvp_old, old_fi)) => {
+                    let dp = (cur_pos[0] - pp[0]).powi(2) + (cur_pos[1] - pp[1]).powi(2) + (cur_pos[2] - pp[2]).powi(2);
+                    let df = cur_fwd[0] * pf[0] + cur_fwd[1] * pf[1] + cur_fwd[2] * pf[2];
+                    let is_cut = dp > 36.0 || df < 0.75;
+                    let next_fi = if is_cut { 0 } else { old_fi + 1 };
+                    (next_fi, is_cut, if is_cut { unjittered_vp_vec.clone() } else { pvp_old.clone() })
+                }
+            };
+            *ts = Some((cur_pos, cur_fwd, unjittered_vp_vec.clone(), fi));
+            (fi, cut, pvp)
+        };
+        let taa_plan = crate::plan_taa_jitter_frame(
+            frame_idx as i64, targets.render_width as i64, targets.render_height as i64,
+            &unjittered_vp_vec, &prev_vp_vec, camera_cut,
+        );
+        let cloud_t_plan = crate::plan_cloud_temporal_frame(
+            frame_idx as i64, targets.render_width as i64, targets.render_height as i64, camera_cut,
+        );
+        let lp_plan = crate::plan_light_points_frame(targets.render_width as i64, targets.render_height as i64);
+        let jittered_vp_arr = cols_f64_to_mat4_arr(&taa_plan.jittered_view_projection.to_f64_vec());
+        let inv_jittered_vp_arr = cols_f64_to_mat4_arr(&taa_plan.inverse_jittered_view_projection.to_f64_vec());
+        let prev_vp_arr = cols_f64_to_mat4_arr(&prev_vp_vec);
+        let cloud_write_idx = (frame_idx & 1) as usize;
+        let cloud_read_idx = 1 - cloud_write_idx;
+        let taa_write_idx = (frame_idx & 1) as usize;
+        let taa_read_idx = 1 - taa_write_idx;
+
         let frame_uniform = FrameUniform {
-            view_projection: cols_f64_to_mat4_arr(&plan.view_projection),
-            inverse_view_projection: cols_f64_to_mat4_arr(&inv_vp_cols),
+            view_projection: jittered_vp_arr,
+            inverse_view_projection: inv_jittered_vp_arr,
             light_view_projection_0: c0_arr,
             light_view_projection_1: c1_arr,
             camera_position: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, time_seconds],
@@ -1603,6 +2101,28 @@ impl Renderer3d {
             (step & 1) as usize
         };
 
+        // Pass 0B: Live Metal-3 dispatch of the 7 pure-Fate environment compute kernels
+        // (sparse volumetric HDDA, reactive RG32U ground optics, alpine snowpack ping-pong,
+        // unified PBD fluid/rigid + narrow-range smoothing, wave atlas + seasonal ice,
+        // quadratic-Z froxel scatter + campfire polar shadow, heightfield HDDA + HexPlane 4D)
+        self.environment_kernels.encode(
+            device,
+            queue,
+            encoder,
+            &crate::environment_kernels::EnvironmentKernelFrameInput {
+                render_width: targets.render_width,
+                render_height: targets.render_height,
+                inv_view_proj: inv_jittered_vp_arr,
+                camera_pos: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32],
+                sun_dir: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z],
+                sun_intensity: l.sun_intensity,
+                campfire_pos: [cf_pos.x, cf_pos.y, cf_pos.z],
+                campfire_radius: cf.radius.max(1.5),
+                time_seconds,
+                fog_density: l.fog_density,
+            },
+        );
+
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("r3d.frame_bg"), layout: &self.frame_bgl, entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
@@ -1625,16 +2145,14 @@ impl Renderer3d {
                 wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ibl.sky_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.cloud_billow3d_view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.cloud_detail3d_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.cloud_weather2d_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.cloud_cirrus2d_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.cloud_resolved_views[cloud_write_idx]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
             ],
         });
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("r3d.composite_bg"), layout: &self.composite_bgl, entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.composite_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.hdr_resolve_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.taa_history_views[taa_write_idx]) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.overlay_2d_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
             ],
@@ -1648,7 +2166,7 @@ impl Renderer3d {
             let u_detail = make_uniform_buf(device, "r3d.cloud_u_detail", u_size);
             queue.write_buffer(&u_detail, 0, bytemuck::bytes_of(&CloudBakeUniform { dims: [CLOUD_DETAIL_DIM, CLOUD_DETAIL_DIM, CLOUD_DETAIL_DIM, 0], params: [1.0, 0.0, 0.0, 0.0] }));
             let u_weather = make_uniform_buf(device, "r3d.cloud_u_weather", u_size);
-            queue.write_buffer(&u_weather, 0, bytemuck::bytes_of(&CloudBakeUniform { dims: [CLOUD_MAP_DIM, CLOUD_MAP_DIM, 1, 0], params: [0.48, 1.0, 0.0, 0.0] }));
+            queue.write_buffer(&u_weather, 0, bytemuck::bytes_of(&CloudBakeUniform { dims: [CLOUD_MAP_DIM, CLOUD_MAP_DIM, 1, 0], params: [0.40, 1.0, 0.0, 0.0] }));
             let u_cirrus = make_uniform_buf(device, "r3d.cloud_u_cirrus", u_size);
             queue.write_buffer(&u_cirrus, 0, bytemuck::bytes_of(&CloudBakeUniform { dims: [CLOUD_MAP_DIM, CLOUD_MAP_DIM, 1, 0], params: [1.0, 0.0, 0.0, 0.0] }));
 
@@ -1680,6 +2198,79 @@ impl Renderer3d {
             cpass.set_pipeline(&self.cloud_bake_cirrus_pipeline);
             cpass.set_bind_group(0, &bg_cirrus, &[]);
             cpass.dispatch_workgroups((CLOUD_MAP_DIM + 7) / 8, (CLOUD_MAP_DIM + 7) / 8, 1);
+        }
+
+        // Wave 2: 64-section groupshared beam-skipping quarter-res Halton cloud march + temporal resolve
+        // Skipped completely at night/twilight (`day_factor <= 0.05`) so starfield/Milky Way frames pay zero cloud cost!
+        {
+            let day_factor = ((l.sun_intensity - 1.2) / 1.6).clamp(0.0, 1.0);
+            if day_factor > 0.05 {
+            let cloud_u = CloudTemporalUniformGpu {
+                inv_view_proj: unjittered_inv_vp_arr,
+                prev_view_proj: prev_vp_arr,
+                cam_pos_time: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, time_seconds],
+                sun_dir_intensity: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, l.sun_intensity],
+                sun_color_day: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, day_factor],
+                fog_color_density: [plan.alpine_fog_red as f32, plan.alpine_fog_green as f32, plan.alpine_fog_blue as f32, l.fog_density],
+                dims_frame: [
+                    cloud_t_plan.render_width as u32,
+                    cloud_t_plan.render_height as u32,
+                    cloud_t_plan.render_width as u32,
+                    cloud_t_plan.render_height as u32,
+                ],
+                temporal_params: [
+                    frame_idx as f32,
+                    (cloud_t_plan.temporal_blend_alpha as f32).min(0.76),
+                    cloud_t_plan.reset_flag as f32,
+                    cloud_t_plan.sub_frame_phase as f32,
+                ],
+            };
+            queue.write_buffer(&self.cloud_temporal_uniform_buf, 0, bytemuck::bytes_of(&cloud_u));
+            let bg_march = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.cloud_march_bg"),
+                layout: &self.cloud_temporal_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.cloud_temporal_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cloud_billow3d_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.cloud_detail3d_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.cloud_weather2d_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.cloud_cirrus2d_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&targets.cloud_resolved_views[cloud_read_idx]) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&targets.cloud_resolved_views[cloud_read_idx]) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&targets.cloud_quarter_view) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&targets.cloud_resolved_views[cloud_write_idx]) },
+                ],
+            });
+            let bg_resolve = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.cloud_resolve_bg"),
+                layout: &self.cloud_temporal_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.cloud_temporal_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cloud_billow3d_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.cloud_detail3d_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.cloud_weather2d_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.cloud_cirrus2d_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&targets.cloud_quarter_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&targets.cloud_resolved_views[cloud_read_idx]) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&targets.far_forest_color_view) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&targets.cloud_resolved_views[cloud_write_idx]) },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.cloud_march_quarter"), timestamp_writes: None });
+                cpass.set_pipeline(&self.cloud_march_quarter_pipeline);
+                cpass.set_bind_group(0, &bg_march, &[]);
+                cpass.dispatch_workgroups(cloud_t_plan.resolve_workgroup_x as u32, cloud_t_plan.resolve_workgroup_y as u32, 1);
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.cloud_temporal_resolve"), timestamp_writes: None });
+                cpass.set_pipeline(&self.cloud_temporal_resolve_pipeline);
+                cpass.set_bind_group(0, &bg_resolve, &[]);
+                cpass.dispatch_workgroups(cloud_t_plan.resolve_workgroup_x as u32, cloud_t_plan.resolve_workgroup_y as u32, 1);
+            }
+            }
         }
 
         if !self.impostor_atlases.1.swap(true, Ordering::AcqRel) {
@@ -1772,7 +2363,7 @@ impl Renderer3d {
                 cam_pos_focal: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, focal_px],
                 frustum_0: plane(0), frustum_1: plane(1), frustum_2: plane(2),
                 frustum_3: plane(3), frustum_4: plane(4), frustum_5: plane(5),
-                dist_and_pixels: [74.0, 8800.0, 1.65, 58.0],
+                dist_and_pixels: [76.0, 8800.0, 2.8, 60.0],
                 species_native_heights: native_h,
                 species_native_min_y: native_min_y,
                 massif_center_span: [mp[0], mp[1], mp[2], mp[3]],
@@ -2155,6 +2746,323 @@ impl Renderer3d {
                     wgpu::IndexFormat::Uint32,
                 );
                 trans_pass.draw_indexed(0..cf_prim.index_count, 0, 0..1);
+            }
+        }
+
+        // Wave 2 Post-Opaque Compute Passes:
+        // 1) SmartImposter 8-byte atomic far-forest micro-splats (depth-tested against opaque scene)
+        // 2) RaySynapse 4x4 dual-surface Light Points + 12x12 LDS tile decode
+        // 3) Halton-2,3 jittered TAA resolve + closest-depth velocity + YCoCg variance clamp
+        {
+            let day_factor = ((l.sun_intensity - 1.2) / 1.6).clamp(0.0, 1.0);
+            let focal_px = (targets.render_height.max(1) as f32) / (2.0 * (camera.field_of_view_degrees.to_radians() as f32 * 0.5).tan().max(0.01));
+            let far_domain = crate::plan_far_forest_tile_domain(FOREST_TOTAL_TREES as i64);
+            let far_u = FarPointsUniformGpu {
+                view_proj: jittered_vp_arr,
+                cam_pos_focal: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, focal_px],
+                viewport_params: [targets.render_width as f32, targets.render_height as f32, 9200.0, 3.8],
+                sun_dir_intensity: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, l.sun_intensity],
+                sun_color_day: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, day_factor],
+                fog_color_density: [plan.alpine_fog_red as f32, plan.alpine_fog_green as f32, plan.alpine_fog_blue as f32, l.fog_density],
+                tile_grid: [
+                    far_domain.origin_x as f32,
+                    far_domain.origin_z as f32,
+                    far_domain.span as f32,
+                    far_domain.tile_count as f32,
+                ],
+                counts: [FOREST_TOTAL_TREES, far_domain.tile_count as u32, targets.render_width, targets.render_height],
+            };
+            queue.write_buffer(&self.far_points_uniform_buf, 0, bytemuck::bytes_of(&far_u));
+            let far_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.far_points_bg"),
+                layout: &self.far_points_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.far_points_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.forest_all_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.far_points_records_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.far_points_tiles_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: targets.far_forest_depth_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: targets.far_forest_winner_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&targets.far_forest_color_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                ],
+            });
+            if !self.far_points_packed.swap(true, Ordering::AcqRel) {
+                let tile_raw = [FarTileInfoGpu {
+                    base_index: 0,
+                    tree_count: far_domain.tree_count as u32,
+                    origin_x: far_domain.origin_x as f32,
+                    origin_z: far_domain.origin_z as f32,
+                    y_base: far_domain.base_y as f32,
+                    y_scale: far_domain.elevation_scale as f32,
+                    far_min_dist: far_domain.far_minimum_distance as f32,
+                    max_radius: far_domain.maximum_radius as f32,
+                }];
+                queue.write_buffer(&self.far_points_tiles_buf, 0, bytemuck::cast_slice(&tile_raw));
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.far_pack"), timestamp_writes: None });
+                cpass.set_pipeline(&self.far_points_pack_pipeline);
+                cpass.set_bind_group(0, &far_bg, &[]);
+                cpass.dispatch_workgroups(far_domain.pack_workgroup_x as u32, 1, 1);
+            }
+            encoder.clear_buffer(&targets.far_forest_depth_buf, 0, None);
+            encoder.clear_buffer(&targets.far_forest_winner_buf, 0, None);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.far_splat_and_resolve"), timestamp_writes: None });
+                cpass.set_pipeline(&self.far_points_splat_depth_pipeline);
+                cpass.set_bind_group(0, &far_bg, &[]);
+                cpass.dispatch_workgroups(far_domain.splat_workgroup_x as u32, 1, 1);
+                cpass.set_pipeline(&self.far_points_splat_id_pipeline);
+                cpass.dispatch_workgroups(far_domain.splat_workgroup_x as u32, 1, 1);
+                cpass.set_pipeline(&self.far_points_resolve_pipeline);
+                cpass.dispatch_workgroups((targets.render_width + 7) / 8, (targets.render_height + 7) / 8, 1);
+            }
+
+            // RaySynapse 4x4 dual-surface Light Points + 12x12 LDS tile decode
+            let lp_u = LightPointsUniformGpu {
+                inv_view_proj: inv_jittered_vp_arr,
+                cam_pos_time: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, time_seconds],
+                sun_dir_day: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, day_factor],
+                viewport_dims: [
+                    lp_plan.render_width as u32,
+                    lp_plan.render_height as u32,
+                    lp_plan.grid_width as u32,
+                    lp_plan.grid_height as u32,
+                ],
+            };
+            queue.write_buffer(&self.light_points_uniform_buf, 0, bytemuck::bytes_of(&lp_u));
+            let lp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.light_points_bg"),
+                layout: &self.light_points_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.light_points_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: targets.light_points_records_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.scene_color_copy_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&targets.light_points_view) },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.light_points_4x4"), timestamp_writes: None });
+                cpass.set_pipeline(&self.light_points_place_pipeline);
+                cpass.set_bind_group(0, &lp_bg, &[]);
+                cpass.dispatch_workgroups(lp_plan.place_workgroup_x as u32, lp_plan.place_workgroup_y as u32, 1);
+                cpass.set_pipeline(&self.light_points_smooth_pipeline);
+                cpass.dispatch_workgroups(lp_plan.smooth_workgroup_x as u32, lp_plan.smooth_workgroup_y as u32, 1);
+                cpass.set_pipeline(&self.light_points_resolve_pipeline);
+                cpass.dispatch_workgroups(lp_plan.resolve_workgroup_x as u32, lp_plan.resolve_workgroup_y as u32, 1);
+            }
+
+            // Wave 3 Pass A: Bend Studio single-dispatch screen-space contact shadows (sun + campfire)
+            let sun_enabled_w3 = l.sun_intensity > 0.15 && ibl.sun_direction.y > 0.02;
+            let cs_plan = crate::plan_contact_shadows(
+                targets.render_width as i64,
+                targets.render_height as i64,
+                sun_enabled_w3,
+                cf.enabled,
+            );
+            let cs_u = ContactShadowUniformGpu {
+                view_proj: jittered_vp_arr,
+                inv_view_proj: inv_jittered_vp_arr,
+                sun_dir_enabled: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, cs_plan.sun_enabled_flag as f32],
+                campfire_pos_rad: [cf_pos.x, cf_pos.y + 0.35, cf_pos.z, cs_plan.campfire_radius_meters as f32],
+                cam_pos_thickness: [
+                    camera.position_x as f32,
+                    camera.position_y as f32,
+                    camera.position_z as f32,
+                    cs_plan.surface_thickness_meters as f32,
+                ],
+                dims_params: [
+                    cs_plan.render_width as f32,
+                    cs_plan.render_height as f32,
+                    cs_plan.ray_length_meters as f32,
+                    cs_plan.strength as f32,
+                ],
+            };
+            queue.write_buffer(&self.contact_shadow_uniform_buf, 0, bytemuck::bytes_of(&cs_u));
+            let cs_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.contact_shadow_bg"),
+                layout: &self.contact_shadow_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.contact_shadow_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.contact_shadow_view) },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.contact_shadows"), timestamp_writes: None });
+                cpass.set_pipeline(&self.contact_shadow_pipeline);
+                cpass.set_bind_group(0, &cs_bg, &[]);
+                cpass.dispatch_workgroups(cs_plan.workgroup_x as u32, cs_plan.workgroup_y as u32, 1);
+            }
+
+            // Wave 3 Pass B: Metal-3 hardware `wgpu_ray_query` adaptive sun shadows + 5x5 bilateral filter
+            let mut rt_shadow_ran = false;
+            if let (Some(tlas), Some(rt_bgl), Some(trace_pipe), Some(filter_pipe)) = (
+                scene.rt_shadow_tlas.as_ref(),
+                self.rt_shadow_bgl.as_ref(),
+                self.rt_shadow_trace_pipeline.as_ref(),
+                self.rt_shadow_filter_pipeline.as_ref(),
+            ) {
+                let rt_plan = crate::plan_adaptive_rt_shadows(
+                    targets.render_width as i64,
+                    targets.render_height as i64,
+                    sun_enabled_w3,
+                    85.0,
+                );
+                if rt_plan.enabled {
+                    let rt_u = RtShadowUniformGpu {
+                        inv_view_proj: inv_jittered_vp_arr,
+                        cam_pos_pixel: [
+                            camera.position_x as f32,
+                            camera.position_y as f32,
+                            camera.position_z as f32,
+                            1.0 / focal_px.max(64.0),
+                        ],
+                        sun_dir_reach: [
+                            ibl.sun_direction.x,
+                            ibl.sun_direction.y,
+                            ibl.sun_direction.z,
+                            rt_plan.maximum_reach_meters as f32,
+                        ],
+                        dims_flags: [
+                            rt_plan.render_width as u32,
+                            rt_plan.render_height as u32,
+                            rt_plan.flags_mask as u32,
+                            0,
+                        ],
+                    };
+                    queue.write_buffer(&self.rt_shadow_uniform_buf, 0, bytemuck::bytes_of(&rt_u));
+                    let rt_trace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("r3d.rt_shadow_trace_bg"),
+                        layout: rt_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: self.rt_shadow_uniform_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: tlas.as_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.rt_shadow_views[0]) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&targets.rt_shadow_views[1]) },
+                        ],
+                    });
+                    let rt_filter_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("r3d.rt_shadow_filter_bg"),
+                        layout: rt_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: self.rt_shadow_uniform_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: tlas.as_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.rt_shadow_views[1]) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&targets.rt_shadow_views[0]) },
+                        ],
+                    });
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.rt_shadow_trace"), timestamp_writes: None });
+                        cpass.set_pipeline(trace_pipe);
+                        cpass.set_bind_group(0, &rt_trace_bg, &[]);
+                        cpass.dispatch_workgroups(rt_plan.trace_workgroup_x as u32, rt_plan.trace_workgroup_y as u32, 1);
+                    }
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.rt_shadow_filter"), timestamp_writes: None });
+                        cpass.set_pipeline(filter_pipe);
+                        cpass.set_bind_group(0, &rt_filter_bg, &[]);
+                        cpass.dispatch_workgroups(rt_plan.filter_workgroup_x as u32, rt_plan.filter_workgroup_y as u32, 1);
+                    }
+                    rt_shadow_ran = true;
+                }
+            }
+
+            // Wave 3 Pass C: 4-Cascade World-Locked 16x16 Octahedral Probe GI + Combined Shadow Resolve
+            let gi_plan = crate::plan_probe_gi_cascades(
+                camera.position_x,
+                camera.position_y,
+                camera.position_z,
+                targets.render_width as i64,
+                targets.render_height as i64,
+            );
+            let gi_spacings = gi_plan.cascade_spacings.to_f64_vec();
+            let gi_flags: u32 = 1u32 | if rt_shadow_ran { 2u32 } else { 0u32 } | 4u32;
+            let gi_u = ProbeGiUniformGpu {
+                inv_view_proj: inv_jittered_vp_arr,
+                cam_pos_time: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, time_seconds],
+                sun_dir_day: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, day_factor],
+                sun_color_sky: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, l.ibl_intensity],
+                campfire_pos_rad: [cf_pos.x, cf_pos.y + 0.35, cf_pos.z, if cf.enabled { 24.0 } else { 0.0 }],
+                campfire_color_int: [cf.color[0], cf.color[1], cf.color[2], if cf.enabled { cf.intensity } else { 0.0 }],
+                cascade_spacings: [
+                    gi_spacings.first().copied().unwrap_or(4.0) as f32,
+                    gi_spacings.get(1).copied().unwrap_or(12.0) as f32,
+                    gi_spacings.get(2).copied().unwrap_or(36.0) as f32,
+                    gi_spacings.get(3).copied().unwrap_or(108.0) as f32,
+                ],
+                dims_flags: [gi_plan.render_width as u32, gi_plan.render_height as u32, gi_flags, 0],
+            };
+            queue.write_buffer(&self.probe_gi_uniform_buf, 0, bytemuck::bytes_of(&gi_u));
+            let gi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.probe_gi_bg"),
+                layout: &self.probe_gi_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.probe_gi_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: targets.probe_gi_records_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.contact_shadow_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&targets.rt_shadow_views[1]) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&targets.gi_shadow_view) },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.probe_gi_4cascade"), timestamp_writes: None });
+                cpass.set_pipeline(&self.probe_gi_update_pipeline);
+                cpass.set_bind_group(0, &gi_bg, &[]);
+                cpass.dispatch_workgroups(
+                    gi_plan.update_workgroup_x as u32,
+                    gi_plan.update_workgroup_y as u32,
+                    gi_plan.update_workgroup_z as u32,
+                );
+                cpass.set_pipeline(&self.probe_gi_eval_pipeline);
+                cpass.dispatch_workgroups(
+                    gi_plan.evaluate_workgroup_x as u32,
+                    gi_plan.evaluate_workgroup_y as u32,
+                    1,
+                );
+            }
+
+            // Halton-2,3 Jittered TAA Resolve + Far-Forest, Light-Points & Wave 3 GI/Shadow Integration
+            let taa_u = TaaUniformGpu {
+                inv_cur_vp: unjittered_inv_vp_arr,
+                prev_vp: prev_vp_arr,
+                jitter_and_dims: [
+                    taa_plan.jitter_x as f32,
+                    taa_plan.jitter_y as f32,
+                    targets.render_width as f32,
+                    targets.render_height as f32,
+                ],
+                params: [
+                    taa_plan.history_weight as f32,
+                    taa_plan.reset_flag as f32,
+                    taa_plan.clamp_gamma as f32,
+                    taa_plan.light_point_ambient_occlusion_strength as f32,
+                ],
+            };
+            queue.write_buffer(&self.taa_uniform_buf, 0, bytemuck::bytes_of(&taa_u));
+            let taa_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("r3d.taa_resolve_bg"),
+                layout: &self.taa_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.taa_uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.hdr_resolve_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.taa_history_views[taa_read_idx]) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.scene_depth_copy_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&targets.light_points_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&targets.taa_history_views[taa_write_idx]) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&targets.far_forest_color_view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&targets.gi_shadow_view) },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("r3d.taa_resolve"), timestamp_writes: None });
+                cpass.set_pipeline(&self.taa_resolve_pipeline);
+                cpass.set_bind_group(0, &taa_bg, &[]);
+                cpass.dispatch_workgroups(taa_plan.workgroup_x as u32, taa_plan.workgroup_y as u32, 1);
             }
         }
 
