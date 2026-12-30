@@ -182,10 +182,12 @@ pub struct WorldScene {
     pub rt_shadow_tlas: Option<wgpu::Tlas>,
     pub _rt_shadow_vertex_buf: Option<wgpu::Buffer>,
     pub rt_shadow_tri_count: u32,
-    pub _botanical_bark_albedo: wgpu::Texture,
-    pub _botanical_bark_normal: wgpu::Texture,
-    pub _botanical_bark_roughness_ao: wgpu::Texture,
-    pub _botanical_foliage_albedo: wgpu::Texture,
+    pub botanical_bark_albedo: wgpu::Texture,
+    pub botanical_bark_normal: wgpu::Texture,
+    pub botanical_bark_roughness_ao: wgpu::Texture,
+    pub botanical_foliage_albedo: wgpu::Texture,
+    pub botanical_foliage_normal: wgpu::Texture,
+    pub botanical_foliage_roughness_ao: wgpu::Texture,
     pub botanical_foliage_tint: [f32; 4],
     pub botanical_summary: String,
 }
@@ -202,6 +204,41 @@ fn pack_vertices(pos: &[f64], nrm: &[f64], tan: &[f64], uv: &[f64]) -> Vec<Verte
         tangent: [tan[i * 4] as f32, tan[i * 4 + 1] as f32, tan[i * 4 + 2] as f32, tan[i * 4 + 3] as f32],
         uv: [uv[i * 2] as f32, uv[i * 2 + 1] as f32],
     }).collect()
+}
+
+trait WorldFateListClone<T: Copy> { fn to_vec_copy(&self) -> Vec<T>; }
+impl<T: Copy> WorldFateListClone<T> for Vec<T> { fn to_vec_copy(&self) -> Vec<T> { self.clone() } }
+impl<T: Copy> WorldFateListClone<T> for std::rc::Rc<std::cell::RefCell<Vec<T>>> { fn to_vec_copy(&self) -> Vec<T> { self.borrow().clone() } }
+
+#[allow(clippy::too_many_arguments)]
+fn upload_procedural_tree_asset(
+    device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout, defaults: &DefaultTextures,
+    species_kind: i64, seed_value: i64,
+    bark_views: [&wgpu::TextureView; 3], foliage_views: [&wgpu::TextureView; 3], prospect_t_green: f32,
+) -> (LoadedGltfAsset, String) {
+    let built = crate::build_procedural_tree_species_mesh(species_kind, seed_value);
+    let min_b = Vec3::new(built.minimum_bound_x as f32, built.minimum_bound_y as f32, built.minimum_bound_z as f32);
+    let max_b = Vec3::new(built.maximum_bound_x as f32, built.maximum_bound_y as f32, built.maximum_bound_z as f32);
+    let upload_part = |lbl: &str, pos: &[f64], nrm: &[f64], tan: &[f64], uv: &[f64], idx: &[i64], offs: &[i64], cnts: &[i64], mat_i: usize| {
+        let verts = pack_vertices(pos, nrm, tan, uv);
+        let u_idx: Vec<u32> = idx.iter().map(|&i| i as u32).collect();
+        let mut prim = upload_mesh_primitive(device, queue, lbl, &verts, &u_idx, min_b, max_b);
+        prim.material_index = mat_i;
+        for lod in 0..5 {
+            prim.lod_ranges[lod] = (offs.get(lod).copied().unwrap_or(0).max(0) as u32, cnts.get(lod).copied().unwrap_or(u_idx.len() as i64).max(0) as u32);
+        }
+        prim
+    };
+    let wood_prim = upload_part(&format!("world.proc_tree.{species_kind}.wood"), &built.wood_positions.to_vec_copy(), &built.wood_normals.to_vec_copy(), &built.wood_tangents.to_vec_copy(), &built.wood_uvs.to_vec_copy(), &built.wood_indices.to_vec_copy(), &built.wood_lod_offsets.to_vec_copy(), &built.wood_lod_counts.to_vec_copy(), 0);
+    let fol_prim = upload_part(&format!("world.proc_tree.{species_kind}.foliage"), &built.foliage_positions.to_vec_copy(), &built.foliage_normals.to_vec_copy(), &built.foliage_tangents.to_vec_copy(), &built.foliage_uvs.to_vec_copy(), &built.foliage_indices.to_vec_copy(), &built.foliage_lod_offsets.to_vec_copy(), &built.foliage_lod_counts.to_vec_copy(), 1);
+    let pal = crate::compute_procedural_tree_material_palette(species_kind, prospect_t_green as f64);
+    let bark_u = MaterialUniform { base_color_factor: [pal.bark_r as f32, pal.bark_g as f32, pal.bark_b as f32, 1.0], pbr_factors: [0.0, 1.0, 1.0, 0.96], foliage_params: [0.0; 4], emissive_factor: [0.0, 0.0, 0.0, 1.0] };
+    let bark_mat = make_world_material(device, queue, material_bgl, defaults, &format!("world.proc_tree.{species_kind}.bark"), &format!("procedural_tree_bark_{species_kind}"), &bark_u, false, Some(bark_views[0]), Some(bark_views[1]), Some(bark_views[2]), Some(bark_views[2]), &defaults.material_sampler, Vec::new());
+    let fol_u = MaterialUniform { base_color_factor: [pal.foliage_r as f32, pal.foliage_g as f32, pal.foliage_b as f32, 1.0], pbr_factors: [0.0, 1.0, 1.0, 0.94], foliage_params: [0.54, pal.transmittance_green as f32, 0.36, 1.0], emissive_factor: [0.0, 0.0, 0.0, 1.0] };
+    let mut fol_mat = make_world_material(device, queue, material_bgl, defaults, &format!("world.proc_tree.{species_kind}.foliage"), &format!("procedural_tree_foliage_{species_kind}"), &fol_u, true, Some(foliage_views[0]), Some(foliage_views[1]), Some(foliage_views[2]), Some(foliage_views[2]), &defaults.material_sampler, Vec::new());
+    fol_mat.is_alpha_masked = true;
+    let info = format!("{}(seed={}, h={:.1}m, branches={}, sprays={}, uv_wraps={}, lod0_fol={} tris)", built.species_name, built.seed_value, built.height_meters, built.branch_count, built.foliage_spray_count, built.bark_uv_wraps, fol_prim.lod_ranges[0].1 / 3);
+    (LoadedGltfAsset { primitives: vec![wood_prim, fol_prim], materials: vec![bark_mat, fol_mat], mesh_primitive_ranges: vec![(0, 2)], mesh_min_y: vec![min_b.y], meshlet_buffers: vec![None, None] }, info)
 }
 
 fn unpack_world_vertex_mesh(mesh: &crate::WorldVertexMesh) -> (Vec<Vertex>, Vec<u32>, Vec3, Vec3) {
@@ -446,13 +483,37 @@ impl WorldScene {
         device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout,
         defaults: &DefaultTextures, manifest: &WorldManifest,
     ) -> Result<Self> {
-        let mut assets = Vec::with_capacity(manifest.assets.len());
-        let mut asset_cast_far_shadow = Vec::with_capacity(manifest.assets.len());
+        let bark_maps = crate::bake_shasta_ponderosa_bark_maps(256, 0.14, 0.0, 2026);
+        let foliage_maps = crate::bake_shasta_ponderosa_foliage_maps(256, 68.0, 0.14, 2026);
+        let up_map = |lbl: &str, w: u32, h: u32, vals: &[i64], srgb: bool, norm: bool| {
+            let bytes: Vec<u8> = vals.iter().map(|&v| v.clamp(0, 255) as u8).collect();
+            upload_rgba8_mipmapped(device, queue, lbl, w, h, &bytes, srgb, norm)
+        };
+        let (bw, bh, fw, fh) = (bark_maps.width.max(1) as u32, bark_maps.height.max(1) as u32, foliage_maps.width.max(1) as u32, foliage_maps.height.max(1) as u32);
+        let botanical_bark_albedo = up_map("world.botanical.ponderosa_bark_albedo", bw, bh, &bark_maps.albedo_rgba, true, false);
+        let botanical_bark_normal = up_map("world.botanical.ponderosa_bark_normal", bw, bh, &bark_maps.normal_rgba, false, true);
+        let botanical_bark_roughness_ao = up_map("world.botanical.ponderosa_bark_roughness_ao", bw, bh, &bark_maps.roughness_ao_rgba, false, false);
+        let botanical_foliage_albedo = up_map("world.botanical.ponderosa_foliage_albedo", fw, fh, &foliage_maps.albedo_rgba, true, false);
+        let botanical_foliage_normal = up_map("world.botanical.ponderosa_foliage_normal", fw, fh, &foliage_maps.normal_rgba, false, true);
+        let botanical_foliage_roughness_ao = up_map("world.botanical.ponderosa_foliage_roughness_ao", fw, fh, &foliage_maps.roughness_ao_rgba, false, false);
+        let bark_views = [botanical_bark_albedo.create_view(&Default::default()), botanical_bark_normal.create_view(&Default::default()), botanical_bark_roughness_ao.create_view(&Default::default())];
+        let foliage_views = [botanical_foliage_albedo.create_view(&Default::default()), botanical_foliage_normal.create_view(&Default::default()), botanical_foliage_roughness_ao.create_view(&Default::default())];
+        let prospect_t_green = foliage_maps.prospect_transmittance_green as f32;
+
+        let mut assets = Vec::with_capacity(manifest.assets.len() + 3);
+        let mut asset_cast_far_shadow = Vec::with_capacity(manifest.assets.len() + 3);
         for spec in &manifest.assets {
             let filter = if spec.mesh_indices.is_empty() { None } else { Some(spec.mesh_indices.as_slice()) };
-            let resolved_model = resolve_asset_path(&spec.model_path)?;
-            assets.push(load_gltf_asset(device, queue, material_bgl, defaults, &resolved_model, filter)?);
+            assets.push(load_gltf_asset(device, queue, material_bgl, defaults, &resolve_asset_path(&spec.model_path)?, filter)?);
             asset_cast_far_shadow.push(spec.cast_far_shadow);
+        }
+        let proc_tree_base_index = assets.len();
+        let mut proc_tree_infos = Vec::with_capacity(3);
+        for (species_kind, seed_value) in [(0i64, 2026i64), (1i64, 4099i64), (2i64, 7177i64)] {
+            let (proc_asset, info) = upload_procedural_tree_asset(device, queue, material_bgl, defaults, species_kind, seed_value, [&bark_views[0], &bark_views[1], &bark_views[2]], [&foliage_views[0], &foliage_views[1], &foliage_views[2]], prospect_t_green);
+            assets.push(proc_asset);
+            asset_cast_far_shadow.push(true);
+            proc_tree_infos.push(info);
         }
 
         let (terrain_primitive, terrain_material) = build_manifest_terrain(device, queue, material_bgl, defaults, manifest)?;
@@ -509,46 +570,54 @@ impl WorldScene {
         // fallen conifer branches, damp cushion moss, and organically clumped bunchgrass)
         let find_asset = |id: &str| manifest.assets.iter().position(|a| a.identifier == id);
         let clutter_assets = [
-            find_asset("volcanic-creek-cobble"),
-            find_asset("lichen-river-stone"),
-            find_asset("fallen-conifer-branches"),
-            find_asset("cushion-moss"),
-            find_asset("montane-bunchgrass"),
-            find_asset("fine-montane-grass"),
+            find_asset("volcanic-creek-cobble"), find_asset("lichen-river-stone"), find_asset("fallen-conifer-branches"),
+            find_asset("cushion-moss"), find_asset("montane-bunchgrass"), find_asset("fine-montane-grass"),
+            find_asset("western-bracken-fern"), find_asset("andesite-boulders-primary"), find_asset("montane-understory-shrub"),
         ];
         if manifest.hydrology.active {
-            let clutter = crate::build_world_ground_clutter(
-                manifest.campfire.position[0] as f64,
-                manifest.campfire.position[2] as f64,
-                &fate_hydrology,
-            );
-            let kinds = &clutter.kinds;
-            let px = &clutter.positions_x;
-            let pz = &clutter.positions_z;
-            let sinks = &clutter.sink_offsets;
-            let yaws = &clutter.yaws;
-            let sx = &clutter.scales_x;
-            let sy = &clutter.scales_y;
-            let sz = &clutter.scales_z;
-            let tr = &clutter.tints_r;
-            let tg = &clutter.tints_g;
-            let tb = &clutter.tints_b;
-            for i in 0..kinds.len() {
-                let kind = kinds[i] as usize;
-                let Some(asset_idx) = clutter_assets.get(kind).copied().flatten() else { continue };
+            let c = crate::build_world_ground_clutter(manifest.campfire.position[0] as f64, manifest.campfire.position[2] as f64, &fate_hydrology);
+            for i in 0..c.kinds.len() {
+                let Some(asset_idx) = clutter_assets.get(c.kinds[i] as usize).copied().flatten() else { continue };
                 if asset_idx >= assets.len() || assets[asset_idx].mesh_min_y.is_empty() { continue; }
                 let asset = &assets[asset_idx];
                 let mesh_idx = i % asset.mesh_min_y.len();
                 let cols_rc = crate::compute_placement_transform_columns(
-                    px[i], pz[i], asset.mesh_min_y[mesh_idx] as f64, sinks[i],
-                    sx[i], sy[i], sz[i], yaws[i], 0.0, 0.0, &fate_terrain, &fate_hydrology,
+                    c.positions_x[i], c.positions_z[i], asset.mesh_min_y[mesh_idx] as f64, c.sink_offsets[i],
+                    c.scales_x[i], c.scales_y[i], c.scales_z[i], c.yaws[i], 0.0, 0.0, &fate_terrain, &fate_hydrology,
+                );
+                let cols: Vec<f64> = cols_rc.borrow().clone();
+                let mut m = [0.0f32; 16];
+                for (dst, &src) in m.iter_mut().zip(cols.iter()) { *dst = src as f32; }
+                let tint = Vec3::new(c.tints_r[i] as f32, c.tints_g[i] as f32, c.tints_b[i] as f32);
+                grouped.entry((asset_idx, mesh_idx)).or_default().push((InstanceRaw::from_matrix(Mat4::from_cols_array(&m), tint), cols));
+            }
+        }
+
+        // Live pure-Fate procedural Shasta grove placements (Ponderosa Pine, Red Fir, Black Oak)
+        {
+            let grove = crate::build_procedural_shasta_grove_placements();
+            let slots = grove.species_slots.to_vec_copy();
+            let gpx = grove.positions_x.to_vec_copy();
+            let gpz = grove.positions_z.to_vec_copy();
+            let gyaws = grove.yaws.to_vec_copy();
+            let gscales = grove.scales.to_vec_copy();
+            let gtr = grove.tints_r.to_vec_copy();
+            let gtg = grove.tints_g.to_vec_copy();
+            let gtb = grove.tints_b.to_vec_copy();
+            for i in 0..slots.len() {
+                let asset_idx = proc_tree_base_index + (slots[i].clamp(0, 2) as usize);
+                if asset_idx >= assets.len() || assets[asset_idx].mesh_min_y.is_empty() { continue; }
+                let asset = &assets[asset_idx];
+                let cols_rc = crate::compute_placement_transform_columns(
+                    gpx[i], gpz[i], asset.mesh_min_y[0] as f64, -0.06,
+                    gscales[i], gscales[i], gscales[i], gyaws[i], 0.0, 0.0, &fate_terrain, &fate_hydrology,
                 );
                 let cols: Vec<f64> = cols_rc.borrow().clone();
                 let mut m = [0.0f32; 16];
                 for (dst, &src) in m.iter_mut().zip(cols.iter()) { *dst = src as f32; }
                 let model = Mat4::from_cols_array(&m);
-                let tint = Vec3::new(tr[i] as f32, tg[i] as f32, tb[i] as f32);
-                grouped.entry((asset_idx, mesh_idx)).or_default().push((InstanceRaw::from_matrix(model, tint), cols));
+                let tint = Vec3::new(gtr[i] as f32, gtg[i] as f32, gtb[i] as f32);
+                grouped.entry((asset_idx, 0)).or_default().push((InstanceRaw::from_matrix(model, tint), cols));
             }
         }
 
@@ -564,7 +633,9 @@ impl WorldScene {
             let id_lower = manifest.assets.get(asset_index).map(|a| a.identifier.to_ascii_lowercase()).unwrap_or_default();
             let is_rock = id_lower.contains("rock") || id_lower.contains("stone") || id_lower.contains("boulder") || id_lower.contains("cobble");
             let is_wood = id_lower.contains("log") || id_lower.contains("stump");
-            let is_tree = id_lower.contains("pine") || id_lower.contains("fir") || id_lower.contains("cedar") || id_lower.contains("oak") || id_lower.contains("spruce") || id_lower.contains("tree");
+            let is_tree = asset_index >= proc_tree_base_index
+                || id_lower.contains("pine") || id_lower.contains("fir") || id_lower.contains("cedar")
+                || id_lower.contains("oak") || id_lower.contains("spruce") || id_lower.contains("tree");
             if (is_rock || is_wood || is_tree) && start < end {
                 let mut lmin = Vec3::splat(f32::INFINITY);
                 let mut lmax = Vec3::splat(f32::NEG_INFINITY);
@@ -589,12 +660,13 @@ impl WorldScene {
                             wmax = wmax.max(wc);
                         }
                         if is_tree {
-                            let span = wmax - wmin;
-                            let trunk_r = (span.x.min(span.z) * 0.08).clamp(0.16, 0.48);
-                            let hy = (span.y * 0.42).max(0.5);
+                            let cap = crate::extract_trunk_capsule_collider_host(
+                                wmin.x as f64, wmin.y as f64, wmin.z as f64,
+                                wmax.x as f64, wmax.y as f64, wmax.z as f64,
+                            );
                             solid_colliders.push(SolidCollider {
-                                center: Vec3::new(0.5 * (wmin.x + wmax.x), wmin.y + hy, 0.5 * (wmin.z + wmax.z)),
-                                half_extents: Vec3::new(trunk_r, hy, trunk_r),
+                                center: Vec3::new(cap.center_x as f32, cap.center_y as f32, cap.center_z as f32),
+                                half_extents: Vec3::new(cap.half_extent_x as f32, cap.half_extent_y as f32, cap.half_extent_z as f32),
                                 is_rock: false,
                             });
                         } else {
@@ -641,204 +713,75 @@ impl WorldScene {
             }
         }
 
-        // Rasterize creek bathymetry + solid rock obstacle mask (256x512 RGBA32F)
-        // for the 2D Shallow-Water Equations liquid compute simulator (`cs_water_sim`).
-        let creek_obstacles: Vec<SolidCollider> = solid_colliders.iter().copied().filter(|c| {
-            c.is_rock && c.center.z >= -32.0 && c.center.z <= 20.0
-                && (c.center.x - manifest.creek_center_x(c.center.z)).abs() <= 4.2
+        // Pure-Fate 256x512 RGBA32F creek bathymetry + rock obstacle mask for 2D SWE compute simulator
+        let creek_boxes: Vec<crate::SolidBoxCollider> = solid_colliders.iter().filter(|c| {
+            c.is_rock && c.center.z >= -32.0 && c.center.z <= 20.0 && (c.center.x - manifest.creek_center_x(c.center.z)).abs() <= 4.2
+        }).map(|c| crate::SolidBoxCollider {
+            center_x: c.center.x as f64, center_y: c.center.y as f64, center_z: c.center.z as f64,
+            half_extent_x: c.half_extents.x as f64, half_extent_y: c.half_extents.y as f64, half_extent_z: c.half_extents.z as f64,
         }).collect();
-        let mut bed_pixels = vec![[0.0f32; 4]; (WATER_SIM_W * WATER_SIM_H) as usize];
-        for iy in 0..WATER_SIM_H {
-            let v = (iy as f32 + 0.5) / (WATER_SIM_H as f32);
-            let z = v * 48.0 - 30.0;
-            let cx = manifest.creek_center_x(z);
-            let base_water_y = 0.5 * (manifest.terrain_height(cx - 2.0, z) + manifest.terrain_height(cx + 2.0, z)) - manifest.hydrology.water_surface_drop;
-            for ix in 0..WATER_SIM_W {
-                let u = (ix as f32 + 0.5) / (WATER_SIM_W as f32);
-                let x = cx + (u * 6.4 - 3.2);
-                let bed_y = manifest.terrain_height(x, z);
-                let mut rock_mask = 0.0f32;
-                for obs in &creek_obstacles {
-                    let dx = (x - obs.center.x) / obs.half_extents.x.max(0.08);
-                    let dz = (z - obs.center.z) / obs.half_extents.z.max(0.08);
-                    if dx * dx + dz * dz <= 1.0
-                        && obs.half_extents.x.max(obs.half_extents.z) >= 0.20
-                        && obs.center.y + obs.half_extents.y > base_water_y + 0.04
-                        && obs.center.y - obs.half_extents.y < base_water_y + 0.16
-                    {
-                        rock_mask = 1.0;
-                        break;
-                    }
-                }
-                let bank_mask = if bed_y >= base_water_y - 0.004 { 1.0 } else { 0.0 };
-                bed_pixels[(iy * WATER_SIM_W + ix) as usize] = [bed_y, rock_mask, base_water_y, bank_mask];
-            }
-        }
+        let bed_f32: Vec<f32> = crate::build_water_bathymetry_rgba(WATER_SIM_W as i64, WATER_SIM_H as i64, &fate_terrain, &fate_hydrology, &creek_boxes)
+            .to_vec_copy().into_iter().map(|v| v as f32).collect();
         let water_bed_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world.water_bed_rgba32f"),
             size: wgpu::Extent3d { width: WATER_SIM_W, height: WATER_SIM_H, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &water_bed_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytemuck::cast_slice(&bed_pixels),
+            bytemuck::cast_slice(&bed_f32),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WATER_SIM_W * 16), rows_per_image: Some(WATER_SIM_H) },
             wgpu::Extent3d { width: WATER_SIM_W, height: WATER_SIM_H, depth_or_array_layers: 1 },
         );
         let water_bed_view = water_bed_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Wave 3: Build compact Metal-3 hardware RT shadow BLAS + TLAS from inset clearing terrain
-        // and inward-shrunk opaque boulder/log/trunk proxies (zero self-shadow acne, < 1 ms build).
+        // Metal-3 hardware RT shadow BLAS + TLAS from pure-Fate `build_rt_shadow_proxy_positions`
         let (rt_shadow_blas, rt_shadow_tlas, rt_shadow_vertex_buf, rt_shadow_tri_count) =
             if device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-                let mut rt_verts: Vec<[f32; 3]> = Vec::with_capacity(32_000);
-                // 1) Slightly inset (-0.05 m) 64x64 clearing terrain mesh for true ridge/bank RT shadows
-                let grid_n: usize = 64;
-                let span_half = 48.0f32;
-                let step = (span_half * 2.0) / (grid_n as f32);
-                let mut heights = vec![0.0f32; (grid_n + 1) * (grid_n + 1)];
-                for iz in 0..=grid_n {
-                    let z = -span_half + (iz as f32) * step;
-                    for ix in 0..=grid_n {
-                        let x = -span_half + (ix as f32) * step;
-                        heights[iz * (grid_n + 1) + ix] = manifest.terrain_height(x, z) - 0.05;
-                    }
-                }
-                for iz in 0..grid_n {
-                    let z0 = -span_half + (iz as f32) * step;
-                    let z1 = z0 + step;
-                    for ix in 0..grid_n {
-                        let x0 = -span_half + (ix as f32) * step;
-                        let x1 = x0 + step;
-                        let y00 = heights[iz * (grid_n + 1) + ix];
-                        let y10 = heights[iz * (grid_n + 1) + ix + 1];
-                        let y01 = heights[(iz + 1) * (grid_n + 1) + ix];
-                        let y11 = heights[(iz + 1) * (grid_n + 1) + ix + 1];
-                        let p00 = [x0, y00, z0];
-                        let p10 = [x1, y10, z0];
-                        let p01 = [x0, y01, z1];
-                        let p11 = [x1, y11, z1];
-                        rt_verts.extend_from_slice(&[p00, p01, p10, p10, p01, p11]);
-                    }
-                }
-                // 2) Inward-shrunk opaque boulder/log/trunk proxy volumes within 75 m of clearing
-                let box_faces: [[usize; 3]; 12] = [
-                    [0, 1, 2], [2, 1, 3], [4, 6, 5], [5, 6, 7],
-                    [0, 4, 1], [1, 4, 5], [2, 3, 6], [6, 3, 7],
-                    [0, 2, 4], [4, 2, 6], [1, 5, 3], [3, 5, 7],
-                ];
-                for c in &solid_colliders {
-                    if c.center.x.abs() > 75.0 || c.center.z.abs() > 75.0 { continue; }
-                    let shrink = if c.is_rock { 0.84 } else { 0.88 };
-                    let he = Vec3::new(
-                        (c.half_extents.x * shrink).max(0.06),
-                        (c.half_extents.y * if c.is_rock { 0.84 } else { 0.96 }).max(0.06),
-                        (c.half_extents.z * shrink).max(0.06),
-                    );
-                    let mn = c.center - he;
-                    let mx = c.center + he;
-                    let corners = [
-                        [mn.x, mn.y, mn.z], [mx.x, mn.y, mn.z], [mn.x, mx.y, mn.z], [mx.x, mx.y, mn.z],
-                        [mn.x, mn.y, mx.z], [mx.x, mn.y, mx.z], [mn.x, mx.y, mx.z], [mx.x, mx.y, mx.z],
-                    ];
-                    for f in &box_faces {
-                        rt_verts.push(corners[f[0]]);
-                        rt_verts.push(corners[f[1]]);
-                        rt_verts.push(corners[f[2]]);
-                    }
-                }
-                let tri_count = (rt_verts.len() / 3) as u32;
-                let vertex_bytes: &[u8] = bytemuck::cast_slice(&rt_verts);
+                let col_boxes: Vec<crate::SolidBoxCollider> = solid_colliders.iter().map(|c| crate::SolidBoxCollider {
+                    center_x: c.center.x as f64, center_y: c.center.y as f64, center_z: c.center.z as f64,
+                    half_extent_x: c.half_extents.x as f64, half_extent_y: c.half_extents.y as f64, half_extent_z: c.half_extents.z as f64,
+                }).collect();
+                let col_rock: Vec<bool> = solid_colliders.iter().map(|c| c.is_rock).collect();
+                let rt_flat: Vec<f32> = crate::build_rt_shadow_proxy_positions(&fate_terrain, &fate_hydrology, &col_boxes, &col_rock)
+                    .to_vec_copy().into_iter().map(|v| v as f32).collect();
+                let vert_count = (rt_flat.len() / 3) as u32;
+                let tri_count = vert_count / 3;
+                let vertex_bytes: &[u8] = bytemuck::cast_slice(&rt_flat);
                 let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("world.rt_shadow_vertices"),
-                    size: vertex_bytes.len().max(36) as u64,
-                    usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
+                    label: Some("world.rt_shadow_vertices"), size: vertex_bytes.len().max(36) as u64,
+                    usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
                 });
                 queue.write_buffer(&vertex_buf, 0, vertex_bytes);
                 let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
-                    vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: rt_verts.len() as u32,
-                    index_format: None,
-                    index_count: None,
+                    vertex_format: wgpu::VertexFormat::Float32x3, vertex_count: vert_count, index_format: None, index_count: None,
                     flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
                 };
                 let blas = device.create_blas(
-                    &wgpu::CreateBlasDescriptor {
-                        label: Some("world.rt_shadow_blas"),
-                        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                    },
+                    &wgpu::CreateBlasDescriptor { label: Some("world.rt_shadow_blas"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
                     wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size_desc.clone()] },
                 );
                 let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
-                    label: Some("world.rt_shadow_tlas"),
-                    max_instances: 1,
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                    label: Some("world.rt_shadow_tlas"), max_instances: 1, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                 });
-                tlas[0] = Some(wgpu::TlasInstance::new(
-                    &blas,
-                    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                    0,
-                    0xFF,
-                ));
+                tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xFF));
                 let blas_entry = wgpu::BlasBuildEntry {
                     blas: &blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                        size: &size_desc,
-                        vertex_buffer: &vertex_buf,
-                        first_vertex: 0,
-                        vertex_stride: 12,
-                        index_buffer: None,
-                        first_index: None,
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
+                        size: &size_desc, vertex_buffer: &vertex_buf, first_vertex: 0, vertex_stride: 12,
+                        index_buffer: None, first_index: None, transform_buffer: None, transform_buffer_offset: None,
                     }]),
                 };
-                let mut rt_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("world.rt_shadow_as_build"),
-                });
+                let mut rt_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world.rt_shadow_as_build") });
                 rt_enc.build_acceleration_structures(&[blas_entry], &[]);
                 queue.submit(Some(rt_enc.finish()));
-                let mut tlas_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("world.rt_shadow_tlas_build"),
-                });
+                let mut tlas_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world.rt_shadow_tlas_build") });
                 tlas_enc.build_acceleration_structures(&[], std::iter::once(&tlas));
                 queue.submit(Some(tlas_enc.finish()));
                 (Some(blas), Some(tlas), Some(vertex_buf), tri_count)
-            } else {
-                (None, None, None, 0)
-            };
+            } else { (None, None, None, 0) };
 
-        // Live pure-Fate multiscale Pinus ponderosa bark & PROSPECT-D foliage PBR bake
-        let bark_maps = crate::bake_shasta_ponderosa_bark_maps(128, 0.14, 0.0, 2026);
-        let foliage_maps = crate::bake_shasta_ponderosa_foliage_maps(128, 48.0, 0.14, 2026);
-        let to_u8 = |vals: &[i64]| -> Vec<u8> { vals.iter().map(|&v| v.clamp(0, 255) as u8).collect() };
-        let bw = bark_maps.width.max(1) as u32;
-        let bh = bark_maps.height.max(1) as u32;
-        let fw = foliage_maps.width.max(1) as u32;
-        let fh = foliage_maps.height.max(1) as u32;
-        let botanical_bark_albedo = upload_rgba8_mipmapped(
-            device, queue, "world.botanical.ponderosa_bark_albedo", bw, bh,
-            &to_u8(&bark_maps.albedo_rgba), true, false,
-        );
-        let botanical_bark_normal = upload_rgba8_mipmapped(
-            device, queue, "world.botanical.ponderosa_bark_normal", bw, bh,
-            &to_u8(&bark_maps.normal_rgba), false, true,
-        );
-        let botanical_bark_roughness_ao = upload_rgba8_mipmapped(
-            device, queue, "world.botanical.ponderosa_bark_roughness_ao", bw, bh,
-            &to_u8(&bark_maps.roughness_ao_rgba), false, false,
-        );
-        let botanical_foliage_albedo = upload_rgba8_mipmapped(
-            device, queue, "world.botanical.ponderosa_foliage_albedo", fw, fh,
-            &to_u8(&foliage_maps.albedo_rgba), true, false,
-        );
-        let prospect_t_green = foliage_maps.prospect_transmittance_green as f32;
         let botanical_foliage_tint = [
             0.94_f32,
             (0.98 + prospect_t_green * 0.12).clamp(0.94, 1.06),
@@ -846,9 +789,10 @@ impl WorldScene {
             prospect_t_green.clamp(0.05, 0.45),
         ];
         let botanical_summary = format!(
-            "{} {}x{} bark(luma={:.3}, rough={:.3}) + PROSPECT-D foliage(T_green={:.3}, rough={:.3}) | MetalRT shadow TLAS={} tris",
+            "{} {}x{} bark(luma={:.3}, rough={:.3}) + PROSPECT-D foliage(T_green={:.3}, rough={:.3}) | Live Procedural Trees: {} | MetalRT shadow TLAS={} tris",
             bark_maps.species_name, bw, bh, bark_maps.mean_albedo_luma, bark_maps.mean_roughness,
-            foliage_maps.prospect_transmittance_green, foliage_maps.mean_roughness, rt_shadow_tri_count,
+            foliage_maps.prospect_transmittance_green, foliage_maps.mean_roughness,
+            proc_tree_infos.join(", "), rt_shadow_tri_count,
         );
         println!("Botanical & Wave 3 RT scene init: {botanical_summary}");
 
@@ -861,10 +805,12 @@ impl WorldScene {
             massif_dem_texture, massif_dem_view, massif_dem_dims, massif_dem_grid, massif_params, terrain_params,
             campfire_primitive, campfire_material, batches,
             rt_shadow_blas, rt_shadow_tlas, _rt_shadow_vertex_buf: rt_shadow_vertex_buf, rt_shadow_tri_count,
-            _botanical_bark_albedo: botanical_bark_albedo,
-            _botanical_bark_normal: botanical_bark_normal,
-            _botanical_bark_roughness_ao: botanical_bark_roughness_ao,
-            _botanical_foliage_albedo: botanical_foliage_albedo,
+            botanical_bark_albedo,
+            botanical_bark_normal,
+            botanical_bark_roughness_ao,
+            botanical_foliage_albedo,
+            botanical_foliage_normal,
+            botanical_foliage_roughness_ao,
             botanical_foliage_tint,
             botanical_summary,
         })

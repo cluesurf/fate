@@ -276,7 +276,7 @@ const BAKE_UNIFORM_STRIDE: usize = 256;
 const FOREST_GRID_N: u32 = 1024;
 const FOREST_TOTAL_TREES: u32 = FOREST_GRID_N * FOREST_GRID_N;
 const FOREST_MAX_VISIBLE_PER_BUCKET: u32 = 131_072;
-const FOREST_MAX_NEAR_3D_PER_SPECIES: u32 = 384;
+const FOREST_MAX_NEAR_3D_PER_SPECIES: u32 = 768;
 const FOREST_MAX_PRIMS_PER_SPECIES: usize = 8;
 const MESHLET_CULL_MAX: u32 = 4096;
 
@@ -2340,10 +2340,9 @@ impl Renderer3d {
                     let asset = &scene.assets[sp_assets[sp]];
                     let (ps, pe) = asset.mesh_primitive_ranges.first().copied().unwrap_or((0, asset.primitives.len()));
                     for (slot, prim_idx) in (ps..pe).take(FOREST_MAX_PRIMS_PER_SPECIES).enumerate() {
-                        let (io, ic) = asset.primitives[prim_idx].lod_ranges[2];
-                        near_reset[sp * FOREST_MAX_PRIMS_PER_SPECIES + slot] = DrawIndexedIndirectArgs {
-                            index_count: ic, instance_count: 0, first_index: io, base_vertex: 0, first_instance: 0,
-                        };
+                        let is_fol = asset.materials[asset.primitives[prim_idx].material_index].is_alpha_masked;
+                        let (io, ic) = asset.primitives[prim_idx].lod_ranges[if is_fol { 1 } else { 0 }];
+                        near_reset[sp * FOREST_MAX_PRIMS_PER_SPECIES + slot] = DrawIndexedIndirectArgs { index_count: ic, instance_count: 0, first_index: io, base_vertex: 0, first_instance: 0 };
                     }
                 }
             }
@@ -2363,7 +2362,7 @@ impl Renderer3d {
                 cam_pos_focal: [camera.position_x as f32, camera.position_y as f32, camera.position_z as f32, focal_px],
                 frustum_0: plane(0), frustum_1: plane(1), frustum_2: plane(2),
                 frustum_3: plane(3), frustum_4: plane(4), frustum_5: plane(5),
-                dist_and_pixels: [76.0, 8800.0, 2.8, 60.0],
+                dist_and_pixels: [66.0, 8800.0, 2.8, 55.5],
                 species_native_heights: native_h,
                 species_native_min_y: native_min_y,
                 massif_center_span: [mp[0], mp[1], mp[2], mp[3]],
