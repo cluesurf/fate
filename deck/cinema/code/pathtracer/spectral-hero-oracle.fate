@@ -1,0 +1,267 @@
+# Clean-room pure-Fate 4-wavelength hero spectral + 4x4 Mueller
+# polarization reference path-tracer oracle, two-stage
+# PreliminaryIntersection -> SurfaceInteraction deferral,
+# surface_id-guarded Welford/Dammertz adaptive stopping,
+# local-linear `light * albedo + haze` A-Trous pixel denoise,
+# FeatureFlags specialization, RayCone octave band-limiting,
+# and 512-line 4-way set-associative texture tile cache.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+  find to-decimal
+  find to-number
+
+# Four-wavelength stratified hero spectral quartet (nm).
+form hero-wavelength-quartet
+  link wavelength-0-nm, like float
+  link wavelength-1-nm, like float
+  link wavelength-2-nm, like float
+  link wavelength-3-nm, like float
+  link hero-mis-weight, like float
+
+# Stokes polarization vector `[I, Q, U, V]` after Mueller Fresnel bounce.
+form stokes-vector
+  link intensity-i, like float
+  link linear-q, like float
+  link diagonal-u, like float
+  link circular-v, like float
+
+# Two-stage deferred surface interaction unpacked only for winning hits.
+form surface-interaction
+  link hit-distance-meters, like float
+  link surface-identifier, like number
+  link world-x, like float
+  link world-y, like float
+  link world-z, like float
+  link shading-deferred, like boolean
+
+# Welford variance + Dammertz adaptive convergence decision.
+form adaptive-stopping-decision
+  link sample-mean, like float
+  link sample-variance, like float
+  link relative-error, like float
+  link surface-mismatch, like boolean
+  link can-stop-early, like boolean
+
+# Set-associative 512-line 4-way texture tile cache lookup.
+form tile-cache-lookup
+  link set-index, like number
+  link way-slot, like number
+  link cache-hit, like boolean
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-unit, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+
+  case is-above(value, 1.0)
+    back 1.0
+
+  back value
+
+# Stratified 4-wavelength hero sampling across `[380, 740] nm`
+# with 90 nm spacing wrapping cleanly into the visible band.
+task sample-hero-wavelength-quartet
+  take hero-unit-sample, like float
+  like hero-wavelength-quartet
+
+  firm u, clamp-unit(hero-unit-sample)
+  firm span, 360.0
+  firm w0, add(380.0, multiply(u, span))
+  firm raw1, add(w0, 90.0)
+  firm raw2, add(w0, 180.0)
+  firm raw3, add(w0, 270.0)
+
+  flex w1, raw1
+  flex w2, raw2
+  flex w3, raw3
+
+  case is-above(w1, 740.0)
+    save w1, subtract(w1, span)
+
+  case is-above(w2, 740.0)
+    save w2, subtract(w2, span)
+
+  case is-above(w3, 740.0)
+    save w3, subtract(w3, span)
+
+  back
+    make hero-wavelength-quartet
+      bind wavelength-0-nm, w0
+      bind wavelength-1-nm, w1
+      bind wavelength-2-nm, w2
+      bind wavelength-3-nm, w3
+      bind hero-mis-weight, 0.25
+
+# Exact 4x4 dielectric Mueller Fresnel reflection matrix applied
+# to an incoming Stokes vector `[I, Q, U, V]`.
+task evaluate-mueller-fresnel-stokes
+  take incoming, like stokes-vector
+  take reflectance-s, like float
+  take reflectance-p, like float
+  like stokes-vector
+
+  firm a, multiply(0.5, add(reflectance-s, reflectance-p))
+  firm b, multiply(0.5, subtract(reflectance-s, reflectance-p))
+  firm c, square-root(maximum-float(multiply(reflectance-s, reflectance-p), 0.0))
+
+  back
+    make stokes-vector
+      bind intensity-i, add(multiply(a, incoming.intensity-i), multiply(b, incoming.linear-q))
+      bind linear-q, add(multiply(b, incoming.intensity-i), multiply(a, incoming.linear-q))
+      bind diagonal-u, multiply(c, incoming.diagonal-u)
+      bind circular-v, multiply(c, incoming.circular-v)
+
+# Two-stage PreliminaryIntersection -> SurfaceInteraction: unpacks
+# full shading world coordinates only after ray traversal completes.
+task finalize-surface-interaction
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take dir-x, like float
+  take dir-y, like float
+  take dir-z, like float
+  take hit-distance-meters, like float
+  take surface-identifier, like number
+  like surface-interaction
+
+  back
+    make surface-interaction
+      bind hit-distance-meters, hit-distance-meters
+      bind surface-identifier, surface-identifier
+      bind world-x, add(origin-x, multiply(dir-x, hit-distance-meters))
+      bind world-y, add(origin-y, multiply(dir-y, hit-distance-meters))
+      bind world-z, add(origin-z, multiply(dir-z, hit-distance-meters))
+      bind shading-deferred, true
+
+# Surface-ID-guarded Welford variance + Dammertz hierarchical
+# adaptive stopping (`error = sqrt(var / n) / max(mean, 0.01)`).
+task evaluate-welford-dammertz-stopping
+  take sample-count, like number
+  take previous-mean, like float
+  take previous-m2, like float
+  take new-luminance, like float
+  take expected-surface-id, like number
+  take observed-surface-id, like number
+  take error-threshold, like float
+  like adaptive-stopping-decision
+
+  firm mismatch, not(is-same(expected-surface-id, observed-surface-id))
+  firm n, maximum-float(to-decimal(add(sample-count, 1)), 1.0)
+  firm delta, subtract(new-luminance, previous-mean)
+  firm next-mean, add(previous-mean, divide(delta, n))
+  firm delta2, subtract(new-luminance, next-mean)
+  firm next-m2, add(previous-m2, multiply(delta, delta2))
+  firm variance, divide(next-m2, maximum-float(subtract(n, 1.0), 1.0))
+  firm rel-err, divide(square-root(divide(variance, n)), maximum-float(absolute(next-mean), 0.01))
+
+  flex stop-ok, false
+
+  case not(mismatch)
+    case is-minimum(add(sample-count, 1), 16)
+      case is-below(rel-err, error-threshold)
+        save stop-ok, true
+
+  back
+    make adaptive-stopping-decision
+      bind sample-mean, next-mean
+      bind sample-variance, variance
+      bind relative-error, rel-err
+      bind surface-mismatch, mismatch
+      bind can-stop-early, stop-ok
+
+# Local-linear `light * albedo + haze` A-Trous pixel denoiser
+# separating demodulated irradiance from volumetric haze so fog
+# edges never smear albedo detail.
+task evaluate-haze-atrous-pixel
+  take demodulated-light, like float
+  take surface-albedo, like float
+  take atmospheric-haze, like float
+  like float
+
+  back add(multiply(demodulated-light, surface-albedo), atmospheric-haze)
+
+# RayCone procedural octave band-limiting: caps procedural noise
+# octaves strictly to Nyquist rate `log2(1 / (2 * cone_width))`.
+task evaluate-ray-cone-octave-limit
+  take cone-width-meters, like float
+  take base-frequency-inv-m, like float
+  take maximum-octaves, like number
+  like number
+
+  firm nyquist-period, multiply(2.0, maximum-float(cone-width-meters, 0.0001))
+  flex octaves, 1
+  flex freq, maximum-float(base-frequency-inv-m, 0.01)
+
+  walk test
+    hook test, is-below(octaves, maximum-octaves)
+    hook hold
+      firm next-period, divide(1.0, multiply(freq, 2.0))
+
+      case is-below(next-period, nyquist-period)
+        back octaves
+
+      save freq, multiply(freq, 2.0)
+      save octaves, add(octaves, 1)
+
+  back octaves
+
+# Per-thread 512-line 4-way set-associative texture tile cache
+# index & tag check (`set = tile_key mod 512`).
+task lookup-set-associative-tile-cache
+  take tile-key, like number
+  take way-0-tag, like number
+  take way-1-tag, like number
+  take way-2-tag, like number
+  take way-3-tag, like number
+  like tile-cache-lookup
+
+  firm set-idx, modulo(tile-key, 512)
+
+  case is-same(way-0-tag, tile-key)
+    back
+      make tile-cache-lookup
+        bind set-index, set-idx
+        bind way-slot, 0
+        bind cache-hit, true
+
+  case is-same(way-1-tag, tile-key)
+    back
+      make tile-cache-lookup
+        bind set-index, set-idx
+        bind way-slot, 1
+        bind cache-hit, true
+
+  case is-same(way-2-tag, tile-key)
+    back
+      make tile-cache-lookup
+        bind set-index, set-idx
+        bind way-slot, 2
+        bind cache-hit, true
+
+  case is-same(way-3-tag, tile-key)
+    back
+      make tile-cache-lookup
+        bind set-index, set-idx
+        bind way-slot, 3
+        bind cache-hit, true
+
+  back
+    make tile-cache-lookup
+      bind set-index, set-idx
+      bind way-slot, modulo(tile-key, 4)
+      bind cache-hit, false

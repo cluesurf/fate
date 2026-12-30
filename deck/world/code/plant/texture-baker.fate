@@ -1,0 +1,1066 @@
+# Deterministic seamless multiscale PBR texture baking for
+# `@fate/world/plant`.
+#
+# Couples periodic toroidal Voronoi bark plate and fissure
+# structure directly with `bark-and-leaf.fate` and
+# `environment-and-species.fate` so dark fissures, depressed
+# height, central-difference tangent normals, cavity/AO,
+# moisture darkening, snow, resin, and lichen stay locked 1:1
+# across seamless periodic boundaries. Also bakes vein-first
+# conifer needle and broadleaf foliage maps driven directly by
+# PROSPECT-D spectral reflectance and backlit transmittance.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find pi
+  find power
+  find round
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/math
+  find clamp-float
+  find interpolate-float
+
+load @fate/world/plant/bark-and-leaf
+  find bark-species-profile
+  find bark-structure-sample
+  find compute-bark-maturation-factor
+  find derive-bark-pbr-from-structure
+  find sample-leaf-vascular-structure
+
+load @fate/world/plant/environment-and-species
+  find apply-plant-environment-response
+  find find-mount-shasta-species
+  find make-base-plant-surface-material
+
+load @fate/world/plant/prospect-optics
+  find blend-prospect-parameters
+  find evaluate-prospect-optics
+  find prospect-leaf-parameters
+
+# Complete four-map tileable botanical PBR texture set stored as
+# flat RGBA byte lists (`0..255`).
+form baked-pbr-texture-set
+  link width, like number
+  link height, like number
+  link physical-coverage-meters, like float
+  link albedo-rgba, like list number
+  link normal-rgba, like list number
+  link roughness-ao-rgba, like list number
+  link translucency-rgba, like list number
+
+# Internal periodic Voronoi bark structure sample including
+# per-plate tone and resin/lichen masks.
+form periodic-bark-cell-sample, mark private
+  link structure, like bark-structure-sample
+  link plate-tone, like float
+  link resin-mask, like float
+  link lichen-mask, like float
+
+task clamp-resolution, mark private
+  take resolution, like number
+  like number
+
+  case is-below(resolution, 8)
+    back 8
+  case is-above(resolution, 512)
+    back 512
+
+  back resolution
+
+task float-to-byte, mark private
+  take value, like float
+  like number
+
+  firm clamped
+    clamp-float
+      bind value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm scaled, to-number(round(multiply(clamped, 255.0)))
+
+  case is-below(scaled, 0)
+    back 0
+  case is-above(scaled, 255)
+    back 255
+
+  back scaled
+
+task normal-component-to-byte, mark private
+  take component, like float
+  like number
+
+  back float-to-byte(add(multiply(component, 0.5), 0.5))
+
+task hash-cell-to-unit, mark private
+  take cell-x, like number
+  take cell-y, like number
+  take seed, like number
+  take salt, like number
+  like float
+
+  firm positive-seed
+    fork
+      case is-below(seed, 0)
+        subtract(0, seed)
+      miss
+        seed
+
+  firm mixed
+    modulo
+      add add(multiply(cell-x, 374761393), multiply(cell-y, 668265263))
+        add(multiply(positive-seed, 1442695041), multiply(salt, 2246822519))
+      2147483647
+
+  firm non-negative
+    fork
+      case is-below(mixed, 0)
+        subtract(0, mixed)
+      miss
+        mixed
+
+  firm second-mix
+    modulo
+      add(multiply(non-negative, 16807), add(multiply(salt, 48271), 1013904223))
+      2147483647
+
+  firm final-value
+    fork
+      case is-below(second-mix, 0)
+        subtract(0, second-mix)
+      miss
+        second-mix
+
+  back divide(to-decimal(final-value), 2147483647.0)
+
+task wrap-index, mark private
+  take index, like number
+  take period, like number
+  like number
+
+  firm remainder, modulo(index, period)
+
+  case is-below(remainder, 0)
+    back add(remainder, period)
+
+  back remainder
+
+# Evaluate strictly 1-periodic toroidal Voronoi plate and
+# fissure structure at normalized tile coordinates
+# `(coordinate-u, coordinate-v)` in `[0, 1)`.
+task evaluate-periodic-bark-structure, mark private
+  take profile, like bark-species-profile
+  take coordinate-u, like float
+  take coordinate-v, like float
+  take age-years, like float
+  take seed, like number
+  like periodic-bark-cell-sample
+
+  firm two-pi, multiply(2.0, pi())
+  firm seed-phase, multiply(to-decimal(modulo(seed, 997)), 0.017)
+
+  firm maturation
+    compute-bark-maturation-factor
+      bind profile
+      bind age-years
+
+  # Strictly 1-periodic smooth domain warp preserves seamless
+  # torus wrap while breaking straight grid lines.
+  firm warp-u
+    multiply 0.022
+      sine(add(multiply(two-pi, multiply(coordinate-v, 2.0)), seed-phase))
+
+  firm warp-v
+    multiply 0.018
+      sine
+        add multiply(two-pi, multiply(coordinate-u, 3.0))
+          multiply(seed-phase, 1.3)
+
+  firm cells-x, 6
+  firm cells-y, 3
+
+  firm grid-x
+    add(multiply(add(coordinate-u, warp-u), to-decimal(cells-x)), 0.5)
+
+  firm grid-y
+    add(multiply(add(coordinate-v, warp-v), to-decimal(cells-y)), 0.5)
+
+  firm base-cell-x, to-number(round-down(grid-x))
+  firm base-cell-y, to-number(round-down(grid-y))
+
+  flex nearest-distance, 99.0
+  flex second-distance, 99.0
+  flex nearest-plate-tone, 0.5
+  flex offset-y, -1
+
+  walk case, is-maximum(offset-y, 1)
+    flex offset-x, -1
+
+    walk case, is-maximum(offset-x, 1)
+      firm neighbor-x, add(base-cell-x, offset-x)
+      firm neighbor-y, add(base-cell-y, offset-y)
+
+      firm wrapped-x
+        wrap-index
+          bind index, neighbor-x
+          bind period, cells-x
+
+      firm wrapped-y
+        wrap-index
+          bind index, neighbor-y
+          bind period, cells-y
+
+      firm jitter-x
+        add 0.18
+          multiply 0.64
+            hash-cell-to-unit
+              bind cell-x, wrapped-x
+              bind cell-y, wrapped-y
+              bind seed
+              bind salt, 11
+
+      firm jitter-y
+        add 0.18
+          multiply 0.64
+            hash-cell-to-unit
+              bind cell-x, wrapped-x
+              bind cell-y, wrapped-y
+              bind seed
+              bind salt, 29
+
+      firm feature-x, add(to-decimal(neighbor-x), jitter-x)
+      firm feature-y, add(to-decimal(neighbor-y), jitter-y)
+      firm delta-x, subtract(feature-x, grid-x)
+      firm delta-y, subtract(feature-y, grid-y)
+
+      firm distance
+        square-root(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)))
+
+      fork
+        case is-below(distance, nearest-distance)
+          save second-distance, nearest-distance
+          save nearest-distance, distance
+
+          save nearest-plate-tone
+            hash-cell-to-unit
+              bind cell-x, wrapped-x
+              bind cell-y, wrapped-y
+              bind seed
+              bind salt, 53
+        case is-below(distance, second-distance)
+          save second-distance, distance
+
+      save offset-x, add(offset-x, 1)
+
+    save offset-y, add(offset-y, 1)
+
+  firm edge-distance, subtract(second-distance, nearest-distance)
+
+  firm primary-fissure-raw
+    clamp-float
+      bind value, subtract(1.0, divide(edge-distance, 0.17))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm primary-fissure, power(primary-fissure-raw, 1.35)
+
+  # Periodic transverse plate breaks across interlocking bark
+  # plates.
+  firm transverse-phase
+    add
+      multiply two-pi
+        add multiply(coordinate-v, 4.0)
+          multiply(0.14, sine(multiply(two-pi, multiply(coordinate-u, 2.0))))
+      multiply(seed-phase, 0.7)
+
+  firm transverse-distance, absolute(sine(transverse-phase))
+
+  firm transverse-crack
+    clamp-float
+      bind value, subtract(1.0, divide(transverse-distance, 0.14))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm fissure-combined
+    add primary-fissure
+      multiply(multiply(transverse-crack, 0.34), subtract(1.0, primary-fissure))
+
+  firm fissure-depth
+    clamp-float
+      bind value
+        multiply multiply(fissure-combined, profile.fissure-depth-scale)
+          add(0.68, multiply(0.42, maturation))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm plate-broadness
+    clamp-float
+      bind value, divide(edge-distance, 0.24)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm plate-height
+    clamp-float
+      bind value
+        add add(0.42, multiply(0.46, plate-broadness))
+          multiply(subtract(nearest-plate-tone, 0.5), 0.1)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Exfoliating scale edges sit along plate shoulders bordering
+  # deep fissures.
+  firm edge-band, multiply(multiply(plate-height, fissure-depth), 4.0)
+
+  firm flake-wave
+    add 0.5
+      multiply 0.5
+        sine
+          add
+            multiply two-pi
+              add(multiply(coordinate-u, 6.0), multiply(coordinate-v, 3.0))
+            seed-phase
+
+  firm flake-lift
+    clamp-float
+      bind value
+        multiply multiply(edge-band, flake-wave)
+          multiply(profile.flake-lift-strength, add(0.35, multiply(0.65, maturation)))
+      bind minimum-value, 0.0
+      bind maximum-value, 0.24
+
+  # Strictly periodic longitudinal wood fiber micro-grain.
+  firm fiber-primary
+    sine
+      multiply two-pi
+        add(multiply(coordinate-u, 18.0), multiply(coordinate-v, 2.0))
+
+  firm fiber-secondary
+    cosine
+      multiply two-pi
+        subtract(multiply(coordinate-u, 36.0), multiply(coordinate-v, 4.0))
+
+  firm fiber-grain
+    add(multiply(fiber-primary, 0.025), multiply(fiber-secondary, 0.012))
+
+  firm unified-height
+    clamp-float
+      bind value
+        add
+          add(subtract(plate-height, multiply(fissure-depth, 0.74)), flake-lift)
+          fiber-grain
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Localized amber resin beads near fissure rims and alpine
+  # lichen flecks on mature plates.
+  firm resin-wave
+    add 0.5
+      multiply 0.5
+        sine
+          multiply two-pi
+            add(multiply(coordinate-u, 5.0), multiply(coordinate-v, 7.0))
+
+  firm resin-mask
+    clamp-float
+      bind value
+        multiply multiply(edge-band, power(resin-wave, 6.0))
+          multiply(0.55, maturation)
+      bind minimum-value, 0.0
+      bind maximum-value, 0.45
+
+  firm lichen-wave
+    add 0.5
+      multiply 0.5
+        cosine
+          multiply two-pi
+            subtract(multiply(coordinate-u, 7.0), multiply(coordinate-v, 5.0))
+
+  firm lichen-mask
+    clamp-float
+      bind value
+        multiply multiply(subtract(1.0, fissure-depth), power(lichen-wave, 8.0))
+          multiply(0.38, maturation)
+      bind minimum-value, 0.0
+      bind maximum-value, 0.35
+
+  firm structure
+    make bark-structure-sample
+      bind plate-height
+      bind fissure-depth
+      bind flake-lift
+      bind fiber-grain
+      bind unified-height
+
+  back
+    make periodic-bark-cell-sample
+      bind structure
+      bind plate-tone, nearest-plate-tone
+      bind resin-mask
+      bind lichen-mask
+
+# Sample the strictly 1-periodic unified bark height at
+# normalized tile coordinates `(coordinate-u, coordinate-v)` so
+# tests and shaders can verify exact torus periodicity
+# (`height(0, v) == height(1, v)` and
+# `height(u, 0) == height(u, 1)`).
+task sample-periodic-bark-height
+  take species, like text
+  take coordinate-u, like float
+  take coordinate-v, like float
+  take age-years, like float
+  take seed, like number
+  like float
+
+  firm definition, find-mount-shasta-species(species)
+
+  firm cell
+    evaluate-periodic-bark-structure
+      bind profile, definition.bark-profile
+      bind coordinate-u
+      bind coordinate-v
+      bind age-years
+      bind seed
+
+  back cell.structure.unified-height
+
+# Bake a deterministic, seamlessly tileable bark PBR texture set
+# (`albedo-rgba`, `normal-rgba`, `roughness-ao-rgba`,
+# `translucency-rgba`) coupled with `bark-and-leaf.fate` and
+# `environment-and-species.fate`. Every dark fissure in albedo
+# aligns spatially 1:1 with depressed height, periodic-wrapped
+# tangent normals, low cavity/AO, moisture darkening, and snow.
+task bake-bark-pbr-texture-set
+  take species, like text
+  take age-years, like float
+  take moisture-fraction, like float
+  take snow-fraction, like float
+  take resolution, like number
+  take seed, like number
+  like baked-pbr-texture-set
+
+  firm safe-resolution, clamp-resolution(resolution)
+  firm definition, find-mount-shasta-species(species)
+  firm profile, definition.bark-profile
+
+  firm clamped-moisture
+    clamp-float
+      bind value, moisture-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-snow
+    clamp-float
+      bind value, snow-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm total-pixels, multiply(safe-resolution, safe-resolution)
+  firm resolution-float, to-decimal(safe-resolution)
+
+  # Pass 1: evaluate strictly periodic biological bark structure
+  # once per texel in O(N^2).
+  flex samples, like list periodic-bark-cell-sample
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, safe-resolution)
+    firm coordinate-v, divide(to-decimal(pixel-y), resolution-float)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, safe-resolution)
+      firm coordinate-u, divide(to-decimal(pixel-x), resolution-float)
+
+      samples.push
+        evaluate-periodic-bark-structure
+          bind profile
+          bind coordinate-u
+          bind coordinate-v
+          bind age-years
+          bind seed
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  # Pass 2: derive periodic-wrapped central-difference tangent
+  # normals and coupled PBR maps.
+  flex albedo-rgba, like list number
+    make list
+
+  flex normal-rgba, like list number
+    make list
+
+  flex roughness-ao-rgba, like list number
+    make list
+
+  flex translucency-rgba, like list number
+    make list
+
+  firm slope-scale, multiply(resolution-float, 0.032)
+  save pixel-y, 0
+
+  walk case, is-below(pixel-y, safe-resolution)
+    firm y-plus, wrap-index(add(pixel-y, 1), safe-resolution)
+    firm y-minus, wrap-index(subtract(pixel-y, 1), safe-resolution)
+    firm row-offset, multiply(pixel-y, safe-resolution)
+    firm row-plus, multiply(y-plus, safe-resolution)
+    firm row-minus, multiply(y-minus, safe-resolution)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, safe-resolution)
+      firm x-plus, wrap-index(add(pixel-x, 1), safe-resolution)
+      firm x-minus, wrap-index(subtract(pixel-x, 1), safe-resolution)
+      firm cell, samples.get(add(row-offset, pixel-x))
+
+      firm height-plus-x
+        samples.get(add(row-offset, x-plus)).structure.unified-height
+
+      firm height-minus-x
+        samples.get(add(row-offset, x-minus)).structure.unified-height
+
+      firm height-plus-y
+        samples.get(add(row-plus, pixel-x)).structure.unified-height
+
+      firm height-minus-y
+        samples.get(add(row-minus, pixel-x)).structure.unified-height
+
+      firm gradient-x
+        multiply(subtract(height-plus-x, height-minus-x), slope-scale)
+
+      firm gradient-y
+        multiply(subtract(height-plus-y, height-minus-y), slope-scale)
+
+      firm bark-pbr
+        derive-bark-pbr-from-structure
+          bind profile
+          bind structure, cell.structure
+          bind height-gradient-x, gradient-x
+          bind height-gradient-y, gradient-y
+          bind age-years
+
+      # Apply subtle per-plate cinnamon warmth variation, amber
+      # resin streaks, and alpine wolf lichen flecks.
+      firm plate-tint, add(0.92, multiply(cell.plate-tone, 0.16))
+
+      firm tinted-red
+        clamp-float
+          bind value
+            interpolate-float
+              bind start
+                interpolate-float
+                  bind start, multiply(bark-pbr.albedo-red, plate-tint)
+                  bind finish, 0.64
+                  bind progress, cell.resin-mask
+              bind finish, 0.46
+              bind progress, cell.lichen-mask
+          bind minimum-value, 0.02
+          bind maximum-value, 0.95
+
+      firm tinted-green
+        clamp-float
+          bind value
+            interpolate-float
+              bind start
+                interpolate-float
+                  bind start, multiply(bark-pbr.albedo-green, plate-tint)
+                  bind finish, 0.36
+                  bind progress, cell.resin-mask
+              bind finish, 0.62
+              bind progress, cell.lichen-mask
+          bind minimum-value, 0.02
+          bind maximum-value, 0.95
+
+      firm tinted-blue
+        clamp-float
+          bind value
+            interpolate-float
+              bind start
+                interpolate-float
+                  bind start, multiply(bark-pbr.albedo-blue, plate-tint)
+                  bind finish, 0.1
+                  bind progress, cell.resin-mask
+              bind finish, 0.14
+              bind progress, cell.lichen-mask
+          bind minimum-value, 0.02
+          bind maximum-value, 0.95
+
+      firm resin-roughness
+        interpolate-float
+          bind start, bark-pbr.roughness
+          bind finish, 0.38
+          bind progress, cell.resin-mask
+
+      firm base-material
+        make-base-plant-surface-material
+          bind albedo-red, tinted-red
+          bind albedo-green, tinted-green
+          bind albedo-blue, tinted-blue
+          bind roughness, resin-roughness
+
+      firm local-snow-depth
+        multiply multiply(clamped-snow, 0.35)
+          clamp-float
+            bind value, add(0.35, multiply(cell.structure.plate-height, 0.75))
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+      firm environmental
+        apply-plant-environment-response
+          bind base-material
+          bind rain-wetness, clamped-moisture
+          bind snow-depth-meters, local-snow-depth
+          bind temperature-celsius, 10.0
+          bind drought-index, 0.15
+          bind fire-char-amount, 0.0
+          bind age-years
+          bind elevation-meters, definition.allometry.optimal-elevation-meters
+
+      albedo-rgba.push(float-to-byte(environmental.albedo-red))
+      albedo-rgba.push(float-to-byte(environmental.albedo-green))
+      albedo-rgba.push(float-to-byte(environmental.albedo-blue))
+      albedo-rgba.push(255)
+      normal-rgba.push(normal-component-to-byte(bark-pbr.normal-x))
+      normal-rgba.push(normal-component-to-byte(bark-pbr.normal-y))
+      normal-rgba.push(normal-component-to-byte(bark-pbr.normal-z))
+      normal-rgba.push(255)
+      roughness-ao-rgba.push(float-to-byte(bark-pbr.cavity))
+      roughness-ao-rgba.push(float-to-byte(environmental.roughness))
+      roughness-ao-rgba.push(0)
+      roughness-ao-rgba.push(float-to-byte(bark-pbr.ambient-occlusion))
+      translucency-rgba.push(0)
+      translucency-rgba.push(0)
+      translucency-rgba.push(0)
+      translucency-rgba.push(255)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  # Sanity guard keeping total-pixels referenced clearly.
+  firm coverage-meters
+    fork
+      case is-above(total-pixels, 0)
+        0.5
+      miss
+        0.5
+
+  back
+    make baked-pbr-texture-set
+      bind width, safe-resolution
+      bind height, safe-resolution
+      bind physical-coverage-meters, coverage-meters
+      bind albedo-rgba
+      bind normal-rgba
+      bind roughness-ao-rgba
+      bind translucency-rgba
+
+# Bake deterministic vein-first conifer needle or broadleaf
+# foliage PBR maps driven directly by PROSPECT-D spectral
+# reflectance and backlit transmittance.
+task bake-foliage-pbr-texture-set
+  take species, like text
+  take chlorophyll-micrograms-per-square-centimeter, like float
+  take moisture-fraction, like float
+  take autumn-fraction, like float
+  take resolution, like number
+  take seed, like number
+  like baked-pbr-texture-set
+
+  firm safe-resolution, clamp-resolution(resolution)
+  firm definition, find-mount-shasta-species(species)
+  firm leaf-profile, definition.leaf-profile
+
+  firm clamped-moisture
+    clamp-float
+      bind value, moisture-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-autumn
+    clamp-float
+      bind value, autumn-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-chlorophyll
+    clamp-float
+      bind value, chlorophyll-micrograms-per-square-centimeter
+      bind minimum-value, 0.5
+      bind maximum-value, 110.0
+
+  firm seasonal-base
+    blend-prospect-parameters
+      bind first-parameters, definition.summer-optics
+      bind second-parameters, definition.autumn-optics
+      bind progress, clamped-autumn
+
+  firm effective-chlorophyll
+    multiply clamped-chlorophyll
+      subtract(1.0, multiply(clamped-autumn, 0.72))
+
+  firm active-parameters
+    make prospect-leaf-parameters
+      bind chlorophyll-micrograms-per-square-centimeter, effective-chlorophyll
+      bind carotenoid-micrograms-per-square-centimeter
+        add seasonal-base.carotenoid-micrograms-per-square-centimeter
+          multiply(clamped-autumn, 4.5)
+      bind anthocyanin-micrograms-per-square-centimeter
+        add seasonal-base.anthocyanin-micrograms-per-square-centimeter
+          multiply(clamped-autumn, 8.0)
+      bind brown-pigment-concentration
+        add seasonal-base.brown-pigment-concentration
+          multiply(clamped-autumn, 0.35)
+      bind equivalent-water-thickness-centimeters
+        seasonal-base.equivalent-water-thickness-centimeters
+      bind dry-matter-grams-per-square-centimeter
+        seasonal-base.dry-matter-grams-per-square-centimeter
+      bind mesophyll-structure-number
+        seasonal-base.mesophyll-structure-number
+
+  firm spectral, evaluate-prospect-optics(active-parameters)
+  firm resolution-float, to-decimal(safe-resolution)
+  firm seed-phase, multiply(to-decimal(modulo(seed, 389)), 0.019)
+
+  # Pass 1: build foliage blade heightfield and coverage mask.
+  flex heights, like list float
+    make list
+
+  flex coverages, like list float
+    make list
+
+  flex vascular-transmittances, like list float
+    make list
+
+  flex chlorophyll-scales, like list float
+    make list
+
+  flex thickness-values, like list float
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, safe-resolution)
+    firm coordinate-v
+      divide(add(to-decimal(pixel-y), 0.5), resolution-float)
+
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, safe-resolution)
+      firm coordinate-u
+        divide(add(to-decimal(pixel-x), 0.5), resolution-float)
+
+      fork
+        case leaf-profile.is-needle
+          # Five radiating Ponderosa pine needles fanning from a
+          # basal fascicle sheath at v = 0.08.
+          flex best-coverage, 0.0
+          flex best-height, 0.0
+          flex best-local-lateral, 1.0
+          flex best-longitudinal, 0.0
+          flex needle-index, 0
+
+          walk case, is-below(needle-index, 5)
+            firm fan-offset, subtract(to-decimal(needle-index), 2.0)
+            firm slope, multiply(fan-offset, 0.14)
+
+            firm bend
+              multiply multiply(fan-offset, 0.055)
+                multiply(coordinate-v, coordinate-v)
+
+            firm center-u
+              add add(0.5, multiply(slope, subtract(coordinate-v, 0.08)))
+                add(bend, multiply(0.006, sine(add(multiply(coordinate-v, 9.0), seed-phase))))
+
+            firm longitudinal
+              clamp-float
+                bind value, divide(subtract(coordinate-v, 0.06), 0.88)
+                bind minimum-value, 0.0
+                bind maximum-value, 1.0
+
+            firm half-width
+              multiply(0.042, subtract(1.0, multiply(longitudinal, 0.52)))
+
+            firm signed-distance, subtract(coordinate-u, center-u)
+            firm normalized-lateral, divide(signed-distance, half-width)
+            firm radial, absolute(normalized-lateral)
+
+            firm in-length
+              and
+                is-minimum(coordinate-v, 0.06)
+                is-maximum(coordinate-v, 0.94)
+
+            case and(in-length, is-below(radial, 1.15))
+              firm coverage
+                clamp-float
+                  bind value, divide(subtract(1.15, radial), 0.25)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 1.0
+
+              firm clamped-radial
+                clamp-float
+                  bind value, radial
+                  bind minimum-value, 0.0
+                  bind maximum-value, 1.0
+
+              firm cross-section
+                square-root(subtract(1.0, multiply(clamped-radial, clamped-radial)))
+
+              firm stomatal-ridge
+                add(0.88, multiply(0.12, cosine(multiply(clamped-radial, 9.42477796))))
+
+              firm needle-height, multiply(cross-section, stomatal-ridge)
+
+              case is-above(coverage, best-coverage)
+                save best-coverage, coverage
+                save best-height, needle-height
+
+                save best-local-lateral
+                  clamp-float
+                    bind value, normalized-lateral
+                    bind minimum-value, -1.0
+                    bind maximum-value, 1.0
+
+                save best-longitudinal, longitudinal
+
+            save needle-index, add(needle-index, 1)
+
+          firm vascular
+            sample-leaf-vascular-structure
+              bind profile, leaf-profile
+              bind longitudinal-position, best-longitudinal
+              bind lateral-position, best-local-lateral
+              bind drought-index, multiply(clamped-autumn, 0.5)
+
+          heights.push(multiply(best-height, best-coverage))
+          coverages.push(best-coverage)
+          vascular-transmittances.push(vascular.transmittance-scale)
+          chlorophyll-scales.push(vascular.chlorophyll-density)
+
+          firm clamped-needle-thickness
+            clamp-float
+              bind value, vascular.thickness-millimeters
+              bind minimum-value, 0.1
+              bind maximum-value, 1.0
+
+          thickness-values.push(clamped-needle-thickness)
+        miss
+          # Ovate broadleaf blade silhouette driven by
+          # vein-first vascular anatomy.
+          firm centered-u, multiply(subtract(coordinate-u, 0.5), 2.0)
+
+          firm longitudinal
+            clamp-float
+              bind value, divide(subtract(coordinate-v, 0.06), 0.88)
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+
+          firm blade-half-width
+            multiply(0.82, power(sine(multiply(longitudinal, pi())), 0.72))
+
+          firm safe-width
+            fork
+              case is-above(blade-half-width, 0.04)
+                blade-half-width
+              miss
+                0.04
+
+          firm lateral, divide(centered-u, safe-width)
+          firm radial, absolute(lateral)
+
+          firm coverage
+            fork
+              case
+                and
+                  is-minimum(coordinate-v, 0.06)
+                  is-maximum(coordinate-v, 0.94)
+
+                clamp-float
+                  bind value, divide(subtract(1.06, radial), 0.12)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 1.0
+              miss
+                0.0
+
+          firm vascular
+            sample-leaf-vascular-structure
+              bind profile, leaf-profile
+              bind longitudinal-position, longitudinal
+              bind lateral-position
+                clamp-float
+                  bind value, lateral
+                  bind minimum-value, -1.0
+                  bind maximum-value, 1.0
+              bind drought-index, multiply(clamped-autumn, 0.5)
+
+          firm blade-height, add(0.25, multiply(vascular.vascular-density, 0.75))
+
+          heights.push(multiply(blade-height, coverage))
+          coverages.push(coverage)
+          vascular-transmittances.push(vascular.transmittance-scale)
+          chlorophyll-scales.push(vascular.chlorophyll-density)
+
+          firm normalized-thickness
+            clamp-float
+              bind value, divide(vascular.thickness-millimeters, 1.4)
+              bind minimum-value, 0.1
+              bind maximum-value, 1.0
+
+          thickness-values.push(normalized-thickness)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  # Pass 2: assemble PROSPECT-D albedo, vein/needle ridge
+  # normals, waxy cuticle roughness, and backlit transmittance
+  # maps.
+  flex albedo-rgba, like list number
+    make list
+
+  flex normal-rgba, like list number
+    make list
+
+  flex roughness-ao-rgba, like list number
+    make list
+
+  flex translucency-rgba, like list number
+    make list
+
+  firm normal-scale, multiply(resolution-float, 0.028)
+
+  firm base-roughness
+    clamp-float
+      bind value, subtract(0.36, multiply(clamped-moisture, 0.22))
+      bind minimum-value, 0.1
+      bind maximum-value, 0.75
+
+  firm wet-darken, subtract(1.0, multiply(clamped-moisture, 0.22))
+  save pixel-y, 0
+
+  walk case, is-below(pixel-y, safe-resolution)
+    firm y-plus, wrap-index(add(pixel-y, 1), safe-resolution)
+    firm y-minus, wrap-index(subtract(pixel-y, 1), safe-resolution)
+    firm row-offset, multiply(pixel-y, safe-resolution)
+    firm row-plus, multiply(y-plus, safe-resolution)
+    firm row-minus, multiply(y-minus, safe-resolution)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, safe-resolution)
+      firm x-plus, wrap-index(add(pixel-x, 1), safe-resolution)
+      firm x-minus, wrap-index(subtract(pixel-x, 1), safe-resolution)
+      firm flat-index, add(row-offset, pixel-x)
+      firm coverage, coverages.get(flat-index)
+      firm transmittance-scale, vascular-transmittances.get(flat-index)
+      firm chlorophyll-scale, chlorophyll-scales.get(flat-index)
+      firm thickness, thickness-values.get(flat-index)
+
+      firm gradient-x
+        multiply
+          subtract(heights.get(add(row-offset, x-plus)), heights.get(add(row-offset, x-minus)))
+          normal-scale
+
+      firm gradient-y
+        multiply
+          subtract(heights.get(add(row-plus, pixel-x)), heights.get(add(row-minus, pixel-x)))
+          normal-scale
+
+      firm raw-nx, subtract(0.0, gradient-x)
+      firm raw-ny, subtract(0.0, gradient-y)
+      firm raw-nz, 1.0
+
+      firm magnitude
+        square-root
+          add add(multiply(raw-nx, raw-nx), multiply(raw-ny, raw-ny))
+            multiply(raw-nz, raw-nz)
+
+      firm normal-x, divide(raw-nx, magnitude)
+      firm normal-y, divide(raw-ny, magnitude)
+      firm normal-z, divide(raw-nz, magnitude)
+
+      # Dilate PROSPECT-D leaf color across background pixels so
+      # mipmap filtering never bleeds dark fringes.
+      firm vein-lift, multiply(subtract(1.0, chlorophyll-scale), 0.12)
+
+      firm albedo-red
+        clamp-float
+          bind value
+            multiply(add(spectral.reflectance-red, vein-lift), wet-darken)
+          bind minimum-value, 0.01
+          bind maximum-value, 0.95
+
+      firm albedo-green
+        clamp-float
+          bind value
+            multiply add(spectral.reflectance-green, multiply(vein-lift, 1.15))
+              wet-darken
+          bind minimum-value, 0.01
+          bind maximum-value, 0.95
+
+      firm albedo-blue
+        clamp-float
+          bind value
+            multiply add(spectral.reflectance-blue, multiply(vein-lift, 0.65))
+              wet-darken
+          bind minimum-value, 0.01
+          bind maximum-value, 0.95
+
+      firm transmitted-red
+        multiply multiply(spectral.transmittance-red, transmittance-scale)
+          coverage
+
+      firm transmitted-green
+        multiply multiply(spectral.transmittance-green, transmittance-scale)
+          coverage
+
+      firm transmitted-blue
+        multiply multiply(spectral.transmittance-blue, transmittance-scale)
+          coverage
+
+      firm ambient-occlusion
+        clamp-float
+          bind value, add(0.62, multiply(heights.get(flat-index), 0.38))
+          bind minimum-value, 0.25
+          bind maximum-value, 1.0
+
+      albedo-rgba.push(float-to-byte(albedo-red))
+      albedo-rgba.push(float-to-byte(albedo-green))
+      albedo-rgba.push(float-to-byte(albedo-blue))
+      albedo-rgba.push(float-to-byte(coverage))
+      normal-rgba.push(normal-component-to-byte(normal-x))
+      normal-rgba.push(normal-component-to-byte(normal-y))
+      normal-rgba.push(normal-component-to-byte(normal-z))
+      normal-rgba.push(255)
+      roughness-ao-rgba.push(float-to-byte(transmittance-scale))
+      roughness-ao-rgba.push(float-to-byte(base-roughness))
+      roughness-ao-rgba.push(0)
+      roughness-ao-rgba.push(float-to-byte(ambient-occlusion))
+      translucency-rgba.push(float-to-byte(transmitted-red))
+      translucency-rgba.push(float-to-byte(transmitted-green))
+      translucency-rgba.push(float-to-byte(transmitted-blue))
+      translucency-rgba.push(float-to-byte(thickness))
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  back
+    make baked-pbr-texture-set
+      bind width, safe-resolution
+      bind height, safe-resolution
+      bind physical-coverage-meters, 0.22
+      bind albedo-rgba
+      bind normal-rgba
+      bind roughness-ao-rgba
+      bind translucency-rgba

@@ -1,5 +1,5 @@
-# Pure-Term 2-cascade shadow sampler module with 16-tap interleaved
-# Vogel-disk soft PCF and receiver-plane slope/normal offset bias.
+# Pure-Fate 2-cascade shadow sampler module with 12-tap Vogel-disk
+# soft PCF and asymmetric receiver-plane shadow bias.
 mark stable
 
 load @fate/base/list
@@ -42,6 +42,7 @@ load ./ast
   find stmt-for-int
   find stmt-if
   find stmt-ret
+  find stmt-set
   find stmt-var
   find sub-e
   find tern
@@ -93,6 +94,15 @@ task make-shadows-shader-unit
         add-e(mul-e(mem(id('proj'), 'x'), lit-float(0.5)), lit-float(0.5))
         sub-e(lit-float(0.5), mul-e(mem(id('proj'), 'y'), lit-float(0.5)))
 
+  # Compute screen-space derivatives of `(uv, proj.z)` before any
+  # out-of-bounds early return so derivatives stay valid across
+  # cascade edges and sign-exact in shadow-map UV space.
+  push
+    sc-body
+    stmt-var('float3', 'uvDepth', call-2('float3', id('uv'), mem(id('proj'), 'z')))
+  push(sc-body, stmt-var('float3', 'duvdx', call-1('ddx', id('uvDepth'))))
+  push(sc-body, stmt-var('float3', 'duvdy', call-1('ddy', id('uvDepth'))))
+
   firm oob-cond
     bin
       '||'
@@ -107,6 +117,41 @@ task make-shadows-shader-unit
   push(oob-ret, stmt-ret(lit-float(1.0)))
   push(sc-body, stmt-if(oob-cond, oob-ret))
 
+  # Asymmetric receiver-plane depth gradient via 2x2 Jacobian
+  # inversion with determinant guard and grazing-angle clamp.
+  push
+    sc-body
+    stmt-var
+      'float'
+      'det'
+      sub-e
+        mul-e(mem(id('duvdx'), 'x'), mem(id('duvdy'), 'y'))
+        mul-e(mem(id('duvdx'), 'y'), mem(id('duvdy'), 'x'))
+  push(sc-body, stmt-var('float2', 'dzDuv', call-2('float2', lit-float(0.0), lit-float(0.0))))
+
+  flex det-valid-body, make list
+
+  push
+    det-valid-body
+    stmt-set
+      id('dzDuv')
+      call-3
+        'clamp'
+        div-e
+          call-2
+            'float2'
+            sub-e
+              mul-e(mem(id('duvdy'), 'y'), mem(id('duvdx'), 'z'))
+              mul-e(mem(id('duvdx'), 'y'), mem(id('duvdy'), 'z'))
+            sub-e
+              mul-e(mem(id('duvdx'), 'x'), mem(id('duvdy'), 'z'))
+              mul-e(mem(id('duvdy'), 'x'), mem(id('duvdx'), 'z'))
+          id('det')
+        call-1('float2', lit-float(-4.0))
+        call-1('float2', lit-float(4.0))
+
+  push(sc-body, stmt-if(bin('>', call-1('abs', id('det')), lit-raw-float('1e-8')), det-valid-body))
+
   push
     sc-body
     stmt-var
@@ -116,13 +161,14 @@ task make-shadows-shader-unit
         mul-e(id('baseBias'), grp(tern(bin('==', id('cascadeIndex'), lit-int(0)), lit-float(1.0), lit-float(2.6))))
         grp(add-e(lit-float(1.0), mul-e(lit-float(1.8), grp(sub-e(lit-float(1.0), id('ndotl'))))))
   push(sc-body, stmt-var('float', 'compareDepth', sub-e(mem(id('proj'), 'z'), id('slopeBias'))))
-  # Temporally stable 16-tap golden-angle Vogel disk (zero per-pixel screen-space noise flicker when camera moves!)
+  push(sc-body, stmt-var('float', 'riseCap', mul-e(lit-float(32.0), call-2('max', id('baseBias'), lit-raw-float('0.0005')))))
+  # Temporally stable 12-tap golden-angle Vogel disk (zero per-pixel screen-space noise flicker when camera moves!)
   push(sc-body, stmt-var('float', 'rotation', lit-float(0.0)))
   push(sc-body, stmt-var('float', 'sinR', call-1('sin', id('rotation'))))
   push(sc-body, stmt-var('float', 'cosR', call-1('cos', id('rotation'))))
   push(sc-body, stmt-var('float2', 'texelSize', call-2('float2', div-e(lit-float(1.0), lit-float(2048.0)), div-e(lit-float(1.0), lit-float(2048.0)))))
   push(sc-body, stmt-var('float', 'visibility', lit-float(0.0)))
-  push(sc-body, stmt-const('int', 'TAP_COUNT', lit-int(8)))
+  push(sc-body, stmt-const('int', 'TAP_COUNT', lit-int(12)))
   push(sc-body, stmt-const('float', 'GOLDEN_ANGLE', lit-raw-float('2.39996323')))
 
   flex tap-body, make list
@@ -146,17 +192,35 @@ task make-shadows-shader-unit
         'float2'
         sub-e(mul-e(mem(id('disk'), 'x'), id('cosR')), mul-e(mem(id('disk'), 'y'), id('sinR')))
         add-e(mul-e(mem(id('disk'), 'x'), id('sinR')), mul-e(mem(id('disk'), 'y'), id('cosR')))
+  push(tap-body, stmt-var('float2', 'tapOffsetUv', mul-e(id('rotated'), id('texelSize'))))
   push
     tap-body
     stmt-var
       'float2'
       'sampleUv'
-      call-3('clamp', add-e(id('uv'), mul-e(id('rotated'), id('texelSize'))), call-1('float2', lit-raw-float('0.001')), call-1('float2', lit-raw-float('0.999')))
+      call-3('clamp', add-e(id('uv'), id('tapOffsetUv')), call-1('float2', lit-raw-float('0.001')), call-1('float2', lit-raw-float('0.999')))
+  # One-sided forward-Z asymmetric receiver-plane bias:
+  # When `reach < 0` (uphill toward light), moves `tapDepth`
+  # closer to light up to `0.5 * riseCap`; when `reach >= 0`
+  # (concave crease away from light), keeps `compareDepth`.
+  push(tap-body, stmt-var('float', 'reach', call-2('dot', id('tapOffsetUv'), id('dzDuv'))))
+  push
+    tap-body
+    stmt-var
+      'float'
+      'tapDepth'
+      call-3
+        'clamp'
+        sub-e
+          id('compareDepth')
+          mul-e(call-2('min', sub-e(call-1('abs', id('reach')), id('reach')), id('riseCap')), lit-float(0.5))
+        lit-float(0.0)
+        lit-raw-float('0.9999')
   push
     tap-body
     stmt-add-assign
       id('visibility')
-      mcall-3(id('tShadowMap'), 'SampleCmpLevelZero', id('sShadow'), call-2('float3', id('sampleUv'), call-1('float', id('cascadeIndex'))), id('compareDepth'))
+      mcall-3(id('tShadowMap'), 'SampleCmpLevelZero', id('sShadow'), call-2('float3', id('sampleUv'), call-1('float', id('cascadeIndex'))), id('tapDepth'))
 
   push(sc-body, stmt-for-int('i', id('TAP_COUNT'), tap-body))
   push(sc-body, stmt-ret(div-e(id('visibility'), call-1('float', id('TAP_COUNT')))))

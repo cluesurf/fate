@@ -56,53 +56,18 @@ pub fn run_visual_audit(
             spec.show_hud,
         ));
     }
-    shots.push((
-        "12-outer-forest-land-anywhere.png".to_string(),
-        crate::make_camera_from_preset(CameraPreset {
-            name: "Outer Forest Land-Anywhere".to_string(),
-            position_x: 145.0, position_y: 44.0, position_z: -310.0,
-            target_x: 35.0, target_y: 120.0, target_z: -1400.0,
-            field_of_view_degrees: 54.0,
-        }),
-        4.0,
-        false,
-    ));
-    shots.push((
-        "13-creek-shore-water-close.png".to_string(),
-        crate::make_camera_from_preset(CameraPreset {
-            name: "Creek Shore & Refracted Bed".to_string(),
-            position_x: 3.1, position_y: 0.95, position_z: 3.9,
-            target_x: 5.4, target_y: -0.25, target_z: 1.0,
-            field_of_view_degrees: 46.0,
-        }),
-        60.0,
-        false,
-    ));
-    shots.push((
-        "14-forest-floor-rock-macro.png".to_string(),
-        crate::make_camera_from_preset(CameraPreset {
-            name: "Forest Floor & Volcanic Rock Macro".to_string(),
-            position_x: 5.5, position_y: 1.15, position_z: 1.6,
-            target_x: 6.62, target_y: 0.15, target_z: 0.62,
-            field_of_view_degrees: 44.0,
-        }),
-        5.0,
-        false,
-    ));
-    shots.push((
-        "15-rock-micron-15cm-macro.png".to_string(),
-        crate::make_camera_from_preset(CameraPreset {
-            name: "Volcanic Rock 15cm Micron Macro".to_string(),
-            position_x: 6.18, position_y: 0.42, position_z: 1.02,
-            target_x: 6.62, target_y: 0.24, target_z: 0.62,
-            field_of_view_degrees: 42.0,
-        }),
-        5.5,
-        false,
-    ));
+    for extra in crate::build_audit_extra_camera_shots().borrow().iter().cloned() {
+        shots.push((
+            extra.file_name,
+            crate::make_camera_from_preset(extra.preset),
+            extra.elapsed_seconds as f32,
+            extra.show_hud,
+        ));
+    }
 
-    let mut last_gpu_ms = 12.0f32;
-    for _warm_idx in 0..2 {
+    let warmup = crate::build_audit_warmup_plan();
+    let mut last_gpu_ms = warmup.default_frame_milliseconds as f32;
+    for _warm_idx in 0..warmup.startup_warmup_frames.max(1) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.warmup") });
         renderer_3d.encode_frame(device, queue, &mut encoder, &targets, &output_view, ibl, scene, &shots[0].1, 0.0, false);
         queue.submit(Some(encoder.finish()));
@@ -110,9 +75,9 @@ pub fn run_visual_audit(
     }
 
     for (filename, camera, time_sec, show_hud) in &shots {
-        // Warm 1 frame at this camera cell so Cascade 0 shadow cache is populated,
-        // measuring true steady-state interactive GPU frame time!
-        {
+        // Warm temporal frames at this camera pose so Cascade 0 shadow cache,
+        // Halton TAA, and quarter-res Halton clouds converge identically to live play!
+        for _w in 0..warmup.per_shot_warmup_frames.max(1) {
             let mut warm_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.cell_warm") });
             renderer_3d.encode_frame(device, queue, &mut warm_enc, &targets, &output_view, ibl, scene, camera, *time_sec, false);
             queue.submit(Some(warm_enc.finish()));
@@ -142,7 +107,14 @@ pub fn run_visual_audit(
             .ok_or_else(|| anyhow::anyhow!("Invalid RGBA buffer dimensions"))?;
         let out_path = output_directory.join(filename);
         image_buf.save(&out_path)?;
-        println!("audit shot {:32} {:6.2} ms ({:5.1} FPS) -> {}", filename, gpu_ms, 1000.0 / gpu_ms.max(0.1), out_path.display());
+        println!(
+            "{}",
+            crate::format_audit_shot_telemetry_line(
+                filename.clone(),
+                gpu_ms as f64,
+                out_path.display().to_string(),
+            )
+        );
     }
     Ok(())
 }

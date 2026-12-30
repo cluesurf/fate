@@ -1,0 +1,1585 @@
+# Self-contained pure-Fate Mapterhorn PMTiles v3 host bridge for
+# `@fate/graphics`. Implements exact Mount Shasta PMTiles v3
+# tile routing (`planet` vs `6-{x}-{y}` terrain DEM and
+# `7-{x}-{y}` 2D-only imagery), PMTiles v3 Hilbert
+# `zxy -> tile-identifier`, lossless 24-bit Terrarium RGB
+# elevation codec, zoom-adaptive vertical quantization, `150 m`
+# C2 smoothstep-Gaussian DEM seam feathering, commercial-clean
+# license firewall, and dynamic legal viewport attribution
+# summaries using only `@fate/base/*` so
+# `world-engine-export.fate` compiles directly to Rust with zero
+# cross-deck path coupling.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/float
+  find cosine
+  find natural-logarithm
+  find pi
+  find round
+  find round-down
+  find tangent
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+  find to-upper-case
+
+firm bridge-terrain-base-url, 'https://download.mapterhorn.com'
+
+firm bridge-imagery-base-url, 'https://download.mapterhorn.com/imagery'
+
+firm bridge-web-mercator-maximum-latitude, 85.05112878
+
+firm bridge-terrarium-offset-meters, 32768.0
+
+firm bridge-default-seam-overlap-meters, 150.0
+
+firm bridge-copernicus-credit-notice
+  'produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. Provided without warranty or liability for subsequent users; no EU or ESA endorsement implied.'
+
+firm bridge-usgs-1m-credit-notice
+  'USGS 3DEP 1m (Public Domain, U.S. Geological Survey)'
+
+firm bridge-usgs-10m-credit-notice
+  'USGS 3DEP 1/3 arc-second (Public Domain, U.S. Geological Survey)'
+
+firm bridge-swisstopo-credit-notice
+  '©swisstopo (Federal Office of Topography swisstopo)'
+
+firm bridge-nasa-bmng-credit-notice
+  'NASA Blue Marble: Next Generation (Public Domain; R. Stöckli et al., 2005, NASA Earth Observatory)'
+
+# Routed PMTiles v3 archive target for one Web Mercator tile.
+form mapterhorn-archive-route
+  link archive-name, like text
+  link archive-url, like text
+  link is-terrain-dem, like boolean
+  link usage-scope, like text
+  link zoom, like number
+  link tile-x, like number
+  link tile-y, like number
+
+# Integer Web Mercator slippy-map tile coordinate at one zoom
+# level.
+form mapterhorn-tile-coordinate
+  link zoom, like number
+  link tile-x, like number
+  link tile-y, like number
+
+# Web Mercator slippy-map tile coordinate with intra-tile
+# normalized UV fractions in `[0.0, 1.0]`.
+form mapterhorn-tile-uv
+  link zoom, like number
+  link tile-x, like number
+  link tile-y, like number
+  link fraction-u, like float
+  link fraction-v, like float
+
+# Exact 127-byte PMTiles v3 binary archive header.
+form pmtiles-header
+  link is-valid, like boolean
+  link error-message, like text
+  link specification-version, like number
+  link root-directory-offset, like number
+  link root-directory-length, like number
+  link json-metadata-offset, like number
+  link json-metadata-length, like number
+  link leaf-directories-offset, like number
+  link leaf-directories-length, like number
+  link tile-data-offset, like number
+  link tile-data-length, like number
+  link addressed-tiles-count, like number
+  link tile-entries-count, like number
+  link tile-contents-count, like number
+  link is-clustered, like boolean
+  link internal-compression-code, like number
+  link tile-compression-code, like number
+  link tile-type-code, like number
+  link minimum-zoom, like number
+  link maximum-zoom, like number
+  link minimum-longitude, like float
+  link minimum-latitude, like float
+  link maximum-longitude, like float
+  link maximum-latitude, like float
+  link center-zoom, like number
+  link center-longitude, like float
+  link center-latitude, like float
+
+# Single PMTiles v3 directory entry (tile run when
+# `run-length > 0`, leaf directory pointer when `0`).
+form pmtiles-directory-entry
+  link tile-identifier, like number
+  link byte-offset, like number
+  link byte-length, like number
+  link run-length, like number
+
+# Result of decoding an uncompressed PMTiles v3 directory.
+form pmtiles-directory-decode-result
+  link is-valid, like boolean
+  link error-message, like text
+  link entries, like list pmtiles-directory-entry
+
+# Result of binary-searching a sorted PMTiles v3 directory.
+form pmtiles-directory-lookup-result
+  link is-found, like boolean
+  link entry, like pmtiles-directory-entry
+
+form pmtiles-varint-read, mark private
+  link is-valid, like boolean
+  link value, like number
+  link next-cursor, like number
+  link error-message, like text
+
+# Lossless 24-bit Terrarium RGB elevation channel sample
+# (`0..255`).
+form mapterhorn-terrarium-rgb
+  link red, like number
+  link green, like number
+  link blue, like number
+
+# Dynamic legal attribution record for one intersecting DEM
+# source.
+form mapterhorn-attribution-entry
+  link source-identifier, like text
+  link display-name, like text
+  link license-code, like text
+  link credit-notice, like text
+  link is-commercially-clean, like boolean
+  link is-three-dimensional-safe, like boolean
+
+# Complete Mount Shasta / viewport Mapterhorn routing, Hilbert
+# index, quantization step, seam width, and rendered legal
+# credit summary ready for direct consumption by `world.rs`.
+form shasta-mapterhorn-summary
+  link zoom, like number
+  link tile-x, like number
+  link tile-y, like number
+  link hilbert-identifier, like number
+  link terrain-archive-name, like text
+  link terrain-archive-url, like text
+  link imagery-archive-name, like text
+  link imagery-archive-url, like text
+  link elevation-step-meters, like float
+  link seam-overlap-meters, like float
+  link attribution-count, like number
+  link attribution-summary, like text
+
+task clamp-bridge-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-bridge-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task power-of-two-bridge, mark private
+  take exponent, like number
+  like number
+
+  firm clamped-exponent
+    clamp-bridge-number
+      bind value, exponent
+      bind minimum-value, 0
+      bind maximum-value, 30
+
+  back shift-left(1, clamped-exponent)
+
+task bridge-boxes-intersect, mark private
+  take first-minimum-latitude, like float
+  take first-minimum-longitude, like float
+  take first-maximum-latitude, like float
+  take first-maximum-longitude, like float
+  take second-minimum-latitude, like float
+  take second-minimum-longitude, like float
+  take second-maximum-latitude, like float
+  take second-maximum-longitude, like float
+  like boolean
+
+  case is-below(first-maximum-latitude, second-minimum-latitude)
+    back false
+  case is-above(first-minimum-latitude, second-maximum-latitude)
+    back false
+  case is-below(first-maximum-longitude, second-minimum-longitude)
+    back false
+  case is-above(first-minimum-longitude, second-maximum-longitude)
+    back false
+
+  back true
+
+# Convert WGS84 `(latitude-degrees, longitude-degrees)` into Web
+# Mercator XYZ tile coordinates plus intra-tile UV fractions in
+# `[0.0, 1.0]`, clamping latitude to `±85.05112878` degrees and
+# longitude to `[-180.0, 180.0]`.
+task mapterhorn-coordinates-to-tile-uv
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take zoom, like number
+  like mapterhorn-tile-uv
+
+  firm clamped-zoom
+    clamp-bridge-number
+      bind value, zoom
+      bind minimum-value, 0
+      bind maximum-value, 26
+
+  firm clamped-latitude
+    clamp-bridge-float
+      bind value, latitude-degrees
+      bind minimum-value, subtract(0.0, bridge-web-mercator-maximum-latitude)
+      bind maximum-value, bridge-web-mercator-maximum-latitude
+
+  firm clamped-longitude
+    clamp-bridge-float
+      bind value, longitude-degrees
+      bind minimum-value, -180.0
+      bind maximum-value, 180.0
+
+  firm tile-count, power-of-two-bridge(clamped-zoom)
+  firm tile-count-float, to-decimal(tile-count)
+  firm maximum-index, subtract(tile-count, 1)
+  firm normalized-x, divide(add(clamped-longitude, 180.0), 360.0)
+  firm fractional-x, multiply(normalized-x, tile-count-float)
+  firm raw-tile-x, to-number(round-down(fractional-x))
+  firm latitude-radians, multiply(clamped-latitude, divide(pi(), 180.0))
+
+  firm mercator-term
+    add(tangent(latitude-radians), divide(1.0, cosine(latitude-radians)))
+
+  firm normalized-y
+    multiply 0.5
+      subtract(1.0, divide(natural-logarithm(mercator-term), pi()))
+
+  firm fractional-y, multiply(normalized-y, tile-count-float)
+  firm raw-tile-y, to-number(round-down(fractional-y))
+
+  firm tile-x
+    clamp-bridge-number
+      bind value, raw-tile-x
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  firm tile-y
+    clamp-bridge-number
+      bind value, raw-tile-y
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  firm fraction-u
+    clamp-bridge-float
+      bind value, subtract(fractional-x, to-decimal(tile-x))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm fraction-v
+    clamp-bridge-float
+      bind value, subtract(fractional-y, to-decimal(tile-y))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make mapterhorn-tile-uv
+      bind zoom, clamped-zoom
+      bind tile-x
+      bind tile-y
+      bind fraction-u
+      bind fraction-v
+
+# Convert WGS84 `(latitude-degrees, longitude-degrees)` into Web
+# Mercator XYZ tile coordinates, clamping latitude to
+# `±85.05112878` degrees and longitude to `[-180.0, 180.0]`.
+task mapterhorn-coordinates-to-tile
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take zoom, like number
+  like mapterhorn-tile-coordinate
+
+  firm sample
+    mapterhorn-coordinates-to-tile-uv
+      bind latitude-degrees
+      bind longitude-degrees
+      bind zoom
+
+  back
+    make mapterhorn-tile-coordinate
+      bind zoom, sample.zoom
+      bind tile-x, sample.tile-x
+      bind tile-y, sample.tile-y
+
+# Route one Terrain DEM tile `(zoom, tile-x, tile-y)` to its
+# Mapterhorn PMTiles v3 archive (`planet` for `zoom <= 12`,
+# `6-{tile-x >> (zoom - 6)}-{tile-y >> (zoom - 6)}` for
+# `zoom >= 13`).
+task mapterhorn-route-terrain-tile
+  take zoom, like number
+  take tile-x, like number
+  take tile-y, like number
+  like mapterhorn-archive-route
+
+  firm clamped-zoom
+    clamp-bridge-number
+      bind value, zoom
+      bind minimum-value, 0
+      bind maximum-value, 22
+
+  firm maximum-index, subtract(power-of-two-bridge(clamped-zoom), 1)
+
+  firm safe-x
+    clamp-bridge-number
+      bind value, tile-x
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  firm safe-y
+    clamp-bridge-number
+      bind value, tile-y
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  flex archive-name, 'planet'
+
+  case is-above(clamped-zoom, 12)
+    firm shift-amount, subtract(clamped-zoom, 6)
+    firm shard-x, unsigned-shift-right(safe-x, shift-amount)
+    firm shard-y, unsigned-shift-right(safe-y, shift-amount)
+    save archive-name, '6-{shard-x}-{shard-y}'
+
+  firm archive-url, '{bridge-terrain-base-url}/{archive-name}.pmtiles'
+
+  back
+    make mapterhorn-archive-route
+      bind archive-name
+      bind archive-url
+      bind is-terrain-dem, true
+      bind usage-scope, '3d-terrain-dem'
+      bind zoom, clamped-zoom
+      bind tile-x, safe-x
+      bind tile-y, safe-y
+
+# Route one 2D Imagery tile `(zoom, tile-x, tile-y)` to its
+# Mapterhorn Imagery PMTiles v3 archive (`planet` for
+# `zoom <= 13`,
+# `7-{tile-x >> (zoom - 7)}-{tile-y >> (zoom - 7)}` for
+# `zoom >= 14`), flagged strictly `2d-imagery-only`.
+task mapterhorn-route-imagery-tile
+  take zoom, like number
+  take tile-x, like number
+  take tile-y, like number
+  like mapterhorn-archive-route
+
+  firm clamped-zoom
+    clamp-bridge-number
+      bind value, zoom
+      bind minimum-value, 0
+      bind maximum-value, 22
+
+  firm maximum-index, subtract(power-of-two-bridge(clamped-zoom), 1)
+
+  firm safe-x
+    clamp-bridge-number
+      bind value, tile-x
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  firm safe-y
+    clamp-bridge-number
+      bind value, tile-y
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  flex archive-name, 'planet'
+
+  case is-above(clamped-zoom, 13)
+    firm shift-amount, subtract(clamped-zoom, 7)
+    firm shard-x, unsigned-shift-right(safe-x, shift-amount)
+    firm shard-y, unsigned-shift-right(safe-y, shift-amount)
+    save archive-name, '7-{shard-x}-{shard-y}'
+
+  firm archive-url, '{bridge-imagery-base-url}/{archive-name}.pmtiles'
+
+  back
+    make mapterhorn-archive-route
+      bind archive-name
+      bind archive-url
+      bind is-terrain-dem, false
+      bind usage-scope, '2d-imagery-only'
+      bind zoom, clamped-zoom
+      bind tile-x, safe-x
+      bind tile-y, safe-y
+
+# Compute the exact PMTiles v3 Hilbert curve tile identifier
+# `base-offset(zoom) + xy-to-hilbert(1 << zoom, tile-x, tile-y)`.
+task mapterhorn-hilbert-tile-identifier
+  take zoom, like number
+  take tile-x, like number
+  take tile-y, like number
+  like number
+
+  firm clamped-zoom
+    clamp-bridge-number
+      bind value, zoom
+      bind minimum-value, 0
+      bind maximum-value, 26
+
+  case is-same(clamped-zoom, 0)
+    back 0
+
+  flex base-offset, 0
+  flex level-tile-count, 1
+  flex level-index, 0
+
+  walk case, is-below(level-index, clamped-zoom)
+    save base-offset, add(base-offset, level-tile-count)
+    save level-tile-count, multiply(level-tile-count, 4)
+    save level-index, add(level-index, 1)
+
+  firm side-length, power-of-two-bridge(clamped-zoom)
+  firm maximum-index, subtract(side-length, 1)
+
+  flex current-x
+    clamp-bridge-number
+      bind value, tile-x
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  flex current-y
+    clamp-bridge-number
+      bind value, tile-y
+      bind minimum-value, 0
+      bind maximum-value, maximum-index
+
+  flex hilbert-distance, 0
+  flex step, unsigned-shift-right(side-length, 1)
+  flex bit-level, 0
+
+  walk case, is-below(bit-level, clamped-zoom)
+    flex region-x, 0
+    flex region-y, 0
+
+    case is-above(bitwise-and(current-x, step), 0)
+      save region-x, 1
+
+    case is-above(bitwise-and(current-y, step), 0)
+      save region-y, 1
+
+    firm quadrant, bitwise-exclusive-or(multiply(3, region-x), region-y)
+    firm quadrant-area, multiply(step, step)
+
+    save hilbert-distance
+      add(hilbert-distance, multiply(quadrant-area, quadrant))
+
+    case is-same(region-y, 0)
+      case is-same(region-x, 1)
+        save current-x, subtract(maximum-index, current-x)
+        save current-y, subtract(maximum-index, current-y)
+
+      firm swapped-x, current-x
+      save current-x, current-y
+      save current-y, swapped-x
+
+    save step, unsigned-shift-right(step, 1)
+    save bit-level, add(bit-level, 1)
+
+  back add(base-offset, hilbert-distance)
+
+# Decode lossless 24-bit Terrarium RGB channels (`0..255`) into
+# elevation meters: `(red * 256 + green + blue / 256) - 32768`.
+task mapterhorn-decode-terrarium-meters
+  take red, like number
+  take green, like number
+  take blue, like number
+  like float
+
+  firm safe-red
+    clamp-bridge-number
+      bind value, red
+      bind minimum-value, 0
+      bind maximum-value, 255
+
+  firm safe-green
+    clamp-bridge-number
+      bind value, green
+      bind minimum-value, 0
+      bind maximum-value, 255
+
+  firm safe-blue
+    clamp-bridge-number
+      bind value, blue
+      bind minimum-value, 0
+      bind maximum-value, 255
+
+  firm high-meters, multiply(to-decimal(safe-red), 256.0)
+  firm unit-meters, to-decimal(safe-green)
+  firm fractional-meters, divide(to-decimal(safe-blue), 256.0)
+
+  back
+    subtract add(add(high-meters, unit-meters), fractional-meters)
+      bridge-terrarium-offset-meters
+
+# Encode elevation in meters into lossless 24-bit Terrarium RGB
+# with `1/256 m` vertical resolution.
+task mapterhorn-encode-terrarium-rgb
+  take elevation-meters, like float
+  like mapterhorn-terrarium-rgb
+
+  firm shifted
+    clamp-bridge-float
+      bind value, add(elevation-meters, bridge-terrarium-offset-meters)
+      bind minimum-value, 0.0
+      bind maximum-value, 65535.99609375
+
+  firm raw-ticks, to-number(round(multiply(shifted, 256.0)))
+
+  firm ticks
+    clamp-bridge-number
+      bind value, raw-ticks
+      bind minimum-value, 0
+      bind maximum-value, 16777215
+
+  firm red, bitwise-and(unsigned-shift-right(ticks, 16), 255)
+  firm green, bitwise-and(unsigned-shift-right(ticks, 8), 255)
+  firm blue, bitwise-and(ticks, 255)
+
+  back
+    make mapterhorn-terrarium-rgb
+      bind red
+      bind green
+      bind blue
+
+# Mapterhorn zoom-adaptive vertical quantization step in meters:
+# `1.0 m` at `zoom <= 11`, halving each zoom down to `1/256 m`
+# at `zoom >= 19`.
+task mapterhorn-zoom-elevation-step-meters
+  take zoom, like number
+  like float
+
+  firm shift-amount
+    clamp-bridge-number
+      bind value, subtract(zoom, 11)
+      bind minimum-value, 0
+      bind maximum-value, 8
+
+  firm divisor, power-of-two-bridge(shift-amount)
+  back divide(1.0, to-decimal(divisor))
+
+# Quantize elevation in meters to the Mapterhorn zoom-adaptive
+# vertical step for `zoom`.
+task mapterhorn-quantize-elevation-for-zoom
+  take elevation-meters, like float
+  take zoom, like number
+  like float
+
+  firm step, mapterhorn-zoom-elevation-step-meters(zoom)
+  back multiply(round(divide(elevation-meters, step)), step)
+
+# C2 iterated smoothstep-Gaussian DEM seam feathering across
+# `overlap-width-meters` (default `150 m`).
+task mapterhorn-blend-dem-seam-height
+  take primary-meters, like float
+  take fallback-meters, like float
+  take distance-from-boundary-meters, like float
+  take overlap-width-meters, like float
+  like float
+
+  case is-maximum(overlap-width-meters, 0.0)
+    case is-above(distance-from-boundary-meters, 0.0)
+      back primary-meters
+
+    back fallback-meters
+
+  firm normalized
+    clamp-bridge-float
+      bind value, divide(distance-from-boundary-meters, overlap-width-meters)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm first-smooth
+    multiply multiply(normalized, normalized)
+      subtract(3.0, multiply(2.0, normalized))
+
+  firm weight
+    multiply multiply(first-smooth, first-smooth)
+      subtract(3.0, multiply(2.0, first-smooth))
+
+  back
+    add fallback-meters
+      multiply(subtract(primary-meters, fallback-meters), weight)
+
+# Commercial-clean license firewall rejecting NC, SA, GPL, and
+# proprietary sources while passing public-domain and permissive
+# attribution-only datasets.
+task mapterhorn-is-source-commercially-clean
+  take license-code, like text
+  like boolean
+
+  firm normalized, to-upper-case(license-code.trim())
+
+  case is-absent(normalized)
+    back false
+
+  case
+    or
+      contains(normalized, 'CC-BY-NC')
+      contains(normalized, 'NON-COMMERCIAL')
+      contains(normalized, 'NONCOMMERCIAL')
+      contains(normalized, '-NC')
+      contains(normalized, '_NC')
+      is-same(normalized, 'NC')
+
+    back false
+
+  case
+    or
+      contains(normalized, 'CC-BY-SA')
+      contains(normalized, 'SHARE-ALIKE')
+      contains(normalized, 'SHAREALIKE')
+      contains(normalized, '-SA')
+      contains(normalized, '_SA')
+      is-same(normalized, 'SA')
+
+    back false
+
+  case
+    or
+      contains(normalized, 'GPL')
+      contains(normalized, 'PROPRIETARY')
+      contains(normalized, 'ALL-RIGHTS-RESERVED')
+      contains(normalized, 'RESTRICTED')
+
+    back false
+
+  case
+    or
+      contains(normalized, 'PUBLIC-DOMAIN')
+      contains(normalized, 'PUBLIC_DOMAIN')
+      contains(normalized, 'CC0')
+      contains(normalized, 'CC-BY')
+      contains(normalized, 'COPERNICUS')
+      contains(normalized, 'SWISSTOPO')
+      contains(normalized, 'OPEN-GOVERNMENT')
+      contains(normalized, 'BSD-3')
+      contains(normalized, 'MIT')
+      contains(normalized, 'APACHE-2')
+      contains(normalized, 'ODBL')
+      contains(normalized, 'OGL')
+
+    back true
+
+  back false
+
+# Resolve all legally required commercial-clean attribution
+# records intersecting `[minimum-latitude, maximum-latitude] x
+# [minimum-longitude, maximum-longitude]` up to `maximum-zoom`.
+task mapterhorn-resolve-viewport-attributions
+  take minimum-latitude, like float
+  take minimum-longitude, like float
+  take maximum-latitude, like float
+  take maximum-longitude, like float
+  take maximum-zoom, like number
+  like list mapterhorn-attribution-entry
+
+  flex normalized-minimum-latitude, minimum-latitude
+  flex normalized-maximum-latitude, maximum-latitude
+
+  case is-above(normalized-minimum-latitude, normalized-maximum-latitude)
+    save normalized-minimum-latitude, maximum-latitude
+    save normalized-maximum-latitude, minimum-latitude
+
+  flex normalized-minimum-longitude, minimum-longitude
+  flex normalized-maximum-longitude, maximum-longitude
+
+  case
+    is-above(normalized-minimum-longitude, normalized-maximum-longitude)
+
+    save normalized-minimum-longitude, maximum-longitude
+    save normalized-maximum-longitude, minimum-longitude
+
+  flex entries, like list mapterhorn-attribution-entry
+    make list
+
+  firm hits-california
+    bridge-boxes-intersect
+      bind first-minimum-latitude, normalized-minimum-latitude
+      bind first-minimum-longitude, normalized-minimum-longitude
+      bind first-maximum-latitude, normalized-maximum-latitude
+      bind first-maximum-longitude, normalized-maximum-longitude
+      bind second-minimum-latitude, 32.5
+      bind second-minimum-longitude, -124.5
+      bind second-maximum-latitude, 42.05
+      bind second-maximum-longitude, -114.1
+
+  firm hits-conus
+    bridge-boxes-intersect
+      bind first-minimum-latitude, normalized-minimum-latitude
+      bind first-minimum-longitude, normalized-minimum-longitude
+      bind first-maximum-latitude, normalized-maximum-latitude
+      bind first-maximum-longitude, normalized-maximum-longitude
+      bind second-minimum-latitude, 24.396308
+      bind second-minimum-longitude, -124.848974
+      bind second-maximum-latitude, 49.384358
+      bind second-maximum-longitude, -66.885444
+
+  fork
+    case hits-california
+      entries.push
+        make mapterhorn-attribution-entry
+          bind source-identifier, 'us1ca'
+          bind display-name, 'USGS 3DEP 1m California'
+          bind license-code, 'PUBLIC-DOMAIN'
+          bind credit-notice, bridge-usgs-1m-credit-notice
+          bind is-commercially-clean
+            mapterhorn-is-source-commercially-clean('PUBLIC-DOMAIN')
+          bind is-three-dimensional-safe, true
+    case hits-conus
+      entries.push
+        make mapterhorn-attribution-entry
+          bind source-identifier, 'usgs3dep13'
+          bind display-name, 'USGS 3DEP 10m CONUS'
+          bind license-code, 'PUBLIC-DOMAIN'
+          bind credit-notice, bridge-usgs-10m-credit-notice
+          bind is-commercially-clean
+            mapterhorn-is-source-commercially-clean('PUBLIC-DOMAIN')
+          bind is-three-dimensional-safe, true
+
+  firm hits-switzerland
+    bridge-boxes-intersect
+      bind first-minimum-latitude, normalized-minimum-latitude
+      bind first-minimum-longitude, normalized-minimum-longitude
+      bind first-maximum-latitude, normalized-maximum-latitude
+      bind first-maximum-longitude, normalized-maximum-longitude
+      bind second-minimum-latitude, 45.8179
+      bind second-minimum-longitude, 5.9559
+      bind second-maximum-latitude, 47.8084
+      bind second-maximum-longitude, 10.4921
+
+  case hits-switzerland
+    entries.push
+      make mapterhorn-attribution-entry
+        bind source-identifier, 'swissimage'
+        bind display-name, 'SWISSIMAGE swisstopo'
+        bind license-code, 'SWISSTOPO-OGD'
+        bind credit-notice, bridge-swisstopo-credit-notice
+        bind is-commercially-clean
+          mapterhorn-is-source-commercially-clean('SWISSTOPO-OGD')
+        bind is-three-dimensional-safe, true
+
+  entries.push
+    make mapterhorn-attribution-entry
+      bind source-identifier, 'glo30'
+      bind display-name, 'Copernicus WorldDEM-30'
+      bind license-code, 'COPERNICUS-OPEN'
+      bind credit-notice, bridge-copernicus-credit-notice
+      bind is-commercially-clean
+        mapterhorn-is-source-commercially-clean('COPERNICUS-OPEN')
+      bind is-three-dimensional-safe, true
+
+  case is-maximum(maximum-zoom, 6)
+    entries.push
+      make mapterhorn-attribution-entry
+        bind source-identifier, 'zzbluemarble'
+        bind display-name, 'NASA Blue Marble: Next Generation'
+        bind license-code, 'PUBLIC-DOMAIN'
+        bind credit-notice, bridge-nasa-bmng-credit-notice
+        bind is-commercially-clean
+          mapterhorn-is-source-commercially-clean('PUBLIC-DOMAIN')
+        bind is-three-dimensional-safe, false
+
+  back entries
+
+lace mapterhorn-attribution-summary-template
+  take entries, like list mapterhorn-attribution-entry
+
+  flex entry-index, 0
+  walk entries
+    take entry
+
+    '{entry.credit-notice}'
+
+    case is-below(add(entry-index, 1), entries.length)
+      ' | '
+
+    save entry-index, add(entry-index, 1)
+
+# Render one single-line legal viewport attribution summary via
+# declarative `lace`.
+task mapterhorn-render-attribution-summary
+  take entries, like list mapterhorn-attribution-entry
+  like text
+
+  back
+    lace mapterhorn-attribution-summary-template
+      bind entries
+
+# Resolve the complete Mount Shasta / viewport Mapterhorn
+# PMTiles v3 routing, Hilbert tile identifier, zoom-adaptive
+# elevation step, 150 m seam overlap width, and dynamic legal
+# attribution summary for
+# `(latitude-degrees, longitude-degrees, zoom)`.
+task resolve-shasta-mapterhorn-summary
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take zoom, like number
+  like shasta-mapterhorn-summary
+
+  firm coordinate
+    mapterhorn-coordinates-to-tile
+      bind latitude-degrees
+      bind longitude-degrees
+      bind zoom
+
+  firm hilbert-identifier
+    mapterhorn-hilbert-tile-identifier
+      bind zoom, coordinate.zoom
+      bind tile-x, coordinate.tile-x
+      bind tile-y, coordinate.tile-y
+
+  firm terrain-route
+    mapterhorn-route-terrain-tile
+      bind zoom, coordinate.zoom
+      bind tile-x, coordinate.tile-x
+      bind tile-y, coordinate.tile-y
+
+  firm imagery-route
+    mapterhorn-route-imagery-tile
+      bind zoom, coordinate.zoom
+      bind tile-x, coordinate.tile-x
+      bind tile-y, coordinate.tile-y
+
+  firm elevation-step-meters
+    mapterhorn-zoom-elevation-step-meters(coordinate.zoom)
+
+  firm attributions
+    mapterhorn-resolve-viewport-attributions
+      bind minimum-latitude, subtract(latitude-degrees, 0.1)
+      bind minimum-longitude, subtract(longitude-degrees, 0.1)
+      bind maximum-latitude, add(latitude-degrees, 0.1)
+      bind maximum-longitude, add(longitude-degrees, 0.1)
+      bind maximum-zoom, coordinate.zoom
+
+  firm attribution-summary
+    mapterhorn-render-attribution-summary(attributions)
+
+  back
+    make shasta-mapterhorn-summary
+      bind zoom, coordinate.zoom
+      bind tile-x, coordinate.tile-x
+      bind tile-y, coordinate.tile-y
+      bind hilbert-identifier
+      bind terrain-archive-name, terrain-route.archive-name
+      bind terrain-archive-url, terrain-route.archive-url
+      bind imagery-archive-name, imagery-route.archive-name
+      bind imagery-archive-url, imagery-route.archive-url
+      bind elevation-step-meters
+      bind seam-overlap-meters, bridge-default-seam-overlap-meters
+      bind attribution-count, attributions.length
+      bind attribution-summary
+
+# Resolve a single-line legal attribution summary string for one
+# point viewport `(latitude-degrees, longitude-degrees, zoom)`.
+task mapterhorn-viewport-attribution-summary
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take zoom, like number
+  like text
+
+  firm entries
+    mapterhorn-resolve-viewport-attributions
+      bind minimum-latitude, latitude-degrees
+      bind minimum-longitude, longitude-degrees
+      bind maximum-latitude, latitude-degrees
+      bind maximum-longitude, longitude-degrees
+      bind maximum-zoom, zoom
+
+  back mapterhorn-render-attribution-summary(entries)
+
+# Exact inverse PMTiles v3 Hilbert curve `tile-identifier ->
+# (zoom, tile-x, tile-y)` for `zoom in 0..=26`.
+task mapterhorn-tile-id-to-zxy
+  take tile-identifier, like number
+  like mapterhorn-tile-coordinate
+
+  case is-maximum(tile-identifier, 0)
+    back
+      make mapterhorn-tile-coordinate
+        bind zoom, 0
+        bind tile-x, 0
+        bind tile-y, 0
+
+  flex zoom, 0
+  flex accumulator, 0
+  flex level-count, 1
+  flex searching, true
+
+  walk case, and(searching, is-below(zoom, 26))
+    fork
+      case is-below(tile-identifier, add(accumulator, level-count))
+        save searching, false
+      miss
+        save accumulator, add(accumulator, level-count)
+        save level-count, multiply(level-count, 4)
+        save zoom, add(zoom, 1)
+
+  case is-same(zoom, 0)
+    back
+      make mapterhorn-tile-coordinate
+        bind zoom, 0
+        bind tile-x, 0
+        bind tile-y, 0
+
+  flex remaining, subtract(tile-identifier, accumulator)
+  firm side-length, power-of-two-bridge(zoom)
+
+  flex tile-x, 0
+  flex tile-y, 0
+  flex step, 1
+
+  walk case, is-below(step, side-length)
+    firm region-x, bitwise-and(1, unsigned-shift-right(remaining, 1))
+    firm region-y, bitwise-and(1, bitwise-exclusive-or(remaining, region-x))
+
+    case is-same(region-y, 0)
+      case is-same(region-x, 1)
+        save tile-x, subtract(subtract(step, 1), tile-x)
+        save tile-y, subtract(subtract(step, 1), tile-y)
+
+      firm swapped-x, tile-x
+      save tile-x, tile-y
+      save tile-y, swapped-x
+
+    save tile-x, add(tile-x, multiply(step, region-x))
+    save tile-y, add(tile-y, multiply(step, region-y))
+    save remaining, unsigned-shift-right(remaining, 2)
+    save step, shift-left(step, 1)
+
+  back
+    make mapterhorn-tile-coordinate
+      bind zoom
+      bind tile-x
+      bind tile-y
+
+task make-invalid-pmtiles-header, mark private
+  take error-message, like text
+  like pmtiles-header
+
+  back
+    make pmtiles-header
+      bind is-valid, false
+      bind error-message
+      bind specification-version, 0
+      bind root-directory-offset, 0
+      bind root-directory-length, 0
+      bind json-metadata-offset, 0
+      bind json-metadata-length, 0
+      bind leaf-directories-offset, 0
+      bind leaf-directories-length, 0
+      bind tile-data-offset, 0
+      bind tile-data-length, 0
+      bind addressed-tiles-count, 0
+      bind tile-entries-count, 0
+      bind tile-contents-count, 0
+      bind is-clustered, false
+      bind internal-compression-code, 0
+      bind tile-compression-code, 0
+      bind tile-type-code, 0
+      bind minimum-zoom, 0
+      bind maximum-zoom, 0
+      bind minimum-longitude, 0.0
+      bind minimum-latitude, 0.0
+      bind maximum-longitude, 0.0
+      bind maximum-latitude, 0.0
+      bind center-zoom, 0
+      bind center-longitude, 0.0
+      bind center-latitude, 0.0
+
+task read-unsigned-64-little-endian, mark private
+  take bytes, like list number
+  take offset, like number
+  like number
+
+  flex total, 0
+  flex lane, 0
+
+  walk case, is-below(lane, 8)
+    firm octet, bitwise-and(bytes.get(add(offset, lane)), 255)
+
+    case is-above(octet, 0)
+      save total, add(total, shift-left(octet, multiply(lane, 8)))
+
+    save lane, add(lane, 1)
+
+  back total
+
+task append-unsigned-64-little-endian, mark private
+  take buffer, like list number
+  take value, like number
+  like list number
+
+  flex remaining, value
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  flex lane, 0
+
+  walk case, is-below(lane, 8)
+    firm octet, modulo(remaining, 256)
+
+    buffer.push(octet)
+
+    save remaining, divide(subtract(remaining, octet), 256)
+    save lane, add(lane, 1)
+
+  back buffer
+
+task read-signed-e7-little-endian, mark private
+  take bytes, like list number
+  take offset, like number
+  like float
+
+  firm byte-0, bitwise-and(bytes.get(offset), 255)
+  firm byte-1, bitwise-and(bytes.get(add(offset, 1)), 255)
+  firm byte-2, bitwise-and(bytes.get(add(offset, 2)), 255)
+  firm byte-3, bitwise-and(bytes.get(add(offset, 3)), 255)
+
+  firm raw-unsigned
+    add add(byte-0, multiply(byte-1, 256))
+      add(multiply(byte-2, 65536), multiply(byte-3, 16777216))
+
+  flex signed-value, raw-unsigned
+
+  case is-minimum(raw-unsigned, 2147483648)
+    save signed-value, subtract(raw-unsigned, 4294967296)
+
+  back divide(to-decimal(signed-value), 10000000.0)
+
+task append-signed-e7-little-endian, mark private
+  take buffer, like list number
+  take degrees, like float
+  like list number
+
+  firm scaled, to-number(round(multiply(degrees, 10000000.0)))
+  flex unsigned-value, scaled
+
+  case is-below(unsigned-value, 0)
+    save unsigned-value, add(unsigned-value, 4294967296)
+
+  firm byte-0, modulo(unsigned-value, 256)
+  firm shifted-1, divide(subtract(unsigned-value, byte-0), 256)
+  firm byte-1, modulo(shifted-1, 256)
+  firm shifted-2, divide(subtract(shifted-1, byte-1), 256)
+  firm byte-2, modulo(shifted-2, 256)
+  firm shifted-3, divide(subtract(shifted-2, byte-2), 256)
+  firm byte-3, modulo(shifted-3, 256)
+
+  buffer.push(byte-0)
+  buffer.push(byte-1)
+  buffer.push(byte-2)
+  buffer.push(byte-3)
+
+  back buffer
+
+# Parse the exact 127-byte PMTiles v3 little-endian binary
+# header.
+task parse-pmtiles-header-bytes
+  take bytes, like list number
+  like pmtiles-header
+
+  case is-below(bytes.length, 127)
+    back
+      make-invalid-pmtiles-header 'PMTiles header too small: {bytes.length} bytes (expected 127)'
+
+  case
+    or
+      is-different(bytes.get(0), 80)
+      is-different(bytes.get(1), 77)
+      is-different(bytes.get(2), 84)
+      is-different(bytes.get(3), 105)
+      is-different(bytes.get(4), 108)
+      is-different(bytes.get(5), 101)
+      is-different(bytes.get(6), 115)
+
+    back make-invalid-pmtiles-header('Invalid PMTiles magic bytes')
+
+  firm specification-version, bitwise-and(bytes.get(7), 255)
+
+  case is-different(specification-version, 3)
+    back
+      make-invalid-pmtiles-header 'Unsupported PMTiles spec version {specification-version} (expected 3)'
+
+  back
+    make pmtiles-header
+      bind is-valid, true
+      bind error-message, ''
+      bind specification-version
+      bind root-directory-offset, read-unsigned-64-little-endian(bytes, 8)
+      bind root-directory-length, read-unsigned-64-little-endian(bytes, 16)
+      bind json-metadata-offset, read-unsigned-64-little-endian(bytes, 24)
+      bind json-metadata-length, read-unsigned-64-little-endian(bytes, 32)
+      bind leaf-directories-offset, read-unsigned-64-little-endian(bytes, 40)
+      bind leaf-directories-length, read-unsigned-64-little-endian(bytes, 48)
+      bind tile-data-offset, read-unsigned-64-little-endian(bytes, 56)
+      bind tile-data-length, read-unsigned-64-little-endian(bytes, 64)
+      bind addressed-tiles-count, read-unsigned-64-little-endian(bytes, 72)
+      bind tile-entries-count, read-unsigned-64-little-endian(bytes, 80)
+      bind tile-contents-count, read-unsigned-64-little-endian(bytes, 88)
+      bind is-clustered, is-same(bitwise-and(bytes.get(96), 255), 1)
+      bind internal-compression-code, bitwise-and(bytes.get(97), 255)
+      bind tile-compression-code, bitwise-and(bytes.get(98), 255)
+      bind tile-type-code, bitwise-and(bytes.get(99), 255)
+      bind minimum-zoom, bitwise-and(bytes.get(100), 255)
+      bind maximum-zoom, bitwise-and(bytes.get(101), 255)
+      bind minimum-longitude, read-signed-e7-little-endian(bytes, 102)
+      bind minimum-latitude, read-signed-e7-little-endian(bytes, 106)
+      bind maximum-longitude, read-signed-e7-little-endian(bytes, 110)
+      bind maximum-latitude, read-signed-e7-little-endian(bytes, 114)
+      bind center-zoom, bitwise-and(bytes.get(118), 255)
+      bind center-longitude, read-signed-e7-little-endian(bytes, 119)
+      bind center-latitude, read-signed-e7-little-endian(bytes, 123)
+
+# Serialize one `pmtiles-header` into the exact 127-byte PMTiles
+# v3 little-endian binary wire format.
+task encode-pmtiles-header-bytes
+  take header, like pmtiles-header
+  like list number
+
+  flex output, like list number
+    make list
+
+  output.push(80)
+  output.push(77)
+  output.push(84)
+  output.push(105)
+  output.push(108)
+  output.push(101)
+  output.push(115)
+  output.push(bitwise-and(header.specification-version, 255))
+
+  save output
+    append-unsigned-64-little-endian(output, header.root-directory-offset)
+
+  save output
+    append-unsigned-64-little-endian(output, header.root-directory-length)
+
+  save output
+    append-unsigned-64-little-endian(output, header.json-metadata-offset)
+
+  save output
+    append-unsigned-64-little-endian(output, header.json-metadata-length)
+
+  save output
+    append-unsigned-64-little-endian(output, header.leaf-directories-offset)
+
+  save output
+    append-unsigned-64-little-endian(output, header.leaf-directories-length)
+
+  save output
+    append-unsigned-64-little-endian(output, header.tile-data-offset)
+
+  save output
+    append-unsigned-64-little-endian(output, header.tile-data-length)
+
+  save output
+    append-unsigned-64-little-endian(output, header.addressed-tiles-count)
+
+  save output
+    append-unsigned-64-little-endian(output, header.tile-entries-count)
+
+  save output
+    append-unsigned-64-little-endian(output, header.tile-contents-count)
+
+  fork
+    case header.is-clustered
+      output.push(1)
+    miss
+      output.push(0)
+
+  output.push(bitwise-and(header.internal-compression-code, 255))
+  output.push(bitwise-and(header.tile-compression-code, 255))
+  output.push(bitwise-and(header.tile-type-code, 255))
+  output.push(bitwise-and(header.minimum-zoom, 255))
+  output.push(bitwise-and(header.maximum-zoom, 255))
+
+  save output
+    append-signed-e7-little-endian(output, header.minimum-longitude)
+
+  save output
+    append-signed-e7-little-endian(output, header.minimum-latitude)
+
+  save output
+    append-signed-e7-little-endian(output, header.maximum-longitude)
+
+  save output
+    append-signed-e7-little-endian(output, header.maximum-latitude)
+
+  output.push(bitwise-and(header.center-zoom, 255))
+
+  save output
+    append-signed-e7-little-endian(output, header.center-longitude)
+
+  save output
+    append-signed-e7-little-endian(output, header.center-latitude)
+
+  back output
+
+task read-pmtiles-varint, mark private
+  take bytes, like list number
+  take start-cursor, like number
+  like pmtiles-varint-read
+
+  flex cursor, start-cursor
+  flex accumulator, 0
+  flex shift-bits, 0
+  flex finished, false
+
+  walk case
+    and
+      not(finished)
+      is-below(cursor, bytes.length)
+
+    firm octet, bitwise-and(bytes.get(cursor), 255)
+    save cursor, add(cursor, 1)
+
+    case is-minimum(shift-bits, 63)
+      back
+        make pmtiles-varint-read
+          bind is-valid, false
+          bind value, 0
+          bind next-cursor, cursor
+          bind error-message, 'PMTiles varint overflow'
+
+    firm low-seven, modulo(octet, 128)
+
+    case is-above(low-seven, 0)
+      save accumulator, add(accumulator, shift-left(low-seven, shift-bits))
+
+    fork
+      case is-below(octet, 128)
+        save finished, true
+      miss
+        save shift-bits, add(shift-bits, 7)
+
+  case not(finished)
+    back
+      make pmtiles-varint-read
+        bind is-valid, false
+        bind value, 0
+        bind next-cursor, cursor
+        bind error-message, 'Unexpected EOF while decoding PMTiles varint'
+
+  back
+    make pmtiles-varint-read
+      bind is-valid, true
+      bind value, accumulator
+      bind next-cursor, cursor
+      bind error-message, ''
+
+task append-pmtiles-varint, mark private
+  take buffer, like list number
+  take value, like number
+  like list number
+
+  flex remaining, value
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  flex emitting, true
+
+  walk case, emitting
+    firm low-seven, modulo(remaining, 128)
+    save remaining, divide(subtract(remaining, low-seven), 128)
+
+    fork
+      case is-above(remaining, 0)
+        buffer.push(add(low-seven, 128))
+      miss
+        buffer.push(low-seven)
+
+        save emitting, false
+
+  back buffer
+
+task make-invalid-directory-result, mark private
+  take error-message, like text
+  like pmtiles-directory-decode-result
+
+  firm empty-entries, like list pmtiles-directory-entry
+    make list
+
+  back
+    make pmtiles-directory-decode-result
+      bind is-valid, false
+      bind error-message
+      bind entries, empty-entries
+
+# Decode an uncompressed PMTiles v3 directory (LEB128 varints:
+# entry count, delta tile identifiers, run lengths, byte
+# lengths, and contiguous-elided offsets).
+task decode-pmtiles-directory-bytes
+  take bytes, like list number
+  like pmtiles-directory-decode-result
+
+  firm count-read, read-pmtiles-varint(bytes, 0)
+
+  case not(count-read.is-valid)
+    back make-invalid-directory-result(count-read.error-message)
+
+  firm entry-count, count-read.value
+
+  case is-above(entry-count, 2000000)
+    back
+      make-invalid-directory-result 'PMTiles directory entry count {entry-count} exceeds limit'
+
+  flex cursor, count-read.next-cursor
+
+  flex tile-identifiers, like list number
+    make list
+
+  flex last-identifier, 0
+  flex index, 0
+
+  walk case, is-below(index, entry-count)
+    firm delta-read, read-pmtiles-varint(bytes, cursor)
+
+    case not(delta-read.is-valid)
+      back make-invalid-directory-result(delta-read.error-message)
+
+    save cursor, delta-read.next-cursor
+    save last-identifier, add(last-identifier, delta-read.value)
+
+    tile-identifiers.push(last-identifier)
+
+    save index, add(index, 1)
+
+  flex run-lengths, like list number
+    make list
+
+  save index, 0
+
+  walk case, is-below(index, entry-count)
+    firm run-read, read-pmtiles-varint(bytes, cursor)
+
+    case not(run-read.is-valid)
+      back make-invalid-directory-result(run-read.error-message)
+    case is-above(run-read.value, 4294967295)
+      back
+        make-invalid-directory-result('PMTiles directory run_length overflow')
+
+    save cursor, run-read.next-cursor
+
+    run-lengths.push(run-read.value)
+
+    save index, add(index, 1)
+
+  flex byte-lengths, like list number
+    make list
+
+  save index, 0
+
+  walk case, is-below(index, entry-count)
+    firm length-read, read-pmtiles-varint(bytes, cursor)
+
+    case not(length-read.is-valid)
+      back make-invalid-directory-result(length-read.error-message)
+    case is-above(length-read.value, 4294967295)
+      back make-invalid-directory-result('PMTiles directory length overflow')
+
+    save cursor, length-read.next-cursor
+
+    byte-lengths.push(length-read.value)
+
+    save index, add(index, 1)
+
+  flex entries, like list pmtiles-directory-entry
+    make list
+
+  flex previous-offset, 0
+  flex previous-length, 0
+  save index, 0
+
+  walk case, is-below(index, entry-count)
+    firm offset-read, read-pmtiles-varint(bytes, cursor)
+
+    case not(offset-read.is-valid)
+      back make-invalid-directory-result(offset-read.error-message)
+
+    save cursor, offset-read.next-cursor
+    firm raw-offset, offset-read.value
+    flex resolved-offset, 0
+
+    fork
+      case and(is-above(index, 0), is-same(raw-offset, 0))
+        save resolved-offset, add(previous-offset, previous-length)
+      miss
+        case is-same(raw-offset, 0)
+          back
+            make-invalid-directory-result 'PMTiles first directory entry has invalid zero offset encoding'
+
+        save resolved-offset, subtract(raw-offset, 1)
+
+    firm current-length, byte-lengths.get(index)
+
+    entries.push
+      make pmtiles-directory-entry
+        bind tile-identifier, tile-identifiers.get(index)
+        bind byte-offset, resolved-offset
+        bind byte-length, current-length
+        bind run-length, run-lengths.get(index)
+
+    save previous-offset, resolved-offset
+    save previous-length, current-length
+    save index, add(index, 1)
+
+  back
+    make pmtiles-directory-decode-result
+      bind is-valid, true
+      bind error-message, ''
+      bind entries
+
+# Encode PMTiles v3 directory entries into canonical
+# uncompressed PMTiles v3 LEB128 binary form.
+task encode-pmtiles-directory-bytes
+  take entries, like list pmtiles-directory-entry
+  like list number
+
+  flex output, like list number
+    make list
+
+  save output, append-pmtiles-varint(output, entries.length)
+  flex last-identifier, 0
+
+  walk entries
+    take entry
+
+    flex delta, subtract(entry.tile-identifier, last-identifier)
+
+    case is-below(delta, 0)
+      save delta, 0
+
+    save output, append-pmtiles-varint(output, delta)
+    save last-identifier, entry.tile-identifier
+
+  walk entries
+    take entry
+
+    save output, append-pmtiles-varint(output, entry.run-length)
+
+  walk entries
+    take entry
+
+    save output, append-pmtiles-varint(output, entry.byte-length)
+
+  flex index, 0
+  flex previous-end, 0
+
+  walk entries
+    take entry
+
+    fork
+      case
+        and
+          is-above(index, 0)
+          is-same(entry.byte-offset, previous-end)
+
+        save output, append-pmtiles-varint(output, 0)
+      miss
+        save output, append-pmtiles-varint(output, add(entry.byte-offset, 1))
+
+    save previous-end, add(entry.byte-offset, entry.byte-length)
+    save index, add(index, 1)
+
+  back output
+
+# Binary-search a sorted PMTiles v3 directory for
+# `tile-identifier`, returning either a matching tile run
+# (`run-length > 0`) or a leaf directory pointer
+# (`run-length == 0`).
+task find-pmtiles-tile-entry
+  take entries, like list pmtiles-directory-entry
+  take tile-identifier, like number
+  like pmtiles-directory-lookup-result
+
+  firm empty-entry
+    make pmtiles-directory-entry
+      bind tile-identifier, 0
+      bind byte-offset, 0
+      bind byte-length, 0
+      bind run-length, 0
+
+  case is-same(entries.length, 0)
+    back
+      make pmtiles-directory-lookup-result
+        bind is-found, false
+        bind entry, empty-entry
+
+  flex low, 0
+  flex high, subtract(entries.length, 1)
+  flex candidate, -1
+
+  walk case, is-maximum(low, high)
+    firm middle, add(low, unsigned-shift-right(subtract(high, low), 1))
+    firm middle-entry, entries.get(middle)
+
+    fork
+      case is-same(middle-entry.tile-identifier, tile-identifier)
+        save candidate, middle
+        save low, add(high, 1)
+      case is-below(middle-entry.tile-identifier, tile-identifier)
+        save candidate, middle
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  case is-below(candidate, 0)
+    back
+      make pmtiles-directory-lookup-result
+        bind is-found, false
+        bind entry, empty-entry
+
+  firm matched, entries.get(candidate)
+
+  case is-same(matched.run-length, 0)
+    back
+      make pmtiles-directory-lookup-result
+        bind is-found, true
+        bind entry, matched
+
+  firm end-identifier, add(matched.tile-identifier, matched.run-length)
+
+  case is-below(tile-identifier, end-identifier)
+    back
+      make pmtiles-directory-lookup-result
+        bind is-found, true
+        bind entry, matched
+
+  back
+    make pmtiles-directory-lookup-result
+      bind is-found, false
+      bind entry, empty-entry

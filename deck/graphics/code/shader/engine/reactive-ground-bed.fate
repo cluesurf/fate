@@ -1,0 +1,205 @@
+# Declarative `lace` WGSL 64-bit RG32U Toroidal Reactive Ground Bed +
+# Alpine Snow Optics compute shader (`cs_reactive_ground_optics`):
+# - Decodes packed uvec2 (raw.x = f32 baseHeight+delta, raw.y = 16-bit
+#   signed displacement + 8-bit compaction + 8-bit capillary mud film)
+# - Computes opposing-slope dyadic horizon sky AO (r = 1, 2, 4, 8)
+#   where flat tilted mountain slopes cancel identically to zero
+# - Computes 3-tap heightfield sun self-shadowing (2, 5, 11 cells)
+# - Computes multi-bounce blue snow cavity inter-reflection
+#   open / (1 - keeps*(1 - open)), blue-shifted snow SSS glow,
+#   and world-space cell-anchored snow crystal glints (zero sliding)
+mark stable
+
+lace reactive-ground-bed-wgsl-template
+  mark braces, 2
+
+  'struct ReactiveGroundUniform {'
+  line
+  indent 'grid_dims_res: vec4<u32>,'
+    line
+    'origin_cell_depth: vec4<f32>,'
+    line
+    'sun_dir_pixel_m: vec4<f32>,'
+    line
+    'camera_pos_snow: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_ground: ReactiveGroundUniform;'
+  line
+  '@group(0) @binding(1) var t_bed_rg32u: texture_2d<u32>;'
+  line
+  '@group(0) @binding(2) var t_ground_optics: texture_storage_2d<rgba16float, write>;'
+  line
+  line
+  'fn hash31_cell(p: vec3<f32>) -> f32 {'
+  line
+  indent 'var q = fract(p * 0.1031);'
+    line
+    'q = q + vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));'
+    line
+    'return fract((q.x + q.y) * q.z);'
+    line
+  '}'
+  line
+  line
+  'fn load_bed_toroidal(ix: i32, iz: i32, res: i32) -> vec4<f32> {'
+  line
+  indent 'let wx = ((ix % res) + res) % res;'
+    line
+    'let wz = ((iz % res) + res) % res;'
+    line
+    'let raw = textureLoad(t_bed_rg32u, vec2<i32>(wx, wz), 0);'
+    line
+    'let h_total = bitcast<f32>(raw.x);'
+    line
+    'let signed_q = f32(i32(raw.y & 65535u) - 32768) / 32767.0;'
+    line
+    'let delta_h = signed_q * u_ground.origin_cell_depth.w;'
+    line
+    'let compaction = f32((raw.y >> 16u) & 255u) / 255.0;'
+    line
+    'let water_film = (f32((raw.y >> 24u) & 255u) / 255.0) * 0.036;'
+    line
+    'return vec4<f32>(h_total, delta_h, compaction, water_film);'
+    line
+  '}'
+  line
+  line
+  'fn opposing_slope_horizon_ao(ix: i32, iz: i32, res: i32, h_c: f32, pitch: f32) -> f32 {'
+  line
+  indent 'var concavity: f32 = 0.0;'
+    line
+    'var radii = array<i32, 4>(1, 2, 4, 8);'
+    line
+    'for (var k: i32 = 0; k < 4; k = k + 1) {'
+    line
+    indent 'let r = radii[k];'
+      line
+      'let inv_span = 1.0 / (2.0 * f32(r) * pitch);'
+      line
+      'let hx = (load_bed_toroidal(ix - r, iz, res).x + load_bed_toroidal(ix + r, iz, res).x - 2.0 * h_c) * inv_span;'
+      line
+      'let hz = (load_bed_toroidal(ix, iz - r, res).x + load_bed_toroidal(ix, iz + r, res).x - 2.0 * h_c) * inv_span;'
+      line
+      'concavity = concavity + max(hx, 0.0) + max(hz, 0.0);'
+      line
+    '}'
+    line
+    'return clamp(1.0 / (1.0 + concavity * 0.42), 0.12, 1.0);'
+    line
+  '}'
+  line
+  line
+  'fn snow_world_glint(world_pos: vec3<f32>, view_dir: vec3<f32>, sun_dir: vec3<f32>, pixel_m: f32) -> f32 {'
+  line
+  indent 'let half_v = normalize(view_dir + sun_dir);'
+    line
+    'let footprint_fade = 1.0 - smoothstep(0.0012, 0.009, pixel_m);'
+    line
+    'if (footprint_fade <= 0.001) { return 0.0; }'
+    line
+    'let cell = floor(world_pos / 0.008);'
+    line
+    'var sparkle: f32 = 0.0;'
+    line
+    'for (var f: i32 = 0; f < 5; f = f + 1) {'
+    line
+    indent 'let seed_v = cell + vec3<f32>(f32(f) * 19.3, f32(f) * 47.1, 7.7);'
+      line
+      'let rx = hash31_cell(seed_v) * 2.0 - 1.0;'
+      line
+      'let ry = 0.4 + hash31_cell(seed_v + vec3<f32>(11.2, 3.1, 5.4)) * 0.6;'
+      line
+      'let rz = hash31_cell(seed_v + vec3<f32>(29.7, 17.3, 1.9)) * 2.0 - 1.0;'
+      line
+      'let facet_n = normalize(vec3<f32>(rx, ry, rz));'
+      line
+      'let align = dot(facet_n, half_v);'
+      line
+      'sparkle = max(sparkle, smoothstep(0.988, 0.9995, align));'
+      line
+    '}'
+    line
+    'return sparkle * footprint_fade;'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_reactive_ground_optics(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let res = i32(max(u_ground.grid_dims_res.x, 1u));'
+    line
+    'if (i32(gid.x) >= res || i32(gid.y) >= res) { return; }'
+    line
+    'let ix = i32(gid.x);'
+    line
+    'let iz = i32(gid.y);'
+    line
+    'let pitch = max(u_ground.origin_cell_depth.z, 0.005);'
+    line
+    'let bed_c = load_bed_toroidal(ix, iz, res);'
+    line
+    'let h_c = bed_c.x;'
+    line
+    'let sink = clamp(-bed_c.y / max(u_ground.origin_cell_depth.w, 0.01), 0.0, 1.0);'
+    line
+    'let sky_open = opposing_slope_horizon_ao(ix, iz, res, h_c, pitch);'
+    line
+    'let sun_dir = normalize(u_ground.sun_dir_pixel_m.xyz);'
+    line
+    'let sun_xz = normalize(sun_dir.xz + vec2<f32>(1e-5, 0.0));'
+    line
+    'var sun_vis: f32 = 1.0;'
+    line
+    'var taps = array<f32, 3>(2.0, 5.0, 11.0);'
+    line
+    'for (var t: i32 = 0; t < 3; t = t + 1) {'
+    line
+    indent 'let d = taps[t];'
+      line
+      'let sx = ix + i32(round(sun_xz.x * d));'
+      line
+      'let sz = iz + i32(round(sun_xz.y * d));'
+      line
+      'let h_occ = load_bed_toroidal(sx, sz, res).x;'
+      line
+      'let slope_occ = (h_occ - h_c) / max(d * pitch, 0.005);'
+      line
+      'let tan_sun = max(sun_dir.y, 0.05) / max(length(sun_dir.xz), 0.05);'
+      line
+      'sun_vis = min(sun_vis, 1.0 - smoothstep(tan_sun * 0.85, tan_sun * 1.35, slope_occ));'
+      line
+    '}'
+    line
+    'let keeps = vec3<f32>(0.68, 0.80, 0.91);'
+    line
+    'let cavity_bounce = vec3<f32>(sky_open) / (vec3<f32>(1.0) - keeps * (1.0 - sky_open));'
+    line
+    'let world_pos = vec3<f32>(u_ground.origin_cell_depth.x + f32(ix) * pitch, h_c, u_ground.origin_cell_depth.y + f32(iz) * pitch);'
+    line
+    'let view_dir = normalize(u_ground.camera_pos_snow.xyz - world_pos);'
+    line
+    'let glint = snow_world_glint(world_pos, view_dir, sun_dir, u_ground.sun_dir_pixel_m.w);'
+    line
+    'let snow_sss = (0.0056 / (sink * 0.18 + 0.0028)) * exp(-(sink * 0.18) * 4.0) * sun_vis;'
+    line
+    'let out_r = clamp(cavity_bounce.x * (0.65 + 0.35 * sun_vis) + glint * 1.8, 0.0, 4.0);'
+    line
+    'let out_g = clamp(cavity_bounce.y * (0.65 + 0.35 * sun_vis) + glint * 1.8 + snow_sss * 0.08, 0.0, 4.0);'
+    line
+    'let out_b = clamp(cavity_bounce.z * (0.65 + 0.35 * sun_vis) + glint * 1.8 + snow_sss * 0.22, 0.0, 4.0);'
+    line
+    'textureStore(t_ground_optics, vec2<i32>(ix, iz), vec4<f32>(out_r, out_g, out_b, sun_vis));'
+    line
+  '}'
+  line
+
+task render-reactive-ground-bed-wgsl
+  like text
+
+  back
+    lace reactive-ground-bed-wgsl-template()

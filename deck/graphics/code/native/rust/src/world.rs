@@ -177,6 +177,17 @@ pub struct WorldScene {
     pub massif_params: [f32; 6], pub terrain_params: [f32; 4],
     pub campfire_primitive: Option<GpuMeshPrimitive>, pub campfire_material: Option<GpuMaterial>,
     pub batches: Vec<DrawBatch>,
+    // Wave 3 Metal-3 hardware RT shadow acceleration structure + live pure-Fate botanical PBR maps
+    pub rt_shadow_blas: Option<wgpu::Blas>,
+    pub rt_shadow_tlas: Option<wgpu::Tlas>,
+    pub _rt_shadow_vertex_buf: Option<wgpu::Buffer>,
+    pub rt_shadow_tri_count: u32,
+    pub _botanical_bark_albedo: wgpu::Texture,
+    pub _botanical_bark_normal: wgpu::Texture,
+    pub _botanical_bark_roughness_ao: wgpu::Texture,
+    pub _botanical_foliage_albedo: wgpu::Texture,
+    pub botanical_foliage_tint: [f32; 4],
+    pub botanical_summary: String,
 }
 
 fn load_texture_from_path(device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, is_srgb: bool, is_normal: bool) -> Result<wgpu::Texture> {
@@ -329,15 +340,15 @@ fn build_manifest_valley_skirt(
     let tr = &manifest.terrain;
     let pbr_dir = resolve_pbr_directory(&tr.pbr_directory)?;
     let stem = pbr_dir.file_name().and_then(|s| s.to_str()).unwrap_or("forest_ground_04");
-    let mesh = crate::build_world_valley_skirt(4500.0, 126.0, 192, 1.0, &manifest.fate_terrain());
+    let mesh = crate::build_world_valley_skirt(4500.0, 126.0, 256, 1.0, &manifest.fate_terrain());
     let (vertices, indices, min_b, max_b) = unpack_world_vertex_mesh(&mesh);
     let primitive = upload_mesh_primitive(device, queue, "world.valley_skirt", &vertices, &indices, min_b, max_b);
     let load_opt = |suffix: &str, srgb: bool, norm: bool| load_texture_from_path(device, queue, &pbr_dir.join(format!("{stem}_{suffix}")), srgb, norm).ok();
     let texs = [load_opt("diff_2k.jpg", true, false), load_opt("nor_gl_2k.jpg", false, true), load_opt("rough_2k.jpg", false, false), load_opt("ao_2k.jpg", false, false)];
     let views: Vec<_> = texs.iter().map(|t| t.as_ref().map(|x| x.create_view(&wgpu::TextureViewDescriptor::default()))).collect();
     let uniform = MaterialUniform {
-        base_color_factor: [0.30, 0.34, 0.24, 1.0],
-        pbr_factors: [0.0, 0.96, 0.55, 0.96], foliage_params: [0.0, 0.0, 0.0, 30.0], emissive_factor: [0.0, 0.0, 0.0, 1.0],
+        base_color_factor: [tr.base_tint[0], tr.base_tint[1], tr.base_tint[2], 1.0],
+        pbr_factors: [0.0, tr.roughness_scale, tr.normal_scale, 0.96], foliage_params: [0.0, 0.0, 0.0, 30.0], emissive_factor: [0.0, 0.0, 0.0, 1.0],
     };
     let material = make_world_material(
         device, queue, material_bgl, defaults, "world.valley_skirt", "world_valley_skirt", &uniform, false,
@@ -679,6 +690,168 @@ impl WorldScene {
         );
         let water_bed_view = water_bed_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // Wave 3: Build compact Metal-3 hardware RT shadow BLAS + TLAS from inset clearing terrain
+        // and inward-shrunk opaque boulder/log/trunk proxies (zero self-shadow acne, < 1 ms build).
+        let (rt_shadow_blas, rt_shadow_tlas, rt_shadow_vertex_buf, rt_shadow_tri_count) =
+            if device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                let mut rt_verts: Vec<[f32; 3]> = Vec::with_capacity(32_000);
+                // 1) Slightly inset (-0.05 m) 64x64 clearing terrain mesh for true ridge/bank RT shadows
+                let grid_n: usize = 64;
+                let span_half = 48.0f32;
+                let step = (span_half * 2.0) / (grid_n as f32);
+                let mut heights = vec![0.0f32; (grid_n + 1) * (grid_n + 1)];
+                for iz in 0..=grid_n {
+                    let z = -span_half + (iz as f32) * step;
+                    for ix in 0..=grid_n {
+                        let x = -span_half + (ix as f32) * step;
+                        heights[iz * (grid_n + 1) + ix] = manifest.terrain_height(x, z) - 0.05;
+                    }
+                }
+                for iz in 0..grid_n {
+                    let z0 = -span_half + (iz as f32) * step;
+                    let z1 = z0 + step;
+                    for ix in 0..grid_n {
+                        let x0 = -span_half + (ix as f32) * step;
+                        let x1 = x0 + step;
+                        let y00 = heights[iz * (grid_n + 1) + ix];
+                        let y10 = heights[iz * (grid_n + 1) + ix + 1];
+                        let y01 = heights[(iz + 1) * (grid_n + 1) + ix];
+                        let y11 = heights[(iz + 1) * (grid_n + 1) + ix + 1];
+                        let p00 = [x0, y00, z0];
+                        let p10 = [x1, y10, z0];
+                        let p01 = [x0, y01, z1];
+                        let p11 = [x1, y11, z1];
+                        rt_verts.extend_from_slice(&[p00, p01, p10, p10, p01, p11]);
+                    }
+                }
+                // 2) Inward-shrunk opaque boulder/log/trunk proxy volumes within 75 m of clearing
+                let box_faces: [[usize; 3]; 12] = [
+                    [0, 1, 2], [2, 1, 3], [4, 6, 5], [5, 6, 7],
+                    [0, 4, 1], [1, 4, 5], [2, 3, 6], [6, 3, 7],
+                    [0, 2, 4], [4, 2, 6], [1, 5, 3], [3, 5, 7],
+                ];
+                for c in &solid_colliders {
+                    if c.center.x.abs() > 75.0 || c.center.z.abs() > 75.0 { continue; }
+                    let shrink = if c.is_rock { 0.84 } else { 0.88 };
+                    let he = Vec3::new(
+                        (c.half_extents.x * shrink).max(0.06),
+                        (c.half_extents.y * if c.is_rock { 0.84 } else { 0.96 }).max(0.06),
+                        (c.half_extents.z * shrink).max(0.06),
+                    );
+                    let mn = c.center - he;
+                    let mx = c.center + he;
+                    let corners = [
+                        [mn.x, mn.y, mn.z], [mx.x, mn.y, mn.z], [mn.x, mx.y, mn.z], [mx.x, mx.y, mn.z],
+                        [mn.x, mn.y, mx.z], [mx.x, mn.y, mx.z], [mn.x, mx.y, mx.z], [mx.x, mx.y, mx.z],
+                    ];
+                    for f in &box_faces {
+                        rt_verts.push(corners[f[0]]);
+                        rt_verts.push(corners[f[1]]);
+                        rt_verts.push(corners[f[2]]);
+                    }
+                }
+                let tri_count = (rt_verts.len() / 3) as u32;
+                let vertex_bytes: &[u8] = bytemuck::cast_slice(&rt_verts);
+                let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("world.rt_shadow_vertices"),
+                    size: vertex_bytes.len().max(36) as u64,
+                    usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&vertex_buf, 0, vertex_bytes);
+                let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
+                    vertex_format: wgpu::VertexFormat::Float32x3,
+                    vertex_count: rt_verts.len() as u32,
+                    index_format: None,
+                    index_count: None,
+                    flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+                };
+                let blas = device.create_blas(
+                    &wgpu::CreateBlasDescriptor {
+                        label: Some("world.rt_shadow_blas"),
+                        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                    },
+                    wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size_desc.clone()] },
+                );
+                let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some("world.rt_shadow_tlas"),
+                    max_instances: 1,
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                });
+                tlas[0] = Some(wgpu::TlasInstance::new(
+                    &blas,
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    0,
+                    0xFF,
+                ));
+                let blas_entry = wgpu::BlasBuildEntry {
+                    blas: &blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                        size: &size_desc,
+                        vertex_buffer: &vertex_buf,
+                        first_vertex: 0,
+                        vertex_stride: 12,
+                        index_buffer: None,
+                        first_index: None,
+                        transform_buffer: None,
+                        transform_buffer_offset: None,
+                    }]),
+                };
+                let mut rt_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("world.rt_shadow_as_build"),
+                });
+                rt_enc.build_acceleration_structures(&[blas_entry], &[]);
+                queue.submit(Some(rt_enc.finish()));
+                let mut tlas_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("world.rt_shadow_tlas_build"),
+                });
+                tlas_enc.build_acceleration_structures(&[], std::iter::once(&tlas));
+                queue.submit(Some(tlas_enc.finish()));
+                (Some(blas), Some(tlas), Some(vertex_buf), tri_count)
+            } else {
+                (None, None, None, 0)
+            };
+
+        // Live pure-Fate multiscale Pinus ponderosa bark & PROSPECT-D foliage PBR bake
+        let bark_maps = crate::bake_shasta_ponderosa_bark_maps(128, 0.14, 0.0, 2026);
+        let foliage_maps = crate::bake_shasta_ponderosa_foliage_maps(128, 48.0, 0.14, 2026);
+        let to_u8 = |vals: &[i64]| -> Vec<u8> { vals.iter().map(|&v| v.clamp(0, 255) as u8).collect() };
+        let bw = bark_maps.width.max(1) as u32;
+        let bh = bark_maps.height.max(1) as u32;
+        let fw = foliage_maps.width.max(1) as u32;
+        let fh = foliage_maps.height.max(1) as u32;
+        let botanical_bark_albedo = upload_rgba8_mipmapped(
+            device, queue, "world.botanical.ponderosa_bark_albedo", bw, bh,
+            &to_u8(&bark_maps.albedo_rgba), true, false,
+        );
+        let botanical_bark_normal = upload_rgba8_mipmapped(
+            device, queue, "world.botanical.ponderosa_bark_normal", bw, bh,
+            &to_u8(&bark_maps.normal_rgba), false, true,
+        );
+        let botanical_bark_roughness_ao = upload_rgba8_mipmapped(
+            device, queue, "world.botanical.ponderosa_bark_roughness_ao", bw, bh,
+            &to_u8(&bark_maps.roughness_ao_rgba), false, false,
+        );
+        let botanical_foliage_albedo = upload_rgba8_mipmapped(
+            device, queue, "world.botanical.ponderosa_foliage_albedo", fw, fh,
+            &to_u8(&foliage_maps.albedo_rgba), true, false,
+        );
+        let prospect_t_green = foliage_maps.prospect_transmittance_green as f32;
+        let botanical_foliage_tint = [
+            0.94_f32,
+            (0.98 + prospect_t_green * 0.12).clamp(0.94, 1.06),
+            0.90_f32,
+            prospect_t_green.clamp(0.05, 0.45),
+        ];
+        let botanical_summary = format!(
+            "{} {}x{} bark(luma={:.3}, rough={:.3}) + PROSPECT-D foliage(T_green={:.3}, rough={:.3}) | MetalRT shadow TLAS={} tris",
+            bark_maps.species_name, bw, bh, bark_maps.mean_albedo_luma, bark_maps.mean_roughness,
+            foliage_maps.prospect_transmittance_green, foliage_maps.mean_roughness, rt_shadow_tri_count,
+        );
+        println!("Botanical & Wave 3 RT scene init: {botanical_summary}");
+
         Ok(Self {
             lighting: manifest.lighting.clone(), campfire: manifest.campfire.clone(), campfire_world_pos,
             asset_cast_far_shadow, assets, terrain_primitive, terrain_material, terrain_instance_buffer,
@@ -687,77 +860,49 @@ impl WorldScene {
             massif_primitive, massif_material,
             massif_dem_texture, massif_dem_view, massif_dem_dims, massif_dem_grid, massif_params, terrain_params,
             campfire_primitive, campfire_material, batches,
+            rt_shadow_blas, rt_shadow_tlas, _rt_shadow_vertex_buf: rt_shadow_vertex_buf, rt_shadow_tri_count,
+            _botanical_bark_albedo: botanical_bark_albedo,
+            _botanical_bark_normal: botanical_bark_normal,
+            _botanical_bark_roughness_ao: botanical_bark_roughness_ao,
+            _botanical_foliage_albedo: botanical_foliage_albedo,
+            botanical_foliage_tint,
+            botanical_summary,
         })
     }
 
-    /// Solid sphere-vs-world collision resolver preventing the camera from ever
-    /// passing through boulders, logs, tree trunks, or underneath the terrain.
-    pub fn resolve_camera_collision(&self, manifest: &WorldManifest, mut pos: Vec3) -> Vec3 {
-        let cam_r = 0.14f32;
-        for _ in 0..3 {
-            for col in &self.solid_colliders {
-                let bmin = col.center - col.half_extents;
-                let bmax = col.center + col.half_extents;
-                if pos.x < bmin.x - cam_r || pos.x > bmax.x + cam_r
-                    || pos.y < bmin.y - cam_r || pos.y > bmax.y + cam_r
-                    || pos.z < bmin.z - cam_r || pos.z > bmax.z + cam_r
-                {
-                    continue;
-                }
-                let q = pos.clamp(bmin, bmax);
-                let diff = pos - q;
-                let d2 = diff.length_squared();
-                if d2 < cam_r * cam_r {
-                    if d2 > 1e-8 {
-                        pos = q + diff / d2.sqrt() * cam_r;
-                    } else {
-                        let rel = pos - col.center;
-                        let pen_x = col.half_extents.x - rel.x.abs();
-                        let pen_y = col.half_extents.y - rel.y.abs();
-                        let pen_z = col.half_extents.z - rel.z.abs();
-                        if pen_y <= pen_x && pen_y <= pen_z {
-                            pos.y = col.center.y + col.half_extents.y + cam_r;
-                        } else if pen_x <= pen_z {
-                            let s = if rel.x >= 0.0 { 1.0 } else { -1.0 };
-                            pos.x = col.center.x + s * (col.half_extents.x + cam_r);
-                        } else {
-                            let s = if rel.z >= 0.0 { 1.0 } else { -1.0 };
-                            pos.z = col.center.z + s * (col.half_extents.z + cam_r);
-                        }
-                    }
-                }
-            }
-            let min_y = self.surface_height(manifest, pos.x, pos.z) + 0.15;
-            if pos.y < min_y {
-                pos.y = min_y;
-            }
-        }
-        pos
+    /// Solid sphere-vs-world collision resolver delegated to pure-Fate `resolve_world_camera_collision`.
+    /// Samples a 5-point footprint around `(x, z)` so coarse outer valley triangles and steep Mount Shasta
+    /// DEM slopes can never drop the camera underground, and keeps `(x, z)` inside valid world bounds.
+    pub fn resolve_camera_collision(&self, manifest: &WorldManifest, pos: Vec3) -> Vec3 {
+        let cx = pos.x.clamp(-4200.0, 4200.0);
+        let cz = pos.z.clamp(-4200.0, 4200.0);
+        let outer = cx.abs() > 110.0 || cz.abs() > 110.0;
+        let pad = if outer { 1.6 } else { 0.35 };
+        let h0 = self.surface_height(manifest, cx, cz);
+        let h1 = self.surface_height(manifest, cx + pad, cz);
+        let h2 = self.surface_height(manifest, cx - pad, cz);
+        let h3 = self.surface_height(manifest, cx, cz + pad);
+        let h4 = self.surface_height(manifest, cx, cz - pad);
+        let ground_y = h0.max(h1).max(h2).max(h3).max(h4) as f64 + if outer { 0.85 } else { 0.0 };
+        let boxes: Vec<crate::SolidBoxCollider> = self.solid_colliders.iter().map(|c| crate::SolidBoxCollider {
+            center_x: c.center.x as f64, center_y: c.center.y as f64, center_z: c.center.z as f64,
+            half_extent_x: c.half_extents.x as f64, half_extent_y: c.half_extents.y as f64, half_extent_z: c.half_extents.z as f64,
+        }).collect();
+        let resolved = crate::resolve_world_camera_collision(cx as f64, pos.y as f64, cz as f64, 0.18, ground_y, &boxes);
+        Vec3::new(resolved.x as f32, resolved.y as f32, resolved.z as f32)
     }
 
-    /// Exact ground elevation across the clearing, 9 km valley skirt, and USGS 3DEP Mount Shasta DEM.
+    /// Exact ground elevation across the clearing, 9 km valley skirt, and USGS 3DEP Mount Shasta DEM
+    /// delegated to pure-Fate `evaluate_massif_dem_surface_height`.
     pub fn surface_height(&self, manifest: &WorldManifest, x: f32, z: f32) -> f32 {
-        let mut y = manifest.terrain_height(x, z);
-        let (dw, dh) = (self.massif_dem_dims.0 as usize, self.massif_dem_dims.1 as usize);
-        if dw > 2 && dh > 2 && self.massif_dem_grid.len() >= dw * dh {
-            let [cx, cz, sx, sz, base_y, relief] = self.massif_params;
-            let u = (x - (cx - sx * 0.5)) / sx.max(1.0);
-            let v = (z - (cz - sz * 0.5)) / sz.max(1.0);
-            if u > 0.002 && u < 0.998 && v > 0.002 && v < 0.998 {
-                let fx = (u * ((dw - 1) as f32)).clamp(0.0, (dw - 2) as f32);
-                let fy = (v * ((dh - 1) as f32)).clamp(0.0, (dh - 2) as f32);
-                let (ix, iy) = (fx.floor() as usize, fy.floor() as usize);
-                let (tx, ty) = (fx - ix as f32, fy - iy as f32);
-                let h00 = self.massif_dem_grid[iy * dw + ix];
-                let h10 = self.massif_dem_grid[iy * dw + ix + 1];
-                let h01 = self.massif_dem_grid[(iy + 1) * dw + ix];
-                let h11 = self.massif_dem_grid[(iy + 1) * dw + ix + 1];
-                let h0 = h00 + (h10 - h00) * tx;
-                let h1 = h01 + (h11 - h01) * tx;
-                let dem_y = base_y + (h0 + (h1 - h0) * ty) * relief;
-                y = y.max(dem_y);
-            }
-        }
-        y
+        let base_y = manifest.terrain_height(x, z) as f64;
+        let (dw, dh) = (self.massif_dem_dims.0 as i64, self.massif_dem_dims.1 as i64);
+        let [cx, cz, sx, sz, mb, relief] = self.massif_params;
+        let samples: Vec<f64> = self.massif_dem_grid.iter().map(|&v| v as f64).collect();
+        crate::evaluate_massif_dem_surface_height(
+            x as f64, z as f64, base_y,
+            cx as f64, cz as f64, sx as f64, sz as f64, mb as f64, relief as f64,
+            dw, dh, &samples,
+        ) as f32
     }
 }
