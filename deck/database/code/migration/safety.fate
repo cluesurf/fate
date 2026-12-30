@@ -1,0 +1,881 @@
+# Static schema migration safety checker.
+#
+# Simulates declarative `sql-ddl-operation` batches over a
+# `schema-snapshot` and fails closed on destructive drops, type
+# narrowing, missing defaults on populated `NOT NULL` additions,
+# nullability tightening, dangling foreign keys, drops of
+# referenced targets, foreign-key dependency cycles, and unchecked
+# raw SQL statements.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find trim
+
+load ./ddl
+  find sql-column-spec
+  find sql-column-type
+  find sql-ddl-operation
+  find sql-foreign-key
+
+# Snapshot of one existing table's columns and population status.
+form table-snapshot
+  link name, like text
+  link columns, like list, like sql-column-spec
+  link populated, like boolean
+    fall false
+
+# Snapshot of the full database schema before or after a migration.
+form schema-snapshot
+  link tables, like list, like table-snapshot
+
+# Severity classification for a detected migration hazard.
+form migration-hazard-severity
+  case hazard-breaking
+  case hazard-warning
+
+# Typed schema migration safety hazard emitted by the checker.
+form migration-hazard
+  case drop-table
+    link table-name, like text
+    link severity, like migration-hazard-severity
+  case drop-column
+    link table-name, like text
+    link column-name, like text
+    link severity, like migration-hazard-severity
+  case type-narrowing
+    link table-name, like text
+    link column-name, like text
+    link before-type, like text
+    link after-type, like text
+    link severity, like migration-hazard-severity
+  case not-null-without-default
+    link table-name, like text
+    link column-name, like text
+    link severity, like migration-hazard-severity
+  case nullability-tightened
+    link table-name, like text
+    link column-name, like text
+    link severity, like migration-hazard-severity
+  case dangling-foreign-key
+    link table-name, like text
+    link column-name, like text
+    link target-table, like text
+    link target-column, like text
+    link severity, like migration-hazard-severity
+  case drop-referenced-target
+    link target-table, like text
+    link target-column, like text
+    link referencing-table, like text
+    link referencing-column, like text
+    link severity, like migration-hazard-severity
+  case foreign-key-cycle
+    link cycle-path, like list, like text
+    link severity, like migration-hazard-severity
+  case duplicate-table
+    link table-name, like text
+    link severity, like migration-hazard-severity
+  case duplicate-column
+    link table-name, like text
+    link column-name, like text
+    link severity, like migration-hazard-severity
+  case unknown-target-table
+    link table-name, like text
+    link severity, like migration-hazard-severity
+  case raw-sql-unchecked
+    link statement, like text
+    link severity, like migration-hazard-severity
+
+# Complete safety analysis outcome for a simulated DDL batch.
+form migration-safety-report
+  link safe, like boolean
+  link hazards, like list, like migration-hazard
+  link resulting-snapshot, like schema-snapshot
+  link breaking-count, like number
+  link warning-count, like number
+
+# Render a logical `sql-column-type` into a stable diagnostic label.
+task format-column-type-label
+  take column-type, like sql-column-type
+  like text
+
+  sift column-type
+    case uuid
+      back 'uuid'
+    case text
+      back 'text'
+    case varchar
+      take length
+      back 'varchar({length})'
+    case integer
+      back 'integer'
+    case bigint
+      back 'bigint'
+    case boolean
+      back 'boolean'
+    case float
+      back 'float'
+    case decimal
+      take precision
+      take scale
+      back 'decimal({precision},{scale})'
+    case timestamp
+      back 'timestamp'
+    case json
+      back 'json'
+    case bytes
+      back 'bytes'
+
+# Return true when changing a column from `before-type` to `after-type`
+# is a lossless widening transition in the safe column type partial
+# order.
+task is-widening-column-type
+  take before-type, like sql-column-type
+  take after-type, like sql-column-type
+  like boolean
+
+  sift before-type
+    case uuid
+      sift after-type
+        case uuid
+          back true
+        # miss-safe: uuid only widens to uuid
+        miss
+          back false
+    case text
+      sift after-type
+        case text
+          back true
+        # miss-safe: unbounded text only widens to text
+        miss
+          back false
+    case varchar
+      take length, name before-length
+
+      sift after-type
+        case text
+          back true
+        case varchar
+          take length, name after-length
+          back and(is-minimum(before-length, 0), is-minimum(after-length, before-length))
+        # miss-safe: varchar only widens to text or longer varchar
+        miss
+          back false
+    case integer
+      sift after-type
+        case integer
+          back true
+        case bigint
+          back true
+        case float
+          back true
+        # miss-safe: integer widens only to integer, bigint, or float
+        miss
+          back false
+    case bigint
+      sift after-type
+        case bigint
+          back true
+        # miss-safe: bigint only widens to bigint without precision loss
+        miss
+          back false
+    case boolean
+      sift after-type
+        case boolean
+          back true
+        # miss-safe: boolean only widens to boolean
+        miss
+          back false
+    case float
+      sift after-type
+        case float
+          back true
+        # miss-safe: float only widens to float
+        miss
+          back false
+    case decimal
+      take precision, name before-precision
+      take scale, name before-scale
+
+      sift after-type
+        case decimal
+          take precision, name after-precision
+          take scale, name after-scale
+          firm before-integer-digits, subtract(before-precision, before-scale)
+          firm after-integer-digits, subtract(after-precision, after-scale)
+          back
+            and
+              is-minimum(after-precision, before-precision)
+              is-minimum(after-scale, before-scale)
+              is-minimum(after-integer-digits, before-integer-digits)
+        # miss-safe: decimal only widens to decimal with >= precision, scale, and integer digits
+        miss
+          back false
+    case timestamp
+      sift after-type
+        case timestamp
+          back true
+        # miss-safe: timestamp only widens to timestamp
+        miss
+          back false
+    case json
+      sift after-type
+        case json
+          back true
+        # miss-safe: json only widens to json
+        miss
+          back false
+    case bytes
+      sift after-type
+        case bytes
+          back true
+        # miss-safe: bytes only widens to bytes
+        miss
+          back false
+
+# Inspect an in-place column type and nullability alteration for
+# narrowing or nullability-tightening hazards.
+task check-column-type-change
+  take table-name, like text
+  take before-column, like sql-column-spec
+  take after-column, like sql-column-spec
+  like list, like migration-hazard
+
+  flex hazards, like list, like migration-hazard
+    make list
+
+  case not(is-widening-column-type(before-column.column-type, after-column.column-type))
+    hazards.push
+      make type-narrowing
+        bind table-name, table-name
+        bind column-name, after-column.name
+        bind before-type, format-column-type-label(before-column.column-type)
+        bind after-type, format-column-type-label(after-column.column-type)
+        bind severity, make hazard-breaking
+
+  firm tightened-nullability
+    and
+      not(before-column.not-null)
+      after-column.not-null
+
+  case tightened-nullability
+    hazards.push
+      make nullability-tightened
+        bind table-name, table-name
+        bind column-name, after-column.name
+        bind severity, make hazard-breaking
+
+  back hazards
+
+# Detect all directed foreign-key dependency cycles across `snapshot`,
+# returning each cycle as a closed list of table names `[A, B, ..., A]`.
+task detect-foreign-key-cycles
+  take snapshot, like schema-snapshot
+  like list, like list, like text
+
+  firm table-count, snapshot.tables.length
+  flex table-indices
+    like hash
+      like text
+      like number
+    make hash
+  flex index, 0
+
+  walk case, is-below(index, table-count)
+    fall subtract(table-count, index)
+    firm entry, snapshot.tables.get(index)
+
+    table-indices.set(entry.name, index)
+
+    save index, add(index, 1)
+
+  flex adjacency, like list, like list, like number
+    make list
+  flex total-edges, 0
+  flex node-index, 0
+
+  walk case, is-below(node-index, table-count)
+    fall subtract(table-count, node-index)
+    firm table, snapshot.tables.get(node-index)
+    flex neighbors, like list, like number
+      make list
+    flex seen-neighbors
+      like hash
+        like number
+        like boolean
+      make hash
+
+    walk table.columns
+      take column
+
+      sift column.foreign-key
+        case none
+          void
+        case some
+          take reference
+
+          case table-indices.has(reference.reference-table)
+            firm target-index, table-indices.get(reference.reference-table)
+
+            case not(seen-neighbors.has(target-index))
+              seen-neighbors.set(target-index, true)
+              neighbors.push(target-index)
+
+              save total-edges, add(total-edges, 1)
+
+    adjacency.push(neighbors)
+
+    save node-index, add(node-index, 1)
+
+  # 0 = unvisited, 1 = active on DFS stack, 2 = completely explored.
+  flex colors, like list, like number
+    make list
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, table-count)
+    fall subtract(table-count, fill-index)
+    colors.push(0)
+
+    save fill-index, add(fill-index, 1)
+
+  flex cycles, like list, like list, like text
+    make list
+  flex seen-cycles
+    like hash
+      like text
+      like boolean
+    make hash
+  flex start-index, 0
+
+  walk case, is-below(start-index, table-count)
+    fall subtract(table-count, start-index)
+
+    case is-equal(colors.get(start-index), 0)
+      flex path-stack, like list, like number
+        make list
+      flex edge-cursors, like list, like number
+        make list
+
+      colors.set(start-index, 1)
+      path-stack.push(start-index)
+      edge-cursors.push(0)
+
+      firm step-limit, add(multiply(add(table-count, total-edges), 4), 4)
+      flex steps, 0
+
+      walk case, and(is-above(path-stack.length, 0), is-below(steps, step-limit))
+        fall subtract(step-limit, steps)
+        save steps, add(steps, 1)
+
+        firm top-slot, subtract(path-stack.length, 1)
+        firm current-node, path-stack.get(top-slot)
+        firm cursor, edge-cursors.get(top-slot)
+        firm neighbors, adjacency.get(current-node)
+
+        fork
+          case is-minimum(cursor, neighbors.length)
+            path-stack.pop()
+            edge-cursors.pop()
+            colors.set(current-node, 2)
+          miss
+            edge-cursors.set(top-slot, add(cursor, 1))
+
+            firm neighbor, neighbors.get(cursor)
+            firm neighbor-color, colors.get(neighbor)
+
+            fork
+              case is-equal(neighbor-color, 0)
+                colors.set(neighbor, 1)
+                path-stack.push(neighbor)
+                edge-cursors.push(0)
+              case is-equal(neighbor-color, 1)
+                flex found-position, -1
+                flex scan, 0
+
+                walk case, is-below(scan, path-stack.length)
+                  fall subtract(path-stack.length, scan)
+
+                  case and(is-below(found-position, 0), is-equal(path-stack.get(scan), neighbor))
+                    save found-position, scan
+
+                  save scan, add(scan, 1)
+
+                case is-minimum(found-position, 0)
+                  flex witness, like list, like text
+                    make list
+                  flex copy-slot, found-position
+
+                  walk case, is-below(copy-slot, path-stack.length)
+                    fall subtract(path-stack.length, copy-slot)
+                    firm member-table, snapshot.tables.get(path-stack.get(copy-slot))
+
+                    witness.push(member-table.name)
+
+                    save copy-slot, add(copy-slot, 1)
+
+                  witness.push(snapshot.tables.get(neighbor).name)
+
+                  firm signature, join(witness, '->')
+
+                  case not(seen-cycles.has(signature))
+                    seen-cycles.set(signature, true)
+                    cycles.push(witness)
+              miss
+                void
+
+    save start-index, add(start-index, 1)
+
+  back cycles
+
+task table-has-column, mark private
+  take table, like table-snapshot
+  take column-name, like text
+  like boolean
+
+  walk table.columns
+    take column
+
+    case is-equal(column.name, column-name)
+      back true
+
+  back false
+
+task check-foreign-key-target, mark private
+  take tables-by-name
+    like hash
+      like text
+      like table-snapshot
+  take table-name, like text
+  take column, like sql-column-spec
+  take hazards, like list, like migration-hazard
+
+  sift column.foreign-key
+    case none
+      void
+    case some
+      take reference
+
+      fork
+        case tables-by-name.has(reference.reference-table)
+          firm target, tables-by-name.get(reference.reference-table)
+
+          case not(table-has-column(target, reference.reference-column))
+            hazards.push
+              make dangling-foreign-key
+                bind table-name, table-name
+                bind column-name, column.name
+                bind target-table, reference.reference-table
+                bind target-column, reference.reference-column
+                bind severity, make hazard-breaking
+        miss
+          hazards.push
+            make dangling-foreign-key
+              bind table-name, table-name
+              bind column-name, column.name
+              bind target-table, reference.reference-table
+              bind target-column, reference.reference-column
+              bind severity, make hazard-breaking
+
+task hazard-severity, mark private
+  take hazard, like migration-hazard
+  like migration-hazard-severity
+
+  sift hazard
+    case drop-table
+      take severity
+      back severity
+    case drop-column
+      take severity
+      back severity
+    case type-narrowing
+      take severity
+      back severity
+    case not-null-without-default
+      take severity
+      back severity
+    case nullability-tightened
+      take severity
+      back severity
+    case dangling-foreign-key
+      take severity
+      back severity
+    case drop-referenced-target
+      take severity
+      back severity
+    case foreign-key-cycle
+      take severity
+      back severity
+    case duplicate-table
+      take severity
+      back severity
+    case duplicate-column
+      take severity
+      back severity
+    case unknown-target-table
+      take severity
+      back severity
+    case raw-sql-unchecked
+      take severity
+      back severity
+
+# Simulate `operations` over `initial-snapshot` and return a complete
+# `migration-safety-report`, failing closed on any breaking hazard.
+task check-migration-safety
+  take initial-snapshot, like schema-snapshot
+  take operations, like list, like sql-ddl-operation
+  take allow-raw-sql, like boolean
+    fall false
+  like migration-safety-report
+
+  flex tables-by-name
+    like hash
+      like text
+      like table-snapshot
+    make hash
+  flex table-order, like list, like text
+    make list
+  flex hazards, like list, like migration-hazard
+    make list
+
+  walk initial-snapshot.tables
+    take existing
+
+    firm copied-table
+      make table-snapshot
+        bind name, existing.name
+        bind columns, existing.columns.copy()
+        bind populated, existing.populated
+
+    case not(tables-by-name.has(existing.name))
+      table-order.push(existing.name)
+
+    tables-by-name.set(existing.name, copied-table)
+
+  walk operations
+    take operation
+
+    sift operation
+      case create-table
+        take table-name
+        take columns
+        take safe
+
+        fork
+          case tables-by-name.has(table-name)
+            flex duplicate-severity, like migration-hazard-severity
+              make hazard-breaking
+
+            case safe
+              save duplicate-severity, make hazard-warning
+
+            hazards.push
+              make duplicate-table
+                bind table-name, table-name
+                bind severity, duplicate-severity
+          miss
+            flex seen-columns
+              like hash
+                like text
+                like boolean
+              make hash
+            flex accepted-columns, like list, like sql-column-spec
+              make list
+
+            walk columns
+              take column
+
+              fork
+                case seen-columns.has(column.name)
+                  hazards.push
+                    make duplicate-column
+                      bind table-name, table-name
+                      bind column-name, column.name
+                      bind severity, make hazard-breaking
+                miss
+                  seen-columns.set(column.name, true)
+                  accepted-columns.push(column)
+
+            firm created
+              make table-snapshot
+                bind name, table-name
+                bind columns, accepted-columns
+                bind populated, false
+
+            table-order.push(table-name)
+            tables-by-name.set(table-name, created)
+
+            walk accepted-columns
+              take column
+
+              check-foreign-key-target
+                bind tables-by-name, tables-by-name
+                bind table-name, table-name
+                bind column, column
+                bind hazards, hazards
+
+      case drop-table
+        take table-name
+        take safe
+
+        fork
+          case not(tables-by-name.has(table-name))
+            case not(safe)
+              hazards.push
+                make unknown-target-table
+                  bind table-name, table-name
+                  bind severity, make hazard-breaking
+          miss
+            hazards.push
+              make drop-table
+                bind table-name, table-name
+                bind severity, make hazard-breaking
+
+            walk table-order
+              take other-name
+
+              case and(is-unequal(other-name, table-name), tables-by-name.has(other-name))
+                firm other-table, tables-by-name.get(other-name)
+
+                walk other-table.columns
+                  take other-column
+
+                  sift other-column.foreign-key
+                    case none
+                      void
+                    case some
+                      take reference
+
+                      case is-equal(reference.reference-table, table-name)
+                        hazards.push
+                          make drop-referenced-target
+                            bind target-table, table-name
+                            bind target-column, reference.reference-column
+                            bind referencing-table, other-name
+                            bind referencing-column, other-column.name
+                            bind severity, make hazard-breaking
+
+            tables-by-name.remove(table-name)
+
+      case add-column
+        take table-name
+        take column
+
+        fork
+          case not(tables-by-name.has(table-name))
+            hazards.push
+              make unknown-target-table
+                bind table-name, table-name
+                bind severity, make hazard-breaking
+          miss
+            firm target-table, tables-by-name.get(table-name)
+
+            fork
+              case table-has-column(target-table, column.name)
+                hazards.push
+                  make duplicate-column
+                    bind table-name, table-name
+                    bind column-name, column.name
+                    bind severity, make hazard-breaking
+              miss
+                firm missing-default
+                  and
+                    target-table.populated
+                    column.not-null
+                    is-absent(trim(column.default-sql))
+
+                case missing-default
+                  hazards.push
+                    make not-null-without-default
+                      bind table-name, table-name
+                      bind column-name, column.name
+                      bind severity, make hazard-breaking
+
+                firm updated-columns, target-table.columns.copy()
+
+                updated-columns.push(column)
+
+                firm updated-table
+                  make table-snapshot
+                    bind name, target-table.name
+                    bind columns, updated-columns
+                    bind populated, target-table.populated
+
+                tables-by-name.set(table-name, updated-table)
+
+                check-foreign-key-target
+                  bind tables-by-name, tables-by-name
+                  bind table-name, table-name
+                  bind column, column
+                  bind hazards, hazards
+
+      case drop-column
+        take table-name
+        take column-name
+
+        fork
+          case not(tables-by-name.has(table-name))
+            hazards.push
+              make unknown-target-table
+                bind table-name, table-name
+                bind severity, make hazard-breaking
+          miss
+            hazards.push
+              make drop-column
+                bind table-name, table-name
+                bind column-name, column-name
+                bind severity, make hazard-breaking
+
+            walk table-order
+              take other-name
+
+              case tables-by-name.has(other-name)
+                firm other-table, tables-by-name.get(other-name)
+
+                walk other-table.columns
+                  take other-column
+
+                  sift other-column.foreign-key
+                    case none
+                      void
+                    case some
+                      take reference
+
+                      firm matches-target
+                        and
+                          is-equal(reference.reference-table, table-name)
+                          is-equal(reference.reference-column, column-name)
+
+                      case matches-target
+                        hazards.push
+                          make drop-referenced-target
+                            bind target-table, table-name
+                            bind target-column, column-name
+                            bind referencing-table, other-name
+                            bind referencing-column, other-column.name
+                            bind severity, make hazard-breaking
+
+            firm target-table, tables-by-name.get(table-name)
+            flex kept-columns, like list, like sql-column-spec
+              make list
+
+            walk target-table.columns
+              take existing-column
+
+              case is-unequal(existing-column.name, column-name)
+                kept-columns.push(existing-column)
+
+            tables-by-name.set
+              bind key, table-name
+              bind value
+                make table-snapshot
+                  bind name, target-table.name
+                  bind columns, kept-columns
+                  bind populated, target-table.populated
+
+      case create-index
+        take table-name
+
+        case not(tables-by-name.has(table-name))
+          hazards.push
+            make unknown-target-table
+              bind table-name, table-name
+              bind severity, make hazard-breaking
+
+      case drop-index
+        void
+
+      case add-constraint
+        take table-name
+
+        case not(tables-by-name.has(table-name))
+          hazards.push
+            make unknown-target-table
+              bind table-name, table-name
+              bind severity, make hazard-breaking
+
+      case drop-constraint
+        take table-name
+
+        case not(tables-by-name.has(table-name))
+          hazards.push
+            make unknown-target-table
+              bind table-name, table-name
+              bind severity, make hazard-breaking
+
+      case create-view
+        void
+
+      case drop-view
+        void
+
+      case create-enum
+        void
+
+      case drop-enum
+        void
+
+      case raw-sql
+        take statement
+
+        flex raw-severity, like migration-hazard-severity
+          make hazard-breaking
+
+        case allow-raw-sql
+          save raw-severity, make hazard-warning
+
+        hazards.push
+          make raw-sql-unchecked
+            bind statement, statement
+            bind severity, raw-severity
+
+  flex final-tables, like list, like table-snapshot
+    make list
+
+  walk table-order
+    take table-name
+
+    case tables-by-name.has(table-name)
+      final-tables.push(tables-by-name.get(table-name))
+
+  firm resulting-snapshot
+    make schema-snapshot
+      bind tables, final-tables
+
+  firm cycles, detect-foreign-key-cycles(resulting-snapshot)
+
+  walk cycles
+    take cycle-path
+
+    hazards.push
+      make foreign-key-cycle
+        bind cycle-path, cycle-path
+        bind severity, make hazard-breaking
+
+  flex breaking-count, 0
+  flex warning-count, 0
+
+  walk hazards
+    take hazard
+
+    sift hazard-severity(hazard)
+      case hazard-breaking
+        save breaking-count, add(breaking-count, 1)
+      case hazard-warning
+        save warning-count, add(warning-count, 1)
+
+  back
+    make migration-safety-report
+      bind safe, is-equal(breaking-count, 0)
+      bind hazards, hazards
+      bind resulting-snapshot, resulting-snapshot
+      bind breaking-count, breaking-count
+      bind warning-count, warning-count

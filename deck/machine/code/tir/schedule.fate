@@ -1650,3 +1650,200 @@ task schedule-compute-at
           bind applied-transforms, next-log
       bind diagnostic, ''
       bind validation-accepted, true
+
+# 9. Coalesce two directly adjacent loop axes into one fused axis,
+#    contracting every dependence vector `[d_outer, d_inner]` to
+#    `d_outer * inner_extent + d_inner` and verifying legality via
+#    `verify-schedule-transform`.
+task schedule-fuse
+  # roam-reason: invokes schedule verification over finite loop-nest axes
+  mark roam
+  take stage, like schedule-stage
+  take outer-loop-identifier, like text
+  take inner-loop-identifier, like text
+  take fused-identifier, like text
+  like schedule-transform-result
+
+  case is-absent(fused-identifier)
+    back
+      schedule-fail-stage stage
+        'schedule-fuse requires a non-empty fused loop identifier'
+
+  case is-same(outer-loop-identifier, inner-loop-identifier)
+    back
+      schedule-fail-stage stage
+        'schedule-fuse requires two distinct adjacent loop axes'
+
+  firm outer-index, schedule-find-axis-index(stage.axes, outer-loop-identifier)
+  firm inner-index, schedule-find-axis-index(stage.axes, inner-loop-identifier)
+
+  case or(is-below(outer-index, 0), is-below(inner-index, 0))
+    back
+      schedule-fail-stage stage
+        'schedule-fuse unknown loop axis "{outer-loop-identifier}" or "{inner-loop-identifier}"'
+
+  case is-different(add(outer-index, 1), inner-index)
+    back
+      schedule-fail-stage stage
+        'schedule-fuse requires "{outer-loop-identifier}" to directly enclose "{inner-loop-identifier}"'
+
+  firm existing-fused-index, schedule-find-axis-index(stage.axes, fused-identifier)
+  firm collides-with-other
+    and
+      is-minimum(existing-fused-index, 0)
+      is-different(existing-fused-index, outer-index)
+      is-different(existing-fused-index, inner-index)
+
+  case collides-with-other
+    back
+      schedule-fail-stage stage
+        'schedule-fuse target identifier "{fused-identifier}" already exists on another loop axis'
+
+  firm outer-axis, stage.axes.get(outer-index)
+  firm inner-axis, stage.axes.get(inner-index)
+  firm outer-extent, schedule-axis-extent(outer-axis)
+  firm inner-extent, schedule-axis-extent(inner-axis)
+  firm fused-extent, multiply(outer-extent, inner-extent)
+
+  firm fused-parallel
+    and
+      outer-axis.is-parallel
+      inner-axis.is-parallel
+
+  firm fused-axis
+    make schedule-loop-axis
+      bind id, fused-identifier
+      bind lower-bound, 0
+      bind upper-bound, fused-extent
+      bind step, 1
+      bind vector-width, inner-axis.vector-width
+      bind is-parallel, fused-parallel
+      bind unroll-factor, 1
+      bind parent-axis, '{outer-loop-identifier}*{inner-loop-identifier}'
+
+  flex updated-axes, like list, like schedule-loop-axis
+    make list
+
+  flex axis-cursor, 0
+
+  walk case, is-below(axis-cursor, stage.axes.length)
+    fork
+      case is-same(axis-cursor, outer-index)
+        updated-axes.push(fused-axis)
+      case is-same(axis-cursor, inner-index)
+        save axis-cursor, axis-cursor
+      miss
+        updated-axes.push(stage.axes.get(axis-cursor))
+
+    save axis-cursor, add(axis-cursor, 1)
+
+  # Contract each dependence vector `[d_outer, d_inner]` to
+  # `d_outer * inner_extent + d_inner`, refusing unknown distances
+  # or pre-existing illegal dependence vectors that contraction
+  # could otherwise mask.
+  flex updated-dependences, like list, like schedule-dependence-vector
+    make list
+
+  walk stage.dependences
+    take dependence
+
+    case dependence.has-unknown-distance
+      back
+        schedule-fail-stage stage
+          'schedule-fuse refused: unknown loop-carried dependence distance on "{dependence.tensor-name}"'
+
+    case not(schedule-distance-vector-legal(dependence.distances))
+      firm kind-label, schedule-dependence-kind-name(dependence.kind)
+      firm distance-text, schedule-format-distances(dependence.distances)
+
+      back
+        schedule-fail-stage stage
+          'schedule-fuse refused: illegal {kind-label} dependence on "{dependence.tensor-name}" with distance vector {distance-text}'
+
+    flex contracted-distances, like list, like number
+      make list
+
+    flex distance-cursor, 0
+
+    walk case, is-below(distance-cursor, stage.axes.length)
+      fork
+        case is-same(distance-cursor, outer-index)
+          firm outer-distance
+            fork
+              case is-below(outer-index, dependence.distances.length)
+                dependence.distances.get(outer-index)
+              miss
+                0
+
+          firm inner-distance
+            fork
+              case is-below(inner-index, dependence.distances.length)
+                dependence.distances.get(inner-index)
+              miss
+                0
+
+          firm contracted-value
+            add(multiply(outer-distance, inner-extent), inner-distance)
+
+          contracted-distances.push(contracted-value)
+        case is-same(distance-cursor, inner-index)
+          save distance-cursor, distance-cursor
+        miss
+          firm preserved-distance
+            fork
+              case is-below(distance-cursor, dependence.distances.length)
+                dependence.distances.get(distance-cursor)
+              miss
+                0
+
+          contracted-distances.push(preserved-distance)
+
+      save distance-cursor, add(distance-cursor, 1)
+
+    updated-dependences.push
+      make schedule-dependence-vector
+        bind kind, dependence.kind
+        bind tensor-name, dependence.tensor-name
+        bind distances, contracted-distances
+        bind has-unknown-distance, false
+
+  firm candidate-stage
+    make schedule-stage
+      bind name, stage.name
+      bind axes, updated-axes
+      bind dependences, updated-dependences
+      bind staged-buffers, stage.staged-buffers
+      bind fusion-bindings, stage.fusion-bindings
+      bind source-function, make none
+
+  firm verified, verify-schedule-transform(stage, candidate-stage)
+
+  case not(verified.ok)
+    back schedule-fail-stage(stage, verified.diagnostic)
+
+  firm lowered-function, schedule-lower-to-tir(candidate-stage)
+
+  firm final-stage
+    make schedule-stage
+      bind name, candidate-stage.name
+      bind axes, candidate-stage.axes
+      bind dependences, candidate-stage.dependences
+      bind staged-buffers, candidate-stage.staged-buffers
+      bind fusion-bindings, candidate-stage.fusion-bindings
+      bind source-function
+        make some
+          bind value, lowered-function
+
+  flex created-identifiers, like list, like text
+    make list
+
+  created-identifiers.push(fused-identifier)
+
+  back
+    make schedule-transform-result
+      bind ok, true
+      bind stage, final-stage
+      bind created-loop-ids, created-identifiers
+      bind diagnostic, ''
+      bind validation-accepted, verified.translation-valid
+      bind validation-status, 'verified'

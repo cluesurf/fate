@@ -1,0 +1,3222 @@
+# Deterministic pure-Fate reverse-mode automatic differentiation
+# over scalars and dense tensors, with custom vector-Jacobian
+# pullback rules and central finite-difference gradient oracles.
+#
+# Forward operations record topological nodes onto a shared tape
+# (`autodiff-tape`). A single deterministic reverse sweep
+# (`tape-backward`) accumulates adjoints from output seed back to
+# inputs, accurately summing fan-out diamond branches and failing
+# closed on non-finite values, invalid axes, or shape mismatches.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find hyperbolic-tangent
+  find is-finite
+  find natural-logarithm
+  find power
+  find sine
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/math/linear/tensor
+  find fill
+  find from
+  find tensor
+  find zeros
+
+form tape-operation
+  mark tag, name kind
+  case input-scalar
+  case input-tensor
+  case scalar-add
+  case scalar-subtract
+  case scalar-multiply
+  case scalar-divide
+  case scalar-negate
+  case scalar-scale
+  case scalar-power
+  case scalar-sine
+  case scalar-cosine
+  case scalar-exponent
+  case scalar-logarithm
+  case scalar-square-root
+  case scalar-hyperbolic-tangent
+  case tensor-add
+  case tensor-subtract
+  case tensor-multiply
+  case tensor-scale
+  case tensor-sum-all
+  case tensor-sum-axis
+  case tensor-dot
+  case tensor-contract
+  case tensor-transpose
+  case tensor-l2-squared
+  case custom-scalar-vjp
+  case custom-tensor-vjp
+
+form vjp-custom-rule
+  mark tag, name kind
+  case custom-scalar-rule
+    link name, like text
+    link forward
+      like task
+        take input, like float
+        like float
+    link pullback
+      like task
+        take input, like float
+        take output-gradient, like float
+        like float
+  case custom-tensor-rule
+    link name, like text
+    link forward
+      like task
+        take input, like tensor
+        like tensor
+    link pullback
+      like task
+        take input, like tensor
+        take output-gradient, like tensor
+        like tensor
+
+form tape-record
+  link node-identifier, like number
+  link operation, like tape-operation
+  link left-identifier, like number
+  link right-identifier, like number
+  link is-tensor, like boolean
+  link scalar-value, like float
+  link tensor-value, like maybe, like tensor
+  link parameter-float, like float
+  link axis-left, like number
+  link axis-right, like number
+  link axes-permutation, like list, like number
+  link custom-rule, like maybe, like vjp-custom-rule
+
+form autodiff-tape
+  mark shared
+  link records, like list, like tape-record
+  link scalar-gradients, like list, like float
+  link tensor-gradients, like list, like maybe, like tensor
+  link backward-completed, like boolean
+  link backward-seed-identifier, like number
+
+form ad-scalar
+  link node-identifier, like number
+  link value, like float
+
+form ad-tensor
+  link node-identifier, like number
+  link value, like tensor
+
+form gradient-check-report
+  link passed, like boolean
+  link maximum-absolute-error, like float
+  link maximum-relative-error, like float
+  link tolerance, like float
+  link checked-components, like number
+  link analytic-values, like list, like float
+  link numeric-values, like list, like float
+  link diagnostic, like text
+
+task same-shape
+  mark private
+  take left, like list, like number
+  take right, like list, like number
+  like boolean
+
+  case is-different(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    case is-different(left.get(index), right.get(index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task copy-number-list
+  mark private
+  take source, like list, like number
+  like list, like number
+
+  flex copied, like list, like number
+    make list
+
+  walk source
+    take entry
+
+    copied.push(entry)
+
+  back copied
+
+task copy-float-list
+  mark private
+  take source, like list, like float
+  like list, like float
+
+  flex copied, like list, like float
+    make list
+
+  walk source
+    take entry
+
+    copied.push(entry)
+
+  back copied
+
+task tensor-all-finite
+  mark private
+  take input, like tensor
+  like boolean
+
+  walk input.values
+    take entry
+
+    case not(is-finite(entry))
+      back false
+
+  back true
+
+task compute-row-strides
+  mark private
+  take shape, like list, like number
+  like list, like number
+
+  firm rank, shape.length
+
+  flex strides, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, rank)
+    strides.push(1)
+    save index, add(index, 1)
+
+  flex stride, 1
+  flex cursor, subtract(rank, 1)
+
+  walk case, is-minimum(cursor, 0)
+    strides.set(cursor, stride)
+    save stride, multiply(stride, shape.get(cursor))
+    save cursor, subtract(cursor, 1)
+
+  back strides
+
+task unflatten-coordinates
+  mark private
+  take flat-index, like number
+  take strides, like list, like number
+  like list, like number
+
+  flex coordinates, like list, like number
+    make list
+
+  flex remainder, flat-index
+  flex axis, 0
+
+  walk case, is-below(axis, strides.length)
+    firm stride, strides.get(axis)
+
+    coordinates.push(divide(remainder, stride))
+    save remainder, modulo(remainder, stride)
+    save axis, add(axis, 1)
+
+  back coordinates
+
+task tensor-hadamard-multiply
+  mark private
+  take left, like tensor
+  take right, like tensor
+  like tensor
+
+  flex output, like list, like float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, left.values.length)
+    output.push(multiply(left.values.get(index), right.values.get(index)))
+    save index, add(index, 1)
+
+  back from(left.shape, output)
+
+task tensor-inner-dot
+  mark private
+  take left, like tensor
+  take right, like tensor
+  like float
+
+  flex total, 0.0
+  flex index, 0
+
+  walk case, is-below(index, left.values.length)
+    save total
+      add total
+        multiply(left.values.get(index), right.values.get(index))
+    save index, add(index, 1)
+
+  back total
+
+task tensor-sum-all-values
+  mark private
+  take input, like tensor
+  like float
+
+  flex total, 0.0
+
+  walk input.values
+    take entry
+
+    save total, add(total, entry)
+
+  back total
+
+task validate-permutation
+  mark private
+  take rank, like number
+  take axes, like list, like number
+  like boolean
+
+  case is-different(axes.length, rank)
+    back false
+
+  flex seen, like list, like boolean
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, rank)
+    seen.push(false)
+    save index, add(index, 1)
+
+  save index, 0
+
+  walk case, is-below(index, rank)
+    firm source-axis, axes.get(index)
+
+    case or(is-below(source-axis, 0), is-minimum(source-axis, rank))
+      back false
+
+    case seen.get(source-axis)
+      back false
+
+    seen.set(source-axis, true)
+    save index, add(index, 1)
+
+  back true
+
+task invert-permutation
+  mark private
+  take axes, like list, like number
+  like list, like number
+
+  firm rank, axes.length
+
+  flex inverse, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, rank)
+    inverse.push(0)
+    save index, add(index, 1)
+
+  save index, 0
+
+  walk case, is-below(index, rank)
+    inverse.set(axes.get(index), index)
+    save index, add(index, 1)
+
+  back inverse
+
+task broadcast-sum-axis-gradient
+  mark private
+  take input-shape, like list, like number
+  take axis, like number
+  take output-gradient, like tensor
+  like tensor
+
+  firm rank, input-shape.length
+  firm input-strides, compute-row-strides(input-shape)
+
+  flex total-size, 1
+
+  walk input-shape
+    take extent
+
+    save total-size, multiply(total-size, extent)
+
+  flex gradient-values, like list, like float
+    make list
+
+  flex flat-index, 0
+
+  walk case, is-below(flat-index, total-size)
+    firm coordinates, unflatten-coordinates(flat-index, input-strides)
+    flex output-offset, 0
+    flex output-axis, 0
+    flex source-axis, 0
+
+    walk case, is-below(source-axis, rank)
+      case is-different(source-axis, axis)
+        save output-offset
+          add output-offset
+            multiply
+              coordinates.get(source-axis)
+              output-gradient.strides.get(output-axis)
+        save output-axis, add(output-axis, 1)
+
+      save source-axis, add(source-axis, 1)
+
+    gradient-values.push(output-gradient.values.get(output-offset))
+    save flat-index, add(flat-index, 1)
+
+  back from(input-shape, gradient-values)
+
+task contract-pullback-left
+  mark private
+  take left-tensor, like tensor
+  take right-tensor, like tensor
+  take left-axis, like number
+  take right-axis, like number
+  take output-gradient, like tensor
+  like tensor
+
+  firm left-rank, left-tensor.shape.length
+  firm right-rank, right-tensor.shape.length
+  firm left-free-count, subtract(left-rank, 1)
+
+  flex right-free-shape, like list, like number
+    make list
+
+  flex right-free-strides, like list, like number
+    make list
+
+  flex axis-cursor, 0
+
+  walk case, is-below(axis-cursor, right-rank)
+    case is-different(axis-cursor, right-axis)
+      right-free-shape.push(right-tensor.shape.get(axis-cursor))
+      right-free-strides.push(right-tensor.strides.get(axis-cursor))
+
+    save axis-cursor, add(axis-cursor, 1)
+
+  firm right-free-row-strides, compute-row-strides(right-free-shape)
+
+  flex right-free-total, 1
+
+  walk right-free-shape
+    take extent
+
+    save right-free-total, multiply(right-free-total, extent)
+
+  firm right-contract-stride, right-tensor.strides.get(right-axis)
+
+  flex left-gradient-values, like list, like float
+    make list
+
+  flex flat-left, 0
+
+  walk case, is-below(flat-left, left-tensor.values.length)
+    firm left-coordinates
+      unflatten-coordinates(flat-left, left-tensor.strides)
+    firm inner-k, left-coordinates.get(left-axis)
+
+    flex output-left-base, 0
+    flex output-axis, 0
+    flex left-axis-cursor, 0
+
+    walk case, is-below(left-axis-cursor, left-rank)
+      case is-different(left-axis-cursor, left-axis)
+        save output-left-base
+          add output-left-base
+            multiply
+              left-coordinates.get(left-axis-cursor)
+              output-gradient.strides.get(output-axis)
+        save output-axis, add(output-axis, 1)
+
+      save left-axis-cursor, add(left-axis-cursor, 1)
+
+    flex sum-value, 0.0
+    flex flat-right-free, 0
+
+    walk case, is-below(flat-right-free, right-free-total)
+      firm right-free-coordinates
+        unflatten-coordinates(flat-right-free, right-free-row-strides)
+      flex output-offset, output-left-base
+      flex right-offset, multiply(inner-k, right-contract-stride)
+      flex free-index, 0
+
+      walk case, is-below(free-index, right-free-shape.length)
+        firm coordinate, right-free-coordinates.get(free-index)
+
+        save output-offset
+          add output-offset
+            multiply
+              coordinate
+              output-gradient.strides.get(add(left-free-count, free-index))
+        save right-offset
+          add right-offset
+            multiply(coordinate, right-free-strides.get(free-index))
+        save free-index, add(free-index, 1)
+
+      save sum-value
+        add sum-value
+          multiply
+            output-gradient.values.get(output-offset)
+            right-tensor.values.get(right-offset)
+
+      save flat-right-free, add(flat-right-free, 1)
+
+    left-gradient-values.push(sum-value)
+    save flat-left, add(flat-left, 1)
+
+  back from(left-tensor.shape, left-gradient-values)
+
+task contract-pullback-right
+  mark private
+  take left-tensor, like tensor
+  take right-tensor, like tensor
+  take left-axis, like number
+  take right-axis, like number
+  take output-gradient, like tensor
+  like tensor
+
+  firm left-rank, left-tensor.shape.length
+  firm right-rank, right-tensor.shape.length
+  firm left-free-count, subtract(left-rank, 1)
+
+  flex left-free-shape, like list, like number
+    make list
+
+  flex left-free-strides, like list, like number
+    make list
+
+  flex axis-cursor, 0
+
+  walk case, is-below(axis-cursor, left-rank)
+    case is-different(axis-cursor, left-axis)
+      left-free-shape.push(left-tensor.shape.get(axis-cursor))
+      left-free-strides.push(left-tensor.strides.get(axis-cursor))
+
+    save axis-cursor, add(axis-cursor, 1)
+
+  firm left-free-row-strides, compute-row-strides(left-free-shape)
+
+  flex left-free-total, 1
+
+  walk left-free-shape
+    take extent
+
+    save left-free-total, multiply(left-free-total, extent)
+
+  firm left-contract-stride, left-tensor.strides.get(left-axis)
+
+  flex right-gradient-values, like list, like float
+    make list
+
+  flex flat-right, 0
+
+  walk case, is-below(flat-right, right-tensor.values.length)
+    firm right-coordinates
+      unflatten-coordinates(flat-right, right-tensor.strides)
+    firm inner-k, right-coordinates.get(right-axis)
+
+    flex output-right-base, 0
+    flex output-axis, left-free-count
+    flex right-axis-cursor, 0
+
+    walk case, is-below(right-axis-cursor, right-rank)
+      case is-different(right-axis-cursor, right-axis)
+        save output-right-base
+          add output-right-base
+            multiply
+              right-coordinates.get(right-axis-cursor)
+              output-gradient.strides.get(output-axis)
+        save output-axis, add(output-axis, 1)
+
+      save right-axis-cursor, add(right-axis-cursor, 1)
+
+    flex sum-value, 0.0
+    flex flat-left-free, 0
+
+    walk case, is-below(flat-left-free, left-free-total)
+      firm left-free-coordinates
+        unflatten-coordinates(flat-left-free, left-free-row-strides)
+      flex output-offset, output-right-base
+      flex left-offset, multiply(inner-k, left-contract-stride)
+      flex free-index, 0
+
+      walk case, is-below(free-index, left-free-shape.length)
+        firm coordinate, left-free-coordinates.get(free-index)
+
+        save output-offset
+          add output-offset
+            multiply(coordinate, output-gradient.strides.get(free-index))
+        save left-offset
+          add left-offset
+            multiply(coordinate, left-free-strides.get(free-index))
+        save free-index, add(free-index, 1)
+
+      save sum-value
+        add sum-value
+          multiply
+            output-gradient.values.get(output-offset)
+            left-tensor.values.get(left-offset)
+
+      save flat-left-free, add(flat-left-free, 1)
+
+    right-gradient-values.push(sum-value)
+    save flat-right, add(flat-right, 1)
+
+  back from(right-tensor.shape, right-gradient-values)
+
+task append-scalar-record
+  mark private
+  take tape, like autodiff-tape
+  take operation, like tape-operation
+  take left-identifier, like number
+  take right-identifier, like number
+  take scalar-value, like float
+  take parameter-float, like float
+  take custom-rule, like maybe, like vjp-custom-rule
+  like ad-scalar
+
+  firm identifier, tape.records.length
+  firm no-tensor, like maybe, like tensor
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  tape.records.push
+    make tape-record
+      bind node-identifier, identifier
+      bind operation, operation
+      bind left-identifier, left-identifier
+      bind right-identifier, right-identifier
+      bind is-tensor, false
+      bind scalar-value, scalar-value
+      bind tensor-value, no-tensor
+      bind parameter-float, parameter-float
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, custom-rule
+
+  save tape.backward-completed, false
+
+  back
+    make ad-scalar
+      bind node-identifier, identifier
+      bind value, scalar-value
+
+task append-tensor-record
+  mark private
+  take tape, like autodiff-tape
+  take operation, like tape-operation
+  take left-identifier, like number
+  take right-identifier, like number
+  take tensor-value, like tensor
+  take parameter-float, like float
+  take axis-left, like number
+  take axis-right, like number
+  take axes-permutation, like list, like number
+  take custom-rule, like maybe, like vjp-custom-rule
+  like ad-tensor
+
+  firm identifier, tape.records.length
+
+  tape.records.push
+    make tape-record
+      bind node-identifier, identifier
+      bind operation, operation
+      bind left-identifier, left-identifier
+      bind right-identifier, right-identifier
+      bind is-tensor, true
+      bind scalar-value, 0.0
+      bind tensor-value
+        make some
+          bind value, tensor-value
+      bind parameter-float, parameter-float
+      bind axis-left, axis-left
+      bind axis-right, axis-right
+      bind axes-permutation, axes-permutation
+      bind custom-rule, custom-rule
+
+  save tape.backward-completed, false
+
+  back
+    make ad-tensor
+      bind node-identifier, identifier
+      bind value, tensor-value
+
+# Create a fresh empty deterministic reverse-mode autodiff tape.
+task make-autodiff-tape
+  like autodiff-tape
+
+  firm empty-records, like list, like tape-record
+    make list
+
+  firm empty-scalars, like list, like float
+    make list
+
+  firm empty-tensors, like list, like maybe, like tensor
+    make list
+
+  back
+    make autodiff-tape
+      bind records, empty-records
+      bind scalar-gradients, empty-scalars
+      bind tensor-gradients, empty-tensors
+      bind backward-completed, false
+      bind backward-seed-identifier, subtract(0, 1)
+
+# Register an input scalar variable on the tape.
+task tape-scalar-input
+  take tape, like autodiff-tape
+  take value, like float
+  like result
+    like ad-scalar
+    like text
+
+  case not(is-finite(value))
+    back
+      make error
+        bind value, 'autodiff scalar input must be finite'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm created
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.input-scalar
+      bind left-identifier, subtract(0, 1)
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, value
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, created
+
+# Register an input tensor variable on the tape.
+task tape-tensor-input
+  take tape, like autodiff-tape
+  take value, like tensor
+  like result
+    like ad-tensor
+    like text
+
+  case not(tensor-all-finite(value))
+    back
+      make error
+        bind value, 'autodiff tensor input contains non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm created
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.input-tensor
+      bind left-identifier, subtract(0, 1)
+      bind right-identifier, subtract(0, 1)
+      bind tensor-value, value
+      bind parameter-float, 0.0
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, created
+
+# ---- Scalar forward operations ----
+
+task ad-add
+  take tape, like autodiff-tape
+  take left, like ad-scalar
+  take right, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, add(left.value, right.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-add produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-add
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-subtract
+  take tape, like autodiff-tape
+  take left, like ad-scalar
+  take right, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, subtract(left.value, right.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-subtract produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-subtract
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-multiply
+  take tape, like autodiff-tape
+  take left, like ad-scalar
+  take right, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, multiply(left.value, right.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-multiply produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-multiply
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-divide
+  take tape, like autodiff-tape
+  take left, like ad-scalar
+  take right, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  case is-same(right.value, 0.0)
+    back
+      make error
+        bind value, 'ad-divide division by zero'
+
+  firm computed, divide(left.value, right.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-divide produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-divide
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-negate
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, subtract(0.0, operand.value)
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-negate
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-scale
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  take factor, like float
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, multiply(operand.value, factor)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-scale produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-scale
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, factor
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-power
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  take exponent-value, like float
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, power(operand.value, exponent-value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-power produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-power
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, exponent-value
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-sine
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, sine(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-sine produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-sine
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-cosine
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, cosine(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-cosine produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-cosine
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-exponent
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, exponent(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-exponent produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-exponent
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-logarithm
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  case is-maximum(operand.value, 0.0)
+    back
+      make error
+        bind value, 'ad-logarithm requires strictly positive operand'
+
+  firm computed, natural-logarithm(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-logarithm produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-logarithm
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-square-root
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  case is-maximum(operand.value, 0.0)
+    back
+      make error
+        bind value, 'ad-square-root requires strictly positive operand for differentiation'
+
+  firm computed, square-root(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-square-root produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-square-root
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-hyperbolic-tangent
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, hyperbolic-tangent(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-hyperbolic-tangent produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.scalar-hyperbolic-tangent
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+# ---- Tensor forward operations ----
+
+task ad-tensor-add
+  take tape, like autodiff-tape
+  take left, like ad-tensor
+  take right, like ad-tensor
+  like result
+    like ad-tensor
+    like text
+
+  case not(same-shape(left.value.shape, right.value.shape))
+    back
+      make error
+        bind value, 'ad-tensor-add shape mismatch'
+
+  firm computed, left.value.add(right.value)
+
+  case not(tensor-all-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-add produced non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-add
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind tensor-value, computed
+      bind parameter-float, 0.0
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-subtract
+  take tape, like autodiff-tape
+  take left, like ad-tensor
+  take right, like ad-tensor
+  like result
+    like ad-tensor
+    like text
+
+  case not(same-shape(left.value.shape, right.value.shape))
+    back
+      make error
+        bind value, 'ad-tensor-subtract shape mismatch'
+
+  firm computed, left.value.subtract(right.value)
+
+  case not(tensor-all-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-subtract produced non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-subtract
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind tensor-value, computed
+      bind parameter-float, 0.0
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-multiply
+  take tape, like autodiff-tape
+  take left, like ad-tensor
+  take right, like ad-tensor
+  like result
+    like ad-tensor
+    like text
+
+  case not(same-shape(left.value.shape, right.value.shape))
+    back
+      make error
+        bind value, 'ad-tensor-multiply shape mismatch'
+
+  firm computed, tensor-hadamard-multiply(left.value, right.value)
+
+  case not(tensor-all-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-multiply produced non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-multiply
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind tensor-value, computed
+      bind parameter-float, 0.0
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-scale
+  take tape, like autodiff-tape
+  take operand, like ad-tensor
+  take factor, like float
+  like result
+    like ad-tensor
+    like text
+
+  firm computed, operand.value.scale(factor)
+
+  case not(tensor-all-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-scale produced non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-scale
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind tensor-value, computed
+      bind parameter-float, factor
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-sum-all
+  take tape, like autodiff-tape
+  take operand, like ad-tensor
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, tensor-sum-all-values(operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-sum-all produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-sum-all
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-sum-axis
+  take tape, like autodiff-tape
+  take operand, like ad-tensor
+  take axis, like number
+  like result
+    like ad-tensor
+    like text
+
+  firm rank, operand.value.shape.length
+
+  case or(is-below(axis, 0), is-minimum(axis, rank))
+    back
+      make error
+        bind value, 'ad-tensor-sum-axis axis {axis} out of bounds for rank {rank}'
+
+  firm computed, operand.value.sum(axis)
+
+  case not(tensor-all-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-sum-axis produced non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-sum-axis
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind tensor-value, computed
+      bind parameter-float, 0.0
+      bind axis-left, axis
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-dot
+  take tape, like autodiff-tape
+  take left, like ad-tensor
+  take right, like ad-tensor
+  like result
+    like ad-scalar
+    like text
+
+  case not(same-shape(left.value.shape, right.value.shape))
+    back
+      make error
+        bind value, 'ad-tensor-dot shape mismatch'
+
+  firm computed, tensor-inner-dot(left.value, right.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-dot produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-dot
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-contract
+  take tape, like autodiff-tape
+  take left, like ad-tensor
+  take right, like ad-tensor
+  take left-axis, like number
+  take right-axis, like number
+  like result
+    like ad-tensor
+    like text
+
+  firm left-rank, left.value.shape.length
+  firm right-rank, right.value.shape.length
+
+  firm invalid-axes
+    or
+      is-below(left-axis, 0)
+      is-minimum(left-axis, left-rank)
+      is-below(right-axis, 0)
+      is-minimum(right-axis, right-rank)
+
+  case invalid-axes
+    back
+      make error
+        bind value, 'ad-tensor-contract axis out of bounds'
+
+  firm left-extent, left.value.shape.get(left-axis)
+  firm right-extent, right.value.shape.get(right-axis)
+
+  case is-different(left-extent, right-extent)
+    back
+      make error
+        bind value
+          'ad-tensor-contract inner dimension mismatch: {left-extent} vs {right-extent}'
+
+  firm computed
+    left.value.contract
+      bind other, right.value
+      bind left-axis, left-axis
+      bind right-axis, right-axis
+
+  case not(tensor-all-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-contract produced non-finite element'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm empty-axes, like list, like number
+    make list
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-contract
+      bind left-identifier, left.node-identifier
+      bind right-identifier, right.node-identifier
+      bind tensor-value, computed
+      bind parameter-float, 0.0
+      bind axis-left, left-axis
+      bind axis-right, right-axis
+      bind axes-permutation, empty-axes
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-transpose
+  take tape, like autodiff-tape
+  take operand, like ad-tensor
+  take axes, like list, like number
+  like result
+    like ad-tensor
+    like text
+
+  firm rank, operand.value.shape.length
+
+  case not(validate-permutation(rank, axes))
+    back
+      make error
+        bind value, 'ad-tensor-transpose invalid axis permutation'
+
+  firm computed, operand.value.transpose(axes)
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-tensor-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-transpose
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind tensor-value, computed
+      bind parameter-float, 0.0
+      bind axis-left, subtract(0, 1)
+      bind axis-right, subtract(0, 1)
+      bind axes-permutation, copy-number-list(axes)
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+task ad-tensor-l2-squared
+  take tape, like autodiff-tape
+  take operand, like ad-tensor
+  like result
+    like ad-scalar
+    like text
+
+  firm computed, tensor-inner-dot(operand.value, operand.value)
+
+  case not(is-finite(computed))
+    back
+      make error
+        bind value, 'ad-tensor-l2-squared produced non-finite value'
+
+  firm no-rule, like maybe, like vjp-custom-rule
+    make none
+
+  firm node
+    append-scalar-record
+      bind tape, tape
+      bind operation, make tape-operation.tensor-l2-squared
+      bind left-identifier, operand.node-identifier
+      bind right-identifier, subtract(0, 1)
+      bind scalar-value, computed
+      bind parameter-float, 0.0
+      bind custom-rule, no-rule
+
+  back
+    make okay
+      bind value, node
+
+# Apply a custom scalar VJP rule on the tape.
+task ad-apply-custom-vjp
+  take tape, like autodiff-tape
+  take operand, like ad-scalar
+  take rule, like vjp-custom-rule
+  like result
+    like ad-scalar
+    like text
+
+  sift rule
+    case custom-scalar-rule
+      take forward, name forward-call
+
+      firm computed, forward-call(operand.value)
+
+      case not(is-finite(computed))
+        back
+          make error
+            bind value, 'custom scalar VJP forward produced non-finite value'
+
+      firm node
+        append-scalar-record
+          bind tape, tape
+          bind operation, make tape-operation.custom-scalar-vjp
+          bind left-identifier, operand.node-identifier
+          bind right-identifier, subtract(0, 1)
+          bind scalar-value, computed
+          bind parameter-float, 0.0
+          bind custom-rule
+            make some
+              bind value, rule
+
+      back
+        make okay
+          bind value, node
+
+    case custom-tensor-rule
+      back
+        make error
+          bind value, 'expected custom-scalar-rule for scalar operand'
+
+# Apply a custom tensor VJP rule on the tape.
+task ad-apply-custom-tensor-vjp
+  take tape, like autodiff-tape
+  take operand, like ad-tensor
+  take rule, like vjp-custom-rule
+  like result
+    like ad-tensor
+    like text
+
+  sift rule
+    case custom-tensor-rule
+      take forward, name forward-call
+
+      firm computed, forward-call(operand.value)
+
+      case not(tensor-all-finite(computed))
+        back
+          make error
+            bind value, 'custom tensor VJP forward produced non-finite element'
+
+      firm empty-axes, like list, like number
+        make list
+
+      firm node
+        append-tensor-record
+          bind tape, tape
+          bind operation, make tape-operation.custom-tensor-vjp
+          bind left-identifier, operand.node-identifier
+          bind right-identifier, subtract(0, 1)
+          bind tensor-value, computed
+          bind parameter-float, 0.0
+          bind axis-left, subtract(0, 1)
+          bind axis-right, subtract(0, 1)
+          bind axes-permutation, empty-axes
+          bind custom-rule
+            make some
+              bind value, rule
+
+      back
+        make okay
+          bind value, node
+
+    case custom-scalar-rule
+      back
+        make error
+          bind value, 'expected custom-tensor-rule for tensor operand'
+
+# ---- Reverse sweep and gradient extraction ----
+
+task accumulate-scalar-gradient
+  mark private
+  take tape, like autodiff-tape
+  take target-identifier, like number
+  take contribution, like float
+  like result
+    like boolean
+    like text
+
+  case not(is-finite(contribution))
+    back
+      make error
+        bind value, 'reverse sweep encountered non-finite scalar gradient'
+
+  firm previous, tape.scalar-gradients.get(target-identifier)
+  firm updated, add(previous, contribution)
+
+  case not(is-finite(updated))
+    back
+      make error
+        bind value, 'reverse sweep accumulated non-finite scalar gradient'
+
+  tape.scalar-gradients.set(target-identifier, updated)
+
+  back
+    make okay
+      bind value, true
+
+task accumulate-tensor-gradient
+  mark private
+  take tape, like autodiff-tape
+  take target-identifier, like number
+  take contribution, like tensor
+  like result
+    like boolean
+    like text
+
+  case not(tensor-all-finite(contribution))
+    back
+      make error
+        bind value, 'reverse sweep encountered non-finite tensor gradient'
+
+  firm existing, tape.tensor-gradients.get(target-identifier)
+
+  sift existing
+    case some
+      take previous-tensor
+
+      case not(same-shape(previous-tensor.shape, contribution.shape))
+        back
+          make error
+            bind value, 'reverse sweep tensor gradient shape mismatch'
+
+      firm summed, previous-tensor.add(contribution)
+
+      tape.tensor-gradients.set
+        target-identifier
+        make some
+          bind value, summed
+
+    case none
+      tape.tensor-gradients.set
+        target-identifier
+        make some
+          bind value, contribution
+
+  back
+    make okay
+      bind value, true
+
+task unwrap-record-tensor
+  mark private
+  take record, like tape-record
+  like result
+    like tensor
+    like text
+
+  sift record.tensor-value
+    case some
+      take stored
+
+      back
+        make okay
+          bind value, stored
+    case none
+      back
+        make error
+          bind value, 'missing tensor payload on tape record {record.node-identifier}'
+
+# Run a single deterministic reverse-mode sweep starting from a
+# scalar output node with adjoint seed `1.0`. Handles arbitrary
+# fan-out diamonds by accumulating into parent gradient slots.
+task tape-backward
+  take tape, like autodiff-tape
+  take seed-output, like ad-scalar
+  like result
+    like boolean
+    like text
+
+  firm record-count, tape.records.length
+  firm seed-identifier, seed-output.node-identifier
+
+  case or(is-below(seed-identifier, 0), is-minimum(seed-identifier, record-count))
+    back
+      make error
+        bind value, 'tape-backward seed node {seed-identifier} is out of tape bounds'
+
+  firm seed-record, tape.records.get(seed-identifier)
+
+  case seed-record.is-tensor
+    back
+      make error
+        bind value, 'tape-backward requires a scalar output node'
+
+  flex scalar-gradient-list, like list, like float
+    make list
+
+  flex tensor-gradient-list, like list, like maybe, like tensor
+    make list
+
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, record-count)
+    firm current-record, tape.records.get(initial-index)
+
+    scalar-gradient-list.push(0.0)
+
+    sift current-record.tensor-value
+      case some
+        take stored-tensor
+
+        tensor-gradient-list.push
+          make some
+            bind value, zeros(stored-tensor.shape)
+      case none
+        firm empty-gradient, like maybe, like tensor
+          make none
+
+        tensor-gradient-list.push(empty-gradient)
+
+    save initial-index, add(initial-index, 1)
+
+  save tape.scalar-gradients, scalar-gradient-list
+  save tape.tensor-gradients, tensor-gradient-list
+  tape.scalar-gradients.set(seed-identifier, 1.0)
+
+  flex cursor, seed-identifier
+
+  walk case, is-minimum(cursor, 0)
+    firm current-record, tape.records.get(cursor)
+
+    sift current-record.operation
+      case input-scalar
+        flex skip-input, 0
+
+      case input-tensor
+        flex skip-input, 0
+
+      case scalar-add
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm left-status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, output-gradient
+
+        sift left-status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            firm right-status
+              accumulate-scalar-gradient
+                bind tape, tape
+                bind target-identifier, current-record.right-identifier
+                bind contribution, output-gradient
+
+            sift right-status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case scalar-subtract
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm left-status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, output-gradient
+
+        sift left-status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            firm right-status
+              accumulate-scalar-gradient
+                bind tape, tape
+                bind target-identifier, current-record.right-identifier
+                bind contribution, subtract(0.0, output-gradient)
+
+            sift right-status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case scalar-multiply
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm left-value, tape.records.get(current-record.left-identifier).scalar-value
+        firm right-value, tape.records.get(current-record.right-identifier).scalar-value
+
+        firm left-status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, multiply(output-gradient, right-value)
+
+        sift left-status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            firm right-status
+              accumulate-scalar-gradient
+                bind tape, tape
+                bind target-identifier, current-record.right-identifier
+                bind contribution, multiply(output-gradient, left-value)
+
+            sift right-status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case scalar-divide
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm left-value, tape.records.get(current-record.left-identifier).scalar-value
+        firm right-value, tape.records.get(current-record.right-identifier).scalar-value
+
+        firm left-status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, divide(output-gradient, right-value)
+
+        sift left-status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            firm denominator-squared, multiply(right-value, right-value)
+            firm right-contribution
+              divide subtract(0.0, multiply(output-gradient, left-value))
+                denominator-squared
+
+            firm right-status
+              accumulate-scalar-gradient
+                bind tape, tape
+                bind target-identifier, current-record.right-identifier
+                bind contribution, right-contribution
+
+            sift right-status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case scalar-negate
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, subtract(0.0, output-gradient)
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-scale
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, multiply(output-gradient, current-record.parameter-float)
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-power
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm base-value, tape.records.get(current-record.left-identifier).scalar-value
+        firm exponent-value, current-record.parameter-float
+        flex derivative, 0.0
+
+        case is-different(exponent-value, 0.0)
+          save derivative
+            multiply exponent-value
+              power(base-value, subtract(exponent-value, 1.0))
+
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, multiply(output-gradient, derivative)
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-sine
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm input-value, tape.records.get(current-record.left-identifier).scalar-value
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, multiply(output-gradient, cosine(input-value))
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-cosine
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm input-value, tape.records.get(current-record.left-identifier).scalar-value
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, subtract(0.0, multiply(output-gradient, sine(input-value)))
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-exponent
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, multiply(output-gradient, current-record.scalar-value)
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-logarithm
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm input-value, tape.records.get(current-record.left-identifier).scalar-value
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, divide(output-gradient, input-value)
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-square-root
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution
+              divide(output-gradient, multiply(2.0, current-record.scalar-value))
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case scalar-hyperbolic-tangent
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm squared, multiply(current-record.scalar-value, current-record.scalar-value)
+        firm local-derivative, subtract(1.0, squared)
+        firm status
+          accumulate-scalar-gradient
+            bind tape, tape
+            bind target-identifier, current-record.left-identifier
+            bind contribution, multiply(output-gradient, local-derivative)
+
+        sift status
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            flex done, 0
+
+      case tensor-add
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm left-status
+              accumulate-tensor-gradient
+                bind tape, tape
+                bind target-identifier, current-record.left-identifier
+                bind contribution, output-gradient
+
+            sift left-status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                firm right-status
+                  accumulate-tensor-gradient
+                    bind tape, tape
+                    bind target-identifier, current-record.right-identifier
+                    bind contribution, output-gradient
+
+                sift right-status
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    flex done, 0
+
+      case tensor-subtract
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm left-status
+              accumulate-tensor-gradient
+                bind tape, tape
+                bind target-identifier, current-record.left-identifier
+                bind contribution, output-gradient
+
+            sift left-status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                firm right-status
+                  accumulate-tensor-gradient
+                    bind tape, tape
+                    bind target-identifier, current-record.right-identifier
+                    bind contribution, output-gradient.negate()
+
+                sift right-status
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    flex done, 0
+
+      case tensor-multiply
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm left-packed
+              unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+            firm right-packed
+              unwrap-record-tensor(tape.records.get(current-record.right-identifier))
+
+            sift left-packed
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                take left-tensor
+
+                sift right-packed
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    take right-tensor
+
+                    firm left-status
+                      accumulate-tensor-gradient
+                        bind tape, tape
+                        bind target-identifier, current-record.left-identifier
+                        bind contribution
+                          tensor-hadamard-multiply(output-gradient, right-tensor)
+
+                    sift left-status
+                      case error
+                        take message
+
+                        back
+                          make error
+                            bind value, message
+                      case okay
+                        firm right-status
+                          accumulate-tensor-gradient
+                            bind tape, tape
+                            bind target-identifier, current-record.right-identifier
+                            bind contribution
+                              tensor-hadamard-multiply(output-gradient, left-tensor)
+
+                        sift right-status
+                          case error
+                            take message
+
+                            back
+                              make error
+                                bind value, message
+                          case okay
+                            flex done, 0
+
+      case tensor-scale
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm status
+              accumulate-tensor-gradient
+                bind tape, tape
+                bind target-identifier, current-record.left-identifier
+                bind contribution, output-gradient.scale(current-record.parameter-float)
+
+            sift status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case tensor-sum-all
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm input-packed
+          unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+
+        sift input-packed
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            take input-tensor
+
+            firm status
+              accumulate-tensor-gradient
+                bind tape, tape
+                bind target-identifier, current-record.left-identifier
+                bind contribution, fill(input-tensor.shape, output-gradient)
+
+            sift status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case tensor-sum-axis
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm input-packed
+              unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+
+            sift input-packed
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                take input-tensor
+
+                firm broadcasted
+                  broadcast-sum-axis-gradient
+                    bind input-shape, input-tensor.shape
+                    bind axis, current-record.axis-left
+                    bind output-gradient, output-gradient
+
+                firm status
+                  accumulate-tensor-gradient
+                    bind tape, tape
+                    bind target-identifier, current-record.left-identifier
+                    bind contribution, broadcasted
+
+                sift status
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    flex done, 0
+
+      case tensor-dot
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm left-packed
+          unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+        firm right-packed
+          unwrap-record-tensor(tape.records.get(current-record.right-identifier))
+
+        sift left-packed
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            take left-tensor
+
+            sift right-packed
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                take right-tensor
+
+                firm left-status
+                  accumulate-tensor-gradient
+                    bind tape, tape
+                    bind target-identifier, current-record.left-identifier
+                    bind contribution, right-tensor.scale(output-gradient)
+
+                sift left-status
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    firm right-status
+                      accumulate-tensor-gradient
+                        bind tape, tape
+                        bind target-identifier, current-record.right-identifier
+                        bind contribution, left-tensor.scale(output-gradient)
+
+                    sift right-status
+                      case error
+                        take message
+
+                        back
+                          make error
+                            bind value, message
+                      case okay
+                        flex done, 0
+
+      case tensor-contract
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm left-packed
+              unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+            firm right-packed
+              unwrap-record-tensor(tape.records.get(current-record.right-identifier))
+
+            sift left-packed
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                take left-tensor
+
+                sift right-packed
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    take right-tensor
+
+                    firm left-pullback
+                      contract-pullback-left
+                        bind left-tensor, left-tensor
+                        bind right-tensor, right-tensor
+                        bind left-axis, current-record.axis-left
+                        bind right-axis, current-record.axis-right
+                        bind output-gradient, output-gradient
+
+                    firm left-status
+                      accumulate-tensor-gradient
+                        bind tape, tape
+                        bind target-identifier, current-record.left-identifier
+                        bind contribution, left-pullback
+
+                    sift left-status
+                      case error
+                        take message
+
+                        back
+                          make error
+                            bind value, message
+                      case okay
+                        firm right-pullback
+                          contract-pullback-right
+                            bind left-tensor, left-tensor
+                            bind right-tensor, right-tensor
+                            bind left-axis, current-record.axis-left
+                            bind right-axis, current-record.axis-right
+                            bind output-gradient, output-gradient
+
+                        firm right-status
+                          accumulate-tensor-gradient
+                            bind tape, tape
+                            bind target-identifier, current-record.right-identifier
+                            bind contribution, right-pullback
+
+                        sift right-status
+                          case error
+                            take message
+
+                            back
+                              make error
+                                bind value, message
+                          case okay
+                            flex done, 0
+
+      case tensor-transpose
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm inverse-axes, invert-permutation(current-record.axes-permutation)
+            firm transposed-gradient, output-gradient.transpose(inverse-axes)
+
+            firm status
+              accumulate-tensor-gradient
+                bind tape, tape
+                bind target-identifier, current-record.left-identifier
+                bind contribution, transposed-gradient
+
+            sift status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case tensor-l2-squared
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm input-packed
+          unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+
+        sift input-packed
+          case error
+            take message
+
+            back
+              make error
+                bind value, message
+          case okay
+            take input-tensor
+
+            firm status
+              accumulate-tensor-gradient
+                bind tape, tape
+                bind target-identifier, current-record.left-identifier
+                bind contribution
+                  input-tensor.scale(multiply(2.0, output-gradient))
+
+            sift status
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                flex done, 0
+
+      case custom-scalar-vjp
+        firm output-gradient, tape.scalar-gradients.get(cursor)
+        firm input-value, tape.records.get(current-record.left-identifier).scalar-value
+
+        sift current-record.custom-rule
+          case some
+            take rule
+
+            sift rule
+              case custom-scalar-rule
+                take pullback, name pullback-call
+
+                firm pulled, pullback-call(input-value, output-gradient)
+                firm status
+                  accumulate-scalar-gradient
+                    bind tape, tape
+                    bind target-identifier, current-record.left-identifier
+                    bind contribution, pulled
+
+                sift status
+                  case error
+                    take message
+
+                    back
+                      make error
+                        bind value, message
+                  case okay
+                    flex done, 0
+
+              case custom-tensor-rule
+                back
+                  make error
+                    bind value, 'custom-scalar-vjp received tensor rule'
+
+          case none
+            back
+              make error
+                bind value, 'custom-scalar-vjp missing custom rule'
+
+      case custom-tensor-vjp
+        firm output-gradient-maybe, tape.tensor-gradients.get(cursor)
+
+        sift output-gradient-maybe
+          case none
+            flex skip-missing, 0
+          case some
+            take output-gradient
+
+            firm input-packed
+              unwrap-record-tensor(tape.records.get(current-record.left-identifier))
+
+            sift input-packed
+              case error
+                take message
+
+                back
+                  make error
+                    bind value, message
+              case okay
+                take input-tensor
+
+                sift current-record.custom-rule
+                  case some
+                    take rule
+
+                    sift rule
+                      case custom-tensor-rule
+                        take pullback, name pullback-call
+
+                        firm pulled, pullback-call(input-tensor, output-gradient)
+
+                        case not(same-shape(pulled.shape, input-tensor.shape))
+                          back
+                            make error
+                              bind value, 'custom tensor VJP pullback returned wrong shape'
+
+                        firm status
+                          accumulate-tensor-gradient
+                            bind tape, tape
+                            bind target-identifier, current-record.left-identifier
+                            bind contribution, pulled
+
+                        sift status
+                          case error
+                            take message
+
+                            back
+                              make error
+                                bind value, message
+                          case okay
+                            flex done, 0
+
+                      case custom-scalar-rule
+                        back
+                          make error
+                            bind value, 'custom-tensor-vjp received scalar rule'
+
+                  case none
+                    back
+                      make error
+                        bind value, 'custom-tensor-vjp missing custom rule'
+
+    save cursor, subtract(cursor, 1)
+
+  save tape.backward-completed, true
+  save tape.backward-seed-identifier, seed-identifier
+
+  back
+    make okay
+      bind value, true
+
+# Read the accumulated scalar gradient for an `ad-scalar` after
+# `tape-backward`.
+task tape-scalar-gradient
+  take tape, like autodiff-tape
+  take variable, like ad-scalar
+  like result
+    like float
+    like text
+
+  case not(tape.backward-completed)
+    back
+      make error
+        bind value, 'tape-scalar-gradient called before tape-backward'
+
+  firm identifier, variable.node-identifier
+
+  case or(is-below(identifier, 0), is-minimum(identifier, tape.scalar-gradients.length))
+    back
+      make error
+        bind value, 'scalar variable {identifier} is out of tape bounds'
+
+  firm gradient, tape.scalar-gradients.get(identifier)
+
+  case not(is-finite(gradient))
+    back
+      make error
+        bind value, 'scalar gradient is non-finite'
+
+  back
+    make okay
+      bind value, gradient
+
+# Read the accumulated tensor gradient for an `ad-tensor` after
+# `tape-backward`.
+task tape-tensor-gradient
+  take tape, like autodiff-tape
+  take variable, like ad-tensor
+  like result
+    like tensor
+    like text
+
+  case not(tape.backward-completed)
+    back
+      make error
+        bind value, 'tape-tensor-gradient called before tape-backward'
+
+  firm identifier, variable.node-identifier
+
+  case or(is-below(identifier, 0), is-minimum(identifier, tape.tensor-gradients.length))
+    back
+      make error
+        bind value, 'tensor variable {identifier} is out of tape bounds'
+
+  firm stored, tape.tensor-gradients.get(identifier)
+
+  sift stored
+    case some
+      take gradient-tensor
+
+      case not(tensor-all-finite(gradient-tensor))
+        back
+          make error
+            bind value, 'tensor gradient contains non-finite element'
+
+      back
+        make okay
+          bind value, gradient-tensor
+
+    case none
+      back
+        make error
+          bind value, 'node {identifier} does not carry a tensor gradient'
+
+# ---- Central finite-difference gradient verification oracles ----
+
+task failed-gradient-report
+  mark private
+  take tolerance, like float
+  take diagnostic, like text
+  like gradient-check-report
+
+  firm empty-floats, like list, like float
+    make list
+
+  back
+    make gradient-check-report
+      bind passed, false
+      bind maximum-absolute-error, 0.0
+      bind maximum-relative-error, 0.0
+      bind tolerance, tolerance
+      bind checked-components, 0
+      bind analytic-values, empty-floats
+      bind numeric-values, empty-floats
+      bind diagnostic, diagnostic
+
+task evaluate-scalar-objective
+  mark private
+  take inputs, like list, like float
+  take objective
+    like task
+      take tape, like autodiff-tape
+      take variables, like list, like ad-scalar
+      like result
+        like ad-scalar
+        like text
+  like result
+    like float
+    like text
+
+  firm tape, make-autodiff-tape()
+
+  flex variables, like list, like ad-scalar
+    make list
+
+  walk inputs
+    take scalar-entry
+
+    firm registered, tape-scalar-input(tape, scalar-entry)
+
+    sift registered
+      case error
+        take message
+
+        back
+          make error
+            bind value, message
+      case okay
+        take scalar-variable
+
+        variables.push(scalar-variable)
+
+  firm evaluator, read objective
+  firm evaluated, evaluator(tape, variables)
+
+  sift evaluated
+    case error
+      take message
+
+      back
+        make error
+          bind value, message
+    case okay
+      take output-scalar
+
+      case not(is-finite(output-scalar.value))
+        back
+          make error
+            bind value, 'objective produced non-finite scalar output'
+
+      back
+        make okay
+          bind value, output-scalar.value
+
+# Verify reverse-mode scalar gradients against central finite
+# differences `(f(x + h) - f(x - h)) / (2h)`. Fails closed on
+# NaN/Inf, invalid step/tolerance, objective errors, or error
+# exceeding `tolerance`.
+task verify-scalar-gradient
+  take inputs, like list, like float
+  take objective
+    like task
+      take tape, like autodiff-tape
+      take variables, like list, like ad-scalar
+      like result
+        like ad-scalar
+        like text
+  take step-size, like float
+  take tolerance, like float
+  like gradient-check-report
+
+  case or(not(is-finite(step-size)), is-maximum(step-size, 0.0))
+    back failed-gradient-report(tolerance, 'step-size must be finite and positive')
+
+  case or(not(is-finite(tolerance)), is-maximum(tolerance, 0.0))
+    back failed-gradient-report(tolerance, 'tolerance must be finite and positive')
+
+  firm tape, make-autodiff-tape()
+
+  flex variables, like list, like ad-scalar
+    make list
+
+  walk inputs
+    take entry
+
+    firm registered, tape-scalar-input(tape, entry)
+
+    sift registered
+      case error
+        take message
+
+        back failed-gradient-report(tolerance, message)
+      case okay
+        take scalar-variable
+
+        variables.push(scalar-variable)
+
+  firm evaluator, read objective
+  firm forward-result, evaluator(tape, variables)
+
+  sift forward-result
+    case error
+      take message
+
+      back failed-gradient-report(tolerance, message)
+    case okay
+      take output-scalar
+
+      firm backward-status, tape-backward(tape, output-scalar)
+
+      sift backward-status
+        case error
+          take message
+
+          back failed-gradient-report(tolerance, message)
+        case okay
+          flex analytic-list, like list, like float
+            make list
+
+          flex numeric-list, like list, like float
+            make list
+
+          flex worst-absolute, 0.0
+          flex worst-relative, 0.0
+          flex component-index, 0
+          firm two-step, multiply(2.0, step-size)
+
+          walk case, is-below(component-index, inputs.length)
+            firm gradient-result
+              tape-scalar-gradient(tape, variables.get(component-index))
+
+            sift gradient-result
+              case error
+                take message
+
+                back failed-gradient-report(tolerance, message)
+              case okay
+                take analytic-gradient
+
+                firm plus-inputs, copy-float-list(inputs)
+                firm minus-inputs, copy-float-list(inputs)
+                firm center, inputs.get(component-index)
+
+                plus-inputs.set(component-index, add(center, step-size))
+                minus-inputs.set(component-index, subtract(center, step-size))
+
+                firm plus-eval, evaluate-scalar-objective(plus-inputs, objective)
+                firm minus-eval, evaluate-scalar-objective(minus-inputs, objective)
+
+                sift plus-eval
+                  case error
+                    take message
+
+                    back failed-gradient-report(tolerance, message)
+                  case okay
+                    take plus-value
+
+                    sift minus-eval
+                      case error
+                        take message
+
+                        back failed-gradient-report(tolerance, message)
+                      case okay
+                        take minus-value
+
+                        firm numeric-gradient
+                          divide(subtract(plus-value, minus-value), two-step)
+
+                        case not(is-finite(numeric-gradient))
+                          back
+                            failed-gradient-report
+                              bind tolerance, tolerance
+                              bind diagnostic, 'finite-difference gradient is non-finite'
+
+                        analytic-list.push(analytic-gradient)
+                        numeric-list.push(numeric-gradient)
+
+                        firm absolute-error
+                          absolute(subtract(analytic-gradient, numeric-gradient))
+                        firm scale-denominator
+                          add(1.0, absolute(numeric-gradient))
+                        firm relative-error, divide(absolute-error, scale-denominator)
+
+                        case is-above(absolute-error, worst-absolute)
+                          save worst-absolute, absolute-error
+
+                        case is-above(relative-error, worst-relative)
+                          save worst-relative, relative-error
+
+            save component-index, add(component-index, 1)
+
+          firm is-passing, is-maximum(worst-absolute, tolerance)
+          flex reason, ''
+
+          case not(is-passing)
+            save reason
+              'scalar gradient mismatch: maximum absolute error {worst-absolute} exceeds tolerance {tolerance}'
+
+          back
+            make gradient-check-report
+              bind passed, is-passing
+              bind maximum-absolute-error, worst-absolute
+              bind maximum-relative-error, worst-relative
+              bind tolerance, tolerance
+              bind checked-components, inputs.length
+              bind analytic-values, analytic-list
+              bind numeric-values, numeric-list
+              bind diagnostic, reason
+
+task evaluate-tensor-objective
+  mark private
+  take input-tensor, like tensor
+  take objective
+    like task
+      take tape, like autodiff-tape
+      take variable, like ad-tensor
+      like result
+        like ad-scalar
+        like text
+  like result
+    like float
+    like text
+
+  firm tape, make-autodiff-tape()
+  firm registered, tape-tensor-input(tape, input-tensor)
+
+  sift registered
+    case error
+      take message
+
+      back
+        make error
+          bind value, message
+    case okay
+      take tensor-variable
+
+      firm evaluator, read objective
+      firm evaluated, evaluator(tape, tensor-variable)
+
+      sift evaluated
+        case error
+          take message
+
+          back
+            make error
+              bind value, message
+        case okay
+          take output-scalar
+
+          case not(is-finite(output-scalar.value))
+            back
+              make error
+                bind value, 'tensor objective produced non-finite scalar output'
+
+          back
+            make okay
+              bind value, output-scalar.value
+
+# Verify reverse-mode tensor gradients against elementwise
+# central finite differences `(f(X + h E_i) - f(X - h E_i)) / (2h)`.
+task verify-tensor-gradient
+  take input-tensor, like tensor
+  take objective
+    like task
+      take tape, like autodiff-tape
+      take variable, like ad-tensor
+      like result
+        like ad-scalar
+        like text
+  take step-size, like float
+  take tolerance, like float
+  like gradient-check-report
+
+  case or(not(is-finite(step-size)), is-maximum(step-size, 0.0))
+    back failed-gradient-report(tolerance, 'step-size must be finite and positive')
+
+  case or(not(is-finite(tolerance)), is-maximum(tolerance, 0.0))
+    back failed-gradient-report(tolerance, 'tolerance must be finite and positive')
+
+  firm tape, make-autodiff-tape()
+  firm registered, tape-tensor-input(tape, input-tensor)
+
+  sift registered
+    case error
+      take message
+
+      back failed-gradient-report(tolerance, message)
+    case okay
+      take tensor-variable
+
+      firm evaluator, read objective
+      firm forward-result, evaluator(tape, tensor-variable)
+
+      sift forward-result
+        case error
+          take message
+
+          back failed-gradient-report(tolerance, message)
+        case okay
+          take output-scalar
+
+          firm backward-status, tape-backward(tape, output-scalar)
+
+          sift backward-status
+            case error
+              take message
+
+              back failed-gradient-report(tolerance, message)
+            case okay
+              firm gradient-result, tape-tensor-gradient(tape, tensor-variable)
+
+              sift gradient-result
+                case error
+                  take message
+
+                  back failed-gradient-report(tolerance, message)
+                case okay
+                  take analytic-tensor
+
+                  case not(same-shape(analytic-tensor.shape, input-tensor.shape))
+                    back
+                      failed-gradient-report
+                        bind tolerance, tolerance
+                        bind diagnostic, 'analytic tensor gradient shape mismatch'
+
+                  flex analytic-list, like list, like float
+                    make list
+
+                  flex numeric-list, like list, like float
+                    make list
+
+                  flex worst-absolute, 0.0
+                  flex worst-relative, 0.0
+                  firm total-elements, input-tensor.values.length
+                  firm two-step, multiply(2.0, step-size)
+                  flex flat-index, 0
+
+                  walk case, is-below(flat-index, total-elements)
+                    firm center, input-tensor.values.get(flat-index)
+                    firm plus-values, copy-float-list(input-tensor.values)
+                    firm minus-values, copy-float-list(input-tensor.values)
+
+                    plus-values.set(flat-index, add(center, step-size))
+                    minus-values.set(flat-index, subtract(center, step-size))
+
+                    firm plus-tensor, from(input-tensor.shape, plus-values)
+                    firm minus-tensor, from(input-tensor.shape, minus-values)
+
+                    firm plus-eval
+                      evaluate-tensor-objective(plus-tensor, objective)
+                    firm minus-eval
+                      evaluate-tensor-objective(minus-tensor, objective)
+
+                    sift plus-eval
+                      case error
+                        take message
+
+                        back failed-gradient-report(tolerance, message)
+                      case okay
+                        take plus-value
+
+                        sift minus-eval
+                          case error
+                            take message
+
+                            back failed-gradient-report(tolerance, message)
+                          case okay
+                            take minus-value
+
+                            firm analytic-entry
+                              analytic-tensor.values.get(flat-index)
+                            firm numeric-entry
+                              divide(subtract(plus-value, minus-value), two-step)
+
+                            case not(is-finite(numeric-entry))
+                              back
+                                failed-gradient-report
+                                  bind tolerance, tolerance
+                                  bind diagnostic, 'finite-difference tensor gradient is non-finite'
+
+                            analytic-list.push(analytic-entry)
+                            numeric-list.push(numeric-entry)
+
+                            firm absolute-error
+                              absolute(subtract(analytic-entry, numeric-entry))
+                            firm scale-denominator
+                              add(1.0, absolute(numeric-entry))
+                            firm relative-error, divide(absolute-error, scale-denominator)
+
+                            case is-above(absolute-error, worst-absolute)
+                              save worst-absolute, absolute-error
+
+                            case is-above(relative-error, worst-relative)
+                              save worst-relative, relative-error
+
+                    save flat-index, add(flat-index, 1)
+
+                  firm is-passing, is-maximum(worst-absolute, tolerance)
+                  flex reason, ''
+
+                  case not(is-passing)
+                    save reason
+                      'tensor gradient mismatch: maximum absolute error {worst-absolute} exceeds tolerance {tolerance}'
+
+                  back
+                    make gradient-check-report
+                      bind passed, is-passing
+                      bind maximum-absolute-error, worst-absolute
+                      bind maximum-relative-error, worst-relative
+                      bind tolerance, tolerance
+                      bind checked-components, total-elements
+                      bind analytic-values, analytic-list
+                      bind numeric-values, numeric-list
+                      bind diagnostic, reason

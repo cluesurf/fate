@@ -1,0 +1,959 @@
+# Freestanding Native Binary Verification Gate
+# (`@fate/machine/emit/native-gate`).
+#
+# Enforces deterministic fail-closed release and fast-dev binary
+# invariants directly on raw Mach-O 64-bit, ELF64, and PE32+
+# byte images in 100% pure Fate:
+#   1. Binary size ceiling (default `<= 1 MB` / 1,048,576 bytes)
+#   2. Fast-path compile-time budget (default `<= 50,000 us` / 50 ms)
+#   3. Strict `W^X` (zero `RWX` segments or sections across
+#      Mach-O `LC_SEGMENT_64`, ELF64 `PT_LOAD`/`PT_GNU_STACK`,
+#      and PE32+ section characteristics)
+#   4. Dynamic dependency allowlists (Mach-O `LC_LOAD_DYLIB`,
+#      ELF64 `DT_NEEDED`, PE32+ Import Directory DLL table)
+#   5. Mach-O ad-hoc SHA-256 `LC_CODE_SIGNATURE` validity
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name gate-bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+# ---- Public Forms ----
+
+# Fail-closed verification policy for native binary emission.
+form native-gate-policy
+  link maximum-binary-bytes, like number
+    fall 1048576
+  link maximum-compile-microseconds, like number
+    fall 50000
+  link allowed-macho-dylibs, like list, like text
+    fall make list
+  link allowed-elf-needed, like list, like text
+    fall make list
+  link allowed-pe-dlls, like list, like text
+    fall make list
+  link require-wx, like boolean
+    fall true
+  link require-code-signature, like boolean
+    fall true
+
+# Single structured gate violation.
+form native-gate-violation
+  link code, like text
+  link detail, like text
+
+# Complete verification report returned by
+# `verify-native-binary-gate`.
+form native-gate-report
+  link ok, like boolean
+  link format, like text
+  link binary-bytes, like number
+  link compile-microseconds, like number
+  link wx-enforced, like boolean
+  link dynamic-dependencies, like list, like text
+  link violations, like list, like native-gate-violation
+
+# Default freestanding verification policy (`<= 1 MB`, `< 50 ms`,
+# strict `W^X`, minimal OS-only dynamic dependency allowlists).
+task default-native-gate-policy
+  like native-gate-policy
+
+  flex macho-dylibs, like list, like text
+    make list
+
+  macho-dylibs.push('/usr/lib/libSystem.B.dylib')
+
+  flex elf-needed, like list, like text
+    make list
+
+  flex pe-dlls, like list, like text
+    make list
+
+  pe-dlls.push('kernel32.dll')
+  pe-dlls.push('ws2_32.dll')
+  pe-dlls.push('crypt32.dll')
+
+  back
+    make native-gate-policy
+      bind maximum-binary-bytes, 1048576
+      bind maximum-compile-microseconds, 50000
+      bind allowed-macho-dylibs, macho-dylibs
+      bind allowed-elf-needed, elf-needed
+      bind allowed-pe-dlls, pe-dlls
+      bind require-wx, true
+      bind require-code-signature, true
+
+# ---- Binary Readers ----
+
+task read-u16-le, mark private
+  take data, like bytes
+  take offset, like number
+  take total, like number
+  like number
+
+  case is-above(add(offset, 2), total)
+    back -1
+
+  firm b0
+    byte-at-or
+      bind value, data
+      bind index, offset
+      bind fallback, 0
+
+  firm b1
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 1)
+      bind fallback, 0
+
+  back add(b0, multiply(b1, 256))
+
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  take total, like number
+  like number
+
+  case is-above(add(offset, 4), total)
+    back -1
+
+  firm b0
+    byte-at-or
+      bind value, data
+      bind index, offset
+      bind fallback, 0
+
+  firm b1
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 1)
+      bind fallback, 0
+
+  firm b2
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 2)
+      bind fallback, 0
+
+  firm b3
+    byte-at-or
+      bind value, data
+      bind index, add(offset, 3)
+      bind fallback, 0
+
+  firm low, add(b0, multiply(b1, 256))
+  firm high, add(multiply(b2, 65536), multiply(b3, 16777216))
+  back add(low, high)
+
+task read-u64-le, mark private
+  take data, like bytes
+  take offset, like number
+  take total, like number
+  like number
+
+  firm low
+    read-u32-le
+      bind data
+      bind offset
+      bind total
+
+  firm high
+    read-u32-le
+      bind data
+      bind offset, add(offset, 4)
+      bind total
+
+  case or(is-below(low, 0), is-below(high, 0))
+    back -1
+
+  case is-above(high, 2097151)
+    back -1
+
+  back add(low, multiply(high, 4294967296))
+
+task read-c-string, mark private
+  take data, like bytes
+  take offset, like number
+  take limit, like number
+  like text
+
+  case or(is-below(offset, 0), is-minimum(offset, limit))
+    back ''
+
+  flex chars, like list, like text
+    make list
+
+  flex cursor, offset
+  flex cap, add(offset, 512)
+
+  case is-above(cap, limit)
+    save cap, limit
+
+  walk case, is-below(cursor, cap)
+    firm octet
+      byte-at-or
+        bind value, data
+        bind index, cursor
+        bind fallback, 0
+
+    case is-equal(octet, 0)
+      halt
+
+    chars.push(rune-to-text(octet))
+    save cursor, add(cursor, 1)
+
+  back chars.join('')
+
+task make-allow-map, mark private
+  take items, like list, like text
+  take fold-lower, like boolean
+  like hash
+    like text
+    like boolean
+
+  flex table
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk items
+    take item
+
+    firm key
+      fork
+        case fold-lower
+          to-lower-case(trim(item))
+        miss
+          trim(item)
+
+    table.set(key, true)
+
+  back table
+
+# ---- Format Auditors ----
+
+form format-audit-state, mark shared
+  link wx-ok, like boolean
+  link dependencies, like list, like text
+  link violations, like list, like native-gate-violation
+
+task audit-macho-binary, mark private
+  take data, like bytes
+  take total, like number
+  take policy, like native-gate-policy
+  take state, like format-audit-state
+
+  case is-below(total, 32)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'truncated-macho-header'
+        bind detail, 'Mach-O 64-bit binary is smaller than 32-byte header'
+    back
+
+  firm ncmds
+    read-u32-le
+      bind data
+      bind offset, 16
+      bind total
+
+  firm sizeofcmds
+    read-u32-le
+      bind data
+      bind offset, 20
+      bind total
+
+  case or(is-below(ncmds, 0), is-above(add(32, sizeofcmds), total))
+    state.violations.push
+      make native-gate-violation
+        bind code, 'corrupt-macho-load-commands'
+        bind detail, 'Mach-O load commands extend past end of binary'
+    back
+
+  firm allowed-dylibs, make-allow-map(policy.allowed-macho-dylibs, false)
+
+  flex cursor, 32
+  flex index, 0
+
+  walk case, and(is-below(index, ncmds), is-below(cursor, add(32, sizeofcmds)))
+    firm cmd
+      read-u32-le
+        bind data
+        bind offset, cursor
+        bind total
+
+    firm cmdsize
+      read-u32-le
+        bind data
+        bind offset, add(cursor, 4)
+        bind total
+
+    case or(is-below(cmdsize, 8), is-above(add(cursor, cmdsize), total))
+      state.violations.push
+        make native-gate-violation
+          bind code, 'corrupt-macho-load-command'
+          bind detail, 'Mach-O load command at offset {cursor} has invalid size {cmdsize}'
+      halt
+
+    # LC_SEGMENT_64 (25): verify strict W^X on both maxprot (+56) and initprot (+60).
+    case is-equal(cmd, 25)
+      case is-minimum(cmdsize, 64)
+        firm seg-name
+          read-c-string
+            bind data
+            bind offset, add(cursor, 8)
+            bind limit, add(cursor, 24)
+
+        firm maxprot
+          read-u32-le
+            bind data
+            bind offset, add(cursor, 56)
+            bind total
+
+        firm initprot
+          read-u32-le
+            bind data
+            bind offset, add(cursor, 60)
+            bind total
+
+        firm init-rwx, is-equal(bitwise-and(initprot, 6), 6)
+        firm max-rwx, is-equal(bitwise-and(maxprot, 6), 6)
+
+        case and(policy.require-wx, or(init-rwx, max-rwx))
+          save state.wx-ok, false
+          state.violations.push
+            make native-gate-violation
+              bind code, 'wx-violation'
+              bind detail, 'Mach-O segment "{seg-name}" requests simultaneous WRITE and EXECUTE (initprot={initprot}, maxprot={maxprot})'
+
+    # LC_LOAD_DYLIB (12) or LC_LOAD_WEAK_DYLIB (0x80000018 = 2147483672)
+    case or(is-equal(cmd, 12), is-equal(cmd, 2147483672))
+      case is-minimum(cmdsize, 24)
+        firm name-offset
+          read-u32-le
+            bind data
+            bind offset, add(cursor, 8)
+            bind total
+
+        firm dylib-path
+          read-c-string
+            bind data
+            bind offset, add(cursor, name-offset)
+            bind limit, add(cursor, cmdsize)
+
+        state.dependencies.push(dylib-path)
+
+        case not(allowed-dylibs.has(dylib-path))
+          state.violations.push
+            make native-gate-violation
+              bind code, 'disallowed-dynamic-dependency'
+              bind detail, 'Mach-O LC_LOAD_DYLIB "{dylib-path}" is not in the freestanding allowlist'
+
+    save cursor, add(cursor, cmdsize)
+    save index, add(index, 1)
+
+  case policy.require-code-signature
+    case not(verify-macho-code-signature(data))
+      state.violations.push
+        make native-gate-violation
+          bind code, 'invalid-code-signature'
+          bind detail, 'Mach-O LC_CODE_SIGNATURE verification failed'
+
+task elf-vaddr-to-offset, mark private
+  take data, like bytes
+  take total, like number
+  take phoff, like number
+  take phentsize, like number
+  take phnum, like number
+  take vaddr, like number
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, phnum)
+    firm entry-off, add(phoff, multiply(index, phentsize))
+
+    firm p-type
+      read-u32-le
+        bind data
+        bind offset, entry-off
+        bind total
+
+    case is-equal(p-type, 1)
+      firm p-offset
+        read-u64-le
+          bind data
+          bind offset, add(entry-off, 8)
+          bind total
+
+      firm p-vaddr
+        read-u64-le
+          bind data
+          bind offset, add(entry-off, 16)
+          bind total
+
+      firm p-filesz
+        read-u64-le
+          bind data
+          bind offset, add(entry-off, 32)
+          bind total
+
+      case
+        and
+          is-minimum(p-offset, 0)
+          is-minimum(p-vaddr, 0)
+          is-minimum(p-filesz, 0)
+          is-minimum(vaddr, p-vaddr)
+          is-below(vaddr, add(p-vaddr, p-filesz))
+
+        back add(p-offset, subtract(vaddr, p-vaddr))
+
+    save index, add(index, 1)
+
+  back -1
+
+task audit-elf64-binary, mark private
+  take data, like bytes
+  take total, like number
+  take policy, like native-gate-policy
+  take state, like format-audit-state
+
+  case is-below(total, 64)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'truncated-elf-header'
+        bind detail, 'ELF64 binary is smaller than 64-byte header'
+    back
+
+  firm phoff
+    read-u64-le
+      bind data
+      bind offset, 32
+      bind total
+
+  firm phentsize
+    read-u16-le
+      bind data
+      bind offset, 54
+      bind total
+
+  firm phnum
+    read-u16-le
+      bind data
+      bind offset, 56
+      bind total
+
+  case
+    or
+      is-below(phoff, 0)
+      is-below(phentsize, 56)
+      is-above(add(phoff, multiply(phentsize, phnum)), total)
+
+    state.violations.push
+      make native-gate-violation
+        bind code, 'corrupt-elf-phdr'
+        bind detail, 'ELF64 program header table extends past end of binary'
+    back
+
+  firm allowed-needed, make-allow-map(policy.allowed-elf-needed, false)
+
+  flex dynamic-offset, -1
+  flex dynamic-size, 0
+  flex index, 0
+
+  walk case, is-below(index, phnum)
+    firm entry-off, add(phoff, multiply(index, phentsize))
+
+    firm p-type
+      read-u32-le
+        bind data
+        bind offset, entry-off
+        bind total
+
+    firm p-flags
+      read-u32-le
+        bind data
+        bind offset, add(entry-off, 4)
+        bind total
+
+    # PT_LOAD (1) or PT_GNU_STACK (0x6474e551 = 1685382481)
+    case or(is-equal(p-type, 1), is-equal(p-type, 1685382481))
+      # PF_X (1) | PF_W (2) == 3
+      case and(policy.require-wx, is-equal(bitwise-and(p-flags, 3), 3))
+        save state.wx-ok, false
+        state.violations.push
+          make native-gate-violation
+            bind code, 'wx-violation'
+            bind detail, 'ELF64 program header #{index} (type={p-type}) sets both PF_W and PF_X (flags={p-flags})'
+
+    # PT_DYNAMIC (2)
+    case is-equal(p-type, 2)
+      save dynamic-offset
+        read-u64-le
+          bind data
+          bind offset, add(entry-off, 8)
+          bind total
+
+      save dynamic-size
+        read-u64-le
+          bind data
+          bind offset, add(entry-off, 32)
+          bind total
+
+    save index, add(index, 1)
+
+  case and(is-minimum(dynamic-offset, 0), is-above(dynamic-size, 0))
+    flex strtab-vaddr, -1
+    flex needed-offsets, like list, like number
+      make list
+
+    flex dyn-cursor, dynamic-offset
+    firm dyn-end, add(dynamic-offset, dynamic-size)
+
+    walk case, is-maximum(add(dyn-cursor, 16), dyn-end)
+      firm d-tag
+        read-u64-le
+          bind data
+          bind offset, dyn-cursor
+          bind total
+
+      firm d-val
+        read-u64-le
+          bind data
+          bind offset, add(dyn-cursor, 8)
+          bind total
+
+      case is-equal(d-tag, 0)
+        halt
+
+      # DT_NEEDED (1)
+      case is-equal(d-tag, 1)
+        needed-offsets.push(d-val)
+
+      # DT_STRTAB (5)
+      case is-equal(d-tag, 5)
+        save strtab-vaddr, d-val
+
+      save dyn-cursor, add(dyn-cursor, 16)
+
+    case and(is-above(needed-offsets.length, 0), is-minimum(strtab-vaddr, 0))
+      firm strtab-file-off
+        elf-vaddr-to-offset
+          bind data
+          bind total
+          bind phoff
+          bind phentsize
+          bind phnum
+          bind vaddr, strtab-vaddr
+
+      walk needed-offsets
+        take str-off
+
+        firm lib-name
+          fork
+            case is-minimum(strtab-file-off, 0)
+              read-c-string
+                bind data
+                bind offset, add(strtab-file-off, str-off)
+                bind limit, total
+            miss
+              '<unresolved-dt-needed:{str-off}>'
+
+        state.dependencies.push(lib-name)
+
+        case not(allowed-needed.has(lib-name))
+          state.violations.push
+            make native-gate-violation
+              bind code, 'disallowed-dynamic-dependency'
+              bind detail, 'ELF64 DT_NEEDED "{lib-name}" is not in the freestanding allowlist'
+
+task pe-rva-to-offset, mark private
+  take data, like bytes
+  take total, like number
+  take sec-table-off, like number
+  take num-sections, like number
+  take rva, like number
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, num-sections)
+    firm entry, add(sec-table-off, multiply(index, 40))
+
+    firm virt-size
+      read-u32-le
+        bind data
+        bind offset, add(entry, 8)
+        bind total
+
+    firm virt-addr
+      read-u32-le
+        bind data
+        bind offset, add(entry, 12)
+        bind total
+
+    firm raw-size
+      read-u32-le
+        bind data
+        bind offset, add(entry, 16)
+        bind total
+
+    firm raw-ptr
+      read-u32-le
+        bind data
+        bind offset, add(entry, 20)
+        bind total
+
+    firm span-size
+      fork
+        case is-above(raw-size, virt-size)
+          raw-size
+        miss
+          virt-size
+
+    case
+      and
+        is-minimum(rva, virt-addr)
+        is-below(rva, add(virt-addr, span-size))
+
+      back add(raw-ptr, subtract(rva, virt-addr))
+
+    save index, add(index, 1)
+
+  back -1
+
+task audit-pe-binary, mark private
+  take data, like bytes
+  take total, like number
+  take policy, like native-gate-policy
+  take state, like format-audit-state
+
+  case is-below(total, 64)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'truncated-pe-header'
+        bind detail, 'PE binary is smaller than 64-byte DOS header'
+    back
+
+  firm pe-offset
+    read-u32-le
+      bind data
+      bind offset, 60
+      bind total
+
+  case or(is-below(pe-offset, 64), is-above(add(pe-offset, 24), total))
+    state.violations.push
+      make native-gate-violation
+        bind code, 'corrupt-pe-offset'
+        bind detail, 'PE e_lfanew offset {pe-offset} is out of bounds'
+    back
+
+  firm sig
+    read-u32-le
+      bind data
+      bind offset, pe-offset
+      bind total
+
+  # 'PE\0\0' = 0x00004550 = 17744
+  case is-unequal(sig, 17744)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'invalid-pe-signature'
+        bind detail, 'PE header missing PE\\0\\0 magic signature'
+    back
+
+  firm num-sections
+    read-u16-le
+      bind data
+      bind offset, add(pe-offset, 6)
+      bind total
+
+  firm opt-size
+    read-u16-le
+      bind data
+      bind offset, add(pe-offset, 20)
+      bind total
+
+  firm opt-off, add(pe-offset, 24)
+  firm sec-table-off, add(opt-off, opt-size)
+
+  case is-above(add(sec-table-off, multiply(num-sections, 40)), total)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'corrupt-pe-section-table'
+        bind detail, 'PE section header table extends past end of binary'
+    back
+
+  flex index, 0
+
+  walk case, is-below(index, num-sections)
+    firm entry, add(sec-table-off, multiply(index, 40))
+
+    firm sec-name
+      read-c-string
+        bind data
+        bind offset, entry
+        bind limit, add(entry, 8)
+
+    firm chars
+      read-u32-le
+        bind data
+        bind offset, add(entry, 36)
+        bind total
+
+    # IMAGE_SCN_MEM_EXECUTE = 0x20000000 (536870912)
+    # IMAGE_SCN_MEM_WRITE   = 0x80000000 (2147483648)
+    firm has-exec, is-unequal(bitwise-and(chars, 536870912), 0)
+    firm has-write, is-minimum(chars, 2147483648)
+
+    case and(policy.require-wx, and(has-exec, has-write))
+      save state.wx-ok, false
+      state.violations.push
+        make native-gate-violation
+          bind code, 'wx-violation'
+          bind detail, 'PE section "{sec-name}" sets both IMAGE_SCN_MEM_WRITE and IMAGE_SCN_MEM_EXECUTE'
+
+    save index, add(index, 1)
+
+  # Parse Import Directory Table (Data Directory index 1)
+  firm opt-magic
+    read-u16-le
+      bind data
+      bind offset, opt-off
+      bind total
+
+  firm import-dir-field-off
+    fork
+      case is-equal(opt-magic, 523)
+        add(opt-off, 120)
+      miss
+        add(opt-off, 104)
+
+  case is-maximum(add(import-dir-field-off, 8), total)
+    firm import-rva
+      read-u32-le
+        bind data
+        bind offset, import-dir-field-off
+        bind total
+
+    firm import-size
+      read-u32-le
+        bind data
+        bind offset, add(import-dir-field-off, 4)
+        bind total
+
+    case and(is-above(import-rva, 0), is-above(import-size, 0))
+      firm import-off
+        pe-rva-to-offset
+          bind data
+          bind total
+          bind sec-table-off
+          bind num-sections
+          bind rva, import-rva
+
+      case is-minimum(import-off, 0)
+        firm allowed-dlls, make-allow-map(policy.allowed-pe-dlls, true)
+        flex desc-cursor, import-off
+        flex guard-count, 0
+
+        walk case, and(is-maximum(add(desc-cursor, 20), total), is-below(guard-count, 256))
+          firm name-rva
+            read-u32-le
+              bind data
+              bind offset, add(desc-cursor, 12)
+              bind total
+
+          firm first-thunk
+            read-u32-le
+              bind data
+              bind offset, add(desc-cursor, 16)
+              bind total
+
+          case and(is-equal(name-rva, 0), is-equal(first-thunk, 0))
+            halt
+
+          case is-above(name-rva, 0)
+            firm name-off
+              pe-rva-to-offset
+                bind data
+                bind total
+                bind sec-table-off
+                bind num-sections
+                bind rva, name-rva
+
+            firm dll-name
+              fork
+                case is-minimum(name-off, 0)
+                  read-c-string
+                    bind data
+                    bind offset, name-off
+                    bind limit, total
+                miss
+                  '<unresolved-pe-dll:{name-rva}>'
+
+            state.dependencies.push(dll-name)
+
+            case not(allowed-dlls.has(to-lower-case(trim(dll-name))))
+              state.violations.push
+                make native-gate-violation
+                  bind code, 'disallowed-dynamic-dependency'
+                  bind detail, 'PE32+ import DLL "{dll-name}" is not in the freestanding allowlist'
+
+          save desc-cursor, add(desc-cursor, 20)
+          save guard-count, add(guard-count, 1)
+
+# ---- Public Gate Entrypoint & Declarative Formatter ----
+
+# Verify a compiled Mach-O, ELF64, or PE32+ native binary against
+# size ceiling, compile-time budget, strict `W^X`, code signature,
+# and dynamic dependency allowlists fail-closed.
+task verify-native-binary-gate
+  take binary, like bytes
+  take compile-microseconds, like number
+  take policy, like native-gate-policy
+  like native-gate-report
+
+  firm total, gate-bytes-length(binary)
+
+  firm state
+    make format-audit-state
+      bind wx-ok, true
+      bind dependencies, make list
+      bind violations, make list
+
+  case is-above(total, policy.maximum-binary-bytes)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'size-budget-exceeded'
+        bind detail, 'binary size {total} bytes exceeds budget {policy.maximum-binary-bytes} bytes'
+
+  case is-above(compile-microseconds, policy.maximum-compile-microseconds)
+    state.violations.push
+      make native-gate-violation
+        bind code, 'compile-time-budget-exceeded'
+        bind detail, 'compile time {compile-microseconds} us exceeds fast-path budget {policy.maximum-compile-microseconds} us'
+
+  flex detected-format, 'unknown'
+
+  case is-minimum(total, 4)
+    firm b0
+      byte-at-or
+        bind value, binary
+        bind index, 0
+        bind fallback, 0
+
+    firm b1
+      byte-at-or
+        bind value, binary
+        bind index, 1
+        bind fallback, 0
+
+    firm b2
+      byte-at-or
+        bind value, binary
+        bind index, 2
+        bind fallback, 0
+
+    firm b3
+      byte-at-or
+        bind value, binary
+        bind index, 3
+        bind fallback, 0
+
+    firm magic32
+      read-u32-le
+        bind data, binary
+        bind offset, 0
+        bind total
+
+    fork
+      case is-equal(magic32, 4277009103)
+        save detected-format, 'macho64'
+        audit-macho-binary
+          bind data, binary
+          bind total
+          bind policy
+          bind state
+      case and(is-equal(b0, 127), is-equal(b1, 69), is-equal(b2, 76), is-equal(b3, 70))
+        save detected-format, 'elf64'
+        audit-elf64-binary
+          bind data, binary
+          bind total
+          bind policy
+          bind state
+      case and(is-equal(b0, 77), is-equal(b1, 90))
+        save detected-format, 'pe32-plus'
+        audit-pe-binary
+          bind data, binary
+          bind total
+          bind policy
+          bind state
+      miss
+        save detected-format, 'unknown'
+        save state.wx-ok, false
+        state.violations.push
+          make native-gate-violation
+            bind code, 'unrecognized-binary-format'
+            bind detail, 'binary magic bytes do not match Mach-O 64-bit, ELF64, or PE32+'
+
+  case is-below(total, 4)
+    save state.wx-ok, false
+    state.violations.push
+      make native-gate-violation
+        bind code, 'unrecognized-binary-format'
+        bind detail, 'binary is shorter than 4 bytes'
+
+  back
+    make native-gate-report
+      bind ok, is-equal(state.violations.length, 0)
+      bind format, detected-format
+      bind binary-bytes, total
+      bind compile-microseconds
+      bind wx-enforced, state.wx-ok
+      bind dynamic-dependencies, state.dependencies
+      bind violations, state.violations
+
+lace native-gate-report-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take report, like native-gate-report
+
+  'native-gate: format={{report.format}} bytes={{report.binary-bytes}} compile-us={{report.compile-microseconds}}'
+  line
+  case is-above(report.violations.length, 0)
+    indent
+      walk report.violations
+        take item
+        '[{{item.code}}] {{item.detail}}'
+        line
+
+# Format a `native-gate-report` into deterministic summary text
+# via declarative `lace`.
+task render-native-gate-report
+  take report, like native-gate-report
+  like text
+
+  back
+    lace native-gate-report-lace
+      bind report

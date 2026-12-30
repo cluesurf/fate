@@ -1,0 +1,980 @@
+# Fast Single-Pass Direct Native Dev Compiler Driver
+# (`@fate/machine/driver/fast-native`).
+#
+# Drives a Fate AST (`list<statement>`) or `tir-module` through
+# the Tier 0 fast native path:
+#   1. Detects TIR `fragment-gaps` fail-closed and sets
+#      `requires-rustc-fallback = true` with explicit construct
+#      diagnostics.
+#   2. Forces `compile-mode.fast` (skips expensive SSA
+#      optimization passes and Tier 1 coalescing).
+#   3. Runs `select-tir-module-to-lir`, hardens every signed
+#      division / remainder with zero-divisor and `INT_MIN / -1`
+#      overflow guards (plus optional fuel guards and 4 KiB
+#      stack probes) via `harden-lir-division-and-fuel-guards`,
+#      and verifies guard coverage fail-closed via
+#      `verify-division-guards-present`.
+#   4. Runs Tier 0 LSRA, native ISA emission, and signed Mach-O /
+#      strict `W^X` ELF64 / PE32+ linking.
+#   5. Verifies the emitted executable fail-closed through
+#      `verify-native-binary-gate` (size ceiling, compile-time
+#      budget, `W^X`, code signature, and dynamic dependency
+#      allowlists).
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-byte-list
+  find from-text
+  find length, name fast-native-bytes-length
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/machine/driver/compile
+  find compile-mode
+  find compile-timing
+  find empty-compile-timing
+
+load @fate/machine/driver/emit-aarch64
+  find allocated-lir-function
+  find emit-a64-module
+  find emitted-a64-module
+
+load @fate/machine/driver/emit-x86-64
+  find emit-x64-module
+  find emitted-x64-module
+  find x64-os-kind
+
+load @fate/machine/driver/select
+  find select-tir-module-to-lir
+
+load @fate/machine/emit/elf
+  find elf-file-kind
+  find elf-image-input
+  find elf-machine
+  find elf-relocation
+  find elf-relocation-kind
+  find elf-section-kind
+  find elf-symbol
+  find emit-elf-executable
+
+load @fate/machine/emit/macho
+  find emit-macho-executable
+  find macho-architecture
+  find macho-image-input
+  find macho-relocation
+  find macho-relocation-kind
+  find macho-section-kind
+  find macho-symbol
+
+load @fate/machine/emit/native-gate
+  find default-native-gate-policy
+  find native-gate-policy
+  find native-gate-report
+  find verify-native-binary-gate
+
+load @fate/machine/emit/pe
+  find emit-pe-executable
+  find pe-architecture
+  find pe-image-input
+  find pe-subsystem
+
+load @fate/machine/isa/aarch64/form
+  find a64-reloc-kind
+
+load @fate/machine/isa/x86-64/form
+  find x64-reloc-kind
+
+load @fate/machine/lir/abi
+  find compute-max-outgoing-arg-slots
+  find lower-abi-prologue-epilogue
+  find plan-function-frame
+  find rewrite-mutual-tail-calls
+
+load @fate/machine/lir/form
+  find lir-module
+  find target-by-name
+  find target-spec
+
+load @fate/machine/lir/legalize
+  find legalize-function
+
+load @fate/machine/lir/native-guards
+  find default-native-guard-options
+  find division-guard-verification
+  find harden-lir-division-and-fuel-guards
+  find native-guard-options
+  find native-guard-report
+  find verify-division-guards-present
+
+load @fate/machine/regalloc/linear-scan
+  find alloc-result
+  find allocate-linear-scan
+
+load @fate/machine/tir/form
+  find tir-find-function
+  find tir-module
+  find tir-rodata-blob
+
+load @fate/machine/tir/lower-closures
+  find lower-closures-in-module
+  find lower-templates-and-collections
+
+# ---- Public Forms ----
+
+# Configuration for `compile-fast-native-dev`.
+form fast-native-options
+  link target-name, like text
+    fall 'aarch64-darwin'
+  link entry-name, like text
+    fall 'main'
+  link emit-asm, like boolean
+    fall false
+  link hot-patch-slots, like boolean
+    fall true
+  link tiny-elf, like boolean
+    fall false
+  link guard-options, like native-guard-options
+    fall default-native-guard-options()
+  link gate-policy, like native-gate-policy
+    fall default-native-gate-policy()
+
+# Complete output of `compile-fast-native-dev`.
+form fast-native-result
+  link ok, like boolean
+  link mode, like compile-mode
+  link target-name, like text
+  link entry-symbol, like text
+  link binary, like bytes
+  link assembly, like text
+  link code-size, like number
+  link binary-size, like number
+  link timing, like compile-timing
+  link guard-report, like native-guard-report
+  link division-verification, like division-guard-verification
+  link gate-report, like native-gate-report
+  link requires-rustc-fallback, like boolean
+  link fallback-reason, like text
+  link fragment-gap-constructs, like list, like text
+  link diagnostics, like list, like text
+
+# Return default fast-dev options for `target-name`.
+task default-fast-native-options
+  take target-name, like text
+    fall 'aarch64-darwin'
+  like fast-native-options
+
+  back
+    make fast-native-options
+      bind target-name
+      bind entry-name, 'main'
+      bind emit-asm, false
+      bind hot-patch-slots, true
+      bind tiny-elf, false
+      bind guard-options, default-native-guard-options()
+      bind gate-policy, default-native-gate-policy()
+
+# ---- Helpers ----
+
+task empty-guard-report, mark private
+  like native-guard-report
+
+  back
+    make native-guard-report
+      bind division-guards-inserted, 0
+      bind fuel-guards-inserted, 0
+      bind stack-probes-inserted, 0
+      bind traps-added, 0
+      bind guarded-blocks, 0
+
+task empty-div-verification, mark private
+  take ok, like boolean
+  like division-guard-verification
+
+  back
+    make division-guard-verification
+      bind ok
+      bind checked-division-sites, 0
+      bind unguarded-sites, make list
+
+task empty-gate-report, mark private
+  like native-gate-report
+
+  back
+    make native-gate-report
+      bind ok, false
+      bind format, 'none'
+      bind binary-bytes, 0
+      bind compile-microseconds, 0
+      bind wx-enforced, false
+      bind dynamic-dependencies, make list
+      bind violations, make list
+
+task elapsed-us-since, mark private
+  take start-ns, like number
+  like number
+
+  firm delta, subtract(read-nanoseconds(), start-ns)
+
+  case is-below(delta, 0)
+    back 0
+
+  back divide(delta, 1000)
+
+task pack-fast-rodata, mark private
+  take blobs, like list, like tir-rodata-blob
+  like bytes
+
+  case is-equal(blobs.length, 0)
+    back from-text('')
+
+  flex raw, like list, like number
+    make list
+
+  walk blobs
+    take blob
+
+    case is-above(blob.alignment, 1)
+      firm rem, modulo(raw.length, blob.alignment)
+
+      case is-above(rem, 0)
+        firm pad-count, subtract(blob.alignment, rem)
+        flex pad-index, 0
+
+        walk case, is-below(pad-index, pad-count)
+          raw.push(0)
+          save pad-index, add(pad-index, 1)
+
+    walk blob.octets
+      take octet
+      raw.push(octet)
+
+  case is-equal(raw.length, 0)
+    back from-text('')
+
+  back from-byte-list(raw)
+
+task make-fast-failure, mark private
+  take target-name, like text
+  take diagnostics, like list, like text
+  take requires-rustc-fallback, like boolean
+  take fallback-reason, like text
+  take fragment-gap-constructs, like list, like text
+  take guard-report, like native-guard-report
+  take division-verification, like division-guard-verification
+  take gate-report, like native-gate-report
+  like fast-native-result
+
+  back
+    make fast-native-result
+      bind ok, false
+      bind mode, make compile-mode.fast
+      bind target-name
+      bind entry-symbol, ''
+      bind binary, from-text('')
+      bind assembly, ''
+      bind code-size, 0
+      bind binary-size, 0
+      bind timing, empty-compile-timing()
+      bind guard-report
+      bind division-verification
+      bind gate-report
+      bind requires-rustc-fallback
+      bind fallback-reason
+      bind fragment-gap-constructs
+      bind diagnostics
+
+task allocate-fast-tier0-module, mark private
+  take lir-mod, like lir-module
+  take diagnostics, like list, like text
+  like list, like allocated-lir-function
+
+  firm target, lir-mod.target
+
+  flex allocated, like list, like allocated-lir-function
+    make list
+
+  walk lir-mod.functions
+    take func
+
+    firm leg-res, legalize-function(func, target)
+    firm tco-fn, rewrite-mutual-tail-calls(leg-res.function, target)
+    firm outgoing-slots, compute-max-outgoing-arg-slots(tco-fn, target)
+    flex empty-callee, make list
+
+    firm frame-plan
+      plan-function-frame
+        bind func, tco-fn
+        bind target
+        bind used-regs, empty-callee
+        bind spill-slots, 0
+        bind outgoing-arg-slots, outgoing-slots
+        bind zero-page-base, 0
+
+    firm abi-fn
+      lower-abi-prologue-epilogue
+        bind func, tco-fn
+        bind target
+        bind plan, frame-plan
+
+    firm alloc, allocate-linear-scan(abi-fn, target)
+
+    case is-above(alloc.conflicts, 0)
+      diagnostics.push('register allocation conflict in {func.name}: {alloc.conflicts} conflicts')
+
+    case is-above(alloc.clobber-violations, 0)
+      diagnostics.push('register allocation clobber violation in {func.name}: {alloc.clobber-violations} violations')
+
+    allocated.push
+      make allocated-lir-function
+        bind function, alloc.function
+        bind used-callee-saved, alloc.used-callee-saved
+        bind spill-slot-count, alloc.spill-slot-count
+
+  back allocated
+
+form fast-link-artifact, mark hide
+  link binary, like bytes
+  link assembly, like text
+  link entry-symbol, like text
+  link code-size, like number
+
+task link-fast-a64-macho, mark private
+  take emitted, like emitted-a64-module
+  take rodata-bytes, like bytes
+  like fast-link-artifact
+
+  firm empty-bytes, from-text('')
+
+  flex symbols, like list, like macho-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+
+    symbols.push
+      make macho-symbol
+        bind name, sym.name
+        bind section, make macho-section-kind.text
+        bind offset, sym.offset
+        bind is-external, sym.is-external
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+
+    sift rel.kind
+      case b26
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.aarch64-call-26
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case adrp21
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.aarch64-adr-21
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      miss
+        turn next
+
+  flex no-imports, like list, like text
+    make list
+
+  firm res
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make macho-architecture.aarch64
+        bind identifier, 'fate-fast-native'
+        bind text-bytes, emitted.text-bytes
+        bind const-bytes, rodata-bytes
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols
+        bind relocations
+        bind libsystem-imports, no-imports
+
+  back
+    make fast-link-artifact
+      bind binary, res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, fast-native-bytes-length(emitted.text-bytes)
+
+task link-fast-x64-macho, mark private
+  take emitted, like emitted-x64-module
+  take rodata-bytes, like bytes
+  like fast-link-artifact
+
+  firm empty-bytes, from-text('')
+
+  flex symbols, like list, like macho-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+
+    symbols.push
+      make macho-symbol
+        bind name, sym.name
+        bind section, make macho-section-kind.text
+        bind offset, sym.offset
+        bind is-external, sym.is-external
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+
+    sift rel.kind
+      case rel32
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case rip32
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case abs64
+        turn next
+
+  flex no-imports, like list, like text
+    make list
+
+  firm res
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make macho-architecture.x86-64
+        bind identifier, 'fate-fast-native'
+        bind text-bytes, emitted.text-bytes
+        bind const-bytes, rodata-bytes
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols
+        bind relocations
+        bind libsystem-imports, no-imports
+
+  back
+    make fast-link-artifact
+      bind binary, res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, fast-native-bytes-length(emitted.text-bytes)
+
+task link-fast-a64-elf, mark private
+  take emitted, like emitted-a64-module
+  take rodata-bytes, like bytes
+  take tiny-elf, like boolean
+  like fast-link-artifact
+
+  firm empty-bytes, from-text('')
+
+  flex symbols, like list, like elf-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+
+    symbols.push
+      make elf-symbol
+        bind name, sym.name
+        bind section, make elf-section-kind.text
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-global, sym.is-external
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+
+    sift rel.kind
+      case b26
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.aarch64-call-26
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case adrp21
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.aarch64-adr-21
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      miss
+        turn next
+
+  firm file-kind
+    fork
+      case tiny-elf
+        make elf-file-kind.static-pie
+      miss
+        make elf-file-kind.executable
+
+  firm res
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make elf-machine.aarch64
+        bind kind, file-kind
+        bind text-bytes, emitted.text-bytes
+        bind rodata-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols
+        bind relocations
+        bind tiny-mode, tiny-elf
+
+  back
+    make fast-link-artifact
+      bind binary, res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, fast-native-bytes-length(emitted.text-bytes)
+
+task link-fast-x64-elf, mark private
+  take emitted, like emitted-x64-module
+  take rodata-bytes, like bytes
+  take tiny-elf, like boolean
+  like fast-link-artifact
+
+  firm empty-bytes, from-text('')
+
+  flex symbols, like list, like elf-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+
+    symbols.push
+      make elf-symbol
+        bind name, sym.name
+        bind section, make elf-section-kind.text
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-global, sym.is-external
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+
+    sift rel.kind
+      case rel32
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case rip32
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case abs64
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.x86-64-absolute-64
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+
+  firm file-kind
+    fork
+      case tiny-elf
+        make elf-file-kind.static-pie
+      miss
+        make elf-file-kind.executable
+
+  firm res
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make elf-machine.x86-64
+        bind kind, file-kind
+        bind text-bytes, emitted.text-bytes
+        bind rodata-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols
+        bind relocations
+        bind tiny-mode, tiny-elf
+
+  back
+    make fast-link-artifact
+      bind binary, res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, fast-native-bytes-length(emitted.text-bytes)
+
+task link-fast-x64-pe, mark private
+  take emitted, like emitted-x64-module
+  take rodata-bytes, like bytes
+  like fast-link-artifact
+
+  firm empty-bytes, from-text('')
+
+  flex default-imports, like list, like text
+    make list
+
+  firm res
+    emit-pe-executable
+      make pe-image-input
+        bind architecture, make pe-architecture.x86-64
+        bind subsystem, make pe-subsystem.console
+        bind text-bytes, emitted.text-bytes
+        bind rdata-bytes, rodata-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, emitted.entry-offset
+        bind import-dll, 'kernel32.dll'
+        bind import-symbols, default-imports
+
+  back
+    make fast-link-artifact
+      bind binary, res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, fast-native-bytes-length(emitted.text-bytes)
+
+# ---- Public Entrypoints ----
+
+# Compile a `tir-module` via the Tier 0 fast single-pass native
+# dev path: forces `compile-mode.fast`, inserts division/fuel/stack
+# guards, verifies division guards fail-closed, emits signed
+# Mach-O / ELF64 / PE32+, verifies via `native-gate.fate`, and
+# fails closed with `requires-rustc-fallback = true` on fragment
+# gaps.
+task compile-fast-native-tir-dev
+  take mod, like tir-module
+  take options, like fast-native-options
+  like fast-native-result
+
+  firm total-start-ns, read-nanoseconds()
+
+  flex diagnostics, like list, like text
+    make list
+
+  case is-above(mod.fragment-gaps.length, 0)
+    flex gap-constructs, like list, like text
+      make list
+
+    walk mod.fragment-gaps
+      take gap
+      gap-constructs.push(gap.construct)
+      diagnostics.push('fragment gap in {gap.function-name} ({gap.construct}): {gap.reason}')
+
+    back
+      make-fast-failure
+        bind target-name, options.target-name
+        bind diagnostics
+        bind requires-rustc-fallback, true
+        bind fallback-reason, 'TIR fragment gap requires rustc backend fallback'
+        bind fragment-gap-constructs, gap-constructs
+        bind guard-report, empty-guard-report()
+        bind division-verification, empty-div-verification(true)
+        bind gate-report, empty-gate-report()
+
+  firm maybe-entry, tir-find-function(mod, options.entry-name)
+
+  sift maybe-entry
+    case none
+      diagnostics.push('entry function "{options.entry-name}" not found in module')
+
+      back
+        make-fast-failure
+          bind target-name, options.target-name
+          bind diagnostics
+          bind requires-rustc-fallback, false
+          bind fallback-reason, ''
+          bind fragment-gap-constructs, make list
+          bind guard-report, empty-guard-report()
+          bind division-verification, empty-div-verification(true)
+          bind gate-report, empty-gate-report()
+    case some
+      firm entry-found, 0
+
+  firm maybe-target, target-by-name(options.target-name)
+
+  sift maybe-target
+    case none
+      diagnostics.push('unsupported native target "{options.target-name}"')
+
+      back
+        make-fast-failure
+          bind target-name, options.target-name
+          bind diagnostics
+          bind requires-rustc-fallback, true
+          bind fallback-reason, 'unsupported native target requires rustc fallback'
+          bind fragment-gap-constructs, make list
+          bind guard-report, empty-guard-report()
+          bind division-verification, empty-div-verification(true)
+          bind gate-report, empty-gate-report()
+
+    case some
+      take value, name target
+
+      firm select-start-ns, read-nanoseconds()
+      firm raw-lir, select-tir-module-to-lir(mod, target)
+      firm hardened, harden-lir-division-and-fuel-guards(raw-lir, options.guard-options)
+      firm div-check, verify-division-guards-present(hardened.module)
+      firm select-us, elapsed-us-since(select-start-ns)
+
+      case and(options.guard-options.insert-division-overflow-guards, not(div-check.ok))
+        walk div-check.unguarded-sites
+          take site
+          diagnostics.push('unguarded signed division site: {site}')
+
+        back
+          make-fast-failure
+            bind target-name, options.target-name
+            bind diagnostics
+            bind requires-rustc-fallback, false
+            bind fallback-reason, ''
+            bind fragment-gap-constructs, make list
+            bind guard-report, hardened.report
+            bind division-verification, div-check
+            bind gate-report, empty-gate-report()
+
+      firm alloc-start-ns, read-nanoseconds()
+      firm allocated, allocate-fast-tier0-module(hardened.module, diagnostics)
+      firm alloc-us, elapsed-us-since(alloc-start-ns)
+
+      case is-above(diagnostics.length, 0)
+        back
+          make-fast-failure
+            bind target-name, options.target-name
+            bind diagnostics
+            bind requires-rustc-fallback, true
+            bind fallback-reason, 'tier-0 register allocation failed'
+            bind fragment-gap-constructs, make list
+            bind guard-report, hardened.report
+            bind division-verification, div-check
+            bind gate-report, empty-gate-report()
+
+      firm rodata-bytes, pack-fast-rodata(mod.rodata)
+      firm emit-start-ns, read-nanoseconds()
+      flex emit-us, 0
+      flex link-us, 0
+      flex artifact, like fast-link-artifact
+        make fast-link-artifact
+          bind binary, from-text('')
+          bind assembly, ''
+          bind entry-symbol, ''
+          bind code-size, 0
+
+      sift options.target-name
+        case 'aarch64-darwin'
+          firm emitted
+            emit-a64-module
+              bind functions, allocated
+              bind entry-name, options.entry-name
+              bind is-macos, true
+              bind hot-patch-slots, options.hot-patch-slots
+              bind emit-asm, options.emit-asm
+
+          save emit-us, elapsed-us-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+          save artifact, link-fast-a64-macho(emitted, rodata-bytes)
+          save link-us, elapsed-us-since(link-start-ns)
+
+        case 'aarch64-linux'
+          firm emitted
+            emit-a64-module
+              bind functions, allocated
+              bind entry-name, options.entry-name
+              bind is-macos, false
+              bind hot-patch-slots, options.hot-patch-slots
+              bind emit-asm, options.emit-asm
+
+          save emit-us, elapsed-us-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+          save artifact
+            link-fast-a64-elf
+              bind emitted
+              bind rodata-bytes
+              bind tiny-elf, options.tiny-elf
+          save link-us, elapsed-us-since(link-start-ns)
+
+        case 'x86-64-linux'
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target
+              bind entry-name, options.entry-name
+              bind os-kind, make x64-os-kind.linux
+              bind hot-patch-slots, options.hot-patch-slots
+              bind emit-asm, options.emit-asm
+
+          save emit-us, elapsed-us-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+          save artifact
+            link-fast-x64-elf
+              bind emitted
+              bind rodata-bytes
+              bind tiny-elf, options.tiny-elf
+          save link-us, elapsed-us-since(link-start-ns)
+
+        case 'x86-64-darwin'
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target
+              bind entry-name, options.entry-name
+              bind os-kind, make x64-os-kind.macos
+              bind hot-patch-slots, options.hot-patch-slots
+              bind emit-asm, options.emit-asm
+
+          save emit-us, elapsed-us-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+          save artifact, link-fast-x64-macho(emitted, rodata-bytes)
+          save link-us, elapsed-us-since(link-start-ns)
+
+        case 'x86-64-windows'
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target
+              bind entry-name, options.entry-name
+              bind os-kind, make x64-os-kind.windows
+              bind hot-patch-slots, options.hot-patch-slots
+              bind emit-asm, options.emit-asm
+
+          save emit-us, elapsed-us-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+          save artifact, link-fast-x64-pe(emitted, rodata-bytes)
+          save link-us, elapsed-us-since(link-start-ns)
+
+        miss
+          diagnostics.push('target "{options.target-name}" is not supported by fast-native')
+
+          back
+            make-fast-failure
+              bind target-name, options.target-name
+              bind diagnostics
+              bind requires-rustc-fallback, true
+              bind fallback-reason, 'unsupported target for direct fast native path'
+              bind fragment-gap-constructs, make list
+              bind guard-report, hardened.report
+              bind division-verification, div-check
+              bind gate-report, empty-gate-report()
+
+      firm total-us, elapsed-us-since(total-start-ns)
+
+      firm timing
+        make compile-timing
+          bind optimize-microseconds, 0
+          bind select-microseconds, select-us
+          bind allocate-microseconds, alloc-us
+          bind emit-microseconds, emit-us
+          bind link-microseconds, link-us
+          bind total-microseconds, total-us
+
+      firm gate-report
+        verify-native-binary-gate
+          bind binary, artifact.binary
+          bind compile-microseconds, total-us
+          bind policy, options.gate-policy
+
+      case not(gate-report.ok)
+        walk gate-report.violations
+          take violation
+          diagnostics.push('native-gate ({violation.code}): {violation.detail}')
+
+      firm passed, and(gate-report.ok, is-equal(diagnostics.length, 0))
+
+      back
+        make fast-native-result
+          bind ok, passed
+          bind mode, make compile-mode.fast
+          bind target-name, options.target-name
+          bind entry-symbol, artifact.entry-symbol
+          bind binary, artifact.binary
+          bind assembly, artifact.assembly
+          bind code-size, artifact.code-size
+          bind binary-size, fast-native-bytes-length(artifact.binary)
+          bind timing
+          bind guard-report, hardened.report
+          bind division-verification, div-check
+          bind gate-report
+          bind requires-rustc-fallback, false
+          bind fallback-reason, ''
+          bind fragment-gap-constructs, make list
+          bind diagnostics
+
+# Compile Fate AST statements through closure/template lowering
+# and `compile-fast-native-tir-dev`.
+task compile-fast-native-dev
+  take statements, like list, like statement
+  take options, like fast-native-options
+  like fast-native-result
+
+  firm closure-res, lower-closures-in-module(statements)
+
+  firm lowered
+    lower-templates-and-collections('main', closure-res.statements)
+
+  firm base-tir, lowered.tir-module
+  firm template-blobs, lowered.template-builder-tir.rodata
+
+  case is-equal(template-blobs.length, 0)
+    back compile-fast-native-tir-dev(base-tir, options)
+
+  flex merged-rodata, like list, like tir-rodata-blob
+    make list
+
+  walk base-tir.rodata
+    take blob
+    merged-rodata.push(blob)
+
+  walk template-blobs
+    take blob
+    merged-rodata.push(blob)
+
+  firm tir-mod
+    make tir-module
+      bind name, base-tir.name
+      bind rodata, merged-rodata
+      bind globals, base-tir.globals
+      bind records, base-tir.records
+      bind functions, base-tir.functions
+      bind fragment-gaps, base-tir.fragment-gaps
+      bind elided-checks, base-tir.elided-checks
+
+  back compile-fast-native-tir-dev(tir-mod, options)

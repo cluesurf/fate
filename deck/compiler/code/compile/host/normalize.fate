@@ -1,0 +1,1972 @@
+# Total, strictly terminating, fuel-bounded configuration normalization
+# for `role host` documents and expression graphs.
+#
+# Guarantees termination and hermetic reproducibility by construction:
+#
+# - Static DFS acyclicity check (`check-config-acyclic`) rejects direct
+#   and mutual recursion cycles with an exact `cycle-path` witness
+#   BEFORE any evaluation begins.
+# - Imports are strictly fail-closed unless explicitly enabled AND
+#   pinned to a verified 64-hex SHA-256 content digest matching the
+#   canonical module body.
+# - Step, recursion-depth, and output-node budgets are enforced on every
+#   reduction step and fail closed immediately when exhausted.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find to-hex
+
+load @fate/base/cryptography/digest
+  find sha256-sync
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find starts-with
+
+load ./data
+  find host-anchor
+  find host-entry
+  find host-file
+  find host-value
+
+load ./lattice
+  find unify-host-values
+
+# ---- Public Forms ----
+
+# Arithmetic binary operators for total configuration expressions.
+form arithmetic-operator
+  case op-add
+  case op-subtract
+  case op-multiply
+  case op-divide
+  case op-modulo
+
+# Comparison binary operators for total configuration expressions.
+form compare-operator
+  case cmp-equal
+  case cmp-not-equal
+  case cmp-less
+  case cmp-less-equal
+  case cmp-greater
+  case cmp-greater-equal
+
+# Named field inside a `expr-record` expression.
+form config-field-binding
+  link name, like text
+  link expression-id, like number
+
+# Named top-level configuration binding checked for acyclicity.
+form config-named-binding
+  link name, like text
+  link expression-id, like number
+
+# Arena-indexed total configuration expression AST.
+form config-expression
+  case expr-literal
+    link value, like host-value
+  case expr-variable
+    link name, like text
+  case expr-let
+    link name, like text
+    link value-id, like number
+    link body-id, like number
+  case expr-record
+    link fields, like list, like config-field-binding
+  case expr-field-access
+    link target-id, like number
+    link field-name, like text
+  case expr-list
+    link item-ids, like list, like number
+  case expr-conditional
+    link condition-id, like number
+    link then-id, like number
+    link else-id, like number
+  case expr-binary-arithmetic
+    link operator, like arithmetic-operator
+    link left-id, like number
+    link right-id, like number
+  case expr-binary-compare
+    link operator, like compare-operator
+    link left-id, like number
+    link right-id, like number
+  case expr-text-concat
+    link left-id, like number
+    link right-id, like number
+  case expr-import-ref
+    link source, like text
+    link sha256-digest, like text
+  case expr-unify
+    link left-id, like number
+    link right-id, like number
+
+# Flat arena storing expressions and named top-level bindings.
+form config-arena, mark shared
+  link expressions, like list, like config-expression
+  link bindings, like list, like config-named-binding
+
+# Hermetically content-pinned configuration module allowed for imports.
+form pinned-config-module
+  link source, like text
+  link sha256-digest, like text
+  link canonical-body, like text
+  link value, like host-value
+
+# Strict termination, size, and import-pinning policy.
+form normalization-policy
+  link maximum-steps, like number
+  link maximum-depth, like number
+  link maximum-output-nodes, like number
+  link allow-pinned-imports, like boolean
+  link pinned-modules, like list, like pinned-config-module
+
+# Structured fail-closed error witness emitted on any normalization failure.
+form normalization-error
+  link code, like text
+  link message, like text
+  link cycle-path, like list, like text
+
+# Result of static cycle detection on top-level bindings or anchors.
+form acyclicity-result
+  link acyclic, like boolean
+  link topological-order, like list, like text
+  link cycle-path, like list, like text
+  link error, like maybe, like normalization-error
+
+# Result of total bounded normalization.
+form normalization-result
+  link okay, like boolean
+  link value, like host-value
+  link steps-used, like number
+  link output-nodes-used, like number
+  link error, like maybe, like normalization-error
+
+# ---- Internal Mutable Evaluator State ----
+
+form eval-state, mark shared
+  link arena, like config-arena
+  link policy, like normalization-policy
+  link binding-map
+    like hash
+      like text
+      like number
+  link resolved-bindings
+    like hash
+      like text
+      like host-value
+  link pinned-map
+    like hash
+      like text
+      like pinned-config-module
+  link steps-used, like number
+  link output-nodes-used, like number
+  link failed, like boolean
+  link error, like maybe, like normalization-error
+
+form host-expand-budget, mark shared
+  link policy, like normalization-policy
+  link trees
+    like hash
+      like text
+      like host-anchor
+  link steps-used, like number
+  link output-nodes-used, like number
+  link failed, like boolean
+  link error, like maybe, like normalization-error
+
+# ---- Constructors & Digest Helpers ----
+
+# Compute lowercase 64-character SHA-256 hex digest of UTF-8 text.
+task compute-config-sha256
+  take body-text, like text
+  like text
+
+  back to-hex(sha256-sync(from-text(body-text)))
+
+task make-config-arena
+  like config-arena
+
+  flex expressions, like list, like config-expression
+    make list
+  flex bindings, like list, like config-named-binding
+    make list
+
+  back
+    make config-arena
+      bind expressions, expressions
+      bind bindings, bindings
+
+task add-config-expression
+  take arena, like config-arena
+  take expression, like config-expression
+  like number
+
+  firm identifier, arena.expressions.length
+
+  arena.expressions.push(expression)
+  back identifier
+
+task add-config-binding
+  take arena, like config-arena
+  take name, like text
+  take expression-id, like number
+
+  arena.bindings.push
+    make config-named-binding
+      bind name, name
+      bind expression-id, expression-id
+
+task default-normalization-policy
+  like normalization-policy
+
+  flex pinned, like list, like pinned-config-module
+    make list
+
+  back
+    make normalization-policy
+      bind maximum-steps, 4096
+      bind maximum-depth, 64
+      bind maximum-output-nodes, 4096
+      bind allow-pinned-imports, false
+      bind pinned-modules, pinned
+
+task make-error-witness, mark private
+  take code, like text
+  take message, like text
+  like normalization-error
+
+  flex empty-cycle, like list, like text
+    make list
+
+  back
+    make normalization-error
+      bind code, code
+      bind message, message
+      bind cycle-path, empty-cycle
+
+task is-valid-sha256-hex, mark private
+  take digest, like text
+  like boolean
+
+  firm raw, from-text(digest)
+  firm total, bytes-length(raw)
+
+  case is-different(total, 64)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-lower-hex, and(is-minimum(octet, 97), is-maximum(octet, 102))
+
+    case not(or(is-digit, is-lower-hex))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-forbidden-external-source, mark private
+  take source, like text
+  like boolean
+
+  back
+    or
+      is-absent(source)
+      starts-with(source, 'http://')
+      starts-with(source, 'https://')
+      starts-with(source, 'file://')
+      starts-with(source, 'ftp://')
+      starts-with(source, 'ssh://')
+      starts-with(source, 'env:')
+
+task sort-unique-names, mark private
+  take names, like list, like text
+  like list, like text
+
+  firm sorted, names.sort(from-texts)
+  flex output, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk sorted
+    take name
+
+    case not(seen.has(name))
+      seen.set(name, true)
+      output.push(name)
+
+  back output
+
+# ---- Static Acyclicity Checker (Rejects Direct & Mutual Recursion) ----
+
+task collect-free-variables, mark private
+  take arena, like config-arena
+  take expression-id, like number
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take references, like list, like text
+  take depth, like number
+
+  case is-above(depth, 256)
+    back
+
+  case or(is-below(expression-id, 0), is-minimum(expression-id, arena.expressions.length))
+    back
+
+  firm expression, arena.expressions.get(expression-id)
+
+  sift expression
+    case expr-literal
+      firm leaf, 0
+    case expr-import-ref
+      firm leaf, 0
+    case expr-variable
+      take name
+      case not(shadowed.has(name))
+        references.push(name)
+
+    case expr-let
+      take name
+      take value-id
+      take body-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, value-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+      flex inner-shadowed
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk shadowed.keys()
+        take key
+        inner-shadowed.set(key, true)
+
+      inner-shadowed.set(name, true)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, body-id
+        bind shadowed, inner-shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+    case expr-record
+      take fields
+      walk fields
+        take field
+        collect-free-variables
+          bind arena, arena
+          bind expression-id, field.expression-id
+          bind shadowed, shadowed
+          bind references, references
+          bind depth, add(depth, 1)
+
+    case expr-field-access
+      take target-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, target-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+    case expr-list
+      take item-ids
+      walk item-ids
+        take item-id
+        collect-free-variables
+          bind arena, arena
+          bind expression-id, item-id
+          bind shadowed, shadowed
+          bind references, references
+          bind depth, add(depth, 1)
+
+    case expr-conditional
+      take condition-id
+      take then-id
+      take else-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, condition-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, then-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, else-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+    case expr-binary-arithmetic
+      take left-id
+      take right-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, left-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, right-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+    case expr-binary-compare
+      take left-id
+      take right-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, left-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, right-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+    case expr-text-concat
+      take left-id
+      take right-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, left-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, right-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+    case expr-unify
+      take left-id
+      take right-id
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, left-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+      collect-free-variables
+        bind arena, arena
+        bind expression-id, right-id
+        bind shadowed, shadowed
+        bind references, references
+        bind depth, add(depth, 1)
+
+task dfs-check-graph-cycle, mark private
+  take node-name, like text
+  take adjacency
+    like hash
+      like text
+      like list, like text
+  take colors
+    like hash
+      like text
+      like number
+  take stack, like list, like text
+  take order, like list, like text
+  take cycle-out, like list, like text
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 512)
+    cycle-out.push(node-name)
+    back true
+
+  colors.set(node-name, 1)
+  stack.push(node-name)
+
+  case adjacency.has(node-name)
+    firm neighbors, adjacency.get(node-name)
+
+    walk neighbors
+      take neighbor
+      firm color
+        fork
+          case colors.has(neighbor)
+            colors.get(neighbor)
+          miss
+            0
+
+      case is-same(color, 1)
+        flex start-index, 0
+
+        walk case, is-below(start-index, stack.length)
+          case is-same(stack.get(start-index), neighbor)
+            halt
+
+          save start-index, add(start-index, 1)
+
+        flex copy-index, start-index
+
+        walk case, is-below(copy-index, stack.length)
+          cycle-out.push(stack.get(copy-index))
+          save copy-index, add(copy-index, 1)
+
+        cycle-out.push(neighbor)
+        back true
+
+      case is-same(color, 0)
+        firm found
+          dfs-check-graph-cycle
+            bind node-name, neighbor
+            bind adjacency, adjacency
+            bind colors, colors
+            bind stack, stack
+            bind order, order
+            bind cycle-out, cycle-out
+            bind depth, add(depth, 1)
+
+        case found
+          back true
+
+  stack.pop()
+  colors.set(node-name, 2)
+  order.push(node-name)
+  back false
+
+task check-dependency-graph-acyclic, mark private
+  take node-names, like list, like text
+  take adjacency
+    like hash
+      like text
+      like list, like text
+  take error-code, like text
+  like acyclicity-result
+
+  firm sorted-names, sort-unique-names(node-names)
+  flex colors
+    like hash
+      like text
+      like number
+    make hash
+  flex stack, like list, like text
+    make list
+  flex order, like list, like text
+    make list
+  flex cycle-out, like list, like text
+    make list
+
+  walk sorted-names
+    take name
+    firm color
+      fork
+        case colors.has(name)
+          colors.get(name)
+        miss
+          0
+
+    case is-same(color, 0)
+      firm has-cycle
+        dfs-check-graph-cycle
+          bind node-name, name
+          bind adjacency, adjacency
+          bind colors, colors
+          bind stack, stack
+          bind order, order
+          bind cycle-out, cycle-out
+          bind depth, 0
+
+      case has-cycle
+        firm joined, cycle-out.join(' -> ')
+        firm witness
+          make normalization-error
+            bind code, error-code
+            bind message, 'configuration cycle detected: {joined}'
+            bind cycle-path, cycle-out
+
+        back
+          make acyclicity-result
+            bind acyclic, false
+            bind topological-order, order
+            bind cycle-path, cycle-out
+            bind error, make some, witness
+
+  firm no-error, like maybe, like normalization-error
+    make none
+
+  back
+    make acyclicity-result
+      bind acyclic, true
+      bind topological-order, order
+      bind cycle-path, cycle-out
+      bind error, no-error
+
+# Statically reject direct and mutual recursion in configuration
+# bindings BEFORE evaluation, returning an exact `cycle-path` witness.
+task check-config-acyclic
+  take arena, like config-arena
+  take bindings, like list, like config-named-binding
+  like acyclicity-result
+
+  flex known
+    like hash
+      like text
+      like boolean
+    make hash
+  flex names, like list, like text
+    make list
+
+  walk bindings
+    take binding
+    known.set(binding.name, true)
+    names.push(binding.name)
+
+  flex adjacency
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk bindings
+    take binding
+    flex shadowed
+      like hash
+        like text
+        like boolean
+      make hash
+    flex raw-refs, like list, like text
+      make list
+
+    collect-free-variables
+      bind arena, arena
+      bind expression-id, binding.expression-id
+      bind shadowed, shadowed
+      bind references, raw-refs
+      bind depth, 0
+
+    flex binding-refs, like list, like text
+      make list
+
+    walk raw-refs
+      take target
+
+      case known.has(target)
+        binding-refs.push(target)
+
+    adjacency.set(binding.name, sort-unique-names(binding-refs))
+
+  back
+    check-dependency-graph-acyclic
+      bind node-names, names
+      bind adjacency, adjacency
+      bind error-code, 'normalize/recursion-cycle'
+
+# ---- Total Bounded Evaluator ----
+
+task record-eval-failure, mark private
+  take state, like eval-state
+  take code, like text
+  take message, like text
+  like host-value
+
+  case not(state.failed)
+    save state.failed, true
+    firm err, make-error-witness(code, message)
+    save state.error, make some, err
+
+  back make host-value.blank
+
+task charge-output-nodes, mark private
+  take state, like eval-state
+  take count, like number
+  like boolean
+
+  save state.output-nodes-used, add(state.output-nodes-used, count)
+
+  case is-above(state.output-nodes-used, state.policy.maximum-output-nodes)
+    record-eval-failure
+      bind state, state
+      bind code, 'normalize/output-node-limit-exceeded'
+      bind message, 'configuration normalization exceeded maximum output node budget'
+    back false
+
+  back true
+
+task count-host-value-nodes, mark private
+  take value, like host-value
+  take limit, like number
+  like number
+
+  case is-maximum(limit, 0)
+    back 1
+
+  sift value
+    case hash
+      take list, name entries
+      flex total, 1
+
+      walk entries
+        take entry
+        save total, add(total, count-host-value-nodes(entry.base, subtract(limit, total)))
+        case is-above(total, limit)
+          back total
+
+      back total
+
+    case list
+      take list, name items
+      flex total, 1
+
+      walk items
+        take item
+        save total, add(total, count-host-value-nodes(item, subtract(limit, total)))
+        case is-above(total, limit)
+          back total
+
+      back total
+
+    miss
+      back 1
+
+task clone-locals, mark private
+  take source
+    like hash
+      like text
+      like host-value
+  like hash
+    like text
+    like host-value
+
+  flex copy
+    like hash
+      like text
+      like host-value
+    make hash
+
+  walk source.keys()
+    take key
+    copy.set(key, source.get(key))
+
+  back copy
+
+task eval-arithmetic, mark private
+  take state, like eval-state
+  take operator, like arithmetic-operator
+  take left, like host-value
+  take right, like host-value
+  like host-value
+
+  sift left
+    case number
+      take value, name left-num
+      sift right
+        case number
+          take value, name right-num
+          sift operator
+            case op-add
+              back
+                make host-value.number
+                  bind value, add(left-num, right-num)
+            case op-subtract
+              back
+                make host-value.number
+                  bind value, subtract(left-num, right-num)
+            case op-multiply
+              back
+                make host-value.number
+                  bind value, multiply(left-num, right-num)
+            case op-divide
+              case is-same(right-num, 0)
+                back
+                  record-eval-failure
+                    bind state, state
+                    bind code, 'normalize/division-by-zero'
+                    bind message, 'integer division by zero in configuration expression'
+
+              back
+                make host-value.number
+                  bind value, divide(left-num, right-num)
+            case op-modulo
+              case is-same(right-num, 0)
+                back
+                  record-eval-failure
+                    bind state, state
+                    bind code, 'normalize/division-by-zero'
+                    bind message, 'integer modulo by zero in configuration expression'
+
+              back
+                make host-value.number
+                  bind value, modulo(left-num, right-num)
+        miss
+          back
+            record-eval-failure
+              bind state, state
+              bind code, 'normalize/type-mismatch'
+              bind message, 'arithmetic requires matching numeric operands'
+
+    case decimal
+      take value, name left-dec
+      sift right
+        case decimal
+          take value, name right-dec
+          sift operator
+            case op-add
+              back
+                make host-value.decimal
+                  bind value, add(left-dec, right-dec)
+            case op-subtract
+              back
+                make host-value.decimal
+                  bind value, subtract(left-dec, right-dec)
+            case op-multiply
+              back
+                make host-value.decimal
+                  bind value, multiply(left-dec, right-dec)
+            case op-divide
+              case is-same(right-dec, 0.0)
+                back
+                  record-eval-failure
+                    bind state, state
+                    bind code, 'normalize/division-by-zero'
+                    bind message, 'decimal division by zero in configuration expression'
+
+              back
+                make host-value.decimal
+                  bind value, divide(left-dec, right-dec)
+            case op-modulo
+              case is-same(right-dec, 0.0)
+                back
+                  record-eval-failure
+                    bind state, state
+                    bind code, 'normalize/division-by-zero'
+                    bind message, 'decimal modulo by zero in configuration expression'
+
+              back
+                make host-value.decimal
+                  bind value, modulo(left-dec, right-dec)
+        miss
+          back
+            record-eval-failure
+              bind state, state
+              bind code, 'normalize/type-mismatch'
+              bind message, 'arithmetic requires matching decimal operands'
+
+    miss
+      back
+        record-eval-failure
+          bind state, state
+          bind code, 'normalize/type-mismatch'
+          bind message, 'arithmetic operands must be numbers or decimals'
+
+task eval-compare, mark private
+  take state, like eval-state
+  take operator, like compare-operator
+  take left, like host-value
+  take right, like host-value
+  like host-value
+
+  sift left
+    case number
+      take value, name left-num
+      sift right
+        case number
+          take value, name right-num
+          firm result
+            sift operator
+              case cmp-equal
+                is-same(left-num, right-num)
+              case cmp-not-equal
+                is-different(left-num, right-num)
+              case cmp-less
+                is-below(left-num, right-num)
+              case cmp-less-equal
+                is-maximum(left-num, right-num)
+              case cmp-greater
+                is-above(left-num, right-num)
+              case cmp-greater-equal
+                is-minimum(left-num, right-num)
+
+          back
+            make host-value.flag
+              bind value, result
+        miss
+          firm mismatch, 0
+
+    case decimal
+      take value, name left-dec
+      sift right
+        case decimal
+          take value, name right-dec
+          firm result
+            sift operator
+              case cmp-equal
+                is-same(left-dec, right-dec)
+              case cmp-not-equal
+                is-different(left-dec, right-dec)
+              case cmp-less
+                is-below(left-dec, right-dec)
+              case cmp-less-equal
+                is-maximum(left-dec, right-dec)
+              case cmp-greater
+                is-above(left-dec, right-dec)
+              case cmp-greater-equal
+                is-minimum(left-dec, right-dec)
+
+          back
+            make host-value.flag
+              bind value, result
+        miss
+          firm mismatch, 0
+
+    case text
+      take value, name left-text
+      sift right
+        case text
+          take value, name right-text
+          firm ord, from-texts(left-text, right-text)
+          firm result
+            sift operator
+              case cmp-equal
+                is-same(left-text, right-text)
+              case cmp-not-equal
+                is-different(left-text, right-text)
+              case cmp-less
+                ord.is-less()
+              case cmp-less-equal
+                not(ord.is-greater())
+              case cmp-greater
+                ord.is-greater()
+              case cmp-greater-equal
+                not(ord.is-less())
+
+          back
+            make host-value.flag
+              bind value, result
+        miss
+          firm mismatch, 0
+
+    case flag
+      take value, name left-flag
+      sift right
+        case flag
+          take value, name right-flag
+          sift operator
+            case cmp-equal
+              back
+                make host-value.flag
+                  bind value, is-same(left-flag, right-flag)
+            case cmp-not-equal
+              back
+                make host-value.flag
+                  bind value, is-different(left-flag, right-flag)
+            miss
+              back
+                record-eval-failure
+                  bind state, state
+                  bind code, 'normalize/type-mismatch'
+                  bind message, 'ordered comparison is not defined on booleans'
+        miss
+          firm mismatch, 0
+
+    miss
+      firm mismatch, 0
+
+  back
+    record-eval-failure
+      bind state, state
+      bind code, 'normalize/type-mismatch'
+      bind message, 'comparison requires matching scalar operand types'
+
+task eval-expression, mark private
+  take state, like eval-state
+  take expression-id, like number
+  take locals
+    like hash
+      like text
+      like host-value
+  take depth, like number
+  like host-value
+
+  case state.failed
+    back make host-value.blank
+
+  case is-above(depth, state.policy.maximum-depth)
+    back
+      record-eval-failure
+        bind state, state
+        bind code, 'normalize/depth-limit-exceeded'
+        bind message, 'configuration normalization exceeded maximum depth'
+
+  case is-minimum(state.steps-used, state.policy.maximum-steps)
+    back
+      record-eval-failure
+        bind state, state
+        bind code, 'normalize/step-limit-exceeded'
+        bind message, 'configuration normalization exceeded maximum step budget'
+
+  save state.steps-used, add(state.steps-used, 1)
+
+  case or(is-below(expression-id, 0), is-minimum(expression-id, state.arena.expressions.length))
+    back
+      record-eval-failure
+        bind state, state
+        bind code, 'normalize/invalid-expression'
+        bind message, 'expression reference out of arena bounds'
+
+  firm expression, state.arena.expressions.get(expression-id)
+
+  sift expression
+    case expr-literal
+      take value
+      firm nodes, count-host-value-nodes(value, add(state.policy.maximum-output-nodes, 1))
+      case not(charge-output-nodes(state, nodes))
+        back make host-value.blank
+
+      back value
+
+    case expr-variable
+      take name
+      case locals.has(name)
+        back locals.get(name)
+
+      case state.resolved-bindings.has(name)
+        back state.resolved-bindings.get(name)
+
+      case state.binding-map.has(name)
+        firm empty-locals
+          like hash
+            like text
+            like host-value
+          make hash
+        firm value
+          eval-expression
+            bind state, state
+            bind expression-id, state.binding-map.get(name)
+            bind locals, empty-locals
+            bind depth, add(depth, 1)
+
+        case not(state.failed)
+          state.resolved-bindings.set(name, value)
+
+        back value
+
+      back
+        record-eval-failure
+          bind state, state
+          bind code, 'normalize/unbound-variable'
+          bind message, 'unbound configuration variable "{name}"'
+
+    case expr-let
+      take name
+      take value-id
+      take body-id
+      firm bound-value
+        eval-expression
+          bind state, state
+          bind expression-id, value-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      firm next-locals, clone-locals(locals)
+      next-locals.set(name, bound-value)
+
+      back
+        eval-expression
+          bind state, state
+          bind expression-id, body-id
+          bind locals, next-locals
+          bind depth, add(depth, 1)
+
+    case expr-record
+      take fields
+      case not(charge-output-nodes(state, 1))
+        back make host-value.blank
+
+      flex entries, like list, like host-entry
+        make list
+      flex seen-fields
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk fields
+        take field
+        case seen-fields.has(field.name)
+          back
+            record-eval-failure
+              bind state, state
+              bind code, 'normalize/duplicate-field'
+              bind message, 'duplicate field "{field.name}" in configuration record'
+
+        seen-fields.set(field.name, true)
+        firm field-value
+          eval-expression
+            bind state, state
+            bind expression-id, field.expression-id
+            bind locals, locals
+            bind depth, add(depth, 1)
+
+        case state.failed
+          back make host-value.blank
+
+        entries.push
+          make host-entry
+            bind name, field.name
+            bind base, field-value
+
+      back
+        make host-value.hash
+          bind list, entries
+
+    case expr-field-access
+      take target-id
+      take field-name
+      firm target-value
+        eval-expression
+          bind state, state
+          bind expression-id, target-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      sift target-value
+        case hash
+          take list, name entries
+          walk entries
+            take entry
+            case is-same(entry.name, field-name)
+              back entry.base
+
+          back
+            record-eval-failure
+              bind state, state
+              bind code, 'normalize/missing-field'
+              bind message, 'record does not contain field "{field-name}"'
+        miss
+          back
+            record-eval-failure
+              bind state, state
+              bind code, 'normalize/type-mismatch'
+              bind message, 'field access "{field-name}" requires a record value'
+
+    case expr-list
+      take item-ids
+      case not(charge-output-nodes(state, 1))
+        back make host-value.blank
+
+      flex items, like list, like host-value
+        make list
+
+      walk item-ids
+        take item-id
+        firm item-value
+          eval-expression
+            bind state, state
+            bind expression-id, item-id
+            bind locals, locals
+            bind depth, add(depth, 1)
+
+        case state.failed
+          back make host-value.blank
+
+        items.push(item-value)
+
+      back
+        make host-value.list
+          bind list, items
+
+    case expr-conditional
+      take condition-id
+      take then-id
+      take else-id
+      firm cond-value
+        eval-expression
+          bind state, state
+          bind expression-id, condition-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      sift cond-value
+        case flag
+          take value, name cond-flag
+          fork
+            case cond-flag
+              back
+                eval-expression
+                  bind state, state
+                  bind expression-id, then-id
+                  bind locals, locals
+                  bind depth, add(depth, 1)
+            miss
+              back
+                eval-expression
+                  bind state, state
+                  bind expression-id, else-id
+                  bind locals, locals
+                  bind depth, add(depth, 1)
+        miss
+          back
+            record-eval-failure
+              bind state, state
+              bind code, 'normalize/type-mismatch'
+              bind message, 'conditional guard must evaluate to a boolean flag'
+
+    case expr-binary-arithmetic
+      take operator
+      take left-id
+      take right-id
+      firm left-value
+        eval-expression
+          bind state, state
+          bind expression-id, left-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      firm right-value
+        eval-expression
+          bind state, state
+          bind expression-id, right-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      case not(charge-output-nodes(state, 1))
+        back make host-value.blank
+
+      back
+        eval-arithmetic
+          bind state, state
+          bind operator, operator
+          bind left, left-value
+          bind right, right-value
+
+    case expr-binary-compare
+      take operator
+      take left-id
+      take right-id
+      firm left-value
+        eval-expression
+          bind state, state
+          bind expression-id, left-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      firm right-value
+        eval-expression
+          bind state, state
+          bind expression-id, right-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      case not(charge-output-nodes(state, 1))
+        back make host-value.blank
+
+      back
+        eval-compare
+          bind state, state
+          bind operator, operator
+          bind left, left-value
+          bind right, right-value
+
+    case expr-text-concat
+      take left-id
+      take right-id
+      firm left-value
+        eval-expression
+          bind state, state
+          bind expression-id, left-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      firm right-value
+        eval-expression
+          bind state, state
+          bind expression-id, right-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      sift left-value
+        case text
+          take value, name left-text
+          sift right-value
+            case text
+              take value, name right-text
+              case not(charge-output-nodes(state, 1))
+                back make host-value.blank
+
+              back
+                make host-value.text
+                  bind value, '{left-text}{right-text}'
+            miss
+              firm mismatch, 0
+        miss
+          firm mismatch, 0
+
+      back
+        record-eval-failure
+          bind state, state
+          bind code, 'normalize/type-mismatch'
+          bind message, 'text concatenation requires text operands'
+
+    case expr-import-ref
+      take source
+      take sha256-digest
+      case is-forbidden-external-source(source)
+        back
+          record-eval-failure
+            bind state, state
+            bind code, 'normalize/external-import-forbidden'
+            bind message, 'external or unhermetic import "{source}" is forbidden'
+
+      case not(state.policy.allow-pinned-imports)
+        back
+          record-eval-failure
+            bind state, state
+            bind code, 'normalize/imports-disabled'
+            bind message, 'import "{source}" rejected because pinned imports are disabled'
+
+      case not(is-valid-sha256-hex(sha256-digest))
+        back
+          record-eval-failure
+            bind state, state
+            bind code, 'normalize/unpinned-import'
+            bind message, 'import "{source}" requires a lowercase 64-hex SHA-256 content digest'
+
+      case not(state.pinned-map.has(source))
+        back
+          record-eval-failure
+            bind state, state
+            bind code, 'normalize/unknown-pinned-import'
+            bind message, 'import "{source}" is not registered in policy pinned modules'
+
+      firm module, state.pinned-map.get(source)
+      firm actual-digest, compute-config-sha256(module.canonical-body)
+
+      case or(is-different(module.sha256-digest, sha256-digest), is-different(actual-digest, sha256-digest))
+        back
+          record-eval-failure
+            bind state, state
+            bind code, 'normalize/digest-mismatch'
+            bind message, 'SHA-256 content digest mismatch for import "{source}"'
+
+      firm imported-nodes
+        count-host-value-nodes(module.value, add(state.policy.maximum-output-nodes, 1))
+
+      case not(charge-output-nodes(state, imported-nodes))
+        back make host-value.blank
+
+      back module.value
+
+    case expr-unify
+      take left-id
+      take right-id
+      firm left-value
+        eval-expression
+          bind state, state
+          bind expression-id, left-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      firm right-value
+        eval-expression
+          bind state, state
+          bind expression-id, right-id
+          bind locals, locals
+          bind depth, add(depth, 1)
+
+      case state.failed
+        back make host-value.blank
+
+      firm remaining-steps, subtract(state.policy.maximum-steps, state.steps-used)
+      firm merged
+        unify-host-values
+          bind left, left-value
+          bind right, right-value
+          bind maximum-steps, remaining-steps
+
+      save state.steps-used, add(state.steps-used, merged.steps-used)
+
+      case not(merged.okay)
+        back
+          record-eval-failure
+            bind state, state
+            bind code, 'normalize/unify-conflict'
+            bind message, 'lattice unification conflict inside configuration expression'
+
+      firm merged-nodes
+        count-host-value-nodes(merged.value, add(state.policy.maximum-output-nodes, 1))
+
+      case not(charge-output-nodes(state, merged-nodes))
+        back make host-value.blank
+
+      back merged.value
+
+# Strictly terminating fuel-bounded configuration normalizer.
+task normalize-total
+  take arena, like config-arena
+  take root-identifier, like text
+  take policy, like normalization-policy
+  like normalization-result
+
+  case or(is-maximum(policy.maximum-steps, 0), is-maximum(policy.maximum-depth, 0), is-maximum(policy.maximum-output-nodes, 0))
+    firm err
+      make-error-witness
+        bind code, 'normalize/invalid-policy'
+        bind message, 'normalization step, depth, and output node limits must be positive'
+
+    back
+      make normalization-result
+        bind okay, false
+        bind value, make host-value.blank
+        bind steps-used, 0
+        bind output-nodes-used, 0
+        bind error, make some, err
+
+  firm acyclic-check, check-config-acyclic(arena, arena.bindings)
+
+  case not(acyclic-check.acyclic)
+    back
+      make normalization-result
+        bind okay, false
+        bind value, make host-value.blank
+        bind steps-used, 0
+        bind output-nodes-used, 0
+        bind error, acyclic-check.error
+
+  flex binding-map
+    like hash
+      like text
+      like number
+    make hash
+
+  walk arena.bindings
+    take binding
+    binding-map.set(binding.name, binding.expression-id)
+
+  case not(binding-map.has(root-identifier))
+    firm err
+      make-error-witness
+        bind code, 'normalize/unbound-variable'
+        bind message, 'root configuration binding "{root-identifier}" does not exist'
+
+    back
+      make normalization-result
+        bind okay, false
+        bind value, make host-value.blank
+        bind steps-used, 0
+        bind output-nodes-used, 0
+        bind error, make some, err
+
+  flex pinned-map
+    like hash
+      like text
+      like pinned-config-module
+    make hash
+
+  walk policy.pinned-modules
+    take module
+    pinned-map.set(module.source, module)
+
+  flex resolved-bindings
+    like hash
+      like text
+      like host-value
+    make hash
+  firm no-error, like maybe, like normalization-error
+    make none
+  firm state
+    make eval-state
+      bind arena, arena
+      bind policy, policy
+      bind binding-map, binding-map
+      bind resolved-bindings, resolved-bindings
+      bind pinned-map, pinned-map
+      bind steps-used, 0
+      bind output-nodes-used, 0
+      bind failed, false
+      bind error, no-error
+  flex empty-locals
+    like hash
+      like text
+      like host-value
+    make hash
+  firm root-expr-id, binding-map.get(root-identifier)
+  firm value
+    eval-expression
+      bind state, state
+      bind expression-id, root-expr-id
+      bind locals, empty-locals
+      bind depth, 0
+
+  back
+    make normalization-result
+      bind okay, not(state.failed)
+      bind value, value
+      bind steps-used, state.steps-used
+      bind output-nodes-used, state.output-nodes-used
+      bind error, state.error
+
+# ---- Total Bounded `role host` File Normalization ----
+
+task collect-graft-refs, mark private
+  take value, like host-value
+  take refs, like list, like text
+  take depth, like number
+
+  case is-above(depth, 256)
+    back
+
+  sift value
+    case graft
+      take name
+      refs.push(name)
+    case hash
+      take list, name entries
+      walk entries
+        take entry
+        collect-graft-refs
+          bind value, entry.base
+          bind refs, refs
+          bind depth, add(depth, 1)
+    case list
+      take list, name items
+      walk items
+        take item
+        collect-graft-refs
+          bind value, item
+          bind refs, refs
+          bind depth, add(depth, 1)
+    miss
+      firm leaf, 0
+
+task record-host-budget-error, mark private
+  take state, like host-expand-budget
+  take code, like text
+  take message, like text
+  like host-value
+
+  case not(state.failed)
+    save state.failed, true
+    firm err, make-error-witness(code, message)
+    save state.error, make some, err
+
+  back make host-value.blank
+
+task expand-host-entries-bounded, mark private
+  take state, like host-expand-budget
+  take entries, like list, like host-entry
+  take depth, like number
+  like host-value
+
+  case state.failed
+    back make host-value.blank
+
+  case is-above(depth, state.policy.maximum-depth)
+    back
+      record-host-budget-error
+        bind state, state
+        bind code, 'normalize/depth-limit-exceeded'
+        bind message, 'role host anchor expansion exceeded maximum depth'
+
+  flex empty-list, like list, like host-entry
+    make list
+  flex accumulator, like host-value
+    make host-value.hash
+      bind list, empty-list
+
+  walk entries
+    take entry
+    case state.failed
+      back make host-value.blank
+
+    case is-minimum(state.steps-used, state.policy.maximum-steps)
+      back
+        record-host-budget-error
+          bind state, state
+          bind code, 'normalize/step-limit-exceeded'
+          bind message, 'role host normalization exceeded step budget'
+
+    save state.steps-used, add(state.steps-used, 1)
+
+    sift entry.base
+      case graft
+        take name, name anchor-name
+        case not(state.trees.has(anchor-name))
+          back
+            record-host-budget-error
+              bind state, state
+              bind code, 'normalize/missing-anchor'
+              bind message, 'fused anchor "{anchor-name}" is not declared'
+
+        firm anchor, state.trees.get(anchor-name)
+
+        sift anchor
+          case hash
+            take list, name anchor-entries
+            firm expanded-anchor
+              expand-host-entries-bounded
+                bind state, state
+                bind entries, anchor-entries
+                bind depth, add(depth, 1)
+
+            case state.failed
+              back make host-value.blank
+
+            firm merged
+              unify-host-values
+                bind left, accumulator
+                bind right, expanded-anchor
+                bind maximum-steps, subtract(state.policy.maximum-steps, state.steps-used)
+
+            save state.steps-used, add(state.steps-used, merged.steps-used)
+
+            case not(merged.okay)
+              back
+                record-host-budget-error
+                  bind state, state
+                  bind code, 'normalize/unify-conflict'
+                  bind message, 'conflict while lattice-merging fused anchor "{anchor-name}"'
+
+            save accumulator, merged.value
+
+          case list
+            back
+              record-host-budget-error
+                bind state, state
+                bind code, 'normalize/type-mismatch'
+                bind message, 'list anchor "{anchor-name}" cannot be fused into a record'
+
+      miss
+        firm expanded-value
+          expand-host-value-bounded
+            bind state, state
+            bind value, entry.base
+            bind depth, add(depth, 1)
+
+        case state.failed
+          back make host-value.blank
+
+        flex single-entry, like list, like host-entry
+          make list
+        single-entry.push
+          make host-entry
+            bind name, entry.name
+            bind base, expanded-value
+        firm single-hash
+          make host-value.hash
+            bind list, single-entry
+        firm merged
+          unify-host-values
+            bind left, accumulator
+            bind right, single-hash
+            bind maximum-steps, subtract(state.policy.maximum-steps, state.steps-used)
+
+        save state.steps-used, add(state.steps-used, merged.steps-used)
+
+        case not(merged.okay)
+          back
+            record-host-budget-error
+              bind state, state
+              bind code, 'normalize/unify-conflict'
+              bind message, 'conflict while unifying field "{entry.name}"'
+
+        save accumulator, merged.value
+
+  save state.output-nodes-used, add(state.output-nodes-used, 1)
+
+  case is-above(state.output-nodes-used, state.policy.maximum-output-nodes)
+    back
+      record-host-budget-error
+        bind state, state
+        bind code, 'normalize/output-node-limit-exceeded'
+        bind message, 'role host normalization exceeded maximum output node budget'
+
+  back accumulator
+
+task expand-host-value-bounded, mark private
+  take state, like host-expand-budget
+  take value, like host-value
+  take depth, like number
+  like host-value
+
+  case state.failed
+    back make host-value.blank
+
+  case is-above(depth, state.policy.maximum-depth)
+    back
+      record-host-budget-error
+        bind state, state
+        bind code, 'normalize/depth-limit-exceeded'
+        bind message, 'role host normalization exceeded maximum depth'
+
+  case is-minimum(state.steps-used, state.policy.maximum-steps)
+    back
+      record-host-budget-error
+        bind state, state
+        bind code, 'normalize/step-limit-exceeded'
+        bind message, 'role host normalization exceeded step budget'
+
+  save state.steps-used, add(state.steps-used, 1)
+
+  sift value
+    case hash
+      take list, name entries
+      back
+        expand-host-entries-bounded
+          bind state, state
+          bind entries, entries
+          bind depth, add(depth, 1)
+
+    case list
+      take list, name items
+      flex expanded-items, like list, like host-value
+        make list
+
+      walk items
+        take item
+        sift item
+          case graft
+            take name, name anchor-name
+            case not(state.trees.has(anchor-name))
+              back
+                record-host-budget-error
+                  bind state, state
+                  bind code, 'normalize/missing-anchor'
+                  bind message, 'fused anchor "{anchor-name}" is not declared'
+
+            firm anchor, state.trees.get(anchor-name)
+
+            sift anchor
+              case list
+                take list, name anchor-items
+                walk anchor-items
+                  take anchor-item
+                  firm expanded
+                    expand-host-value-bounded
+                      bind state, state
+                      bind value, anchor-item
+                      bind depth, add(depth, 1)
+
+                  case state.failed
+                    back make host-value.blank
+
+                  expanded-items.push(expanded)
+              case hash
+                back
+                  record-host-budget-error
+                    bind state, state
+                    bind code, 'normalize/type-mismatch'
+                    bind message, 'record anchor "{anchor-name}" cannot be fused into a list'
+          miss
+            firm expanded
+              expand-host-value-bounded
+                bind state, state
+                bind value, item
+                bind depth, add(depth, 1)
+
+            case state.failed
+              back make host-value.blank
+
+            expanded-items.push(expanded)
+
+      save state.output-nodes-used, add(state.output-nodes-used, 1)
+
+      case is-above(state.output-nodes-used, state.policy.maximum-output-nodes)
+        back
+          record-host-budget-error
+            bind state, state
+            bind code, 'normalize/output-node-limit-exceeded'
+            bind message, 'role host normalization exceeded maximum output node budget'
+
+      back
+        make host-value.list
+          bind list, expanded-items
+
+    case graft
+      take name, name anchor-name
+      back
+        record-host-budget-error
+          bind state, state
+          bind code, 'normalize/invalid-graft'
+          bind message, 'anchor "{anchor-name}" cannot be fused directly as a scalar value'
+
+    miss
+      save state.output-nodes-used, add(state.output-nodes-used, 1)
+
+      case is-above(state.output-nodes-used, state.policy.maximum-output-nodes)
+        back
+          record-host-budget-error
+            bind state, state
+            bind code, 'normalize/output-node-limit-exceeded'
+            bind message, 'role host normalization exceeded maximum output node budget'
+
+      back value
+
+# Bounded, statically cycle-checked anchor expansion and lattice
+# unification for a `role host` file.
+task normalize-host-file-total
+  take file, like host-file
+  take policy, like normalization-policy
+  like normalization-result
+
+  case or(is-maximum(policy.maximum-steps, 0), is-maximum(policy.maximum-depth, 0), is-maximum(policy.maximum-output-nodes, 0))
+    firm err
+      make-error-witness
+        bind code, 'normalize/invalid-policy'
+        bind message, 'normalization step, depth, and output node limits must be positive'
+
+    back
+      make normalization-result
+        bind okay, false
+        bind value, make host-value.blank
+        bind steps-used, 0
+        bind output-nodes-used, 0
+        bind error, make some, err
+
+  flex anchor-names, like list, like text
+    make list
+  flex adjacency
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk file.trees.keys()
+    take anchor-name
+    anchor-names.push(anchor-name)
+    firm anchor, file.trees.get(anchor-name)
+    flex raw-refs, like list, like text
+      make list
+
+    sift anchor
+      case hash
+        take list, name anchor-entries
+        walk anchor-entries
+          take entry
+          collect-graft-refs
+            bind value, entry.base
+            bind refs, raw-refs
+            bind depth, 0
+      case list
+        take list, name anchor-items
+        walk anchor-items
+          take item
+          collect-graft-refs
+            bind value, item
+            bind refs, raw-refs
+            bind depth, 0
+
+    flex known-refs, like list, like text
+      make list
+
+    walk raw-refs
+      take target
+      case file.trees.has(target)
+        known-refs.push(target)
+
+    adjacency.set(anchor-name, sort-unique-names(known-refs))
+
+  firm anchor-check
+    check-dependency-graph-acyclic
+      bind node-names, anchor-names
+      bind adjacency, adjacency
+      bind error-code, 'normalize/anchor-cycle'
+
+  case not(anchor-check.acyclic)
+    back
+      make normalization-result
+        bind okay, false
+        bind value, make host-value.blank
+        bind steps-used, 0
+        bind output-nodes-used, 0
+        bind error, anchor-check.error
+
+  firm no-error, like maybe, like normalization-error
+    make none
+  firm state
+    make host-expand-budget
+      bind policy, policy
+      bind trees, file.trees
+      bind steps-used, 0
+      bind output-nodes-used, 0
+      bind failed, false
+      bind error, no-error
+  firm value
+    expand-host-value-bounded
+      bind state, state
+      bind value, file.root
+      bind depth, 0
+
+  back
+    make normalization-result
+      bind okay, not(state.failed)
+      bind value, value
+      bind steps-used, state.steps-used
+      bind output-nodes-used, state.output-nodes-used
+      bind error, state.error

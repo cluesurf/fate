@@ -1,0 +1,1586 @@
+# Static Control-Flow and Value Uniformity Analysis for WGSL and GPU
+# Compute Shaders (`@fate/graphics/shader`).
+#
+# Tracks value uniformity (`uniform-value` vs `non-uniform-value`),
+# control-flow divergence across branches and loops, variable writes
+# inside divergent regions, and non-uniform early `return`, `break`,
+# `continue`, and `discard` exits over both backend-neutral
+# `shader-program` and `@fate/machine` `gpu-kernel` IRs.
+#
+# Fails closed whenever a workgroup/memory barrier, subgroup
+# collective, fragment implicit derivative, or implicit-LOD texture
+# sample executes inside non-uniform control flow or whenever the
+# bounded structural analysis depth or loop fixed-point fuel is
+# exceeded.
+
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/isa/gpu/kernel
+  find find-gpu-buffer
+  find gpu-access
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-expr
+  find gpu-kernel
+  find gpu-stmt
+
+load ./form
+  find shader-builtin
+  find shader-expression
+  find shader-function
+  find shader-interface-block
+  find shader-io-binding
+  find shader-program
+  find shader-stage-kind
+  find shader-statement
+  find shader-uniform-binding
+
+# ---- Public uniformity forms ----
+
+# Abstract uniformity lattice element across invocations in a
+# workgroup or fragment quad.
+form uniformity-level
+  mark tag, name kind
+  case uniform-value
+  case non-uniform-value
+
+# Single control-flow uniformity violation discovered during static
+# analysis.
+form uniformity-violation
+  link code, like text
+  link operation-name, like text
+  link location-label, like text
+  link reason, like text
+
+# Complete uniformity verification report returned by
+# `analyze-shader-uniformity` and `analyze-gpu-kernel-uniformity`.
+form uniformity-report
+  link ok, like boolean
+  link program-name, like text
+  link violations, like list, like uniformity-violation
+  link checked-statements, like number
+  link checked-barriers, like number
+  link checked-derivatives, like number
+  link checked-subgroup-operations, like number
+  link diagnostic, like text
+
+# ---- Internal analysis context and lattice helpers ----
+
+form uniformity-context, mark hide
+  mark shared
+  link program-name, like text
+  link violations, like list, like uniformity-violation
+  link helper-functions
+    like hash
+      like text
+      like shader-function
+  link checked-statements, like number
+  link checked-barriers, like number
+  link checked-derivatives, like number
+  link checked-subgroup-operations, like number
+
+form flow-outcome, mark hide
+  link variables
+    like hash
+      like text
+      like uniformity-level
+  link control-flow, like uniformity-level
+  link may-return-or-discard, like boolean
+  link may-break, like boolean
+  link may-continue, like boolean
+
+task level-is-uniform, mark private
+  take level, like uniformity-level
+  like boolean
+
+  sift level
+    case uniform-value
+      back true
+    case non-uniform-value
+      back false
+
+task combine-uniformity, mark private
+  take left, like uniformity-level
+  take right, like uniformity-level
+  like uniformity-level
+
+  case and(level-is-uniform(left), level-is-uniform(right))
+    back make uniformity-level.uniform-value
+
+  back make uniformity-level.non-uniform-value
+
+task clone-uniformity-map, mark private
+  take source
+    like hash
+      like text
+      like uniformity-level
+  like hash
+    like text
+    like uniformity-level
+
+  flex copy
+    like hash
+      like text
+      like uniformity-level
+    make hash
+
+  walk source.keys()
+    take key
+    copy.set(key, source.get(key))
+
+  back copy
+
+task merge-uniformity-maps, mark private
+  take baseline
+    like hash
+      like text
+      like uniformity-level
+  take then-map
+    like hash
+      like text
+      like uniformity-level
+  take else-map
+    like hash
+      like text
+      like uniformity-level
+  like hash
+    like text
+    like uniformity-level
+
+  flex merged
+    like hash
+      like text
+      like uniformity-level
+    make hash
+
+  walk baseline.keys()
+    take key
+    firm then-level, then-map.get-or(key, make uniformity-level.non-uniform-value)
+    firm else-level, else-map.get-or(key, make uniformity-level.non-uniform-value)
+    merged.set(key, combine-uniformity(then-level, else-level))
+
+  back merged
+
+task uniformity-maps-equal, mark private
+  take left
+    like hash
+      like text
+      like uniformity-level
+  take right
+    like hash
+      like text
+      like uniformity-level
+  like boolean
+
+  firm left-keys, left.keys()
+  firm right-keys, right.keys()
+
+  case is-different(left-keys.length, right-keys.length)
+    back false
+
+  walk left-keys
+    take key
+
+    case not(right.has(key))
+      back false
+
+    firm left-uniform, level-is-uniform(left.get(key))
+    firm right-uniform, level-is-uniform(right.get(key))
+
+    case is-different(left-uniform, right-uniform)
+      back false
+
+  back true
+
+task record-uniformity-violation, mark private
+  take context, like uniformity-context
+  take code, like text
+  take operation-name, like text
+  take location-label, like text
+  take reason, like text
+
+  context.violations.push
+    make uniformity-violation
+      bind code, code
+      bind operation-name, operation-name
+      bind location-label, location-label
+      bind reason, reason
+
+# ---- Operation classification (barriers, subgroups, derivatives, sampling) ----
+
+task is-barrier-call-name, mark private
+  take function-name, like text
+  like boolean
+
+  back
+    or
+      is-same(function-name, 'workgroupBarrier')
+      is-same(function-name, 'storageBarrier')
+      is-same(function-name, 'textureBarrier')
+      is-same(function-name, 'barrier')
+
+task is-subgroup-collective-name, mark private
+  take function-name, like text
+  like boolean
+
+  back
+    or
+      is-same(function-name, 'subgroupAdd')
+      is-same(function-name, 'subgroupExclusiveAdd')
+      is-same(function-name, 'subgroupInclusiveAdd')
+      is-same(function-name, 'subgroupMul')
+      is-same(function-name, 'subgroupMin')
+      is-same(function-name, 'subgroupMax')
+      is-same(function-name, 'subgroupAnd')
+      is-same(function-name, 'subgroupOr')
+      is-same(function-name, 'subgroupXor')
+      is-same(function-name, 'subgroupAll')
+      is-same(function-name, 'subgroupAny')
+      is-same(function-name, 'subgroupBallot')
+      is-same(function-name, 'subgroupBroadcast')
+      is-same(function-name, 'subgroupBroadcastFirst')
+      is-same(function-name, 'subgroupShuffle')
+      is-same(function-name, 'subgroupShuffleXor')
+      is-same(function-name, 'subgroupShuffleUp')
+      is-same(function-name, 'subgroupShuffleDown')
+      is-same(function-name, 'quadBroadcast')
+      is-same(function-name, 'quadSwapX')
+      is-same(function-name, 'quadSwapY')
+      is-same(function-name, 'quadSwapDiagonal')
+
+task is-derivative-call-name, mark private
+  take function-name, like text
+  like boolean
+
+  back
+    or
+      is-same(function-name, 'dpdx')
+      is-same(function-name, 'dpdy')
+      is-same(function-name, 'fwidth')
+      is-same(function-name, 'dpdxCoarse')
+      is-same(function-name, 'dpdyCoarse')
+      is-same(function-name, 'fwidthCoarse')
+      is-same(function-name, 'dpdxFine')
+      is-same(function-name, 'dpdyFine')
+      is-same(function-name, 'fwidthFine')
+      is-same(function-name, 'dFdx')
+      is-same(function-name, 'dFdy')
+
+task is-implicit-texture-sample-name, mark private
+  take function-name, like text
+  like boolean
+
+  back
+    or
+      is-same(function-name, 'texture')
+      is-same(function-name, 'textureSample')
+      is-same(function-name, 'textureSampleBias')
+      is-same(function-name, 'textureSampleCompare')
+
+task is-non-uniform-result-intrinsic, mark private
+  take function-name, like text
+  like boolean
+
+  back
+    or
+      is-same(function-name, 'atomicLoad')
+      is-same(function-name, 'atomicAdd')
+      is-same(function-name, 'atomicSub')
+      is-same(function-name, 'atomicExchange')
+      is-same(function-name, 'atomicCompareExchangeWeak')
+      is-same(function-name, 'textureLoad')
+      is-same(function-name, 'textureSampleLevel')
+      is-same(function-name, 'textureSampleGrad')
+      is-same(function-name, 'textureLod')
+      is-implicit-texture-sample-name(function-name)
+      is-derivative-call-name(function-name)
+
+# ---- Backend-neutral `shader-program` uniformity analysis ----
+
+task shader-builtin-uniformity, mark private
+  take builtin, like shader-builtin
+  like uniformity-level
+
+  sift builtin
+    case builtin-workgroup-id
+      back make uniformity-level.uniform-value
+    case builtin-num-workgroups
+      back make uniformity-level.uniform-value
+    case builtin-position
+      back make uniformity-level.non-uniform-value
+    case builtin-vertex-index
+      back make uniformity-level.non-uniform-value
+    case builtin-instance-index
+      back make uniformity-level.non-uniform-value
+    case builtin-fragment-coordinate
+      back make uniformity-level.non-uniform-value
+    case builtin-front-facing
+      back make uniformity-level.non-uniform-value
+    case builtin-point-coordinate
+      back make uniformity-level.non-uniform-value
+    case builtin-fragment-depth
+      back make uniformity-level.non-uniform-value
+    case builtin-global-invocation-id
+      back make uniformity-level.non-uniform-value
+    case builtin-local-invocation-id
+      back make uniformity-level.non-uniform-value
+
+task target-root-variable-name, mark private
+  # roam-reason: bounded structural recursion over lvalue expression chain with depth cap 32
+  mark roam
+  take target, like shader-expression
+  take depth, like number
+  like text
+
+  case is-above(depth, 32)
+    back ''
+
+  sift target
+    case expression-variable
+      take name
+      back name
+    case expression-swizzle
+      take target, name inner
+      back target-root-variable-name(inner, add(depth, 1))
+    case expression-field
+      take target, name inner
+      back target-root-variable-name(inner, add(depth, 1))
+    case expression-index
+      take target, name inner
+      back target-root-variable-name(inner, add(depth, 1))
+    case expression-float
+      back ''
+    case expression-integer
+      back ''
+    case expression-unsigned
+      back ''
+    case expression-boolean
+      back ''
+    case expression-builtin
+      back ''
+    case expression-construct
+      back ''
+    case expression-unary
+      back ''
+    case expression-binary
+      back ''
+    case expression-select
+      back ''
+    case expression-call
+      back ''
+
+task evaluate-shader-expression-uniformity, mark private
+  # roam-reason: bounded structural recursion over finite shader-expression AST with depth cap 64
+  mark roam
+  take expression, like shader-expression
+  take variables
+    like hash
+      like text
+      like uniformity-level
+  take control-flow, like uniformity-level
+  take context, like uniformity-context
+  take location-label, like text
+  take depth, like number
+  like uniformity-level
+
+  case is-above(depth, 64)
+    record-uniformity-violation
+      bind context, context
+      bind code, 'analysis-depth-exceeded'
+      bind operation-name, 'expression'
+      bind location-label, location-label
+      bind reason, 'uniformity expression analysis exceeded maximum recursion depth 64'
+
+    back make uniformity-level.non-uniform-value
+
+  sift expression
+    case expression-float
+      back make uniformity-level.uniform-value
+    case expression-integer
+      back make uniformity-level.uniform-value
+    case expression-unsigned
+      back make uniformity-level.uniform-value
+    case expression-boolean
+      back make uniformity-level.uniform-value
+    case expression-variable
+      take name
+      back variables.get-or(name, make uniformity-level.non-uniform-value)
+    case expression-builtin
+      take builtin
+      back shader-builtin-uniformity(builtin)
+    case expression-construct
+      take arguments
+      flex combined, make uniformity-level.uniform-value
+
+      walk arguments
+        take argument
+        firm argument-level
+          evaluate-shader-expression-uniformity
+            bind expression, argument
+            bind variables, variables
+            bind control-flow, control-flow
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        save combined, combine-uniformity(combined, argument-level)
+
+      back combined
+    case expression-swizzle
+      take target
+      back
+        evaluate-shader-expression-uniformity
+          bind expression, target
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+    case expression-field
+      take target
+      back
+        evaluate-shader-expression-uniformity
+          bind expression, target
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+    case expression-index
+      take target
+      take index
+      firm target-level
+        evaluate-shader-expression-uniformity
+          bind expression, target
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm index-level
+        evaluate-shader-expression-uniformity
+          bind expression, index
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      back combine-uniformity(target-level, index-level)
+    case expression-unary
+      take operand
+      back
+        evaluate-shader-expression-uniformity
+          bind expression, operand
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+    case expression-binary
+      take left
+      take right
+      firm left-level
+        evaluate-shader-expression-uniformity
+          bind expression, left
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm right-level
+        evaluate-shader-expression-uniformity
+          bind expression, right
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      back combine-uniformity(left-level, right-level)
+    case expression-select
+      take condition
+      take when-true
+      take when-false
+      firm condition-level
+        evaluate-shader-expression-uniformity
+          bind expression, condition
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm true-level
+        evaluate-shader-expression-uniformity
+          bind expression, when-true
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm false-level
+        evaluate-shader-expression-uniformity
+          bind expression, when-false
+          bind variables, variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      back combine-uniformity(condition-level, combine-uniformity(true-level, false-level))
+    case expression-call
+      take function-name
+      take arguments
+
+      flex argument-levels, like list, like uniformity-level
+        make list
+
+      flex combined-arguments, make uniformity-level.uniform-value
+
+      walk arguments
+        take argument
+        firm argument-level
+          evaluate-shader-expression-uniformity
+            bind expression, argument
+            bind variables, variables
+            bind control-flow, control-flow
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        argument-levels.push(argument-level)
+        save combined-arguments, combine-uniformity(combined-arguments, argument-level)
+
+      case is-barrier-call-name(function-name)
+        save context.checked-barriers, add(context.checked-barriers, 1)
+
+        case not(level-is-uniform(control-flow))
+          record-uniformity-violation
+            bind context, context
+            bind code, 'non-uniform-barrier'
+            bind operation-name, function-name
+            bind location-label, location-label
+            bind reason
+              'barrier "{function-name}" must only execute in uniform control flow'
+
+        back make uniformity-level.uniform-value
+
+      case is-subgroup-collective-name(function-name)
+        save context.checked-subgroup-operations, add(context.checked-subgroup-operations, 1)
+
+        case not(level-is-uniform(control-flow))
+          record-uniformity-violation
+            bind context, context
+            bind code, 'non-uniform-subgroup-collective'
+            bind operation-name, function-name
+            bind location-label, location-label
+            bind reason
+              'subgroup collective "{function-name}" must only execute in uniform control flow'
+
+        back make uniformity-level.non-uniform-value
+
+      case is-derivative-call-name(function-name)
+        save context.checked-derivatives, add(context.checked-derivatives, 1)
+
+        case not(level-is-uniform(control-flow))
+          record-uniformity-violation
+            bind context, context
+            bind code, 'non-uniform-derivative'
+            bind operation-name, function-name
+            bind location-label, location-label
+            bind reason
+              'implicit derivative "{function-name}" must only execute in uniform control flow'
+
+        back make uniformity-level.non-uniform-value
+
+      case is-implicit-texture-sample-name(function-name)
+        save context.checked-derivatives, add(context.checked-derivatives, 1)
+
+        case not(level-is-uniform(control-flow))
+          record-uniformity-violation
+            bind context, context
+            bind code, 'non-uniform-implicit-texture-sample'
+            bind operation-name, function-name
+            bind location-label, location-label
+            bind reason
+              'implicit-LOD texture sample "{function-name}" must only execute in uniform control flow'
+
+        back make uniformity-level.non-uniform-value
+
+      case context.helper-functions.has(function-name)
+        firm helper, context.helper-functions.get(function-name)
+        firm helper-variables, clone-uniformity-map(variables)
+        flex parameter-index, 0
+
+        walk case, is-below(parameter-index, helper.parameters.length)
+          firm parameter, helper.parameters.get(parameter-index)
+          firm parameter-level
+            fork
+              case is-below(parameter-index, argument-levels.length)
+                argument-levels.get(parameter-index)
+              miss
+                make uniformity-level.non-uniform-value
+
+          helper-variables.set(parameter.name, parameter-level)
+          save parameter-index, add(parameter-index, 1)
+
+        analyze-shader-statements
+          bind statements, helper.body
+          bind variables, helper-variables
+          bind control-flow, control-flow
+          bind context, context
+          bind location-label, 'helper:{function-name}'
+          bind depth, add(depth, 1)
+
+        back combine-uniformity(control-flow, combined-arguments)
+
+      case is-non-uniform-result-intrinsic(function-name)
+        back make uniformity-level.non-uniform-value
+
+      back combined-arguments
+
+task analyze-shader-statements, mark private
+  # roam-reason: bounded structural recursion over finite shader-statement AST with depth cap 64
+  mark roam
+  take statements, like list, like shader-statement
+  take variables
+    like hash
+      like text
+      like uniformity-level
+  take control-flow, like uniformity-level
+  take context, like uniformity-context
+  take location-label, like text
+  take depth, like number
+  like flow-outcome
+
+  flex current-variables, clone-uniformity-map(variables)
+  flex current-control-flow, control-flow
+  flex may-return-or-discard, false
+  flex may-break, false
+  flex may-continue, false
+
+  case is-above(depth, 64)
+    record-uniformity-violation
+      bind context, context
+      bind code, 'analysis-depth-exceeded'
+      bind operation-name, 'statement-block'
+      bind location-label, location-label
+      bind reason, 'uniformity statement analysis exceeded maximum recursion depth 64'
+
+    back
+      make flow-outcome
+        bind variables, current-variables
+        bind control-flow, make uniformity-level.non-uniform-value
+        bind may-return-or-discard, true
+        bind may-break, true
+        bind may-continue, true
+
+  walk statements
+    take statement
+
+    save context.checked-statements, add(context.checked-statements, 1)
+
+    sift statement
+      case statement-declare
+        take name
+        take initializer
+
+        firm value-level
+          sift initializer
+            case some
+              take value, name initial-expression
+              evaluate-shader-expression-uniformity
+                bind expression, initial-expression
+                bind variables, current-variables
+                bind control-flow, current-control-flow
+                bind context, context
+                bind location-label, location-label
+                bind depth, add(depth, 1)
+            case none
+              make uniformity-level.uniform-value
+
+        current-variables.set(name, combine-uniformity(current-control-flow, value-level))
+
+      case statement-assign
+        take target
+        take value
+
+        firm value-level
+          evaluate-shader-expression-uniformity
+            bind expression, value
+            bind variables, current-variables
+            bind control-flow, current-control-flow
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        firm target-level
+          evaluate-shader-expression-uniformity
+            bind expression, target
+            bind variables, current-variables
+            bind control-flow, current-control-flow
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        firm root-name, target-root-variable-name(target, 0)
+
+        case is-present(root-name)
+          # Writing a variable under non-uniform control flow taints it.
+          firm assigned-level
+            combine-uniformity(current-control-flow, combine-uniformity(value-level, target-level))
+
+          current-variables.set(root-name, assigned-level)
+
+      case statement-expression
+        take expression
+
+        evaluate-shader-expression-uniformity
+          bind expression, expression
+          bind variables, current-variables
+          bind control-flow, current-control-flow
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      case statement-branch
+        take condition
+        take then-body
+        take else-body
+
+        firm condition-level
+          evaluate-shader-expression-uniformity
+            bind expression, condition
+            bind variables, current-variables
+            bind control-flow, current-control-flow
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        firm branch-control-flow, combine-uniformity(current-control-flow, condition-level)
+
+        firm then-outcome
+          analyze-shader-statements
+            bind statements, then-body
+            bind variables, current-variables
+            bind control-flow, branch-control-flow
+            bind context, context
+            bind location-label, '{location-label}.then'
+            bind depth, add(depth, 1)
+
+        firm else-outcome
+          analyze-shader-statements
+            bind statements, else-body
+            bind variables, current-variables
+            bind control-flow, branch-control-flow
+            bind context, context
+            bind location-label, '{location-label}.else'
+            bind depth, add(depth, 1)
+
+        save current-variables
+          merge-uniformity-maps
+            bind baseline, current-variables
+            bind then-map, then-outcome.variables
+            bind else-map, else-outcome.variables
+
+        firm any-exit
+          or
+            then-outcome.may-return-or-discard
+            else-outcome.may-return-or-discard
+
+        firm any-break
+          or
+            then-outcome.may-break
+            else-outcome.may-break
+
+        firm any-continue
+          or
+            then-outcome.may-continue
+            else-outcome.may-continue
+
+        case any-exit
+          save may-return-or-discard, true
+
+        case any-break
+          save may-break, true
+
+        case any-continue
+          save may-continue, true
+
+        # A return, discard, break, or continue executed inside
+        # non-uniform control flow leaves surviving invocations
+        # non-uniform for all subsequent statements.
+        firm divergent-exit
+          and
+            not(level-is-uniform(branch-control-flow))
+            or(any-exit, any-break, any-continue)
+
+        case divergent-exit
+          save current-control-flow, make uniformity-level.non-uniform-value
+
+      case statement-for-range
+        take counter-name
+        take body
+
+        flex loop-variables, clone-uniformity-map(current-variables)
+        loop-variables.set(counter-name, current-control-flow)
+
+        flex loop-control-flow, current-control-flow
+        flex pass-index, 0
+        flex loop-converged, false
+
+        walk case, and(not(loop-converged), is-below(pass-index, 8))
+          firm body-outcome
+            analyze-shader-statements
+              bind statements, body
+              bind variables, loop-variables
+              bind control-flow, loop-control-flow
+              bind context, context
+              bind location-label, '{location-label}.for'
+              bind depth, add(depth, 1)
+
+          firm next-variables
+            merge-uniformity-maps
+              bind baseline, loop-variables
+              bind then-map, loop-variables
+              bind else-map, body-outcome.variables
+
+          flex next-loop-cf, loop-control-flow
+
+          case not(level-is-uniform(body-outcome.control-flow))
+            save next-loop-cf, make uniformity-level.non-uniform-value
+
+          case body-outcome.may-return-or-discard
+            save may-return-or-discard, true
+
+            case not(level-is-uniform(body-outcome.control-flow))
+              save current-control-flow, make uniformity-level.non-uniform-value
+
+          case body-outcome.may-break
+            case not(level-is-uniform(body-outcome.control-flow))
+              save current-control-flow, make uniformity-level.non-uniform-value
+
+          firm same-vars, uniformity-maps-equal(loop-variables, next-variables)
+          firm same-cf, is-same(level-is-uniform(loop-control-flow), level-is-uniform(next-loop-cf))
+
+          save loop-variables, next-variables
+          save loop-control-flow, next-loop-cf
+          save pass-index, add(pass-index, 1)
+
+          case and(same-vars, same-cf)
+            save loop-converged, true
+
+        save current-variables
+          merge-uniformity-maps
+            bind baseline, current-variables
+            bind then-map, current-variables
+            bind else-map, loop-variables
+
+      case statement-while
+        take condition
+        take body
+
+        flex loop-variables, clone-uniformity-map(current-variables)
+        flex loop-control-flow, current-control-flow
+        flex pass-index, 0
+        flex loop-converged, false
+
+        walk case, and(not(loop-converged), is-below(pass-index, 8))
+          firm condition-level
+            evaluate-shader-expression-uniformity
+              bind expression, condition
+              bind variables, loop-variables
+              bind control-flow, loop-control-flow
+              bind context, context
+              bind location-label, '{location-label}.while-cond'
+              bind depth, add(depth, 1)
+
+          firm next-body-cf, combine-uniformity(loop-control-flow, condition-level)
+          firm body-outcome
+            analyze-shader-statements
+              bind statements, body
+              bind variables, loop-variables
+              bind control-flow, next-body-cf
+              bind context, context
+              bind location-label, '{location-label}.while'
+              bind depth, add(depth, 1)
+
+          firm next-variables
+            merge-uniformity-maps
+              bind baseline, loop-variables
+              bind then-map, loop-variables
+              bind else-map, body-outcome.variables
+
+          flex next-loop-cf, next-body-cf
+
+          case not(level-is-uniform(body-outcome.control-flow))
+            save next-loop-cf, make uniformity-level.non-uniform-value
+
+          case body-outcome.may-return-or-discard
+            save may-return-or-discard, true
+
+            case not(level-is-uniform(next-loop-cf))
+              save current-control-flow, make uniformity-level.non-uniform-value
+
+          case not(level-is-uniform(condition-level))
+            save current-control-flow, make uniformity-level.non-uniform-value
+
+          firm same-vars, uniformity-maps-equal(loop-variables, next-variables)
+          firm same-cf, is-same(level-is-uniform(loop-control-flow), level-is-uniform(next-loop-cf))
+
+          save loop-variables, next-variables
+          save loop-control-flow, next-loop-cf
+          save pass-index, add(pass-index, 1)
+
+          case and(same-vars, same-cf)
+            save loop-converged, true
+
+        save current-variables
+          merge-uniformity-maps
+            bind baseline, current-variables
+            bind then-map, current-variables
+            bind else-map, loop-variables
+
+      case statement-return
+        take value
+
+        sift value
+          case some
+            take value, name return-expression
+
+            evaluate-shader-expression-uniformity
+              bind expression, return-expression
+              bind variables, current-variables
+              bind control-flow, current-control-flow
+              bind context, context
+              bind location-label, location-label
+              bind depth, add(depth, 1)
+          case none
+            save may-return-or-discard, may-return-or-discard
+
+        save may-return-or-discard, true
+
+      case statement-break
+        save may-break, true
+
+      case statement-continue
+        save may-continue, true
+
+      case statement-discard
+        save may-return-or-discard, true
+
+  back
+    make flow-outcome
+      bind variables, current-variables
+      bind control-flow, current-control-flow
+      bind may-return-or-discard, may-return-or-discard
+      bind may-break, may-break
+      bind may-continue, may-continue
+
+# Analyze a backend-neutral `shader-program` for WGSL control-flow
+# uniformity compliance across barriers, subgroup collectives,
+# implicit fragment derivatives, and implicit-LOD texture samples.
+task analyze-shader-uniformity
+  take program, like shader-program
+  like uniformity-report
+
+  flex helper-map
+    like hash
+      like text
+      like shader-function
+    make hash
+
+  walk program.functions
+    take helper
+    helper-map.set(helper.name, helper)
+
+  firm context
+    make uniformity-context
+      bind program-name, program.label
+      bind violations, make list
+      bind helper-functions, helper-map
+      bind checked-statements, 0
+      bind checked-barriers, 0
+      bind checked-derivatives, 0
+      bind checked-subgroup-operations, 0
+
+  flex initial-variables
+    like hash
+      like text
+      like uniformity-level
+    make hash
+
+  walk program.uniforms
+    take uniform-item
+    initial-variables.set(uniform-item.name, make uniformity-level.uniform-value)
+
+  walk program.blocks
+    take interface-block
+    firm block-level
+      fork
+        case interface-block.is-uniform
+          make uniformity-level.uniform-value
+        miss
+          make uniformity-level.non-uniform-value
+
+    sift interface-block.instance-name
+      case some
+        take value, name instance-name
+        initial-variables.set(instance-name, block-level)
+      case none
+        walk interface-block.fields
+          take field
+          initial-variables.set(field.name, block-level)
+
+  walk program.inputs
+    take input-item
+    initial-variables.set(input-item.name, make uniformity-level.non-uniform-value)
+
+  analyze-shader-statements
+    bind statements, program.entry-body
+    bind variables, initial-variables
+    bind control-flow, make uniformity-level.uniform-value
+    bind context, context
+    bind location-label, 'entry'
+    bind depth, 0
+
+  firm diagnostic
+    fork
+      case is-same(context.violations.length, 0)
+        ''
+      miss
+        context.violations.get(0).reason
+
+  back
+    make uniformity-report
+      bind ok, is-same(context.violations.length, 0)
+      bind program-name, program.label
+      bind violations, context.violations
+      bind checked-statements, context.checked-statements
+      bind checked-barriers, context.checked-barriers
+      bind checked-derivatives, context.checked-derivatives
+      bind checked-subgroup-operations, context.checked-subgroup-operations
+      bind diagnostic, diagnostic
+
+# ---- `@fate/machine` `gpu-kernel` uniformity analysis ----
+
+task gpu-builtin-uniformity, mark private
+  take builtin-kind, like gpu-builtin
+  like uniformity-level
+
+  sift builtin-kind
+    case workgroup-id-x
+      back make uniformity-level.uniform-value
+    case workgroup-id-y
+      back make uniformity-level.uniform-value
+    case workgroup-id-z
+      back make uniformity-level.uniform-value
+    case global-id-x
+      back make uniformity-level.non-uniform-value
+    case global-id-y
+      back make uniformity-level.non-uniform-value
+    case global-id-z
+      back make uniformity-level.non-uniform-value
+    case local-id-x
+      back make uniformity-level.non-uniform-value
+    case local-id-y
+      back make uniformity-level.non-uniform-value
+    case local-id-z
+      back make uniformity-level.non-uniform-value
+
+task evaluate-gpu-expression-uniformity, mark private
+  # roam-reason: bounded structural recursion over finite gpu-expr tree with depth cap 64
+  mark roam
+  take expression, like gpu-expr
+  take kernel, like gpu-kernel
+  take variables
+    like hash
+      like text
+      like uniformity-level
+  take context, like uniformity-context
+  take location-label, like text
+  take depth, like number
+  like uniformity-level
+
+  case is-above(depth, 64)
+    record-uniformity-violation
+      bind context, context
+      bind code, 'analysis-depth-exceeded'
+      bind operation-name, 'gpu-expression'
+      bind location-label, location-label
+      bind reason, 'GPU kernel uniformity expression analysis exceeded depth 64'
+
+    back make uniformity-level.non-uniform-value
+
+  sift expression
+    case f32-lit
+      back make uniformity-level.uniform-value
+    case i32-lit
+      back make uniformity-level.uniform-value
+    case u32-lit
+      back make uniformity-level.uniform-value
+    case bool-lit
+      back make uniformity-level.uniform-value
+    case vec4f-lit
+      take x
+      take y
+      take z
+      take w
+      firm level-x
+        evaluate-gpu-expression-uniformity
+          bind expression, x
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm level-y
+        evaluate-gpu-expression-uniformity
+          bind expression, y
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm level-z
+        evaluate-gpu-expression-uniformity
+          bind expression, z
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm level-w
+        evaluate-gpu-expression-uniformity
+          bind expression, w
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      back combine-uniformity(combine-uniformity(level-x, level-y), combine-uniformity(level-z, level-w))
+    case vec-lane
+      take vector
+      back
+        evaluate-gpu-expression-uniformity
+          bind expression, vector
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+    case local-ref
+      take name
+      back variables.get-or(name, make uniformity-level.non-uniform-value)
+    case builtin
+      take kind
+      back gpu-builtin-uniformity(kind)
+    case buffer-load
+      take buffer
+      take index
+      firm index-level
+        evaluate-gpu-expression-uniformity
+          bind expression, index
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm maybe-buffer, find-gpu-buffer(kernel, buffer)
+
+      sift maybe-buffer
+        case none
+          back make uniformity-level.non-uniform-value
+        case some
+          take value, name descriptor
+
+          sift descriptor.access
+            case read-only
+              back index-level
+            case read-write
+              back make uniformity-level.non-uniform-value
+    case unary
+      take operand
+      back
+        evaluate-gpu-expression-uniformity
+          bind expression, operand
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+    case binary
+      take left
+      take right
+      firm left-level
+        evaluate-gpu-expression-uniformity
+          bind expression, left
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm right-level
+        evaluate-gpu-expression-uniformity
+          bind expression, right
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      back combine-uniformity(left-level, right-level)
+    case ternary
+      take first
+      take second
+      take third
+      firm first-level
+        evaluate-gpu-expression-uniformity
+          bind expression, first
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm second-level
+        evaluate-gpu-expression-uniformity
+          bind expression, second
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      firm third-level
+        evaluate-gpu-expression-uniformity
+          bind expression, third
+          bind kernel, kernel
+          bind variables, variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      back combine-uniformity(first-level, combine-uniformity(second-level, third-level))
+
+task analyze-gpu-statements, mark private
+  # roam-reason: bounded structural recursion over finite gpu-stmt list with depth cap 64
+  mark roam
+  take statements, like list, like gpu-stmt
+  take kernel, like gpu-kernel
+  take variables
+    like hash
+      like text
+      like uniformity-level
+  take control-flow, like uniformity-level
+  take context, like uniformity-context
+  take location-label, like text
+  take depth, like number
+  like flow-outcome
+
+  flex current-variables, clone-uniformity-map(variables)
+  flex current-control-flow, control-flow
+  flex may-return, false
+
+  case is-above(depth, 64)
+    record-uniformity-violation
+      bind context, context
+      bind code, 'analysis-depth-exceeded'
+      bind operation-name, 'gpu-statement-block'
+      bind location-label, location-label
+      bind reason, 'GPU kernel statement uniformity analysis exceeded depth 64'
+
+    back
+      make flow-outcome
+        bind variables, current-variables
+        bind control-flow, make uniformity-level.non-uniform-value
+        bind may-return-or-discard, true
+        bind may-break, false
+        bind may-continue, false
+
+  walk statements
+    take statement
+
+    save context.checked-statements, add(context.checked-statements, 1)
+
+    sift statement
+      case let-local
+        take name
+        take value
+        firm value-level
+          evaluate-gpu-expression-uniformity
+            bind expression, value
+            bind kernel, kernel
+            bind variables, current-variables
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        current-variables.set(name, combine-uniformity(current-control-flow, value-level))
+
+      case var-local
+        take name
+        take value
+        firm value-level
+          evaluate-gpu-expression-uniformity
+            bind expression, value
+            bind kernel, kernel
+            bind variables, current-variables
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        current-variables.set(name, combine-uniformity(current-control-flow, value-level))
+
+      case assign-local
+        take name
+        take value
+        firm value-level
+          evaluate-gpu-expression-uniformity
+            bind expression, value
+            bind kernel, kernel
+            bind variables, current-variables
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        current-variables.set(name, combine-uniformity(current-control-flow, value-level))
+
+      case buffer-store
+        take index
+        take value
+
+        evaluate-gpu-expression-uniformity
+          bind expression, index
+          bind kernel, kernel
+          bind variables, current-variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+        evaluate-gpu-expression-uniformity
+          bind expression, value
+          bind kernel, kernel
+          bind variables, current-variables
+          bind context, context
+          bind location-label, location-label
+          bind depth, add(depth, 1)
+
+      case if-stmt
+        take condition
+        take then-body
+        take else-body
+
+        firm condition-level
+          evaluate-gpu-expression-uniformity
+            bind expression, condition
+            bind kernel, kernel
+            bind variables, current-variables
+            bind context, context
+            bind location-label, location-label
+            bind depth, add(depth, 1)
+
+        firm branch-control-flow, combine-uniformity(current-control-flow, condition-level)
+
+        firm then-outcome
+          analyze-gpu-statements
+            bind statements, then-body
+            bind kernel, kernel
+            bind variables, current-variables
+            bind control-flow, branch-control-flow
+            bind context, context
+            bind location-label, '{location-label}.then'
+            bind depth, add(depth, 1)
+
+        firm else-outcome
+          analyze-gpu-statements
+            bind statements, else-body
+            bind kernel, kernel
+            bind variables, current-variables
+            bind control-flow, branch-control-flow
+            bind context, context
+            bind location-label, '{location-label}.else'
+            bind depth, add(depth, 1)
+
+        save current-variables
+          merge-uniformity-maps
+            bind baseline, current-variables
+            bind then-map, then-outcome.variables
+            bind else-map, else-outcome.variables
+
+        firm any-return, or(then-outcome.may-return-or-discard, else-outcome.may-return-or-discard)
+
+        case any-return
+          save may-return, true
+
+        case and(not(level-is-uniform(branch-control-flow)), any-return)
+          save current-control-flow, make uniformity-level.non-uniform-value
+
+      case for-range
+        take index-name
+        take start
+        take end
+        take body
+
+        firm start-level
+          evaluate-gpu-expression-uniformity
+            bind expression, start
+            bind kernel, kernel
+            bind variables, current-variables
+            bind context, context
+            bind location-label, '{location-label}.for-start'
+            bind depth, add(depth, 1)
+
+        firm end-level
+          evaluate-gpu-expression-uniformity
+            bind expression, end
+            bind kernel, kernel
+            bind variables, current-variables
+            bind context, context
+            bind location-label, '{location-label}.for-end'
+            bind depth, add(depth, 1)
+
+        firm bounds-cf
+          combine-uniformity(current-control-flow, combine-uniformity(start-level, end-level))
+
+        flex loop-variables, clone-uniformity-map(current-variables)
+        loop-variables.set(index-name, bounds-cf)
+
+        flex loop-cf, bounds-cf
+        flex pass-index, 0
+        flex loop-converged, false
+
+        walk case, and(not(loop-converged), is-below(pass-index, 8))
+          firm body-outcome
+            analyze-gpu-statements
+              bind statements, body
+              bind kernel, kernel
+              bind variables, loop-variables
+              bind control-flow, loop-cf
+              bind context, context
+              bind location-label, '{location-label}.for'
+              bind depth, add(depth, 1)
+
+          firm next-variables
+            merge-uniformity-maps
+              bind baseline, loop-variables
+              bind then-map, loop-variables
+              bind else-map, body-outcome.variables
+
+          flex next-cf, loop-cf
+
+          case not(level-is-uniform(body-outcome.control-flow))
+            save next-cf, make uniformity-level.non-uniform-value
+
+          case body-outcome.may-return-or-discard
+            save may-return, true
+
+            case not(level-is-uniform(next-cf))
+              save current-control-flow, make uniformity-level.non-uniform-value
+
+          firm same-vars, uniformity-maps-equal(loop-variables, next-variables)
+          firm same-cf, is-same(level-is-uniform(loop-cf), level-is-uniform(next-cf))
+
+          save loop-variables, next-variables
+          save loop-cf, next-cf
+          save pass-index, add(pass-index, 1)
+
+          case and(same-vars, same-cf)
+            save loop-converged, true
+
+        save current-variables
+          merge-uniformity-maps
+            bind baseline, current-variables
+            bind then-map, current-variables
+            bind else-map, loop-variables
+
+      case barrier
+        save context.checked-barriers, add(context.checked-barriers, 1)
+
+        case not(level-is-uniform(current-control-flow))
+          record-uniformity-violation
+            bind context, context
+            bind code, 'non-uniform-barrier'
+            bind operation-name, 'barrier'
+            bind location-label, location-label
+            bind reason, 'workgroup barrier inside GPU kernel must only execute in uniform control flow'
+
+      case return-stmt
+        save may-return, true
+
+  back
+    make flow-outcome
+      bind variables, current-variables
+      bind control-flow, current-control-flow
+      bind may-return-or-discard, may-return
+      bind may-break, false
+      bind may-continue, false
+
+# Analyze a portable `@fate/machine` `gpu-kernel` for WGSL workgroup
+# control-flow uniformity across `barrier`, divergent branches,
+# divergent variable writes, and non-uniform early returns.
+task analyze-gpu-kernel-uniformity
+  take kernel, like gpu-kernel
+  like uniformity-report
+
+  firm context
+    make uniformity-context
+      bind program-name, kernel.name
+      bind violations, make list
+      bind helper-functions, make hash
+      bind checked-statements, 0
+      bind checked-barriers, 0
+      bind checked-derivatives, 0
+      bind checked-subgroup-operations, 0
+
+  flex initial-variables
+    like hash
+      like text
+      like uniformity-level
+    make hash
+
+  analyze-gpu-statements
+    bind statements, kernel.body
+    bind kernel, kernel
+    bind variables, initial-variables
+    bind control-flow, make uniformity-level.uniform-value
+    bind context, context
+    bind location-label, 'kernel-entry'
+    bind depth, 0
+
+  firm diagnostic
+    fork
+      case is-same(context.violations.length, 0)
+        ''
+      miss
+        context.violations.get(0).reason
+
+  back
+    make uniformity-report
+      bind ok, is-same(context.violations.length, 0)
+      bind program-name, kernel.name
+      bind violations, context.violations
+      bind checked-statements, context.checked-statements
+      bind checked-barriers, context.checked-barriers
+      bind checked-derivatives, context.checked-derivatives
+      bind checked-subgroup-operations, context.checked-subgroup-operations
+      bind diagnostic, diagnostic

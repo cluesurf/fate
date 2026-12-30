@@ -1,0 +1,335 @@
+# Live regression tests for multi-layer async HTTP middleware
+# composition (`compose-middleware`), verifying onion ordering,
+# short-circuiting, empty stacks, and deep 10-layer chains under
+# `--merged` Node codegen.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find unwrap-or
+
+load @fate/network/http/http
+  find request
+  find response
+  find set-header
+
+load @fate/network/http/middleware
+  find compose-middleware
+  find http-middleware
+
+form trace-log, mark shared
+  link entries, like list text
+
+task make-trace-log
+  like trace-log
+
+  flex items, like list text
+    make list
+
+  back
+    make trace-log
+      bind entries, items
+
+task make-recording-middleware
+  take label, like text
+  take trace, like trace-log
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-recording, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take downstream-request, like request
+              like response
+          like response
+
+          trace.entries.push('{label}-in')
+
+          firm downstream, next(incoming, wait true)
+
+          trace.entries.push('{label}-out')
+
+          back
+            set-header
+              bind res, downstream
+              bind name, 'x-layer-{label}'
+              bind value, 'seen'
+
+task make-short-circuit-middleware
+  take label, like text
+  take trace, like trace-log
+  take status-code, like number
+  take reply-body, like text
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-short-circuit, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take downstream-request, like request
+              like response
+          like response
+
+          incoming
+          next
+          trace.entries.push('{label}-short')
+
+          back
+            make response
+              bind status, status-code
+              bind body, reply-body
+
+test 'compose-middleware executes 3-layer chain in exact onion order'
+  firm trace, make-trace-log()
+
+  firm stack, like list http-middleware
+    make list
+      make-recording-middleware('m1', trace)
+      make-recording-middleware('m2', trace)
+      make-recording-middleware('m3', trace)
+
+  firm composed
+    compose-middleware
+      bind middlewares, stack
+      bind handler
+        task base-handler, mark async
+          take incoming, like request
+          like response
+
+          trace.entries.push('handler')
+
+          back
+            make response
+              bind status, 200
+              bind body, 'ok:{incoming.path}'
+
+  firm incoming-request
+    make request
+      bind method, 'GET'
+      bind path, '/onion'
+      bind body, ''
+
+  firm answered, composed(incoming-request, wait true)
+
+  want is-same(answered.status, 200)
+  want is-same(answered.body, 'ok:/onion')
+  want is-same(unwrap-or(answered.header('x-layer-m1'), ''), 'seen')
+  want is-same(unwrap-or(answered.header('x-layer-m2'), ''), 'seen')
+  want is-same(unwrap-or(answered.header('x-layer-m3'), ''), 'seen')
+  want is-same(trace.entries.length, 7)
+  want is-same(trace.entries.get(0), 'm1-in')
+  want is-same(trace.entries.get(1), 'm2-in')
+  want is-same(trace.entries.get(2), 'm3-in')
+  want is-same(trace.entries.get(3), 'handler')
+  want is-same(trace.entries.get(4), 'm3-out')
+  want is-same(trace.entries.get(5), 'm2-out')
+  want is-same(trace.entries.get(6), 'm1-out')
+
+test 'compose-middleware short-circuit skips inner layers and base handler'
+  firm trace, make-trace-log()
+
+  firm stack, like list http-middleware
+    make list
+      make-recording-middleware('m1', trace)
+      make-short-circuit-middleware
+        bind label, 'm2'
+        bind trace
+        bind status-code, 403
+        bind reply-body, 'blocked'
+      make-recording-middleware('m3', trace)
+
+  firm composed
+    compose-middleware
+      bind middlewares, stack
+      bind handler
+        task forbidden-handler, mark async
+          take incoming, like request
+          like response
+
+          incoming
+          trace.entries.push('handler')
+
+          back
+            make response
+              bind status, 200
+              bind body, 'should-not-run'
+
+  firm incoming-request
+    make request
+      bind method, 'POST'
+      bind path, '/secret'
+      bind body, ''
+
+  firm answered, composed(incoming-request, wait true)
+
+  want is-same(answered.status, 403)
+  want is-same(answered.body, 'blocked')
+  want is-same(unwrap-or(answered.header('x-layer-m1'), ''), 'seen')
+  want is-absent(unwrap-or(answered.header('x-layer-m3'), ''))
+  want is-same(trace.entries.length, 3)
+  want is-same(trace.entries.get(0), 'm1-in')
+  want is-same(trace.entries.get(1), 'm2-short')
+  want is-same(trace.entries.get(2), 'm1-out')
+
+test 'compose-middleware calls base handler directly when stack is empty'
+  firm trace, make-trace-log()
+
+  flex stack, like list http-middleware
+    make list
+
+  firm composed
+    compose-middleware
+      bind middlewares, stack
+      bind handler
+        task direct-handler, mark async
+          take incoming, like request
+          like response
+
+          trace.entries.push('direct')
+
+          back
+            make response
+              bind status, 201
+              bind body, 'direct:{incoming.path}'
+
+  firm incoming-request
+    make request
+      bind method, 'GET'
+      bind path, '/empty'
+      bind body, ''
+
+  firm answered, composed(incoming-request, wait true)
+
+  want is-same(answered.status, 201)
+  want is-same(answered.body, 'direct:/empty')
+  want is-same(trace.entries.length, 1)
+  want is-same(trace.entries.get(0), 'direct')
+
+test 'compose-middleware handles 10-layer chain without stack overflow'
+  firm trace, make-trace-log()
+
+  flex stack, like list http-middleware
+    make list
+
+  flex layer-index, 0
+
+  walk case, is-below(layer-index, 10)
+    stack.push(make-recording-middleware('l{layer-index}', trace))
+
+    save layer-index, add(layer-index, 1)
+
+  firm composed
+    compose-middleware
+      bind middlewares, stack
+      bind handler
+        task deep-handler, mark async
+          take incoming, like request
+          like response
+
+          incoming
+          trace.entries.push('deep-handler')
+
+          back
+            make response
+              bind status, 200
+              bind body, 'deep-ok'
+
+  firm incoming-request
+    make request
+      bind method, 'GET'
+      bind path, '/deep'
+      bind body, ''
+
+  firm answered, composed(incoming-request, wait true)
+
+  want is-same(answered.status, 200)
+  want is-same(answered.body, 'deep-ok')
+  want is-same(trace.entries.length, 21)
+
+  flex check-index, 0
+
+  walk case, is-below(check-index, 10)
+    want is-same(trace.entries.get(check-index), 'l{check-index}-in')
+
+    firm reverse-slot, subtract(9, check-index)
+    firm exit-slot, add(11, check-index)
+
+    want is-same(trace.entries.get(exit-slot), 'l{reverse-slot}-out')
+
+    save check-index, add(check-index, 1)
+
+  want is-same(trace.entries.get(10), 'deep-handler')
+
+test 'compose-middleware snapshots stack and handles repeated requests'
+  firm trace, make-trace-log()
+
+  flex stack, like list http-middleware
+    make list
+      make-recording-middleware('outer', trace)
+      make-recording-middleware('inner', trace)
+
+  firm composed
+    compose-middleware
+      bind middlewares, stack
+      bind handler
+        task echo-handler, mark async
+          take incoming, like request
+          like response
+
+          trace.entries.push('handler:{incoming.path}')
+
+          back
+            make response
+              bind status, 200
+              bind body, 'echo:{incoming.path}'
+
+  # Mutating the source list after composition must not alter
+  # the pipeline.
+  stack.push
+    make-short-circuit-middleware
+      bind label, 'late'
+      bind trace
+      bind status-code, 500
+      bind reply-body, 'should-not-attach'
+
+  firm first
+    composed
+      make request
+        bind method, 'GET'
+        bind path, '/one'
+        bind body, ''
+      wait true
+
+  firm second
+    composed
+      make request
+        bind method, 'GET'
+        bind path, '/two'
+        bind body, ''
+      wait true
+
+  want is-same(first.status, 200)
+  want is-same(first.body, 'echo:/one')
+  want is-same(second.status, 200)
+  want is-same(second.body, 'echo:/two')
+  want is-same(trace.entries.length, 10)
+  want is-same(trace.entries.get(0), 'outer-in')
+  want is-same(trace.entries.get(1), 'inner-in')
+  want is-same(trace.entries.get(2), 'handler:/one')
+  want is-same(trace.entries.get(3), 'inner-out')
+  want is-same(trace.entries.get(4), 'outer-out')
+  want is-same(trace.entries.get(5), 'outer-in')
+  want is-same(trace.entries.get(6), 'inner-in')
+  want is-same(trace.entries.get(7), 'handler:/two')
+  want is-same(trace.entries.get(8), 'inner-out')
+  want is-same(trace.entries.get(9), 'outer-out')

@@ -1,0 +1,4060 @@
+# Declarative Algebraic SSA Rewrite Rules with Static Termination,
+# Confluence, and Trap-Safety Verification over `@fate/machine`
+# Block-Parameter Region-SSA TIR.
+#
+# Provides:
+#   1. Typed declarative pattern, guard, and replacement-template forms
+#      (`ssa-pattern`, `ssa-guard`, `ssa-template`, `ssa-rewrite-rule`).
+#   2. Fail-closed static ruleset auditor (`verify-rewrite-ruleset`)
+#      proving:
+#        a) strict cost decrease and acyclic operator-transition graph
+#           (termination),
+#        b) non-ambiguous priority separation or joinability on all
+#           overlapping pattern pairs (confluence determinism), and
+#        c) preservation of trapping (`*-checked`, `bounds-check`,
+#           unguarded division) and side-effectful operations unless
+#           guarded by an explicit safety proof predicate.
+#   3. Verified default algebraic, bitvector, cast, and constant-fold
+#      ruleset (`default-ssa-rewrite-rules`).
+#   4. Fuel-bounded fixed-point SSA rewriter (`apply-ssa-rewrite-rules`)
+#      combining def-use algebraic rewriting with single-predecessor
+#      and uniform-argument block-parameter simplification, verified
+#      post-pass by `verify-tir-function`.
+
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find shift-right
+  find unsigned-shift-right
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/optimize/check-reshape
+  find verify-tir-function
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-op-can-trap
+  find tir-op-has-side-effects
+  find tir-op-uses
+  find tir-proof-fact
+  find tir-remap-op
+  find tir-remap-terminator
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-targets
+  find tir-terminator-uses
+  find tir-type
+  find tir-type-name
+
+# ---- Declarative SSA rewrite forms ----
+
+# Declarative left-hand-side pattern matched over `tir-function`
+# SSA def-use chains.
+form ssa-pattern
+  mark tag, name kind
+  case pattern-variable
+    link name, like text
+  case pattern-constant-integer
+    link value, like number
+  case pattern-constant-boolean
+    link value, like boolean
+  case pattern-any-constant-integer
+    link name, like text
+  case pattern-any-constant-boolean
+    link name, like text
+  case pattern-unary
+    link operator-name, like text
+    link operand, like ssa-pattern
+  case pattern-binary
+    link operator-name, like text
+    link left, like ssa-pattern
+    link right, like ssa-pattern
+  case pattern-cast
+    link operator-name, like text
+    link operand, like ssa-pattern
+    link target-type-name, like text
+
+# Side-condition guard checked on bound SSA pattern variables.
+form ssa-guard
+  mark tag, name kind
+  case always
+  case is-zero
+    link variable-name, like text
+  case is-one
+    link variable-name, like text
+  case is-power-of-two
+    link variable-name, like text
+  case same-value
+    link left-name, like text
+    link right-name, like text
+  case not-trapping
+    link variable-name, like text
+  case proof-non-negative
+    link variable-name, like text
+  case proof-non-zero
+    link variable-name, like text
+  case single-use
+    link variable-name, like text
+  case same-type-as-operand
+    link variable-name, like text
+
+# Declarative right-hand-side replacement template instantiated into
+# fresh SSA instructions or direct value forwarding.
+form ssa-template
+  mark tag, name kind
+  case template-variable
+    link name, like text
+  case template-constant-integer
+    link value, like number
+  case template-constant-boolean
+    link value, like boolean
+  case template-log2-constant
+    link variable-name, like text
+  case template-fold-binary
+    link operator-name, like text
+    link left-name, like text
+    link right-name, like text
+  case template-fold-unary
+    link operator-name, like text
+    link operand-name, like text
+  case template-unary
+    link operator-name, like text
+    link operand, like ssa-template
+  case template-binary
+    link operator-name, like text
+    link left, like ssa-template
+    link right, like ssa-template
+  case template-cast
+    link operator-name, like text
+    link operand, like ssa-template
+    link target-type-name, like text
+
+# Single prioritized declarative SSA rewrite rule.
+form ssa-rewrite-rule
+  link name, like text
+  link priority, like number
+  link pattern, like ssa-pattern
+  link guards, like list, like ssa-guard
+  link replacement, like ssa-template
+  link left-cost, like number
+  link right-cost, like number
+
+# Single static soundness, termination, or confluence issue found
+# when auditing a rewrite ruleset.
+form ruleset-audit-issue
+  link code, like text
+  link rule-name, like text
+  link other-rule-name, like text
+  link message, like text
+
+# Complete verdict returned by `verify-rewrite-ruleset`.
+form ruleset-audit-report
+  link ok, like boolean
+  link checked-rules, like number
+  link termination-verified, like boolean
+  link confluence-verified, like boolean
+  link trap-safety-verified, like boolean
+  link issues, like list, like ruleset-audit-issue
+
+# Telemetry report emitted by `apply-ssa-rewrite-rules`.
+form ssa-rewrite-report
+  link ruleset-valid, like boolean
+  link rewrites-applied, like number
+  link block-parameters-simplified, like number
+  link iterations-executed, like number
+  link hit-fuel-limit, like boolean
+  link reshape-verified, like boolean
+  link fired-rule-names, like list, like text
+  link diagnostic, like text
+
+# Complete result returned by `apply-ssa-rewrite-rules`.
+form ssa-rewrite-result
+  link ok, like boolean
+  link function, like tir-function
+  link audit, like ruleset-audit-report
+  link report, like ssa-rewrite-report
+
+# ---- Internal static audit helpers ----
+
+task operator-termination-weight, mark private
+  take operator-name, like text
+  like number
+
+  case or(is-same(operator-name, 'div-checked'), is-same(operator-name, 'rem-checked'))
+    back 8
+
+  case or(is-same(operator-name, 'div-unchecked'), is-same(operator-name, 'rem-unchecked'))
+    back 6
+
+  case or(is-same(operator-name, 'mul-checked'), is-same(operator-name, 'mul-unchecked'))
+    back 4
+
+  case or(is-same(operator-name, 'add-checked'), is-same(operator-name, 'sub-checked'))
+    back 4
+
+  case is-same(operator-name, 'neg-checked')
+    back 4
+
+  case or(is-same(operator-name, 'add-unchecked'), is-same(operator-name, 'sub-unchecked'))
+    back 2
+
+  case or(is-same(operator-name, 'shl'), is-same(operator-name, 'shr-signed'), is-same(operator-name, 'shr-unsigned'))
+    back 2
+
+  case or(is-same(operator-name, 'bit-and'), is-same(operator-name, 'bit-or'), is-same(operator-name, 'bit-xor'))
+    back 2
+
+  case or(is-same(operator-name, 'bool-and'), is-same(operator-name, 'bool-or'))
+    back 2
+
+  back 2
+
+task operator-is-strictly-trapping, mark private
+  take operator-name, like text
+  like boolean
+
+  back
+    or
+      is-same(operator-name, 'add-checked')
+      is-same(operator-name, 'sub-checked')
+      is-same(operator-name, 'mul-checked')
+      is-same(operator-name, 'div-checked')
+      is-same(operator-name, 'rem-checked')
+      is-same(operator-name, 'neg-checked')
+      is-same(operator-name, 'bounds-check')
+      is-same(operator-name, 'trap')
+
+task operator-is-division-trapping, mark private
+  take operator-name, like text
+  like boolean
+
+  back
+    or
+      is-same(operator-name, 'div-unchecked')
+      is-same(operator-name, 'rem-unchecked')
+
+task operator-is-side-effectful, mark private
+  take operator-name, like text
+  like boolean
+
+  back
+    or
+      is-same(operator-name, 'store')
+      is-same(operator-name, 'simd-store-f32x4')
+      is-same(operator-name, 'arena-alloc')
+      is-same(operator-name, 'call')
+      is-same(operator-name, 'call-indirect')
+      is-same(operator-name, 'tail-call')
+      is-same(operator-name, 'syscall')
+      is-same(operator-name, 'trap')
+
+task pattern-structural-weight, mark private
+  # roam-reason: bounded structural recursion over finite ssa-pattern tree with depth cap 32
+  mark roam
+  take pattern, like ssa-pattern
+  take depth, like number
+  like number
+
+  case is-above(depth, 32)
+    back 0
+
+  sift pattern
+    case pattern-variable
+      back 1
+    case pattern-constant-integer
+      back 1
+    case pattern-constant-boolean
+      back 1
+    case pattern-any-constant-integer
+      back 1
+    case pattern-any-constant-boolean
+      back 1
+    case pattern-unary
+      take operator-name
+      take operand
+      firm child-weight, pattern-structural-weight(operand, add(depth, 1))
+      back add(operator-termination-weight(operator-name), child-weight)
+    case pattern-binary
+      take operator-name
+      take left
+      take right
+      firm left-weight, pattern-structural-weight(left, add(depth, 1))
+      firm right-weight, pattern-structural-weight(right, add(depth, 1))
+      back add(operator-termination-weight(operator-name), add(left-weight, right-weight))
+    case pattern-cast
+      take operator-name
+      take operand
+      firm child-weight, pattern-structural-weight(operand, add(depth, 1))
+      back add(operator-termination-weight(operator-name), child-weight)
+
+task template-structural-weight, mark private
+  # roam-reason: bounded structural recursion over finite ssa-template tree with depth cap 32
+  mark roam
+  take template, like ssa-template
+  take depth, like number
+  like number
+
+  case is-above(depth, 32)
+    back 1000000
+
+  sift template
+    case template-variable
+      back 1
+    case template-constant-integer
+      back 1
+    case template-constant-boolean
+      back 1
+    case template-log2-constant
+      back 1
+    case template-fold-binary
+      back 1
+    case template-fold-unary
+      back 1
+    case template-unary
+      take operator-name
+      take operand
+      firm child-weight, template-structural-weight(operand, add(depth, 1))
+      back add(operator-termination-weight(operator-name), child-weight)
+    case template-binary
+      take operator-name
+      take left
+      take right
+      firm left-weight, template-structural-weight(left, add(depth, 1))
+      firm right-weight, template-structural-weight(right, add(depth, 1))
+      back add(operator-termination-weight(operator-name), add(left-weight, right-weight))
+    case template-cast
+      take operator-name
+      take operand
+      firm child-weight, template-structural-weight(operand, add(depth, 1))
+      back add(operator-termination-weight(operator-name), child-weight)
+
+task collect-pattern-variables, mark private
+  # roam-reason: bounded structural recursion over finite ssa-pattern tree with depth cap 32
+  mark roam
+  take pattern, like ssa-pattern
+  take bound-names
+    like hash
+      like text
+      like boolean
+  take depth, like number
+
+  case is-above(depth, 32)
+    back
+
+  sift pattern
+    case pattern-variable
+      take name
+      bound-names.set(name, true)
+    case pattern-any-constant-integer
+      take name
+      bound-names.set(name, true)
+    case pattern-any-constant-boolean
+      take name
+      bound-names.set(name, true)
+    case pattern-constant-integer
+      back
+    case pattern-constant-boolean
+      back
+    case pattern-unary
+      take operand
+      collect-pattern-variables
+        bind pattern, operand
+        bind bound-names, bound-names
+        bind depth, add(depth, 1)
+    case pattern-binary
+      take left
+      take right
+      collect-pattern-variables
+        bind pattern, left
+        bind bound-names, bound-names
+        bind depth, add(depth, 1)
+      collect-pattern-variables
+        bind pattern, right
+        bind bound-names, bound-names
+        bind depth, add(depth, 1)
+    case pattern-cast
+      take operand
+      collect-pattern-variables
+        bind pattern, operand
+        bind bound-names, bound-names
+        bind depth, add(depth, 1)
+
+task collect-pattern-operators, mark private
+  # roam-reason: bounded structural recursion over finite ssa-pattern tree with depth cap 32
+  mark roam
+  take pattern, like ssa-pattern
+  take operators, like list, like text
+  take depth, like number
+
+  case is-above(depth, 32)
+    back
+
+  sift pattern
+    case pattern-unary
+      take operator-name
+      take operand
+      operators.push(operator-name)
+      collect-pattern-operators
+        bind pattern, operand
+        bind operators, operators
+        bind depth, add(depth, 1)
+    case pattern-binary
+      take operator-name
+      take left
+      take right
+      operators.push(operator-name)
+      collect-pattern-operators
+        bind pattern, left
+        bind operators, operators
+        bind depth, add(depth, 1)
+      collect-pattern-operators
+        bind pattern, right
+        bind operators, operators
+        bind depth, add(depth, 1)
+    case pattern-cast
+      take operator-name
+      take operand
+      operators.push(operator-name)
+      collect-pattern-operators
+        bind pattern, operand
+        bind operators, operators
+        bind depth, add(depth, 1)
+    case pattern-variable
+      back
+    case pattern-constant-integer
+      back
+    case pattern-constant-boolean
+      back
+    case pattern-any-constant-integer
+      back
+    case pattern-any-constant-boolean
+      back
+
+task collect-template-operators, mark private
+  # roam-reason: bounded structural recursion over finite ssa-template tree with depth cap 32
+  mark roam
+  take template, like ssa-template
+  take operators
+    like hash
+      like text
+      like boolean
+  take depth, like number
+
+  case is-above(depth, 32)
+    back
+
+  sift template
+    case template-unary
+      take operator-name
+      take operand
+      operators.set(operator-name, true)
+      collect-template-operators
+        bind template, operand
+        bind operators, operators
+        bind depth, add(depth, 1)
+    case template-binary
+      take operator-name
+      take left
+      take right
+      operators.set(operator-name, true)
+      collect-template-operators
+        bind template, left
+        bind operators, operators
+        bind depth, add(depth, 1)
+      collect-template-operators
+        bind template, right
+        bind operators, operators
+        bind depth, add(depth, 1)
+    case template-cast
+      take operator-name
+      take operand
+      operators.set(operator-name, true)
+      collect-template-operators
+        bind template, operand
+        bind operators, operators
+        bind depth, add(depth, 1)
+    case template-variable
+      back
+    case template-constant-integer
+      back
+    case template-constant-boolean
+      back
+    case template-log2-constant
+      back
+    case template-fold-binary
+      back
+    case template-fold-unary
+      back
+
+task collect-template-variables, mark private
+  # roam-reason: bounded structural recursion over finite ssa-template tree with depth cap 32
+  mark roam
+  take template, like ssa-template
+  take used-names, like list, like text
+  take depth, like number
+
+  case is-above(depth, 32)
+    back
+
+  sift template
+    case template-variable
+      take name
+      used-names.push(name)
+    case template-log2-constant
+      take variable-name
+      used-names.push(variable-name)
+    case template-fold-binary
+      take left-name
+      take right-name
+      used-names.push(left-name)
+      used-names.push(right-name)
+    case template-fold-unary
+      take operand-name
+      used-names.push(operand-name)
+    case template-unary
+      take operand
+      collect-template-variables
+        bind template, operand
+        bind used-names, used-names
+        bind depth, add(depth, 1)
+    case template-binary
+      take left
+      take right
+      collect-template-variables
+        bind template, left
+        bind used-names, used-names
+        bind depth, add(depth, 1)
+      collect-template-variables
+        bind template, right
+        bind used-names, used-names
+        bind depth, add(depth, 1)
+    case template-cast
+      take operand
+      collect-template-variables
+        bind template, operand
+        bind used-names, used-names
+        bind depth, add(depth, 1)
+    case template-constant-integer
+      back
+    case template-constant-boolean
+      back
+
+task pattern-root-operator, mark private
+  take pattern, like ssa-pattern
+  like text
+
+  sift pattern
+    case pattern-unary
+      take operator-name
+      back operator-name
+    case pattern-binary
+      take operator-name
+      back operator-name
+    case pattern-cast
+      take operator-name
+      back operator-name
+    case pattern-variable
+      back ''
+    case pattern-constant-integer
+      back ''
+    case pattern-constant-boolean
+      back ''
+    case pattern-any-constant-integer
+      back ''
+    case pattern-any-constant-boolean
+      back ''
+
+task rule-has-not-trapping-guard, mark private
+  take guards, like list, like ssa-guard
+  like boolean
+
+  walk guards
+    take guard
+
+    sift guard
+      case not-trapping
+        back true
+      # miss-safe: only not-trapping discharges strict trap preservation
+      miss
+        turn next
+
+  back false
+
+task rule-has-divisor-nonzero-guard, mark private
+  take guards, like list, like ssa-guard
+  take divisor-name, like text
+  like boolean
+
+  walk guards
+    take guard
+
+    sift guard
+      case not-trapping
+        back true
+      case is-one
+        take variable-name
+
+        case is-same(variable-name, divisor-name)
+          back true
+      case is-power-of-two
+        take variable-name
+
+        case is-same(variable-name, divisor-name)
+          back true
+      case proof-non-zero
+        take variable-name
+
+        case is-same(variable-name, divisor-name)
+          back true
+      # miss-safe: other guards do not establish non-zero divisor safety
+      miss
+        turn next
+
+  back false
+
+task pattern-divisor-safe-name, mark private
+  take pattern, like ssa-pattern
+  like text
+
+  sift pattern
+    case pattern-binary
+      take operator-name
+      take right
+
+      case operator-is-division-trapping(operator-name)
+        sift right
+          case pattern-variable
+            take name
+            back name
+          case pattern-any-constant-integer
+            take name
+            back name
+          case pattern-constant-integer
+            take value
+
+            case is-different(value, 0)
+              back '__nonzero-literal__'
+
+            back ''
+          # miss-safe: compound divisor expressions cannot statically prove non-zero
+          miss
+            back ''
+
+      back ''
+    # miss-safe: non-binary patterns have no binary division divisor
+    miss
+      back ''
+
+task patterns-can-overlap, mark private
+  # roam-reason: bounded structural recursion over finite ssa-pattern pairs with depth cap 32
+  mark roam
+  take left-pattern, like ssa-pattern
+  take right-pattern, like ssa-pattern
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 32)
+    back true
+
+  sift left-pattern
+    case pattern-variable
+      back true
+    case pattern-any-constant-integer
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-any-constant-integer
+          back true
+        case pattern-constant-integer
+          back true
+        # miss-safe: non-integer patterns cannot unify with integer constant
+        miss
+          back false
+    case pattern-any-constant-boolean
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-any-constant-boolean
+          back true
+        case pattern-constant-boolean
+          back true
+        # miss-safe: non-boolean patterns cannot unify with boolean constant
+        miss
+          back false
+    case pattern-constant-integer
+      take value, name left-value
+
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-any-constant-integer
+          back true
+        case pattern-constant-integer
+          take value, name right-value
+          back is-same(left-value, right-value)
+        # miss-safe: non-integer patterns cannot match integer literal
+        miss
+          back false
+    case pattern-constant-boolean
+      take value, name left-value
+
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-any-constant-boolean
+          back true
+        case pattern-constant-boolean
+          take value, name right-value
+          back is-same(left-value, right-value)
+        # miss-safe: non-boolean patterns cannot match boolean literal
+        miss
+          back false
+    case pattern-unary
+      take operator-name, name left-operator
+      take operand, name left-operand
+
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-unary
+          take operator-name, name right-operator
+          take operand, name right-operand
+
+          case is-different(left-operator, right-operator)
+            back false
+
+          back
+            patterns-can-overlap
+              bind left-pattern, left-operand
+              bind right-pattern, right-operand
+              bind depth, add(depth, 1)
+        # miss-safe: non-unary patterns cannot overlap with unary operator
+        miss
+          back false
+    case pattern-binary
+      take operator-name, name left-operator
+      take left, name left-first
+      take right, name left-second
+
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-binary
+          take operator-name, name right-operator
+          take left, name right-first
+          take right, name right-second
+
+          case is-different(left-operator, right-operator)
+            back false
+
+          firm first-overlaps
+            patterns-can-overlap
+              bind left-pattern, left-first
+              bind right-pattern, right-first
+              bind depth, add(depth, 1)
+
+          case not(first-overlaps)
+            back false
+
+          back
+            patterns-can-overlap
+              bind left-pattern, left-second
+              bind right-pattern, right-second
+              bind depth, add(depth, 1)
+        # miss-safe: non-binary patterns cannot overlap with binary operator
+        miss
+          back false
+    case pattern-cast
+      take operator-name, name left-operator
+      take operand, name left-operand
+      take target-type-name, name left-target
+
+      sift right-pattern
+        case pattern-variable
+          back true
+        case pattern-cast
+          take operator-name, name right-operator
+          take operand, name right-operand
+          take target-type-name, name right-target
+
+          case is-different(left-operator, right-operator)
+            back false
+
+          firm targets-compatible
+            or
+              is-absent(left-target)
+              is-absent(right-target)
+              is-same(left-target, right-target)
+
+          case not(targets-compatible)
+            back false
+
+          back
+            patterns-can-overlap
+              bind left-pattern, left-operand
+              bind right-pattern, right-operand
+              bind depth, add(depth, 1)
+        # miss-safe: non-cast patterns cannot overlap with cast operator
+        miss
+          back false
+
+task templates-syntactically-same, mark private
+  # roam-reason: bounded structural recursion over finite ssa-template pairs with depth cap 32
+  mark roam
+  take left-template, like ssa-template
+  take right-template, like ssa-template
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 32)
+    back false
+
+  sift left-template
+    case template-variable
+      take name, name left-name
+
+      sift right-template
+        case template-variable
+          take name, name right-name
+          back is-same(left-name, right-name)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-constant-integer
+      take value, name left-value
+
+      sift right-template
+        case template-constant-integer
+          take value, name right-value
+          back is-same(left-value, right-value)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-constant-boolean
+      take value, name left-value
+
+      sift right-template
+        case template-constant-boolean
+          take value, name right-value
+          back is-same(left-value, right-value)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-log2-constant
+      take variable-name, name left-name
+
+      sift right-template
+        case template-log2-constant
+          take variable-name, name right-name
+          back is-same(left-name, right-name)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-fold-binary
+      take operator-name, name left-operator
+      take left-name, name left-first
+      take right-name, name left-second
+
+      sift right-template
+        case template-fold-binary
+          take operator-name, name right-operator
+          take left-name, name right-first
+          take right-name, name right-second
+          back
+            and
+              is-same(left-operator, right-operator)
+              is-same(left-first, right-first)
+              is-same(left-second, right-second)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-fold-unary
+      take operator-name, name left-operator
+      take operand-name, name left-operand
+
+      sift right-template
+        case template-fold-unary
+          take operator-name, name right-operator
+          take operand-name, name right-operand
+          back
+            and
+              is-same(left-operator, right-operator)
+              is-same(left-operand, right-operand)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-unary
+      take operator-name, name left-operator
+      take operand, name left-operand
+
+      sift right-template
+        case template-unary
+          take operator-name, name right-operator
+          take operand, name right-operand
+
+          case is-different(left-operator, right-operator)
+            back false
+
+          back
+            templates-syntactically-same
+              bind left-template, left-operand
+              bind right-template, right-operand
+              bind depth, add(depth, 1)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-binary
+      take operator-name, name left-operator
+      take left, name left-first
+      take right, name left-second
+
+      sift right-template
+        case template-binary
+          take operator-name, name right-operator
+          take left, name right-first
+          take right, name right-second
+
+          case is-different(left-operator, right-operator)
+            back false
+
+          firm first-same
+            templates-syntactically-same
+              bind left-template, left-first
+              bind right-template, right-first
+              bind depth, add(depth, 1)
+
+          case not(first-same)
+            back false
+
+          back
+            templates-syntactically-same
+              bind left-template, left-second
+              bind right-template, right-second
+              bind depth, add(depth, 1)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+    case template-cast
+      take operator-name, name left-operator
+      take operand, name left-operand
+      take target-type-name, name left-target
+
+      sift right-template
+        case template-cast
+          take operator-name, name right-operator
+          take operand, name right-operand
+          take target-type-name, name right-target
+
+          case or(is-different(left-operator, right-operator), is-different(left-target, right-target))
+            back false
+
+          back
+            templates-syntactically-same
+              bind left-template, left-operand
+              bind right-template, right-operand
+              bind depth, add(depth, 1)
+        # miss-safe: distinct template constructors are not syntactically identical
+        miss
+          back false
+
+# ---- Static ruleset verification ----
+
+# Fail-closed static verifier over a declarative `ssa-rewrite-rule`
+# list. Enforces:
+#   1. Strict cost-decrease (`left-cost > right-cost >= 0`),
+#      operator-weighted structural decrease, and an acyclic
+#      operator-transition graph (termination).
+#   2. Strict priority ordering or identical replacements for every
+#      overlapping left-hand-side rule pair (confluence determinism).
+#   3. Zero unguarded elimination of trapping or side-effectful ops
+#      plus complete binding of every template and guard variable.
+task verify-rewrite-ruleset
+  take rules, like list, like ssa-rewrite-rule
+  like ruleset-audit-report
+
+  flex issues, like list, like ruleset-audit-issue
+    make list
+
+  flex termination-ok, true
+  flex confluence-ok, true
+  flex trap-safety-ok, true
+
+  flex seen-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # Track operator transition graph `lhs-operator -> rhs-operators`
+  # for global cycle detection.
+  flex operator-nodes, like list, like text
+    make list
+
+  flex operator-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex edge-sources, like list, like text
+    make list
+
+  flex edge-targets, like list, like text
+    make list
+
+  flex rule-index, 0
+
+  walk case, is-below(rule-index, rules.length)
+    firm rule, rules.get(rule-index)
+
+    case seen-names.has(rule.name)
+      issues.push
+        make ruleset-audit-issue
+          bind code, 'duplicate-rule-name'
+          bind rule-name, rule.name
+          bind other-rule-name, rule.name
+          bind message, 'duplicate rewrite rule name "{rule.name}"'
+
+    seen-names.set(rule.name, true)
+
+    # 1. Strict cost decrease and structural termination weight.
+    firm invalid-cost
+      or
+        is-below(rule.right-cost, 0)
+        is-maximum(rule.left-cost, rule.right-cost)
+
+    case invalid-cost
+      save termination-ok, false
+      issues.push
+        make ruleset-audit-issue
+          bind code, 'non-terminating-cost'
+          bind rule-name, rule.name
+          bind other-rule-name, ''
+          bind message
+            'rule "{rule.name}" does not strictly decrease cost ({rule.left-cost} -> {rule.right-cost})'
+
+    firm left-weight, pattern-structural-weight(rule.pattern, 0)
+    firm right-weight, template-structural-weight(rule.replacement, 0)
+
+    case is-maximum(left-weight, right-weight)
+      save termination-ok, false
+      issues.push
+        make ruleset-audit-issue
+          bind code, 'non-terminating-cost'
+          bind rule-name, rule.name
+          bind other-rule-name, ''
+          bind message
+            'rule "{rule.name}" fails operator-weighted termination measure ({left-weight} -> {right-weight})'
+
+    # 2. Verify all template and guard variables are bound in pattern.
+    flex bound-names
+      like hash
+        like text
+        like boolean
+      make hash
+
+    collect-pattern-variables
+      bind pattern, rule.pattern
+      bind bound-names, bound-names
+      bind depth, 0
+
+    flex template-vars, like list, like text
+      make list
+
+    collect-template-variables
+      bind template, rule.replacement
+      bind used-names, template-vars
+      bind depth, 0
+
+    walk template-vars
+      take variable-name
+
+      case not(bound-names.has(variable-name))
+        save trap-safety-ok, false
+        issues.push
+          make ruleset-audit-issue
+            bind code, 'unbound-template-variable'
+            bind rule-name, rule.name
+            bind other-rule-name, ''
+            bind message
+              'rule "{rule.name}" replacement references unbound variable "{variable-name}"'
+
+    # 3. Trap and side-effect preservation.
+    flex left-operators, like list, like text
+      make list
+
+    collect-pattern-operators
+      bind pattern, rule.pattern
+      bind operators, left-operators
+      bind depth, 0
+
+    flex right-operators
+      like hash
+        like text
+        like boolean
+      make hash
+
+    collect-template-operators
+      bind template, rule.replacement
+      bind operators, right-operators
+      bind depth, 0
+
+    firm has-not-trapping, rule-has-not-trapping-guard(rule.guards)
+    firm divisor-name, pattern-divisor-safe-name(rule.pattern)
+
+    walk left-operators
+      take operator-name
+
+      case and(operator-is-side-effectful(operator-name), not(right-operators.has(operator-name)))
+        save trap-safety-ok, false
+        issues.push
+          make ruleset-audit-issue
+            bind code, 'unsafe-side-effect-elimination'
+            bind rule-name, rule.name
+            bind other-rule-name, ''
+            bind message
+              'rule "{rule.name}" drops side-effectful operator "{operator-name}"'
+
+      case and(operator-is-strictly-trapping(operator-name), not(right-operators.has(operator-name)), not(has-not-trapping))
+        save trap-safety-ok, false
+        issues.push
+          make ruleset-audit-issue
+            bind code, 'unsafe-trap-elimination'
+            bind rule-name, rule.name
+            bind other-rule-name, ''
+            bind message
+              'rule "{rule.name}" drops trapping operator "{operator-name}" without a not-trapping safety guard'
+
+      case and(operator-is-division-trapping(operator-name), not(right-operators.has(operator-name)))
+        firm literal-safe, is-same(divisor-name, '__nonzero-literal__')
+        firm guard-safe
+          and
+            is-present(divisor-name)
+            rule-has-divisor-nonzero-guard(rule.guards, divisor-name)
+
+        case not(or(has-not-trapping, literal-safe, guard-safe))
+          save trap-safety-ok, false
+          issues.push
+            make ruleset-audit-issue
+              bind code, 'unsafe-trap-elimination'
+              bind rule-name, rule.name
+              bind other-rule-name, ''
+              bind message
+                'rule "{rule.name}" drops division operator "{operator-name}" without a non-zero divisor or not-trapping guard'
+
+    # 4. Record operator-transition edges for global rewrite-cycle audit.
+    firm root-operator, pattern-root-operator(rule.pattern)
+
+    case is-present(root-operator)
+      case not(operator-seen.has(root-operator))
+        operator-seen.set(root-operator, true)
+        operator-nodes.push(root-operator)
+
+      walk right-operators.keys()
+        take target-operator
+
+        case not(operator-seen.has(target-operator))
+          operator-seen.set(target-operator, true)
+          operator-nodes.push(target-operator)
+
+        edge-sources.push(root-operator)
+        edge-targets.push(target-operator)
+
+    save rule-index, add(rule-index, 1)
+
+  # 5. Kahn topological check on operator-transition graph to reject
+  #    any direct or multi-step rewrite cycle.
+  flex in-degree
+    like hash
+      like text
+      like number
+    make hash
+
+  walk operator-nodes
+    take node
+    in-degree.set(node, 0)
+
+  flex edge-cursor, 0
+
+  walk case, is-below(edge-cursor, edge-targets.length)
+    firm target-operator, edge-targets.get(edge-cursor)
+    in-degree.set(target-operator, add(in-degree.get-or(target-operator, 0), 1))
+    save edge-cursor, add(edge-cursor, 1)
+
+  flex queue, like list, like text
+    make list
+
+  walk operator-nodes
+    take node
+
+    case is-same(in-degree.get-or(node, 0), 0)
+      queue.push(node)
+
+  flex queue-head, 0
+
+  walk case, is-below(queue-head, queue.length)
+    firm current-operator, queue.get(queue-head)
+    save queue-head, add(queue-head, 1)
+
+    flex scan-index, 0
+
+    walk case, is-below(scan-index, edge-sources.length)
+      case is-same(edge-sources.get(scan-index), current-operator)
+        firm neighbor, edge-targets.get(scan-index)
+        firm next-degree, subtract(in-degree.get-or(neighbor, 0), 1)
+        in-degree.set(neighbor, next-degree)
+
+        case is-same(next-degree, 0)
+          queue.push(neighbor)
+
+      save scan-index, add(scan-index, 1)
+
+  case is-below(queue.length, operator-nodes.length)
+    save termination-ok, false
+    issues.push
+      make ruleset-audit-issue
+        bind code, 'rewrite-cycle'
+        bind rule-name, ''
+        bind other-rule-name, ''
+        bind message, 'rewrite ruleset operator-transition graph contains a non-terminating cycle'
+
+  # 6. Pairwise overlapping-LHS confluence and priority determinism check.
+  flex outer-index, 0
+
+  walk case, is-below(outer-index, rules.length)
+    firm left-rule, rules.get(outer-index)
+    flex inner-index, add(outer-index, 1)
+
+    walk case, is-below(inner-index, rules.length)
+      firm right-rule, rules.get(inner-index)
+
+      firm overlap
+        patterns-can-overlap
+          bind left-pattern, left-rule.pattern
+          bind right-pattern, right-rule.pattern
+          bind depth, 0
+
+      case overlap
+        firm same-priority, is-same(left-rule.priority, right-rule.priority)
+        firm joinable-replacement
+          templates-syntactically-same
+            bind left-template, left-rule.replacement
+            bind right-template, right-rule.replacement
+            bind depth, 0
+
+        case and(same-priority, not(joinable-replacement))
+          save confluence-ok, false
+          issues.push
+            make ruleset-audit-issue
+              bind code, 'ambiguous-overlap'
+              bind rule-name, left-rule.name
+              bind other-rule-name, right-rule.name
+              bind message
+                'rules "{left-rule.name}" and "{right-rule.name}" have overlapping patterns at equal priority {left-rule.priority}'
+
+      save inner-index, add(inner-index, 1)
+
+    save outer-index, add(outer-index, 1)
+
+  back
+    make ruleset-audit-report
+      bind ok, is-same(issues.length, 0)
+      bind checked-rules, rules.length
+      bind termination-verified, termination-ok
+      bind confluence-verified, confluence-ok
+      bind trap-safety-verified, trap-safety-ok
+      bind issues, issues
+
+# ---- Verified default algebraic SSA rewrite ruleset ----
+
+task make-rule-helper, mark private
+  take name, like text
+  take priority, like number
+  take pattern, like ssa-pattern
+  take guards, like list, like ssa-guard
+  take replacement, like ssa-template
+  take left-cost, like number
+  take right-cost, like number
+  like ssa-rewrite-rule
+
+  back
+    make ssa-rewrite-rule
+      bind name, name
+      bind priority, priority
+      bind pattern, pattern
+      bind guards, guards
+      bind replacement, replacement
+      bind left-cost, left-cost
+      bind right-cost, right-cost
+
+task make-single-guard, mark private
+  take guard, like ssa-guard
+  like list, like ssa-guard
+
+  flex guards, like list, like ssa-guard
+    make list
+
+  guards.push(guard)
+  back guards
+
+task make-pair-guards, mark private
+  take first-guard, like ssa-guard
+  take second-guard, like ssa-guard
+  like list, like ssa-guard
+
+  flex guards, like list, like ssa-guard
+    make list
+
+  guards.push(first-guard)
+  guards.push(second-guard)
+  back guards
+
+# Return the verified default algebraic, bitvector, constant-folding,
+# strength-reduction, double-negation, and redundant-cast ruleset.
+task default-ssa-rewrite-rules
+  like list, like ssa-rewrite-rule
+
+  flex rules, like list, like ssa-rewrite-rule
+    make list
+
+  firm empty-guards, like list, like ssa-guard
+    make list
+
+  firm pattern-x
+    make ssa-pattern.pattern-variable
+      bind name, 'x'
+
+  firm pattern-y
+    make ssa-pattern.pattern-variable
+      bind name, 'y'
+
+  firm pattern-const-a
+    make ssa-pattern.pattern-any-constant-integer
+      bind name, 'a'
+
+  firm pattern-const-b
+    make ssa-pattern.pattern-any-constant-integer
+      bind name, 'b'
+
+  firm pattern-const-c
+    make ssa-pattern.pattern-any-constant-integer
+      bind name, 'c'
+
+  firm pattern-bool-b
+    make ssa-pattern.pattern-any-constant-boolean
+      bind name, 'b'
+
+  firm pattern-zero
+    make ssa-pattern.pattern-constant-integer
+      bind value, 0
+
+  firm pattern-one
+    make ssa-pattern.pattern-constant-integer
+      bind value, 1
+
+  firm template-x
+    make ssa-template.template-variable
+      bind name, 'x'
+
+  firm template-zero
+    make ssa-template.template-constant-integer
+      bind value, 0
+
+  # Constant folding rules (priorities 100..94).
+  rules.push
+    make-rule-helper
+      bind name, 'fold-add-unchecked-constants'
+      bind priority, 100
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'add-unchecked'
+          bind left, pattern-const-a
+          bind right, pattern-const-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-binary
+          bind operator-name, 'add-unchecked'
+          bind left-name, 'a'
+          bind right-name, 'b'
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'fold-sub-unchecked-constants'
+      bind priority, 99
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'sub-unchecked'
+          bind left, pattern-const-a
+          bind right, pattern-const-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-binary
+          bind operator-name, 'sub-unchecked'
+          bind left-name, 'a'
+          bind right-name, 'b'
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'fold-mul-unchecked-constants'
+      bind priority, 98
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-const-a
+          bind right, pattern-const-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-binary
+          bind operator-name, 'mul-unchecked'
+          bind left-name, 'a'
+          bind right-name, 'b'
+      bind left-cost, 6
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'fold-bit-and-constants'
+      bind priority, 97
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-and'
+          bind left, pattern-const-a
+          bind right, pattern-const-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-binary
+          bind operator-name, 'bit-and'
+          bind left-name, 'a'
+          bind right-name, 'b'
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'fold-bit-or-constants'
+      bind priority, 96
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-or'
+          bind left, pattern-const-a
+          bind right, pattern-const-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-binary
+          bind operator-name, 'bit-or'
+          bind left-name, 'a'
+          bind right-name, 'b'
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'fold-bit-xor-constants'
+      bind priority, 95
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-xor'
+          bind left, pattern-const-a
+          bind right, pattern-const-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-binary
+          bind operator-name, 'bit-xor'
+          bind left-name, 'a'
+          bind right-name, 'b'
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'fold-bool-not-constant'
+      bind priority, 94
+      bind pattern
+        make ssa-pattern.pattern-unary
+          bind operator-name, 'bool-not'
+          bind operand, pattern-bool-b
+      bind guards, empty-guards
+      bind replacement
+        make ssa-template.template-fold-unary
+          bind operator-name, 'bool-not'
+          bind operand-name, 'b'
+      bind left-cost, 3
+      bind right-cost, 1
+
+  # Additive and subtractive algebraic identities (priorities 80..77).
+  rules.push
+    make-rule-helper
+      bind name, 'add-unchecked-zero-right'
+      bind priority, 80
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'add-unchecked'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'add-unchecked-zero-left'
+      bind priority, 79
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'add-unchecked'
+          bind left, pattern-zero
+          bind right, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'sub-unchecked-zero-right'
+      bind priority, 78
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'sub-unchecked'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'sub-unchecked-self'
+      bind priority, 77
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'sub-unchecked'
+          bind left, pattern-x
+          bind right, pattern-y
+      bind guards
+        make-single-guard
+          make ssa-guard.same-value
+            bind left-name, 'x'
+            bind right-name, 'y'
+      bind replacement, template-zero
+      bind left-cost, 4
+      bind right-cost, 1
+
+  # Multiplicative annihilation, identity, and power-of-two shift reduction (priorities 76..69).
+  rules.push
+    make-rule-helper
+      bind name, 'mul-unchecked-zero-right'
+      bind priority, 76
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-zero
+      bind left-cost, 6
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'mul-unchecked-zero-left'
+      bind priority, 75
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-zero
+          bind right, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-zero
+      bind left-cost, 6
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'mul-unchecked-one-right'
+      bind priority, 74
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-x
+          bind right, pattern-one
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 6
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'mul-unchecked-one-left'
+      bind priority, 73
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-one
+          bind right, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 6
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'mul-unchecked-power-of-two-right'
+      bind priority, 70
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-x
+          bind right, pattern-const-c
+      bind guards
+        make-single-guard
+          make ssa-guard.is-power-of-two
+            bind variable-name, 'c'
+      bind replacement
+        make ssa-template.template-binary
+          bind operator-name, 'shl'
+          bind left, template-x
+          bind right
+            make ssa-template.template-log2-constant
+              bind variable-name, 'c'
+      bind left-cost, 6
+      bind right-cost, 4
+
+  rules.push
+    make-rule-helper
+      bind name, 'mul-unchecked-power-of-two-left'
+      bind priority, 69
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'mul-unchecked'
+          bind left, pattern-const-c
+          bind right, pattern-x
+      bind guards
+        make-single-guard
+          make ssa-guard.is-power-of-two
+            bind variable-name, 'c'
+      bind replacement
+        make ssa-template.template-binary
+          bind operator-name, 'shl'
+          bind left, template-x
+          bind right
+            make ssa-template.template-log2-constant
+              bind variable-name, 'c'
+      bind left-cost, 6
+      bind right-cost, 4
+
+  # Bitwise identities, annihilation, and idempotence (priorities 68..61).
+  rules.push
+    make-rule-helper
+      bind name, 'bit-and-zero-right'
+      bind priority, 68
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-and'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-zero
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'bit-and-self'
+      bind priority, 67
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-and'
+          bind left, pattern-x
+          bind right, pattern-y
+      bind guards
+        make-single-guard
+          make ssa-guard.same-value
+            bind left-name, 'x'
+            bind right-name, 'y'
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'bit-or-zero-right'
+      bind priority, 66
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-or'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'bit-or-self'
+      bind priority, 65
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-or'
+          bind left, pattern-x
+          bind right, pattern-y
+      bind guards
+        make-single-guard
+          make ssa-guard.same-value
+            bind left-name, 'x'
+            bind right-name, 'y'
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'bit-xor-zero-right'
+      bind priority, 64
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-xor'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'bit-xor-self'
+      bind priority, 63
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'bit-xor'
+          bind left, pattern-x
+          bind right, pattern-y
+      bind guards
+        make-single-guard
+          make ssa-guard.same-value
+            bind left-name, 'x'
+            bind right-name, 'y'
+      bind replacement, template-zero
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'shl-zero-right'
+      bind priority, 62
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'shl'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'shr-unsigned-zero-right'
+      bind priority, 61
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'shr-unsigned'
+          bind left, pattern-x
+          bind right, pattern-zero
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 4
+      bind right-cost, 1
+
+  # Double-negation and involution elimination (priorities 60..58).
+  rules.push
+    make-rule-helper
+      bind name, 'double-neg-unchecked'
+      bind priority, 60
+      bind pattern
+        make ssa-pattern.pattern-unary
+          bind operator-name, 'neg-unchecked'
+          bind operand
+            make ssa-pattern.pattern-unary
+              bind operator-name, 'neg-unchecked'
+              bind operand, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 5
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'double-bit-not'
+      bind priority, 59
+      bind pattern
+        make ssa-pattern.pattern-unary
+          bind operator-name, 'bit-not'
+          bind operand
+            make ssa-pattern.pattern-unary
+              bind operator-name, 'bit-not'
+              bind operand, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 5
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'double-bool-not'
+      bind priority, 58
+      bind pattern
+        make ssa-pattern.pattern-unary
+          bind operator-name, 'bool-not'
+          bind operand
+            make ssa-pattern.pattern-unary
+              bind operator-name, 'bool-not'
+              bind operand, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 5
+      bind right-cost, 1
+
+  # Redundant same-type cast and copy elimination (priorities 55..51).
+  rules.push
+    make-rule-helper
+      bind name, 'redundant-sext'
+      bind priority, 55
+      bind pattern
+        make ssa-pattern.pattern-cast
+          bind operator-name, 'sext'
+          bind operand, pattern-x
+          bind target-type-name, ''
+      bind guards
+        make-single-guard
+          make ssa-guard.same-type-as-operand
+            bind variable-name, 'x'
+      bind replacement, template-x
+      bind left-cost, 3
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'redundant-zext'
+      bind priority, 54
+      bind pattern
+        make ssa-pattern.pattern-cast
+          bind operator-name, 'zext'
+          bind operand, pattern-x
+          bind target-type-name, ''
+      bind guards
+        make-single-guard
+          make ssa-guard.same-type-as-operand
+            bind variable-name, 'x'
+      bind replacement, template-x
+      bind left-cost, 3
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'redundant-trunc'
+      bind priority, 53
+      bind pattern
+        make ssa-pattern.pattern-cast
+          bind operator-name, 'trunc'
+          bind operand, pattern-x
+          bind target-type-name, ''
+      bind guards
+        make-single-guard
+          make ssa-guard.same-type-as-operand
+            bind variable-name, 'x'
+      bind replacement, template-x
+      bind left-cost, 3
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'redundant-bitcast'
+      bind priority, 52
+      bind pattern
+        make ssa-pattern.pattern-cast
+          bind operator-name, 'bitcast'
+          bind operand, pattern-x
+          bind target-type-name, ''
+      bind guards
+        make-single-guard
+          make ssa-guard.same-type-as-operand
+            bind variable-name, 'x'
+      bind replacement, template-x
+      bind left-cost, 3
+      bind right-cost, 1
+
+  rules.push
+    make-rule-helper
+      bind name, 'copy-identity'
+      bind priority, 51
+      bind pattern
+        make ssa-pattern.pattern-unary
+          bind operator-name, 'copy'
+          bind operand, pattern-x
+      bind guards, empty-guards
+      bind replacement, template-x
+      bind left-cost, 3
+      bind right-cost, 1
+
+  # Proof-guarded unsigned division shift reduction (priority 50).
+  rules.push
+    make-rule-helper
+      bind name, 'div-unchecked-power-of-two'
+      bind priority, 50
+      bind pattern
+        make ssa-pattern.pattern-binary
+          bind operator-name, 'div-unchecked'
+          bind left, pattern-x
+          bind right, pattern-const-c
+      bind guards
+        make-pair-guards
+          make ssa-guard.is-power-of-two
+            bind variable-name, 'c'
+          make ssa-guard.proof-non-negative
+            bind variable-name, 'x'
+      bind replacement
+        make ssa-template.template-binary
+          bind operator-name, 'shr-unsigned'
+          bind left, template-x
+          bind right
+            make ssa-template.template-log2-constant
+              bind variable-name, 'c'
+      bind left-cost, 8
+      bind right-cost, 4
+
+  back rules
+
+# ---- TIR def-use matching, instantiation, and block-parameter simplification ----
+
+form rewrite-binding-state, mark hide
+  mark shared
+  link value-ids
+    like hash
+      like text
+      like number
+  link integer-constants
+    like hash
+      like text
+      like number
+  link boolean-constants
+    like hash
+      like text
+      like boolean
+
+form rewrite-index-state, mark hide
+  mark shared
+  link definitions
+    like hash
+      like number
+      like tir-instruction
+  link value-types
+    like hash
+      like number
+      like tir-type
+  link use-counts
+    like hash
+      like number
+      like number
+  link proof-facts
+    like hash
+      like number
+      like tir-proof-fact
+
+form rewrite-emit-state, mark hide
+  mark shared
+  link next-value-id, like number
+  link emitted-instructions, like list, like tir-instruction
+
+task integer-is-power-of-two, mark private
+  take value, like number
+  like boolean
+
+  case is-below(value, 2)
+    back false
+
+  back is-same(bitwise-and(value, subtract(value, 1)), 0)
+
+task integer-log2, mark private
+  take value, like number
+  like number
+
+  flex remaining, value
+  flex shift-count, 0
+  flex step, 0
+
+  walk case, is-below(step, 64)
+    case is-above(remaining, 1)
+      save remaining, unsigned-shift-right(remaining, 1)
+      save shift-count, add(shift-count, 1)
+
+    save step, add(step, 1)
+
+  back shift-count
+
+task tir-op-tag-name, mark private
+  take operation, like tir-op
+  like text
+
+  sift operation
+    case const-int
+      back 'const-int'
+    case const-float
+      back 'const-float'
+    case const-bool
+      back 'const-bool'
+    case const-rodata
+      back 'const-rodata'
+    case const-null
+      back 'const-null'
+    case add-checked
+      back 'add-checked'
+    case sub-checked
+      back 'sub-checked'
+    case mul-checked
+      back 'mul-checked'
+    case div-checked
+      back 'div-checked'
+    case rem-checked
+      back 'rem-checked'
+    case neg-checked
+      back 'neg-checked'
+    case add-unchecked
+      back 'add-unchecked'
+    case sub-unchecked
+      back 'sub-unchecked'
+    case mul-unchecked
+      back 'mul-unchecked'
+    case div-unchecked
+      back 'div-unchecked'
+    case rem-unchecked
+      back 'rem-unchecked'
+    case neg-unchecked
+      back 'neg-unchecked'
+    case bit-and
+      back 'bit-and'
+    case bit-or
+      back 'bit-or'
+    case bit-xor
+      back 'bit-xor'
+    case bit-not
+      back 'bit-not'
+    case shl
+      back 'shl'
+    case shr-signed
+      back 'shr-signed'
+    case shr-unsigned
+      back 'shr-unsigned'
+    case bool-not
+      back 'bool-not'
+    case bool-and
+      back 'bool-and'
+    case bool-or
+      back 'bool-or'
+    case sext
+      back 'sext'
+    case zext
+      back 'zext'
+    case trunc
+      back 'trunc'
+    case bitcast
+      back 'bitcast'
+    case copy
+      back 'copy'
+    case bounds-check
+      back 'bounds-check'
+    case store
+      back 'store'
+    case call
+      back 'call'
+    case trap
+      back 'trap'
+    # miss-safe: unmatched ops never match rewrite patterns
+    miss
+      back ''
+
+task tir-op-unary-operand, mark private
+  take operation, like tir-op
+  like number
+
+  sift operation
+    case neg-checked
+      take operand
+      back operand
+    case neg-unchecked
+      take operand
+      back operand
+    case bit-not
+      take operand
+      back operand
+    case bool-not
+      take operand
+      back operand
+    case copy
+      take source
+      back source
+    case sext
+      take operand
+      back operand
+    case zext
+      take operand
+      back operand
+    case trunc
+      take operand
+      back operand
+    case bitcast
+      take operand
+      back operand
+    # miss-safe: non-unary ops have no single operand
+    miss
+      back subtract(0, 1)
+
+task tir-op-binary-left, mark private
+  take operation, like tir-op
+  like number
+
+  sift operation
+    case add-checked
+      take left
+      back left
+    case sub-checked
+      take left
+      back left
+    case mul-checked
+      take left
+      back left
+    case div-checked
+      take left
+      back left
+    case rem-checked
+      take left
+      back left
+    case add-unchecked
+      take left
+      back left
+    case sub-unchecked
+      take left
+      back left
+    case mul-unchecked
+      take left
+      back left
+    case div-unchecked
+      take left
+      back left
+    case rem-unchecked
+      take left
+      back left
+    case bit-and
+      take left
+      back left
+    case bit-or
+      take left
+      back left
+    case bit-xor
+      take left
+      back left
+    case shl
+      take left
+      back left
+    case shr-signed
+      take left
+      back left
+    case shr-unsigned
+      take left
+      back left
+    case bool-and
+      take left
+      back left
+    case bool-or
+      take left
+      back left
+    # miss-safe: non-binary ops have no left operand
+    miss
+      back subtract(0, 1)
+
+task tir-op-binary-right, mark private
+  take operation, like tir-op
+  like number
+
+  sift operation
+    case add-checked
+      take right
+      back right
+    case sub-checked
+      take right
+      back right
+    case mul-checked
+      take right
+      back right
+    case div-checked
+      take right
+      back right
+    case rem-checked
+      take right
+      back right
+    case add-unchecked
+      take right
+      back right
+    case sub-unchecked
+      take right
+      back right
+    case mul-unchecked
+      take right
+      back right
+    case div-unchecked
+      take right
+      back right
+    case rem-unchecked
+      take right
+      back right
+    case bit-and
+      take right
+      back right
+    case bit-or
+      take right
+      back right
+    case bit-xor
+      take right
+      back right
+    case shl
+      take right
+      back right
+    case shr-signed
+      take right
+      back right
+    case shr-unsigned
+      take right
+      back right
+    case bool-and
+      take right
+      back right
+    case bool-or
+      take right
+      back right
+    # miss-safe: non-binary ops have no right operand
+    miss
+      back subtract(0, 1)
+
+task tir-op-cast-target-name, mark private
+  take operation, like tir-op
+  like text
+
+  sift operation
+    case sext
+      take target-type
+      back tir-type-name(target-type)
+    case zext
+      take target-type
+      back tir-type-name(target-type)
+    case trunc
+      take target-type
+      back tir-type-name(target-type)
+    case bitcast
+      take target-type
+      back tir-type-name(target-type)
+    # miss-safe: non-cast ops have no target cast type
+    miss
+      back ''
+
+task build-rewrite-index, mark private
+  take function, like tir-function
+  like rewrite-index-state
+
+  flex definitions
+    like hash
+      like number
+      like tir-instruction
+    make hash
+
+  flex value-types
+    like hash
+      like number
+      like tir-type
+    make hash
+
+  flex use-counts
+    like hash
+      like number
+      like number
+    make hash
+
+  flex proof-facts
+    like hash
+      like number
+      like tir-proof-fact
+    make hash
+
+  walk function.parameters
+    take parameter
+    value-types.set(parameter.value-id, parameter.param-type)
+
+  walk function.proof-facts
+    take fact
+    proof-facts.set(fact.value-id, fact)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take parameter
+      value-types.set(parameter.value-id, parameter.param-type)
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, 0)
+        definitions.set(instruction.result, instruction)
+        value-types.set(instruction.result, instruction.result-type)
+
+      walk tir-op-uses(instruction.op)
+        take used-id
+        use-counts.set(used-id, add(use-counts.get-or(used-id, 0), 1))
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+      use-counts.set(used-id, add(use-counts.get-or(used-id, 0), 1))
+
+  back
+    make rewrite-index-state
+      bind definitions, definitions
+      bind value-types, value-types
+      bind use-counts, use-counts
+      bind proof-facts, proof-facts
+
+task match-ssa-pattern, mark private
+  # roam-reason: bounded structural match over finite ssa-pattern tree with depth cap 32
+  mark roam
+  take pattern, like ssa-pattern
+  take value-id, like number
+  take index-state, like rewrite-index-state
+  take bindings, like rewrite-binding-state
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 32)
+    back false
+
+  sift pattern
+    case pattern-variable
+      take name
+
+      case bindings.value-ids.has(name)
+        back is-same(bindings.value-ids.get-or(name, subtract(0, 1)), value-id)
+
+      bindings.value-ids.set(name, value-id)
+      back true
+
+    case pattern-constant-integer
+      take value, name expected-value
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+
+      sift instruction.op
+        case const-int
+          take value, name actual-value
+          back is-same(actual-value, expected-value)
+        # miss-safe: non-constant instruction fails integer literal match
+        miss
+          back false
+
+    case pattern-constant-boolean
+      take value, name expected-value
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+
+      sift instruction.op
+        case const-bool
+          take value, name actual-value
+          back is-same(actual-value, expected-value)
+        # miss-safe: non-constant instruction fails boolean literal match
+        miss
+          back false
+
+    case pattern-any-constant-integer
+      take name
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+
+      sift instruction.op
+        case const-int
+          take value, name actual-value
+
+          case bindings.integer-constants.has(name)
+            back is-same(bindings.integer-constants.get-or(name, 0), actual-value)
+
+          bindings.value-ids.set(name, value-id)
+          bindings.integer-constants.set(name, actual-value)
+          back true
+        # miss-safe: non-constant instruction fails constant-integer binding
+        miss
+          back false
+
+    case pattern-any-constant-boolean
+      take name
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+
+      sift instruction.op
+        case const-bool
+          take value, name actual-value
+
+          case bindings.boolean-constants.has(name)
+            back is-same(bindings.boolean-constants.get-or(name, false), actual-value)
+
+          bindings.value-ids.set(name, value-id)
+          bindings.boolean-constants.set(name, actual-value)
+          back true
+        # miss-safe: non-constant instruction fails constant-boolean binding
+        miss
+          back false
+
+    case pattern-unary
+      take operator-name
+      take operand, name operand-pattern
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+      firm actual-operator, tir-op-tag-name(instruction.op)
+
+      case is-different(actual-operator, operator-name)
+        back false
+
+      firm operand-id, tir-op-unary-operand(instruction.op)
+
+      case is-below(operand-id, 0)
+        back false
+
+      back
+        match-ssa-pattern
+          bind pattern, operand-pattern
+          bind value-id, operand-id
+          bind index-state, index-state
+          bind bindings, bindings
+          bind depth, add(depth, 1)
+
+    case pattern-binary
+      take operator-name
+      take left, name left-pattern
+      take right, name right-pattern
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+      firm actual-operator, tir-op-tag-name(instruction.op)
+
+      case is-different(actual-operator, operator-name)
+        back false
+
+      firm left-id, tir-op-binary-left(instruction.op)
+      firm right-id, tir-op-binary-right(instruction.op)
+
+      case or(is-below(left-id, 0), is-below(right-id, 0))
+        back false
+
+      firm matched-left
+        match-ssa-pattern
+          bind pattern, left-pattern
+          bind value-id, left-id
+          bind index-state, index-state
+          bind bindings, bindings
+          bind depth, add(depth, 1)
+
+      case not(matched-left)
+        back false
+
+      back
+        match-ssa-pattern
+          bind pattern, right-pattern
+          bind value-id, right-id
+          bind index-state, index-state
+          bind bindings, bindings
+          bind depth, add(depth, 1)
+
+    case pattern-cast
+      take operator-name
+      take operand, name operand-pattern
+      take target-type-name
+
+      case not(index-state.definitions.has(value-id))
+        back false
+
+      firm instruction, index-state.definitions.get(value-id)
+      firm actual-operator, tir-op-tag-name(instruction.op)
+
+      case is-different(actual-operator, operator-name)
+        back false
+
+      case is-present(target-type-name)
+        firm actual-target, tir-op-cast-target-name(instruction.op)
+
+        case is-different(actual-target, target-type-name)
+          back false
+
+      firm operand-id, tir-op-unary-operand(instruction.op)
+
+      case is-below(operand-id, 0)
+        back false
+
+      back
+        match-ssa-pattern
+          bind pattern, operand-pattern
+          bind value-id, operand-id
+          bind index-state, index-state
+          bind bindings, bindings
+          bind depth, add(depth, 1)
+
+task evaluate-ssa-guards, mark private
+  take guards, like list, like ssa-guard
+  take root-instruction, like tir-instruction
+  take index-state, like rewrite-index-state
+  take bindings, like rewrite-binding-state
+  like boolean
+
+  walk guards
+    take guard
+
+    sift guard
+      case always
+        turn next
+
+      case is-zero
+        take variable-name
+
+        case not(bindings.integer-constants.has(variable-name))
+          back false
+
+        case is-different(bindings.integer-constants.get-or(variable-name, 1), 0)
+          back false
+
+      case is-one
+        take variable-name
+
+        case not(bindings.integer-constants.has(variable-name))
+          back false
+
+        case is-different(bindings.integer-constants.get-or(variable-name, 0), 1)
+          back false
+
+      case is-power-of-two
+        take variable-name
+
+        case not(bindings.integer-constants.has(variable-name))
+          back false
+
+        firm candidate, bindings.integer-constants.get-or(variable-name, 0)
+
+        case not(integer-is-power-of-two(candidate))
+          back false
+
+      case same-value
+        take left-name
+        take right-name
+
+        case not(and(bindings.value-ids.has(left-name), bindings.value-ids.has(right-name)))
+          back false
+
+        firm left-id, bindings.value-ids.get-or(left-name, subtract(0, 1))
+        firm right-id, bindings.value-ids.get-or(right-name, subtract(0, 2))
+
+        case is-different(left-id, right-id)
+          back false
+
+      case not-trapping
+        take variable-name
+
+        case is-same(variable-name, 'root')
+          case not(root-instruction.proof-proven-safe)
+            back false
+
+        case is-different(variable-name, 'root')
+          case not(bindings.value-ids.has(variable-name))
+            back false
+
+          firm bound-id, bindings.value-ids.get-or(variable-name, subtract(0, 1))
+
+          case index-state.definitions.has(bound-id)
+            firm bound-instruction, index-state.definitions.get(bound-id)
+            firm unsafe-op
+              and
+                tir-op-can-trap(bound-instruction.op)
+                not(bound-instruction.proof-proven-safe)
+
+            case unsafe-op
+              back false
+
+      case proof-non-negative
+        take variable-name
+
+        case not(bindings.value-ids.has(variable-name))
+          back false
+
+        firm bound-id, bindings.value-ids.get-or(variable-name, subtract(0, 1))
+        flex proven, false
+
+        case index-state.proof-facts.has(bound-id)
+          firm fact, index-state.proof-facts.get(bound-id)
+
+          case or(fact.non-negative, and(fact.has-minimum, is-minimum(fact.minimum-value, 0)))
+            save proven, true
+
+        case and(not(proven), index-state.definitions.has(bound-id))
+          firm bound-instruction, index-state.definitions.get(bound-id)
+
+          sift bound-instruction.op
+            case const-int
+              take value
+
+              case is-minimum(value, 0)
+                save proven, true
+            # miss-safe: non-constant ops require an explicit tir-proof-fact
+            miss
+              save proven, proven
+
+        case not(proven)
+          back false
+
+      case proof-non-zero
+        take variable-name
+
+        case not(bindings.value-ids.has(variable-name))
+          back false
+
+        firm bound-id, bindings.value-ids.get-or(variable-name, subtract(0, 1))
+        flex proven, false
+
+        case index-state.proof-facts.has(bound-id)
+          firm fact, index-state.proof-facts.get(bound-id)
+
+          case fact.non-zero
+            save proven, true
+
+        case and(not(proven), index-state.definitions.has(bound-id))
+          firm bound-instruction, index-state.definitions.get(bound-id)
+
+          sift bound-instruction.op
+            case const-int
+              take value
+
+              case is-different(value, 0)
+                save proven, true
+            # miss-safe: non-constant ops require an explicit tir-proof-fact
+            miss
+              save proven, proven
+
+        case not(proven)
+          back false
+
+      case single-use
+        take variable-name
+
+        case not(bindings.value-ids.has(variable-name))
+          back false
+
+        firm bound-id, bindings.value-ids.get-or(variable-name, subtract(0, 1))
+
+        case is-different(index-state.use-counts.get-or(bound-id, 0), 1)
+          back false
+
+      case same-type-as-operand
+        take variable-name
+
+        case not(bindings.value-ids.has(variable-name))
+          back false
+
+        firm bound-id, bindings.value-ids.get-or(variable-name, subtract(0, 1))
+
+        case not(index-state.value-types.has(bound-id))
+          back false
+
+        firm operand-type, index-state.value-types.get(bound-id)
+
+        case is-different(tir-type-name(operand-type), tir-type-name(root-instruction.result-type))
+          back false
+
+  back true
+
+task build-binary-tir-op, mark private
+  take operator-name, like text
+  take left-id, like number
+  take right-id, like number
+  like maybe, like tir-op
+
+  case is-same(operator-name, 'add-unchecked')
+    back
+      make some
+        bind value
+          make tir-op.add-unchecked
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'sub-unchecked')
+    back
+      make some
+        bind value
+          make tir-op.sub-unchecked
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'mul-unchecked')
+    back
+      make some
+        bind value
+          make tir-op.mul-unchecked
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'bit-and')
+    back
+      make some
+        bind value
+          make tir-op.bit-and
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'bit-or')
+    back
+      make some
+        bind value
+          make tir-op.bit-or
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'bit-xor')
+    back
+      make some
+        bind value
+          make tir-op.bit-xor
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'shl')
+    back
+      make some
+        bind value
+          make tir-op.shl
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'shr-signed')
+    back
+      make some
+        bind value
+          make tir-op.shr-signed
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'shr-unsigned')
+    back
+      make some
+        bind value
+          make tir-op.shr-unsigned
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'bool-and')
+    back
+      make some
+        bind value
+          make tir-op.bool-and
+            bind left, left-id
+            bind right, right-id
+
+  case is-same(operator-name, 'bool-or')
+    back
+      make some
+        bind value
+          make tir-op.bool-or
+            bind left, left-id
+            bind right, right-id
+
+  back make none
+
+task build-unary-tir-op, mark private
+  take operator-name, like text
+  take operand-id, like number
+  like maybe, like tir-op
+
+  case is-same(operator-name, 'neg-unchecked')
+    back
+      make some
+        bind value
+          make tir-op.neg-unchecked
+            bind operand, operand-id
+
+  case is-same(operator-name, 'bit-not')
+    back
+      make some
+        bind value
+          make tir-op.bit-not
+            bind operand, operand-id
+
+  case is-same(operator-name, 'bool-not')
+    back
+      make some
+        bind value
+          make tir-op.bool-not
+            bind operand, operand-id
+
+  case is-same(operator-name, 'copy')
+    back
+      make some
+        bind value
+          make tir-op.copy
+            bind source, operand-id
+
+  back make none
+
+task fold-binary-integer, mark private
+  take operator-name, like text
+  take left-value, like number
+  take right-value, like number
+  like maybe, like number
+
+  case is-same(operator-name, 'add-unchecked')
+    back
+      make some
+        bind value, add(left-value, right-value)
+
+  case is-same(operator-name, 'sub-unchecked')
+    back
+      make some
+        bind value, subtract(left-value, right-value)
+
+  case is-same(operator-name, 'mul-unchecked')
+    back
+      make some
+        bind value, multiply(left-value, right-value)
+
+  case is-same(operator-name, 'bit-and')
+    back
+      make some
+        bind value, bitwise-and(left-value, right-value)
+
+  case is-same(operator-name, 'bit-or')
+    back
+      make some
+        bind value, bitwise-or(left-value, right-value)
+
+  case is-same(operator-name, 'bit-xor')
+    back
+      make some
+        bind value, bitwise-exclusive-or(left-value, right-value)
+
+  case is-same(operator-name, 'shl')
+    back
+      make some
+        bind value, shift-left(left-value, right-value)
+
+  case is-same(operator-name, 'shr-signed')
+    back
+      make some
+        bind value, shift-right(left-value, right-value)
+
+  case is-same(operator-name, 'shr-unsigned')
+    back
+      make some
+        bind value, unsigned-shift-right(left-value, right-value)
+
+  back make none
+
+task instantiate-ssa-template, mark private
+  # roam-reason: bounded structural instantiation over finite ssa-template with depth cap 32
+  mark roam
+  take template, like ssa-template
+  take target-value-id, like number
+  take result-type, like tir-type
+  take source-label, like text
+  take bindings, like rewrite-binding-state
+  take emit-state, like rewrite-emit-state
+  take depth, like number
+  like number
+
+  case is-above(depth, 32)
+    back subtract(0, 1)
+
+  sift template
+    case template-variable
+      take name
+
+      case not(bindings.value-ids.has(name))
+        back subtract(0, 1)
+
+      firm source-id, bindings.value-ids.get-or(name, subtract(0, 1))
+
+      case is-minimum(target-value-id, 0)
+        emit-state.emitted-instructions.push
+          make tir-instruction
+            bind result, target-value-id
+            bind result-type, result-type
+            bind op
+              make tir-op.copy
+                bind source, source-id
+            bind proof-proven-safe, true
+            bind source-label, source-label
+
+        back target-value-id
+
+      back source-id
+
+    case template-constant-integer
+      take value
+      firm assigned-id
+        fork
+          case is-minimum(target-value-id, 0)
+            target-value-id
+          miss
+            emit-state.next-value-id
+
+      case is-below(target-value-id, 0)
+        save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+      emit-state.emitted-instructions.push
+        make tir-instruction
+          bind result, assigned-id
+          bind result-type, result-type
+          bind op
+            make tir-op.const-int
+              bind value, value
+              bind result-type, result-type
+          bind proof-proven-safe, true
+          bind source-label, source-label
+
+      back assigned-id
+
+    case template-constant-boolean
+      take value
+      firm assigned-id
+        fork
+          case is-minimum(target-value-id, 0)
+            target-value-id
+          miss
+            emit-state.next-value-id
+
+      case is-below(target-value-id, 0)
+        save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+      emit-state.emitted-instructions.push
+        make tir-instruction
+          bind result, assigned-id
+          bind result-type, make tir-type.bool
+          bind op
+            make tir-op.const-bool
+              bind value, value
+          bind proof-proven-safe, true
+          bind source-label, source-label
+
+      back assigned-id
+
+    case template-log2-constant
+      take variable-name
+
+      case not(bindings.integer-constants.has(variable-name))
+        back subtract(0, 1)
+
+      firm constant-value, bindings.integer-constants.get-or(variable-name, 0)
+
+      case not(integer-is-power-of-two(constant-value))
+        back subtract(0, 1)
+
+      firm shift-amount, integer-log2(constant-value)
+      firm assigned-id
+        fork
+          case is-minimum(target-value-id, 0)
+            target-value-id
+          miss
+            emit-state.next-value-id
+
+      case is-below(target-value-id, 0)
+        save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+      emit-state.emitted-instructions.push
+        make tir-instruction
+          bind result, assigned-id
+          bind result-type, result-type
+          bind op
+            make tir-op.const-int
+              bind value, shift-amount
+              bind result-type, result-type
+          bind proof-proven-safe, true
+          bind source-label, '{source-label}-shift'
+
+      back assigned-id
+
+    case template-fold-binary
+      take operator-name
+      take left-name
+      take right-name
+
+      case not(and(bindings.integer-constants.has(left-name), bindings.integer-constants.has(right-name)))
+        back subtract(0, 1)
+
+      firm left-const, bindings.integer-constants.get-or(left-name, 0)
+      firm right-const, bindings.integer-constants.get-or(right-name, 0)
+      firm maybe-folded
+        fold-binary-integer
+          bind operator-name, operator-name
+          bind left-value, left-const
+          bind right-value, right-const
+
+      sift maybe-folded
+        case none
+          back subtract(0, 1)
+        case some
+          take value, name folded-value
+          firm assigned-id
+            fork
+              case is-minimum(target-value-id, 0)
+                target-value-id
+              miss
+                emit-state.next-value-id
+
+          case is-below(target-value-id, 0)
+            save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+          emit-state.emitted-instructions.push
+            make tir-instruction
+              bind result, assigned-id
+              bind result-type, result-type
+              bind op
+                make tir-op.const-int
+                  bind value, folded-value
+                  bind result-type, result-type
+              bind proof-proven-safe, true
+              bind source-label, '{source-label}-fold'
+
+          back assigned-id
+
+    case template-fold-unary
+      take operator-name
+      take operand-name
+
+      case is-same(operator-name, 'bool-not')
+        case not(bindings.boolean-constants.has(operand-name))
+          back subtract(0, 1)
+
+        firm bool-value, bindings.boolean-constants.get-or(operand-name, false)
+        firm assigned-id
+          fork
+            case is-minimum(target-value-id, 0)
+              target-value-id
+            miss
+              emit-state.next-value-id
+
+        case is-below(target-value-id, 0)
+          save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+        emit-state.emitted-instructions.push
+          make tir-instruction
+            bind result, assigned-id
+            bind result-type, make tir-type.bool
+            bind op
+              make tir-op.const-bool
+                bind value, not(bool-value)
+            bind proof-proven-safe, true
+            bind source-label, '{source-label}-fold'
+
+        back assigned-id
+
+      case not(bindings.integer-constants.has(operand-name))
+        back subtract(0, 1)
+
+      firm int-value, bindings.integer-constants.get-or(operand-name, 0)
+      firm folded-int
+        fork
+          case is-same(operator-name, 'neg-unchecked')
+            subtract(0, int-value)
+          case is-same(operator-name, 'bit-not')
+            bitwise-not(int-value)
+          miss
+            int-value
+
+      firm assigned-id
+        fork
+          case is-minimum(target-value-id, 0)
+            target-value-id
+          miss
+            emit-state.next-value-id
+
+      case is-below(target-value-id, 0)
+        save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+      emit-state.emitted-instructions.push
+        make tir-instruction
+          bind result, assigned-id
+          bind result-type, result-type
+          bind op
+            make tir-op.const-int
+              bind value, folded-int
+              bind result-type, result-type
+          bind proof-proven-safe, true
+          bind source-label, '{source-label}-fold'
+
+      back assigned-id
+
+    case template-unary
+      take operator-name
+      take operand, name operand-template
+      firm operand-id
+        instantiate-ssa-template
+          bind template, operand-template
+          bind target-value-id, subtract(0, 1)
+          bind result-type, result-type
+          bind source-label, source-label
+          bind bindings, bindings
+          bind emit-state, emit-state
+          bind depth, add(depth, 1)
+
+      case is-below(operand-id, 0)
+        back subtract(0, 1)
+
+      firm maybe-op, build-unary-tir-op(operator-name, operand-id)
+
+      sift maybe-op
+        case none
+          back subtract(0, 1)
+        case some
+          take value, name constructed-op
+          firm assigned-id
+            fork
+              case is-minimum(target-value-id, 0)
+                target-value-id
+              miss
+                emit-state.next-value-id
+
+          case is-below(target-value-id, 0)
+            save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+          emit-state.emitted-instructions.push
+            make tir-instruction
+              bind result, assigned-id
+              bind result-type, result-type
+              bind op, constructed-op
+              bind proof-proven-safe, true
+              bind source-label, source-label
+
+          back assigned-id
+
+    case template-binary
+      take operator-name
+      take left, name left-template
+      take right, name right-template
+      firm left-id
+        instantiate-ssa-template
+          bind template, left-template
+          bind target-value-id, subtract(0, 1)
+          bind result-type, result-type
+          bind source-label, source-label
+          bind bindings, bindings
+          bind emit-state, emit-state
+          bind depth, add(depth, 1)
+
+      case is-below(left-id, 0)
+        back subtract(0, 1)
+
+      firm right-id
+        instantiate-ssa-template
+          bind template, right-template
+          bind target-value-id, subtract(0, 1)
+          bind result-type, result-type
+          bind source-label, source-label
+          bind bindings, bindings
+          bind emit-state, emit-state
+          bind depth, add(depth, 1)
+
+      case is-below(right-id, 0)
+        back subtract(0, 1)
+
+      firm maybe-op
+        build-binary-tir-op
+          bind operator-name, operator-name
+          bind left-id, left-id
+          bind right-id, right-id
+
+      sift maybe-op
+        case none
+          back subtract(0, 1)
+        case some
+          take value, name constructed-op
+          firm assigned-id
+            fork
+              case is-minimum(target-value-id, 0)
+                target-value-id
+              miss
+                emit-state.next-value-id
+
+          case is-below(target-value-id, 0)
+            save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+          emit-state.emitted-instructions.push
+            make tir-instruction
+              bind result, assigned-id
+              bind result-type, result-type
+              bind op, constructed-op
+              bind proof-proven-safe, true
+              bind source-label, source-label
+
+          back assigned-id
+
+    case template-cast
+      take operator-name
+      take operand, name operand-template
+      firm operand-id
+        instantiate-ssa-template
+          bind template, operand-template
+          bind target-value-id, subtract(0, 1)
+          bind result-type, result-type
+          bind source-label, source-label
+          bind bindings, bindings
+          bind emit-state, emit-state
+          bind depth, add(depth, 1)
+
+      case is-below(operand-id, 0)
+        back subtract(0, 1)
+
+      firm maybe-cast-op
+        fork
+          case is-same(operator-name, 'sext')
+            make some
+              bind value
+                make tir-op.sext
+                  bind operand, operand-id
+                  bind target-type, result-type
+          case is-same(operator-name, 'zext')
+            make some
+              bind value
+                make tir-op.zext
+                  bind operand, operand-id
+                  bind target-type, result-type
+          case is-same(operator-name, 'trunc')
+            make some
+              bind value
+                make tir-op.trunc
+                  bind operand, operand-id
+                  bind target-type, result-type
+          case is-same(operator-name, 'bitcast')
+            make some
+              bind value
+                make tir-op.bitcast
+                  bind operand, operand-id
+                  bind target-type, result-type
+          miss
+            make none
+
+      sift maybe-cast-op
+        case none
+          back subtract(0, 1)
+        case some
+          take value, name constructed-op
+          firm assigned-id
+            fork
+              case is-minimum(target-value-id, 0)
+                target-value-id
+              miss
+                emit-state.next-value-id
+
+          case is-below(target-value-id, 0)
+            save emit-state.next-value-id, add(emit-state.next-value-id, 1)
+
+          emit-state.emitted-instructions.push
+            make tir-instruction
+              bind result, assigned-id
+              bind result-type, result-type
+              bind op, constructed-op
+              bind proof-proven-safe, true
+              bind source-label, source-label
+
+          back assigned-id
+
+# ---- Deterministic rule sorting, substitution, and block-parameter pass ----
+
+task sort-rules-by-priority, mark private
+  take rules, like list, like ssa-rewrite-rule
+  like list, like ssa-rewrite-rule
+
+  flex ordered, like list, like ssa-rewrite-rule
+    make list
+
+  walk rules
+    take rule
+    ordered.push(rule)
+
+  flex outer-index, 0
+
+  walk case, is-below(outer-index, ordered.length)
+    flex best-index, outer-index
+    flex scan-index, add(outer-index, 1)
+
+    walk case, is-below(scan-index, ordered.length)
+      case is-above(ordered.get(scan-index).priority, ordered.get(best-index).priority)
+        save best-index, scan-index
+
+      save scan-index, add(scan-index, 1)
+
+    case is-different(best-index, outer-index)
+      firm saved-rule, ordered.get(outer-index)
+      ordered.set(outer-index, ordered.get(best-index))
+      ordered.set(best-index, saved-rule)
+
+    save outer-index, add(outer-index, 1)
+
+  back ordered
+
+task resolve-substitution-chain, mark private
+  take substitutions
+    like hash
+      like number
+      like number
+  take value-id, like number
+  like number
+
+  flex current, value-id
+  flex step, 0
+
+  walk case, and(substitutions.has(current), is-below(step, 64))
+    firm next-id, substitutions.get-or(current, current)
+
+    case is-same(next-id, current)
+      back current
+
+    save current, next-id
+    save step, add(step, 1)
+
+  back current
+
+task apply-substitutions-and-dce, mark private
+  take function, like tir-function
+  take substitutions
+    like hash
+      like number
+      like number
+  like tir-function
+
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back resolve-substitution-chain(substitutions, value-id)
+
+  flex remapped-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex next-instructions, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take instruction
+
+      case not(substitutions.has(instruction.result))
+        next-instructions.push
+          make tir-instruction
+            bind result, instruction.result
+            bind result-type, instruction.result-type
+            bind op, tir-remap-op(instruction.op, lookup)
+            bind proof-proven-safe, instruction.proof-proven-safe
+            bind source-label, instruction.source-label
+
+    remapped-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-instructions
+        bind terminator, tir-remap-terminator(block.terminator, lookup)
+
+  # Remove dead pure instructions whose result has zero uses.
+  flex use-counts
+    like hash
+      like number
+      like number
+    make hash
+
+  walk remapped-blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      walk tir-op-uses(instruction.op)
+        take used-id
+        use-counts.set(used-id, add(use-counts.get-or(used-id, 0), 1))
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+      use-counts.set(used-id, add(use-counts.get-or(used-id, 0), 1))
+
+  flex pruned-blocks, like list, like tir-block
+    make list
+
+  walk remapped-blocks
+    take block
+
+    flex kept-instructions, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take instruction
+
+      firm can-drop
+        and
+          is-minimum(instruction.result, 0)
+          is-same(use-counts.get-or(instruction.result, 0), 0)
+          not(tir-op-has-side-effects(instruction.op))
+          not(tir-op-can-trap(instruction.op))
+
+      case not(can-drop)
+        kept-instructions.push(instruction)
+
+    pruned-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, kept-instructions
+        bind terminator, block.terminator
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, pruned-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+form incoming-block-edge, mark hide
+  link source-block-id, like number
+  link arguments, like list, like number
+
+form block-param-simplify-result, mark hide
+  link function, like tir-function
+  link simplified-count, like number
+
+task filter-edge-arguments, mark private
+  take arguments, like list, like number
+  take drop-slots
+    like hash
+      like number
+      like boolean
+  like list, like number
+
+  flex kept, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, arguments.length)
+    case not(drop-slots.has(index))
+      kept.push(arguments.get(index))
+
+    save index, add(index, 1)
+
+  back kept
+
+task rewrite-block-terminator, mark private
+  take terminator, like tir-terminator
+  take dropped-slots-by-block
+    like hash
+      like number
+      like hash
+        like number
+        like boolean
+  like tir-terminator
+
+  sift terminator
+    case jump
+      take target
+      take arguments
+
+      case dropped-slots-by-block.has(target)
+        back
+          make tir-terminator.jump
+            bind target, target
+            bind arguments, filter-edge-arguments(arguments, dropped-slots-by-block.get(target))
+
+      back terminator
+
+    case branch
+      take condition
+      take then-target
+      take then-arguments
+      take else-target
+      take else-arguments
+
+      flex next-then, then-arguments
+      flex next-else, else-arguments
+
+      case dropped-slots-by-block.has(then-target)
+        save next-then, filter-edge-arguments(then-arguments, dropped-slots-by-block.get(then-target))
+
+      case dropped-slots-by-block.has(else-target)
+        save next-else, filter-edge-arguments(else-arguments, dropped-slots-by-block.get(else-target))
+
+      back
+        make tir-terminator.branch
+          bind condition, condition
+          bind then-target, then-target
+          bind then-arguments, next-then
+          bind else-target, else-target
+          bind else-arguments, next-else
+
+    case switch
+      take discriminant
+      take arms
+      take default-target
+      take default-arguments
+
+      flex next-arms, like list, like tir-switch-arm
+        make list
+
+      walk arms
+        take arm
+
+        flex next-arm-args, arm.target-arguments
+
+        case dropped-slots-by-block.has(arm.target-block)
+          save next-arm-args
+            filter-edge-arguments(arm.target-arguments, dropped-slots-by-block.get(arm.target-block))
+
+        next-arms.push
+          make tir-switch-arm
+            bind case-value, arm.case-value
+            bind target-block, arm.target-block
+            bind target-arguments, next-arm-args
+
+      flex next-default, default-arguments
+
+      case dropped-slots-by-block.has(default-target)
+        save next-default
+          filter-edge-arguments(default-arguments, dropped-slots-by-block.get(default-target))
+
+      back
+        make tir-terminator.switch
+          bind discriminant, discriminant
+          bind arms, next-arms
+          bind default-target, default-target
+          bind default-arguments, next-default
+
+    case ret
+      back terminator
+    case unreachable
+      back terminator
+
+task simplify-block-parameters, mark private
+  take function, like tir-function
+  like block-param-simplify-result
+
+  # Collect every incoming edge per target block ID.
+  flex incoming-by-target
+    like hash
+      like number
+      like list, like incoming-block-edge
+    make hash
+
+  walk function.blocks
+    take block
+
+    sift block.terminator
+      case jump
+        take target
+        take arguments
+
+        case not(incoming-by-target.has(target))
+          incoming-by-target.set(target, make list)
+
+        incoming-by-target.get(target).push
+          make incoming-block-edge
+            bind source-block-id, block.id
+            bind arguments, arguments
+
+      case branch
+        take then-target
+        take then-arguments
+        take else-target
+        take else-arguments
+
+        case not(incoming-by-target.has(then-target))
+          incoming-by-target.set(then-target, make list)
+
+        incoming-by-target.get(then-target).push
+          make incoming-block-edge
+            bind source-block-id, block.id
+            bind arguments, then-arguments
+
+        case not(incoming-by-target.has(else-target))
+          incoming-by-target.set(else-target, make list)
+
+        incoming-by-target.get(else-target).push
+          make incoming-block-edge
+            bind source-block-id, block.id
+            bind arguments, else-arguments
+
+      case switch
+        take arms
+        take default-target
+        take default-arguments
+
+        walk arms
+          take arm
+
+          case not(incoming-by-target.has(arm.target-block))
+            incoming-by-target.set(arm.target-block, make list)
+
+          incoming-by-target.get(arm.target-block).push
+            make incoming-block-edge
+              bind source-block-id, block.id
+              bind arguments, arm.target-arguments
+
+        case not(incoming-by-target.has(default-target))
+          incoming-by-target.set(default-target, make list)
+
+        incoming-by-target.get(default-target).push
+          make incoming-block-edge
+            bind source-block-id, block.id
+            bind arguments, default-arguments
+
+      case ret
+        turn next
+      case unreachable
+        turn next
+
+  flex substitutions
+    like hash
+      like number
+      like number
+    make hash
+
+  flex dropped-slots-by-block
+    like hash
+      like number
+      like hash
+        like number
+        like boolean
+    make hash
+
+  flex simplified-count, 0
+  flex block-index, 0
+
+  walk case, is-below(block-index, function.blocks.length)
+    firm block, function.blocks.get(block-index)
+
+    case and(is-above(block-index, 0), is-above(block.parameters.length, 0), incoming-by-target.has(block.id))
+      firm edges, incoming-by-target.get(block.id)
+
+      case is-above(edges.length, 0)
+        flex drop-slots
+          like hash
+            like number
+            like boolean
+          make hash
+
+        flex slot-index, 0
+
+        walk case, is-below(slot-index, block.parameters.length)
+          firm parameter, block.parameters.get(slot-index)
+
+          # Check either single non-self predecessor OR identical non-self
+          # argument across all incoming edges.
+          flex found-candidate, false
+          flex candidate-value, subtract(0, 1)
+          flex all-uniform, true
+
+          walk edges
+            take edge
+
+            case is-below(slot-index, edge.arguments.length)
+              firm argument-id, edge.arguments.get(slot-index)
+
+              case is-different(argument-id, parameter.value-id)
+                fork
+                  case not(found-candidate)
+                    save found-candidate, true
+                    save candidate-value, argument-id
+                  case is-different(candidate-value, argument-id)
+                    save all-uniform, false
+                  miss
+                    save all-uniform, all-uniform
+
+          case and(found-candidate, all-uniform)
+            drop-slots.set(slot-index, true)
+            substitutions.set(parameter.value-id, candidate-value)
+            save simplified-count, add(simplified-count, 1)
+
+          save slot-index, add(slot-index, 1)
+
+        case is-above(drop-slots.keys().length, 0)
+          dropped-slots-by-block.set(block.id, drop-slots)
+
+    save block-index, add(block-index, 1)
+
+  case is-same(simplified-count, 0)
+    back
+      make block-param-simplify-result
+        bind function, function
+        bind simplified-count, 0
+
+  # Strip simplified block parameters and matching terminator edge arguments.
+  flex updated-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex kept-parameters, like list, like tir-block-param
+      make list
+
+    fork
+      case dropped-slots-by-block.has(block.id)
+        firm drop-slots, dropped-slots-by-block.get(block.id)
+        flex parameter-index, 0
+
+        walk case, is-below(parameter-index, block.parameters.length)
+          case not(drop-slots.has(parameter-index))
+            kept-parameters.push(block.parameters.get(parameter-index))
+
+          save parameter-index, add(parameter-index, 1)
+      miss
+        walk block.parameters
+          take parameter
+          kept-parameters.push(parameter)
+
+    firm updated-terminator
+      rewrite-block-terminator(block.terminator, dropped-slots-by-block)
+
+    updated-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, kept-parameters
+        bind instructions, block.instructions
+        bind terminator, updated-terminator
+
+  firm stripped-function
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, updated-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+  back
+    make block-param-simplify-result
+      bind function, apply-substitutions-and-dce(stripped-function, substitutions)
+      bind simplified-count, simplified-count
+
+# ---- Public fuel-bounded fixed-point SSA rewrite pass ----
+
+# Verify `rules` statically, apply them to `function` up to
+# `maximum-iterations` fixed-point rounds alongside block-parameter
+# simplification, and certify the rewritten Region-SSA CFG via
+# `verify-tir-function`. Fails closed on any ruleset audit error,
+# non-positive fuel, fuel exhaustion, or post-pass SSA violation.
+task apply-ssa-rewrite-rules
+  take function, like tir-function
+  take rules, like list, like ssa-rewrite-rule
+  take maximum-iterations, like number
+  like ssa-rewrite-result
+
+  firm audit, verify-rewrite-ruleset(rules)
+
+  case not(audit.ok)
+    firm first-issue
+      fork
+        case is-above(audit.issues.length, 0)
+          audit.issues.get(0).message
+        miss
+          'rewrite ruleset failed static verification'
+
+    back
+      make ssa-rewrite-result
+        bind ok, false
+        bind function, function
+        bind audit, audit
+        bind report
+          make ssa-rewrite-report
+            bind ruleset-valid, false
+            bind rewrites-applied, 0
+            bind block-parameters-simplified, 0
+            bind iterations-executed, 0
+            bind hit-fuel-limit, false
+            bind reshape-verified, false
+            bind fired-rule-names, make list
+            bind diagnostic, first-issue
+
+  case is-below(maximum-iterations, 1)
+    back
+      make ssa-rewrite-result
+        bind ok, false
+        bind function, function
+        bind audit, audit
+        bind report
+          make ssa-rewrite-report
+            bind ruleset-valid, true
+            bind rewrites-applied, 0
+            bind block-parameters-simplified, 0
+            bind iterations-executed, 0
+            bind hit-fuel-limit, true
+            bind reshape-verified, false
+            bind fired-rule-names, make list
+            bind diagnostic, 'maximum-iterations fuel budget must be at least 1'
+
+  firm fuel-limit
+    fork
+      case is-above(maximum-iterations, 64)
+        64
+      miss
+        maximum-iterations
+
+  firm ordered-rules, sort-rules-by-priority(rules)
+
+  flex current-function, function
+  flex total-rewrites, 0
+  flex total-block-params-simplified, 0
+  flex iterations-executed, 0
+  flex converged, false
+  flex fired-names, like list, like text
+    make list
+
+  walk case, and(not(converged), is-below(iterations-executed, fuel-limit))
+    save iterations-executed, add(iterations-executed, 1)
+
+    firm index-state, build-rewrite-index(current-function)
+    flex round-rewrites, 0
+    flex next-value-id, current-function.next-value-id
+
+    flex copy-substitutions
+      like hash
+        like number
+        like number
+      make hash
+
+    flex next-blocks, like list, like tir-block
+      make list
+
+    walk current-function.blocks
+      take block
+
+      flex next-instructions, like list, like tir-instruction
+        make list
+
+      walk block.instructions
+        take instruction
+
+        flex matched-any, false
+
+        case is-minimum(instruction.result, 0)
+          flex rule-cursor, 0
+
+          walk case, and(not(matched-any), is-below(rule-cursor, ordered-rules.length))
+            firm rule, ordered-rules.get(rule-cursor)
+
+            firm bindings
+              make rewrite-binding-state
+                bind value-ids, make hash
+                bind integer-constants, make hash
+                bind boolean-constants, make hash
+
+            firm pattern-ok
+              match-ssa-pattern
+                bind pattern, rule.pattern
+                bind value-id, instruction.result
+                bind index-state, index-state
+                bind bindings, bindings
+                bind depth, 0
+
+            case pattern-ok
+              firm guards-ok
+                evaluate-ssa-guards
+                  bind guards, rule.guards
+                  bind root-instruction, instruction
+                  bind index-state, index-state
+                  bind bindings, bindings
+
+              case guards-ok
+                # Direct variable forwarding (`x`) records an SSA substitution
+                # cleanly without leaving a redundant copy instruction.
+                sift rule.replacement
+                  case template-variable
+                    take name
+
+                    case bindings.value-ids.has(name)
+                      firm forwarded-id, bindings.value-ids.get-or(name, subtract(0, 1))
+
+                      case is-different(forwarded-id, instruction.result)
+                        copy-substitutions.set(instruction.result, forwarded-id)
+                        save matched-any, true
+                        save round-rewrites, add(round-rewrites, 1)
+                        fired-names.push(rule.name)
+                  # miss-safe: non-variable templates instantiate replacement instructions
+                  miss
+                    firm emit-state
+                      make rewrite-emit-state
+                        bind next-value-id, next-value-id
+                        bind emitted-instructions, make list
+
+                    firm result-id
+                      instantiate-ssa-template
+                        bind template, rule.replacement
+                        bind target-value-id, instruction.result
+                        bind result-type, instruction.result-type
+                        bind source-label, instruction.source-label
+                        bind bindings, bindings
+                        bind emit-state, emit-state
+                        bind depth, 0
+
+                    case is-minimum(result-id, 0)
+                      save next-value-id, emit-state.next-value-id
+
+                      walk emit-state.emitted-instructions
+                        take emitted
+                        next-instructions.push(emitted)
+
+                      save matched-any, true
+                      save round-rewrites, add(round-rewrites, 1)
+                      fired-names.push(rule.name)
+
+            save rule-cursor, add(rule-cursor, 1)
+
+        case not(matched-any)
+          next-instructions.push(instruction)
+
+      next-blocks.push
+        make tir-block
+          bind id, block.id
+          bind label, block.label
+          bind parameters, block.parameters
+          bind instructions, next-instructions
+          bind terminator, block.terminator
+
+    firm rewritten-step
+      make tir-function
+        bind name, current-function.name
+        bind parameters, current-function.parameters
+        bind return-type, current-function.return-type
+        bind blocks, next-blocks
+        bind next-value-id, next-value-id
+        bind alloc-zero, current-function.alloc-zero
+        bind leaf, current-function.leaf
+        bind calling-convention, current-function.calling-convention
+        bind proof-facts, current-function.proof-facts
+        bind is-exported, current-function.is-exported
+
+    firm after-subst
+      fork
+        case is-above(round-rewrites, 0)
+          apply-substitutions-and-dce(rewritten-step, copy-substitutions)
+        miss
+          rewritten-step
+
+    firm param-step, simplify-block-parameters(after-subst)
+    save current-function, param-step.function
+    save total-rewrites, add(total-rewrites, round-rewrites)
+    save total-block-params-simplified
+      add(total-block-params-simplified, param-step.simplified-count)
+
+    case and(is-same(round-rewrites, 0), is-same(param-step.simplified-count, 0))
+      save converged, true
+
+  case not(converged)
+    back
+      make ssa-rewrite-result
+        bind ok, false
+        bind function, function
+        bind audit, audit
+        bind report
+          make ssa-rewrite-report
+            bind ruleset-valid, true
+            bind rewrites-applied, total-rewrites
+            bind block-parameters-simplified, total-block-params-simplified
+            bind iterations-executed, iterations-executed
+            bind hit-fuel-limit, true
+            bind reshape-verified, false
+            bind fired-rule-names, fired-names
+            bind diagnostic, 'SSA rewrite fixed point exhausted iteration fuel budget'
+
+  firm reshape-verdict, verify-tir-function(current-function)
+
+  case not(reshape-verdict.ok)
+    back
+      make ssa-rewrite-result
+        bind ok, false
+        bind function, function
+        bind audit, audit
+        bind report
+          make ssa-rewrite-report
+            bind ruleset-valid, true
+            bind rewrites-applied, total-rewrites
+            bind block-parameters-simplified, total-block-params-simplified
+            bind iterations-executed, iterations-executed
+            bind hit-fuel-limit, false
+            bind reshape-verified, false
+            bind fired-rule-names, fired-names
+            bind diagnostic, 'post-rewrite TIR CFG/SSA dominance verification failed'
+
+  back
+    make ssa-rewrite-result
+      bind ok, true
+      bind function, current-function
+      bind audit, audit
+      bind report
+        make ssa-rewrite-report
+          bind ruleset-valid, true
+          bind rewrites-applied, total-rewrites
+          bind block-parameters-simplified, total-block-params-simplified
+          bind iterations-executed, iterations-executed
+          bind hit-fuel-limit, false
+          bind reshape-verified, true
+          bind fired-rule-names, fired-names
+          bind diagnostic, ''

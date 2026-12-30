@@ -1,0 +1,2568 @@
+# Typed relational SQL query pipelines with strict catalog schema
+# validation, expression type checking, join compatibility guards,
+# derived column and post-group projection tracking, and 100%
+# bound-parameter SQL emission for PostgreSQL (`$1, $2, ...`),
+# SQLite (`?`), and DuckDB (`?`).
+#
+# User values are never interpolated into SQL text. Every table,
+# alias, and column identifier is validated against strict ASCII
+# identifier rules and double-quoted.
+mark unstable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find split
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/database/migration/ddl
+  find sql-column-type
+
+load @fate/database/query/query
+  find quote-sql-identifier
+
+load @fate/database/value
+  find sql-boolean
+  find sql-float
+  find sql-null
+  find sql-number
+  find sql-param
+  find sql-text
+
+# Target SQL dialect controlling parameter placeholder syntax.
+form pipeline-dialect
+  case pipeline-postgres
+  case pipeline-sqlite
+  case pipeline-duckdb
+
+# Declared column metadata inside a `table-schema`.
+form column-schema
+  link name, like text
+  link column-type, like sql-column-type
+  link nullable, like boolean
+    fall true
+
+# Declared table metadata inside a `database-catalog`.
+form table-schema
+  link name, like text
+  link columns, like list, like column-schema
+
+# Relational schema catalog against which pipelines are type-checked.
+form database-catalog
+  link tables, like list, like table-schema
+
+# Binary arithmetic operators supported in pipeline expressions.
+form pipeline-arithmetic-operator
+  case arithmetic-add
+  case arithmetic-subtract
+  case arithmetic-multiply
+  case arithmetic-divide
+
+# Binary comparison operators supported in pipeline expressions.
+form pipeline-comparison-operator
+  case compare-equal
+  case compare-not-equal
+  case compare-less-than
+  case compare-less-or-equal
+  case compare-greater-than
+  case compare-greater-or-equal
+  case compare-like
+
+# SQL aggregate functions supported in `stage-group`.
+form pipeline-aggregate-operator
+  case aggregate-count
+  case aggregate-sum
+  case aggregate-minimum
+  case aggregate-maximum
+  case aggregate-average
+
+# Flat arena-indexed expression node avoiding recursive unboxed enums.
+form pipeline-expression
+  case expr-column
+    link table, like text
+      fall ''
+    link column, like text
+  case expr-param
+    link value, like sql-param
+  case expr-arithmetic
+    link operator, like pipeline-arithmetic-operator
+    link left-index, like number
+    link right-index, like number
+  case expr-compare
+    link operator, like pipeline-comparison-operator
+    link left-index, like number
+    link right-index, like number
+  case expr-is-null
+    link target-index, like number
+  case expr-not-null
+    link target-index, like number
+  case expr-and
+    link left-index, like number
+    link right-index, like number
+  case expr-or
+    link left-index, like number
+    link right-index, like number
+  case expr-not
+    link target-index, like number
+  case expr-aggregate
+    link operator, like pipeline-aggregate-operator
+    link target-index, like number
+
+# Immutable flat expression arena paired with its root node index.
+form pipeline-expression-arena
+  link nodes, like list, like pipeline-expression
+  link root-index, like number
+
+# Ergonomic mutable builder producing a `pipeline-expression-arena`.
+form expression-arena-builder, mark shared
+  link nodes, like list, like pipeline-expression
+
+  # Append a column reference expression and return its arena index.
+  task add-column
+    take self
+    take table, like text
+    take column, like text
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-column
+        bind table, table
+        bind column, column
+
+    back index
+
+  # Append a bound parameter literal and return its arena index.
+  task add-param
+    take self
+    take value, like sql-param
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-param
+        bind value, value
+
+    back index
+
+  # Append a binary arithmetic node and return its arena index.
+  task add-arithmetic
+    take self
+    take operator, like pipeline-arithmetic-operator
+    take left-index, like number
+    take right-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-arithmetic
+        bind operator, operator
+        bind left-index, left-index
+        bind right-index, right-index
+
+    back index
+
+  # Append a binary comparison node and return its arena index.
+  task add-compare
+    take self
+    take operator, like pipeline-comparison-operator
+    take left-index, like number
+    take right-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-compare
+        bind operator, operator
+        bind left-index, left-index
+        bind right-index, right-index
+
+    back index
+
+  # Append an `IS NULL` check node and return its arena index.
+  task add-is-null
+    take self
+    take target-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-is-null
+        bind target-index, target-index
+
+    back index
+
+  # Append an `IS NOT NULL` check node and return its arena index.
+  task add-not-null
+    take self
+    take target-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-not-null
+        bind target-index, target-index
+
+    back index
+
+  # Append a logical conjunction node and return its arena index.
+  task add-and
+    take self
+    take left-index, like number
+    take right-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-and
+        bind left-index, left-index
+        bind right-index, right-index
+
+    back index
+
+  # Append a logical disjunction node and return its arena index.
+  task add-or
+    take self
+    take left-index, like number
+    take right-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-or
+        bind left-index, left-index
+        bind right-index, right-index
+
+    back index
+
+  # Append a logical negation node and return its arena index.
+  task add-not
+    take self
+    take target-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-not
+        bind target-index, target-index
+
+    back index
+
+  # Append an aggregate expression (`target-index = -1` for `COUNT(*)`).
+  task add-aggregate
+    take self
+    take operator, like pipeline-aggregate-operator
+    take target-index, like number
+    like number
+
+    firm index, self.nodes.length
+
+    self.nodes.push
+      make expr-aggregate
+        bind operator, operator
+        bind target-index, target-index
+
+    back index
+
+  # Freeze the arena at `root-index`.
+  task finish
+    take self
+    take root-index, like number
+    like pipeline-expression-arena
+
+    back
+      make pipeline-expression-arena
+        bind nodes, self.nodes.copy()
+        bind root-index, root-index
+
+# Create a fresh mutable `expression-arena-builder`.
+task make-expression-builder
+  like expression-arena-builder
+
+  flex nodes, like list, like pipeline-expression
+    make list
+
+  back
+    make expression-arena-builder
+      bind nodes, nodes
+
+# Supported relational join kinds.
+form pipeline-join-kind
+  case join-inner
+  case join-left
+
+# Deterministic ordering direction for `stage-sort`.
+form pipeline-sort-direction
+  case order-ascending
+  case order-descending
+
+# One computed column added by `stage-derive`.
+form derived-column
+  link alias, like text
+  link expression, like pipeline-expression-arena
+
+# One aggregate output column projected by `stage-group`.
+form aggregate-projection
+  link alias, like text
+  link expression, like pipeline-expression-arena
+
+# One `ORDER BY` term inside `stage-sort`.
+form sort-term
+  link table, like text
+    fall ''
+  link column, like text
+  link direction, like pipeline-sort-direction
+
+# One relational transformation stage in a `relational-pipeline`.
+form pipeline-stage
+  case stage-filter
+    link predicate, like pipeline-expression-arena
+  case stage-derive
+    link columns, like list, like derived-column
+  case stage-group
+    link group-columns, like list, like text
+    link aggregates, like list, like aggregate-projection
+  case stage-sort
+    link terms, like list, like sort-term
+  case stage-take
+    link limit, like number
+  case stage-join
+    link join-kind, like pipeline-join-kind
+    link target-table, like text
+    link target-alias, like text
+      fall ''
+    link left-table, like text
+      fall ''
+    link left-column, like text
+    link right-column, like text
+
+# Immutable ordered relational pipeline rooted at `source-table`.
+form relational-pipeline
+  link source-table, like text
+  link source-alias, like text
+    fall ''
+  link stages, like list, like pipeline-stage
+
+# Typed fail-closed compilation errors for relational pipelines.
+form pipeline-error
+  case unknown-table
+    link table-name, like text
+  case unknown-column
+    link column-name, like text
+  case type-mismatch
+    link context, like text
+    link expected, like text
+    link actual, like text
+  case invalid-identifier
+    link identifier, like text
+  case ambiguous-column
+    link column-name, like text
+  case invalid-aggregate
+    link detail, like text
+  case invalid-limit
+    link limit, like number
+  case join-type-mismatch
+    link left-column, like text
+    link right-column, like text
+    link left-type, like text
+    link right-type, like text
+
+# Compiled parameterized SQL statement and inferred output columns.
+form compiled-pipeline-sql
+  link sql, like text
+  link parameters, like list, like sql-param
+  link dialect, like pipeline-dialect
+  link output-columns, like list, like column-schema
+
+# Internal column binding tracked across pipeline stages.
+form scope-column, mark hide
+  link owner, like text
+  link name, like text
+  link column-type, like sql-column-type
+  link nullable, like boolean
+  link derived-expression, like maybe, like pipeline-expression-arena
+  link is-aggregate-alias, like boolean
+
+# Internal validated join descriptor for SQL emission.
+form validated-join, mark hide
+  link join-kind, like pipeline-join-kind
+  link target-table, like text
+  link target-alias, like text
+  link left-owner, like text
+  link left-column, like text
+  link right-column, like text
+
+# Internal validated sort descriptor for SQL emission.
+form validated-sort, mark hide
+  link owner, like text
+  link column, like text
+  link is-alias, like boolean
+  link direction, like pipeline-sort-direction
+
+# Internal validated group-by key descriptor for SQL emission.
+form validated-group-key, mark hide
+  link column, like scope-column
+  link scope-snapshot, like list, like scope-column
+
+# Internal validated expression paired with the scope active at its stage.
+form scoped-expression, mark hide
+  link expression, like pipeline-expression-arena
+  link scope-snapshot, like list, like scope-column
+
+# Internal validated aggregate projection paired with its pre-group scope.
+form validated-aggregate, mark hide
+  link alias, like text
+  link expression, like pipeline-expression-arena
+  link column-type, like sql-column-type
+  link scope-snapshot, like list, like scope-column
+
+# Internal expression type-checking result.
+form checked-expression, mark hide
+  link column-type, like sql-column-type
+  link contains-aggregate, like boolean
+
+# ---- Pipeline constructors ----
+
+# Start a new typed `relational-pipeline` reading from `source-table`.
+task make-pipeline
+  take source-table, like text
+  take source-alias, like text
+    fall ''
+  like relational-pipeline
+
+  flex stages, like list, like pipeline-stage
+    make list
+
+  back
+    make relational-pipeline
+      bind source-table, source-table
+      bind source-alias, source-alias
+      bind stages, stages
+
+task append-stage, mark private
+  take pipeline, like relational-pipeline
+  take stage, like pipeline-stage
+  like relational-pipeline
+
+  firm next-stages, pipeline.stages.copy()
+
+  next-stages.push(stage)
+
+  back
+    make relational-pipeline
+      bind source-table, pipeline.source-table
+      bind source-alias, pipeline.source-alias
+      bind stages, next-stages
+
+# Append a typed filter stage (`WHERE` before group, `HAVING` after).
+task pipe-filter
+  take pipeline, like relational-pipeline
+  take predicate, like pipeline-expression-arena
+  like relational-pipeline
+
+  firm stage
+    make stage-filter
+      bind predicate, predicate
+
+  back append-stage(pipeline, stage)
+
+# Append a derived computed-column stage.
+task pipe-derive
+  take pipeline, like relational-pipeline
+  take columns, like list, like derived-column
+  like relational-pipeline
+
+  firm stage
+    make stage-derive
+      bind columns, columns.copy()
+
+  back append-stage(pipeline, stage)
+
+# Append a `GROUP BY` and aggregate projection stage.
+task pipe-group
+  take pipeline, like relational-pipeline
+  take group-columns, like list, like text
+  take aggregates, like list, like aggregate-projection
+  like relational-pipeline
+
+  firm stage
+    make stage-group
+      bind group-columns, group-columns.copy()
+      bind aggregates, aggregates.copy()
+
+  back append-stage(pipeline, stage)
+
+# Append an `ORDER BY` sorting stage.
+task pipe-sort
+  take pipeline, like relational-pipeline
+  take terms, like list, like sort-term
+  like relational-pipeline
+
+  firm stage
+    make stage-sort
+      bind terms, terms.copy()
+
+  back append-stage(pipeline, stage)
+
+# Append a `LIMIT` row-count stage.
+task pipe-take
+  take pipeline, like relational-pipeline
+  take limit, like number
+  like relational-pipeline
+
+  firm stage
+    make stage-take
+      bind limit, limit
+
+  back append-stage(pipeline, stage)
+
+# Append an equi-join stage against `target-table`.
+task pipe-join
+  take pipeline, like relational-pipeline
+  take join-kind, like pipeline-join-kind
+  take target-table, like text
+  take left-column, like text
+  take right-column, like text
+  take target-alias, like text
+    fall ''
+  take left-table, like text
+    fall ''
+  like relational-pipeline
+
+  firm stage
+    make stage-join
+      bind join-kind, join-kind
+      bind target-table, target-table
+      bind target-alias, target-alias
+      bind left-table, left-table
+      bind left-column, left-column
+      bind right-column, right-column
+
+  back append-stage(pipeline, stage)
+
+# ---- Identifier and type helpers ----
+
+task is-valid-identifier-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm runes, to-runes(segment)
+  firm total, runes.length
+
+  case is-equal(total, 0)
+    back false
+
+  firm first, runes.get(0)
+  firm first-valid
+    or
+      and is-minimum(first, 65), is-maximum(first, 90)
+      and is-minimum(first, 97), is-maximum(first, 122)
+      is-equal(first, 95)
+
+  case not(first-valid)
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    fall subtract(total, index)
+    firm code, runes.get(index)
+    firm valid
+      or
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-equal(code, 95)
+
+    case not(valid)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task format-pipeline-type, mark private
+  take column-type, like sql-column-type
+  like text
+
+  sift column-type
+    case uuid
+      back 'uuid'
+    case text
+      back 'text'
+    case varchar
+      take length
+      back 'varchar({length})'
+    case integer
+      back 'integer'
+    case bigint
+      back 'bigint'
+    case boolean
+      back 'boolean'
+    case float
+      back 'float'
+    case decimal
+      take precision
+      take scale
+      back 'decimal({precision},{scale})'
+    case timestamp
+      back 'timestamp'
+    case json
+      back 'json'
+    case bytes
+      back 'bytes'
+
+task column-type-family, mark private
+  take column-type, like sql-column-type
+  like text
+
+  sift column-type
+    case uuid
+      back 'uuid'
+    case text
+      back 'string'
+    case varchar
+      back 'string'
+    case integer
+      back 'numeric'
+    case bigint
+      back 'numeric'
+    case boolean
+      back 'boolean'
+    case float
+      back 'numeric'
+    case decimal
+      back 'numeric'
+    case timestamp
+      back 'timestamp'
+    case json
+      back 'json'
+    case bytes
+      back 'bytes'
+
+task is-numeric-column-type, mark private
+  take column-type, like sql-column-type
+  like boolean
+
+  back is-equal(column-type-family(column-type), 'numeric')
+
+task is-string-column-type, mark private
+  take column-type, like sql-column-type
+  like boolean
+
+  back is-equal(column-type-family(column-type), 'string')
+
+task is-boolean-column-type, mark private
+  take column-type, like sql-column-type
+  like boolean
+
+  back is-equal(column-type-family(column-type), 'boolean')
+
+task are-compatible-column-types, mark private
+  take left, like sql-column-type
+  take right, like sql-column-type
+  like boolean
+
+  back is-equal(column-type-family(left), column-type-family(right))
+
+task promote-numeric-type, mark private
+  take left, like sql-column-type
+  take right, like sql-column-type
+  like sql-column-type
+
+  sift left
+    case float
+      back make sql-column-type.float
+    case decimal
+      sift right
+        case float
+          back make sql-column-type.float
+        # miss-safe: non-float right operand preserves left decimal precision
+        miss
+          back left
+    case bigint
+      sift right
+        case float
+          back make sql-column-type.float
+        case decimal
+          back right
+        # miss-safe: remaining numeric cases stay bigint
+        miss
+          back make sql-column-type.bigint
+    # miss-safe: default integer widens to right operand's numeric type
+    miss
+      back right
+
+task sql-param-column-type, mark private
+  take parameter, like sql-param
+  like maybe, like sql-column-type
+
+  sift parameter
+    case text
+      back
+        make some
+          bind value, make sql-column-type.text
+    case number
+      back
+        make some
+          bind value, make sql-column-type.integer
+    case float
+      back
+        make some
+          bind value, make sql-column-type.float
+    case boolean
+      back
+        make some
+          bind value, make sql-column-type.boolean
+    case bytes
+      back
+        make some
+          bind value, make sql-column-type.bytes
+    case uuid
+      back
+        make some
+          bind value, make sql-column-type.uuid
+    case jsonb
+      back
+        make some
+          bind value, make sql-column-type.json
+    case timestamp
+      back
+        make some
+          bind value, make sql-column-type.timestamp
+    case text-array
+      back make none
+    case uuid-array
+      back make none
+    case null
+      back make none
+
+task format-placeholder, mark private
+  take dialect, like pipeline-dialect
+  take one-based-index, like number
+  like text
+
+  sift dialect
+    case pipeline-postgres
+      back '${one-based-index}'
+    case pipeline-sqlite
+      back '?'
+    case pipeline-duckdb
+      back '?'
+
+task find-table-schema, mark private
+  take catalog, like database-catalog
+  take table-name, like text
+  like maybe, like table-schema
+
+  walk catalog.tables
+    take entry
+
+    case is-equal(entry.name, table-name)
+      back
+        make some
+          bind value, entry
+
+  back make none
+
+task resolve-scope-column, mark private
+  take scope, like list, like scope-column
+  take table-qualifier, like text
+  take column-name, like text
+  like result
+    like scope-column
+    like pipeline-error
+
+  case not(is-valid-identifier-segment(column-name))
+    back
+      make error
+        bind value
+          make invalid-identifier
+            bind identifier, column-name
+
+  case is-present(table-qualifier)
+    case not(is-valid-identifier-segment(table-qualifier))
+      back
+        make error
+          bind value
+            make invalid-identifier
+              bind identifier, table-qualifier
+
+    walk scope
+      take entry
+
+      firm matches-both
+        and
+          is-equal(entry.owner, table-qualifier)
+          is-equal(entry.name, column-name)
+
+      case matches-both
+        back
+          make okay
+            bind value, entry
+
+    back
+      make error
+        bind value
+          make unknown-column
+            bind column-name, '{table-qualifier}.{column-name}'
+
+  flex matches, like list, like scope-column
+    make list
+
+  walk scope
+    take entry
+
+    case is-equal(entry.name, column-name)
+      matches.push(entry)
+
+  case is-equal(matches.length, 0)
+    back
+      make error
+        bind value
+          make unknown-column
+            bind column-name, column-name
+
+  case is-above(matches.length, 1)
+    back
+      make error
+        bind value
+          make ambiguous-column
+            bind column-name, column-name
+
+  back
+    make okay
+      bind value, matches.get(0)
+
+# ---- Expression type checking ----
+
+task check-expression-node, mark private
+  take arena, like pipeline-expression-arena
+  take node-index, like number
+  take scope, like list, like scope-column
+  take allow-aggregates, like boolean
+  take inside-aggregate, like boolean
+  take depth, like number
+  like result
+    like checked-expression
+    like pipeline-error
+
+  case is-above(depth, 64)
+    back
+      make error
+        bind value
+          make type-mismatch
+            bind context, 'expression-depth'
+            bind expected, 'depth <= 64'
+            bind actual, 'depth exceeded'
+
+  firm invalid-index
+    or
+      is-below(node-index, 0)
+      not(is-below(node-index, arena.nodes.length))
+
+  case invalid-index
+    back
+      make error
+        bind value
+          make type-mismatch
+            bind context, 'expression-arena'
+            bind expected, 'valid node index'
+            bind actual, 'out-of-bounds index {node-index}'
+
+  firm node, arena.nodes.get(node-index)
+
+  sift node
+    case expr-column
+      take table
+      take column
+
+      firm resolved
+        resolve-scope-column
+          bind scope, scope
+          bind table-qualifier, table
+          bind column-name, column
+
+      sift resolved
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take found
+          back
+            make okay
+              bind value
+                make checked-expression
+                  bind column-type, found.column-type
+                  bind contains-aggregate, false
+
+    case expr-param
+      take value
+
+      sift sql-param-column-type(value)
+        case none
+          back
+            make error
+              bind value
+                make type-mismatch
+                  bind context, 'parameter'
+                  bind expected, 'scalar typed parameter'
+                  bind actual, 'null or array parameter'
+        case some
+          take param-type
+          back
+            make okay
+              bind value
+                make checked-expression
+                  bind column-type, param-type
+                  bind contains-aggregate, false
+
+    case expr-arithmetic
+      take operator
+      take left-index
+      take right-index
+
+      firm left-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift left-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take left-info
+
+          firm right-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, right-index
+              bind scope, scope
+              bind allow-aggregates, allow-aggregates
+              bind inside-aggregate, inside-aggregate
+              bind depth, add(depth, 1)
+
+          sift right-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take right-info
+
+              case not(is-numeric-column-type(left-info.column-type))
+                back
+                  make error
+                    bind value
+                      make type-mismatch
+                        bind context, 'arithmetic-left'
+                        bind expected, 'numeric'
+                        bind actual, format-pipeline-type(left-info.column-type)
+
+              case not(is-numeric-column-type(right-info.column-type))
+                back
+                  make error
+                    bind value
+                      make type-mismatch
+                        bind context, 'arithmetic-right'
+                        bind expected, 'numeric'
+                        bind actual, format-pipeline-type(right-info.column-type)
+
+              flex result-type, promote-numeric-type(left-info.column-type, right-info.column-type)
+
+              sift operator
+                case arithmetic-divide
+                  save result-type, make sql-column-type.float
+                # miss-safe: add, subtract, multiply keep promoted numeric type
+                miss
+                  void
+
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, result-type
+                      bind contains-aggregate, or(left-info.contains-aggregate, right-info.contains-aggregate)
+
+    case expr-compare
+      take operator
+      take left-index
+      take right-index
+
+      firm left-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift left-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take left-info
+
+          firm right-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, right-index
+              bind scope, scope
+              bind allow-aggregates, allow-aggregates
+              bind inside-aggregate, inside-aggregate
+              bind depth, add(depth, 1)
+
+          sift right-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take right-info
+
+              sift operator
+                case compare-like
+                  case not(is-string-column-type(left-info.column-type))
+                    back
+                      make error
+                        bind value
+                          make type-mismatch
+                            bind context, 'like-left'
+                            bind expected, 'string'
+                            bind actual, format-pipeline-type(left-info.column-type)
+
+                  case not(is-string-column-type(right-info.column-type))
+                    back
+                      make error
+                        bind value
+                          make type-mismatch
+                            bind context, 'like-right'
+                            bind expected, 'string'
+                            bind actual, format-pipeline-type(right-info.column-type)
+                # miss-safe: non-LIKE comparisons require compatible type families
+                miss
+                  case not(are-compatible-column-types(left-info.column-type, right-info.column-type))
+                    back
+                      make error
+                        bind value
+                          make type-mismatch
+                            bind context, 'comparison'
+                            bind expected, format-pipeline-type(left-info.column-type)
+                            bind actual, format-pipeline-type(right-info.column-type)
+
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, make sql-column-type.boolean
+                      bind contains-aggregate, or(left-info.contains-aggregate, right-info.contains-aggregate)
+
+    case expr-is-null
+      take target-index
+
+      firm target-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, target-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift target-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take target-info
+          back
+            make okay
+              bind value
+                make checked-expression
+                  bind column-type, make sql-column-type.boolean
+                  bind contains-aggregate, target-info.contains-aggregate
+
+    case expr-not-null
+      take target-index
+
+      firm target-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, target-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift target-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take target-info
+          back
+            make okay
+              bind value
+                make checked-expression
+                  bind column-type, make sql-column-type.boolean
+                  bind contains-aggregate, target-info.contains-aggregate
+
+    case expr-and
+      take left-index
+      take right-index
+
+      firm left-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift left-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take left-info
+
+          case not(is-boolean-column-type(left-info.column-type))
+            back
+              make error
+                bind value
+                  make type-mismatch
+                    bind context, 'logical-and-left'
+                    bind expected, 'boolean'
+                    bind actual, format-pipeline-type(left-info.column-type)
+
+          firm right-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, right-index
+              bind scope, scope
+              bind allow-aggregates, allow-aggregates
+              bind inside-aggregate, inside-aggregate
+              bind depth, add(depth, 1)
+
+          sift right-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take right-info
+
+              case not(is-boolean-column-type(right-info.column-type))
+                back
+                  make error
+                    bind value
+                      make type-mismatch
+                        bind context, 'logical-and-right'
+                        bind expected, 'boolean'
+                        bind actual, format-pipeline-type(right-info.column-type)
+
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, make sql-column-type.boolean
+                      bind contains-aggregate, or(left-info.contains-aggregate, right-info.contains-aggregate)
+
+    case expr-or
+      take left-index
+      take right-index
+
+      firm left-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift left-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take left-info
+
+          case not(is-boolean-column-type(left-info.column-type))
+            back
+              make error
+                bind value
+                  make type-mismatch
+                    bind context, 'logical-or-left'
+                    bind expected, 'boolean'
+                    bind actual, format-pipeline-type(left-info.column-type)
+
+          firm right-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, right-index
+              bind scope, scope
+              bind allow-aggregates, allow-aggregates
+              bind inside-aggregate, inside-aggregate
+              bind depth, add(depth, 1)
+
+          sift right-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take right-info
+
+              case not(is-boolean-column-type(right-info.column-type))
+                back
+                  make error
+                    bind value
+                      make type-mismatch
+                        bind context, 'logical-or-right'
+                        bind expected, 'boolean'
+                        bind actual, format-pipeline-type(right-info.column-type)
+
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, make sql-column-type.boolean
+                      bind contains-aggregate, or(left-info.contains-aggregate, right-info.contains-aggregate)
+
+    case expr-not
+      take target-index
+
+      firm target-checked
+        check-expression-node
+          bind arena, arena
+          bind node-index, target-index
+          bind scope, scope
+          bind allow-aggregates, allow-aggregates
+          bind inside-aggregate, inside-aggregate
+          bind depth, add(depth, 1)
+
+      sift target-checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take target-info
+
+          case not(is-boolean-column-type(target-info.column-type))
+            back
+              make error
+                bind value
+                  make type-mismatch
+                    bind context, 'logical-not'
+                    bind expected, 'boolean'
+                    bind actual, format-pipeline-type(target-info.column-type)
+
+          back
+            make okay
+              bind value
+                make checked-expression
+                  bind column-type, make sql-column-type.boolean
+                  bind contains-aggregate, target-info.contains-aggregate
+
+    case expr-aggregate
+      take operator
+      take target-index
+
+      case not(allow-aggregates)
+        back
+          make error
+            bind value
+              make invalid-aggregate
+                bind detail, 'aggregate expressions are only permitted inside stage-group'
+
+      case inside-aggregate
+        back
+          make error
+            bind value
+              make invalid-aggregate
+                bind detail, 'nested aggregate expressions are not allowed'
+
+      sift operator
+        case aggregate-count
+          case is-equal(target-index, -1)
+            back
+              make okay
+                bind value
+                  make checked-expression
+                    bind column-type, make sql-column-type.bigint
+                    bind contains-aggregate, true
+
+          firm inner-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, target-index
+              bind scope, scope
+              bind allow-aggregates, false
+              bind inside-aggregate, true
+              bind depth, add(depth, 1)
+
+          sift inner-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, make sql-column-type.bigint
+                      bind contains-aggregate, true
+
+        case aggregate-sum
+          case is-equal(target-index, -1)
+            back
+              make error
+                bind value
+                  make invalid-aggregate
+                    bind detail, 'SUM requires an explicit numeric expression'
+
+          firm inner-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, target-index
+              bind scope, scope
+              bind allow-aggregates, false
+              bind inside-aggregate, true
+              bind depth, add(depth, 1)
+
+          sift inner-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take inner-info
+
+              case not(is-numeric-column-type(inner-info.column-type))
+                firm actual-label, format-pipeline-type(inner-info.column-type)
+
+                back
+                  make error
+                    bind value
+                      make invalid-aggregate
+                        bind detail, 'SUM requires numeric column, found {actual-label}'
+
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, inner-info.column-type
+                      bind contains-aggregate, true
+
+        case aggregate-average
+          case is-equal(target-index, -1)
+            back
+              make error
+                bind value
+                  make invalid-aggregate
+                    bind detail, 'AVG requires an explicit numeric expression'
+
+          firm inner-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, target-index
+              bind scope, scope
+              bind allow-aggregates, false
+              bind inside-aggregate, true
+              bind depth, add(depth, 1)
+
+          sift inner-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take inner-info
+
+              case not(is-numeric-column-type(inner-info.column-type))
+                firm actual-label, format-pipeline-type(inner-info.column-type)
+
+                back
+                  make error
+                    bind value
+                      make invalid-aggregate
+                        bind detail, 'AVG requires numeric column, found {actual-label}'
+
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, make sql-column-type.float
+                      bind contains-aggregate, true
+
+        case aggregate-minimum
+          case is-equal(target-index, -1)
+            back
+              make error
+                bind value
+                  make invalid-aggregate
+                    bind detail, 'MIN requires an explicit expression'
+
+          firm inner-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, target-index
+              bind scope, scope
+              bind allow-aggregates, false
+              bind inside-aggregate, true
+              bind depth, add(depth, 1)
+
+          sift inner-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take inner-info
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, inner-info.column-type
+                      bind contains-aggregate, true
+
+        case aggregate-maximum
+          case is-equal(target-index, -1)
+            back
+              make error
+                bind value
+                  make invalid-aggregate
+                    bind detail, 'MAX requires an explicit expression'
+
+          firm inner-checked
+            check-expression-node
+              bind arena, arena
+              bind node-index, target-index
+              bind scope, scope
+              bind allow-aggregates, false
+              bind inside-aggregate, true
+              bind depth, add(depth, 1)
+
+          sift inner-checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take inner-info
+              back
+                make okay
+                  bind value
+                    make checked-expression
+                      bind column-type, inner-info.column-type
+                      bind contains-aggregate, true
+
+# ---- Parameterized SQL emission ----
+
+task emit-column-reference, mark private
+  take entry, like scope-column
+  take scope, like list, like scope-column
+  take dialect, like pipeline-dialect
+  take parameters, like list, like sql-param
+  take depth, like number
+  like text
+
+  sift entry.derived-expression
+    case some
+      take derived-arena
+
+      case is-above(depth, 64)
+        back quote-sql-identifier(entry.name)
+
+      firm rendered
+        emit-expression-node
+          bind arena, derived-arena
+          bind node-index, derived-arena.root-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      back '({rendered})'
+    case none
+      case is-present(entry.owner)
+        back quote-sql-identifier('{entry.owner}.{entry.name}')
+
+      back quote-sql-identifier(entry.name)
+
+task emit-expression-node, mark private
+  take arena, like pipeline-expression-arena
+  take node-index, like number
+  take scope, like list, like scope-column
+  take dialect, like pipeline-dialect
+  take parameters, like list, like sql-param
+  take depth, like number
+  like text
+
+  firm node, arena.nodes.get(node-index)
+
+  sift node
+    case expr-column
+      take table
+      take column
+
+      firm resolved
+        resolve-scope-column
+          bind scope, scope
+          bind table-qualifier, table
+          bind column-name, column
+
+      sift resolved
+        case okay
+          take entry
+          back
+            emit-column-reference
+              bind entry, entry
+              bind scope, scope
+              bind dialect, dialect
+              bind parameters, parameters
+              bind depth, depth
+        case error
+          case is-present(table)
+            back quote-sql-identifier('{table}.{column}')
+
+          back quote-sql-identifier(column)
+
+    case expr-param
+      take value
+
+      parameters.push(value)
+      back format-placeholder(dialect, parameters.length)
+
+    case expr-arithmetic
+      take operator
+      take left-index
+      take right-index
+
+      firm left-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+      firm right-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, right-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      sift operator
+        case arithmetic-add
+          back '({left-sql} + {right-sql})'
+        case arithmetic-subtract
+          back '({left-sql} - {right-sql})'
+        case arithmetic-multiply
+          back '({left-sql} * {right-sql})'
+        case arithmetic-divide
+          back '({left-sql} / {right-sql})'
+
+    case expr-compare
+      take operator
+      take left-index
+      take right-index
+
+      firm left-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+      firm right-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, right-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      sift operator
+        case compare-equal
+          back '{left-sql} = {right-sql}'
+        case compare-not-equal
+          back '{left-sql} <> {right-sql}'
+        case compare-less-than
+          back '{left-sql} < {right-sql}'
+        case compare-less-or-equal
+          back '{left-sql} <= {right-sql}'
+        case compare-greater-than
+          back '{left-sql} > {right-sql}'
+        case compare-greater-or-equal
+          back '{left-sql} >= {right-sql}'
+        case compare-like
+          back '{left-sql} LIKE {right-sql}'
+
+    case expr-is-null
+      take target-index
+
+      firm target-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, target-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      back '{target-sql} IS NULL'
+
+    case expr-not-null
+      take target-index
+
+      firm target-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, target-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      back '{target-sql} IS NOT NULL'
+
+    case expr-and
+      take left-index
+      take right-index
+
+      firm left-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+      firm right-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, right-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      back '({left-sql} AND {right-sql})'
+
+    case expr-or
+      take left-index
+      take right-index
+
+      firm left-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, left-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+      firm right-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, right-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      back '({left-sql} OR {right-sql})'
+
+    case expr-not
+      take target-index
+
+      firm target-sql
+        emit-expression-node
+          bind arena, arena
+          bind node-index, target-index
+          bind scope, scope
+          bind dialect, dialect
+          bind parameters, parameters
+          bind depth, add(depth, 1)
+
+      back 'NOT ({target-sql})'
+
+    case expr-aggregate
+      take operator
+      take target-index
+
+      flex inner-sql, '*'
+
+      case is-minimum(target-index, 0)
+        save inner-sql
+          emit-expression-node
+            bind arena, arena
+            bind node-index, target-index
+            bind scope, scope
+            bind dialect, dialect
+            bind parameters, parameters
+            bind depth, add(depth, 1)
+
+      sift operator
+        case aggregate-count
+          back 'COUNT({inner-sql})'
+        case aggregate-sum
+          back 'SUM({inner-sql})'
+        case aggregate-minimum
+          back 'MIN({inner-sql})'
+        case aggregate-maximum
+          back 'MAX({inner-sql})'
+        case aggregate-average
+          back 'AVG({inner-sql})'
+
+task parse-column-spec, mark private
+  take raw, like text
+  like result
+    like list, like text
+    like pipeline-error
+
+  firm parts, split(raw, '.')
+
+  case is-equal(parts.length, 1)
+    firm col, parts.get(0)
+
+    case not(is-valid-identifier-segment(col))
+      back
+        make error
+          bind value
+            make invalid-identifier
+              bind identifier, raw
+
+    flex pair-list, like list, like text
+      make list
+
+    pair-list.push('')
+    pair-list.push(col)
+
+    back
+      make okay
+        bind value, pair-list
+
+  case is-equal(parts.length, 2)
+    firm table-part, parts.get(0)
+    firm col-part, parts.get(1)
+    firm valid-both
+      and
+        is-valid-identifier-segment(table-part)
+        is-valid-identifier-segment(col-part)
+
+    case not(valid-both)
+      back
+        make error
+          bind value
+            make invalid-identifier
+              bind identifier, raw
+
+    flex pair-list, like list, like text
+      make list
+
+    pair-list.push(table-part)
+    pair-list.push(col-part)
+
+    back
+      make okay
+        bind value, pair-list
+
+  back
+    make error
+      bind value
+        make invalid-identifier
+          bind identifier, raw
+
+# Validate and compile a `relational-pipeline` against `catalog` into
+# strictly bound-parameter SQL for `dialect`.
+task compile-pipeline-sql
+  take catalog, like database-catalog
+  take pipeline, like relational-pipeline
+  take dialect, like pipeline-dialect
+  like result
+    like compiled-pipeline-sql
+    like pipeline-error
+
+  case not(is-valid-identifier-segment(pipeline.source-table))
+    back
+      make error
+        bind value
+          make invalid-identifier
+            bind identifier, pipeline.source-table
+
+  flex source-alias, pipeline.source-table
+
+  case is-present(pipeline.source-alias)
+    case not(is-valid-identifier-segment(pipeline.source-alias))
+      back
+        make error
+          bind value
+            make invalid-identifier
+              bind identifier, pipeline.source-alias
+
+    save source-alias, pipeline.source-alias
+
+  flex initial-table, like maybe, like table-schema
+    find-table-schema(catalog, pipeline.source-table)
+
+  sift initial-table
+    case none
+      back
+        make error
+          bind value
+            make unknown-table
+              bind table-name, pipeline.source-table
+    case some
+      take base-table
+
+      flex active-aliases
+        like hash
+          like text
+          like boolean
+        make hash
+
+      active-aliases.set(source-alias, true)
+
+      flex scope, like list, like scope-column
+        make list
+
+      walk base-table.columns
+        take column
+
+        case not(is-valid-identifier-segment(column.name))
+          back
+            make error
+              bind value
+                make invalid-identifier
+                  bind identifier, column.name
+
+        scope.push
+          make scope-column
+            bind owner, source-alias
+            bind name, column.name
+            bind column-type, column.column-type
+            bind nullable, column.nullable
+            bind derived-expression, make none
+            bind is-aggregate-alias, false
+
+      flex joins, like list, like validated-join
+        make list
+      flex where-filters, like list, like scoped-expression
+        make list
+      flex having-filters, like list, like scoped-expression
+        make list
+      flex group-keys, like list, like validated-group-key
+        make list
+      flex group-aggregates, like list, like validated-aggregate
+        make list
+      flex sort-entries, like list, like validated-sort
+        make list
+      flex has-grouped, false
+      flex has-limit, false
+      flex row-limit, 0
+
+      walk pipeline.stages
+        take stage
+
+        sift stage
+          case stage-join
+            take join-kind
+            take target-table
+            take target-alias
+            take left-table
+            take left-column
+            take right-column
+
+            case has-grouped
+              back
+                make error
+                  bind value
+                    make invalid-aggregate
+                      bind detail, 'stage-join cannot follow stage-group'
+
+            case not(is-valid-identifier-segment(target-table))
+              back
+                make error
+                  bind value
+                    make invalid-identifier
+                      bind identifier, target-table
+
+            flex effective-alias, target-table
+
+            case is-present(target-alias)
+              case not(is-valid-identifier-segment(target-alias))
+                back
+                  make error
+                    bind value
+                      make invalid-identifier
+                        bind identifier, target-alias
+
+              save effective-alias, target-alias
+
+            case active-aliases.has(effective-alias)
+              back
+                make error
+                  bind value
+                    make invalid-identifier
+                      bind identifier, effective-alias
+
+            case not(is-valid-identifier-segment(right-column))
+              back
+                make error
+                  bind value
+                    make invalid-identifier
+                      bind identifier, right-column
+
+            sift find-table-schema(catalog, target-table)
+              case none
+                back
+                  make error
+                    bind value
+                      make unknown-table
+                        bind table-name, target-table
+              case some
+                take joined-schema
+
+                firm left-resolved
+                  resolve-scope-column
+                    bind scope, scope
+                    bind table-qualifier, left-table
+                    bind column-name, left-column
+
+                sift left-resolved
+                  case error
+                    take problem
+                    back
+                      make error
+                        bind value, problem
+                  case okay
+                    take left-entry
+
+                    flex right-found, like maybe, like column-schema
+                      make none
+
+                    walk joined-schema.columns
+                      take joined-col
+
+                      case not(is-valid-identifier-segment(joined-col.name))
+                        back
+                          make error
+                            bind value
+                              make invalid-identifier
+                                bind identifier, joined-col.name
+
+                      case is-equal(joined-col.name, right-column)
+                        save right-found
+                          make some
+                            bind value, joined-col
+
+                    sift right-found
+                      case none
+                        back
+                          make error
+                            bind value
+                              make unknown-column
+                                bind column-name, '{target-table}.{right-column}'
+                      case some
+                        take right-col
+
+                        case not(are-compatible-column-types(left-entry.column-type, right-col.column-type))
+                          back
+                            make error
+                              bind value
+                                make join-type-mismatch
+                                  bind left-column, left-column
+                                  bind right-column, right-column
+                                  bind left-type, format-pipeline-type(left-entry.column-type)
+                                  bind right-type, format-pipeline-type(right-col.column-type)
+
+                        active-aliases.set(effective-alias, true)
+
+                        joins.push
+                          make validated-join
+                            bind join-kind, join-kind
+                            bind target-table, target-table
+                            bind target-alias, effective-alias
+                            bind left-owner, left-entry.owner
+                            bind left-column, left-entry.name
+                            bind right-column, right-column
+
+                        flex joined-nullable, false
+
+                        sift join-kind
+                          case join-left
+                            save joined-nullable, true
+                          case join-inner
+                            save joined-nullable, false
+
+                        walk joined-schema.columns
+                          take joined-col
+
+                          scope.push
+                            make scope-column
+                              bind owner, effective-alias
+                              bind name, joined-col.name
+                              bind column-type, joined-col.column-type
+                              bind nullable, or(joined-col.nullable, joined-nullable)
+                              bind derived-expression, make none
+                              bind is-aggregate-alias, false
+
+          case stage-filter
+            take predicate
+
+            firm checked
+              check-expression-node
+                bind arena, predicate
+                bind node-index, predicate.root-index
+                bind scope, scope
+                bind allow-aggregates, has-grouped
+                bind inside-aggregate, false
+                bind depth, 0
+
+            sift checked
+              case error
+                take problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take info
+
+                case not(is-boolean-column-type(info.column-type))
+                  back
+                    make error
+                      bind value
+                        make type-mismatch
+                          bind context, 'stage-filter'
+                          bind expected, 'boolean'
+                          bind actual, format-pipeline-type(info.column-type)
+
+                firm filter-item
+                  make scoped-expression
+                    bind expression, predicate
+                    bind scope-snapshot, scope.copy()
+
+                fork
+                  case has-grouped
+                    having-filters.push(filter-item)
+                  miss
+                    where-filters.push(filter-item)
+
+          case stage-derive
+            take columns
+
+            walk columns
+              take item
+
+              case not(is-valid-identifier-segment(item.alias))
+                back
+                  make error
+                    bind value
+                      make invalid-identifier
+                        bind identifier, item.alias
+
+              firm checked
+                check-expression-node
+                  bind arena, item.expression
+                  bind node-index, item.expression.root-index
+                  bind scope, scope
+                  bind allow-aggregates, false
+                  bind inside-aggregate, false
+                  bind depth, 0
+
+              sift checked
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take info
+
+                  scope.push
+                    make scope-column
+                      bind owner, ''
+                      bind name, item.alias
+                      bind column-type, info.column-type
+                      bind nullable, true
+                      bind derived-expression
+                        make some
+                          bind value, item.expression
+                      bind is-aggregate-alias, false
+
+          case stage-group
+            take group-columns, name raw-group-columns
+            take aggregates
+
+            case has-grouped
+              back
+                make error
+                  bind value
+                    make invalid-aggregate
+                      bind detail, 'duplicate stage-group in a single pipeline is not supported'
+
+            firm pre-group-scope, scope.copy()
+            flex next-scope, like list, like scope-column
+              make list
+            flex seen-names
+              like hash
+                like text
+                like boolean
+              make hash
+
+            walk raw-group-columns
+              take raw-spec
+
+              sift parse-column-spec(raw-spec)
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take parts
+
+                  firm resolved
+                    resolve-scope-column
+                      bind scope, pre-group-scope
+                      bind table-qualifier, parts.get(0)
+                      bind column-name, parts.get(1)
+
+                  sift resolved
+                    case error
+                      take problem
+                      back
+                        make error
+                          bind value, problem
+                    case okay
+                      take group-entry
+
+                      group-keys.push
+                        make validated-group-key
+                          bind column, group-entry
+                          bind scope-snapshot, pre-group-scope
+
+                      seen-names.set(group-entry.name, true)
+                      next-scope.push(group-entry)
+
+            walk aggregates
+              take aggregate-item
+
+              case not(is-valid-identifier-segment(aggregate-item.alias))
+                back
+                  make error
+                    bind value
+                      make invalid-identifier
+                        bind identifier, aggregate-item.alias
+
+              case seen-names.has(aggregate-item.alias)
+                back
+                  make error
+                    bind value
+                      make ambiguous-column
+                        bind column-name, aggregate-item.alias
+
+              firm checked
+                check-expression-node
+                  bind arena, aggregate-item.expression
+                  bind node-index, aggregate-item.expression.root-index
+                  bind scope, pre-group-scope
+                  bind allow-aggregates, true
+                  bind inside-aggregate, false
+                  bind depth, 0
+
+              sift checked
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take info
+
+                  case not(info.contains-aggregate)
+                    back
+                      make error
+                        bind value
+                          make invalid-aggregate
+                            bind detail, 'aggregate projection "{aggregate-item.alias}" must contain an aggregate function'
+
+                  group-aggregates.push
+                    make validated-aggregate
+                      bind alias, aggregate-item.alias
+                      bind expression, aggregate-item.expression
+                      bind column-type, info.column-type
+                      bind scope-snapshot, pre-group-scope
+
+                  seen-names.set(aggregate-item.alias, true)
+
+                  next-scope.push
+                    make scope-column
+                      bind owner, ''
+                      bind name, aggregate-item.alias
+                      bind column-type, info.column-type
+                      bind nullable, true
+                      bind derived-expression, make none
+                      bind is-aggregate-alias, true
+
+            save scope, next-scope
+            save has-grouped, true
+
+          case stage-sort
+            take terms
+
+            walk terms
+              take term
+
+              firm resolved
+                resolve-scope-column
+                  bind scope, scope
+                  bind table-qualifier, term.table
+                  bind column-name, term.column
+
+              sift resolved
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take entry
+
+                  flex use-alias, entry.is-aggregate-alias
+
+                  sift entry.derived-expression
+                    case some
+                      save use-alias, true
+                    case none
+                      void
+
+                  sort-entries.push
+                    make validated-sort
+                      bind owner, entry.owner
+                      bind column, entry.name
+                      bind is-alias, use-alias
+                      bind direction, term.direction
+
+          case stage-take
+            take limit
+
+            firm bad-limit
+              or
+                is-below(limit, 0)
+                is-above(limit, 1000000)
+
+            case bad-limit
+              back
+                make error
+                  bind value
+                    make invalid-limit
+                      bind limit, limit
+
+            fork
+              case has-limit
+                case is-below(limit, row-limit)
+                  save row-limit, limit
+              miss
+                save has-limit, true
+                save row-limit, limit
+
+      # ---- Pass 2: Emit SQL strictly in clause order so parameter indices match ----
+      flex parameters, like list, like sql-param
+        make list
+      flex select-clauses, like list, like text
+        make list
+      flex output-columns, like list, like column-schema
+        make list
+
+      fork
+        case has-grouped
+          walk group-keys
+            take key-entry
+
+            firm key-sql
+              emit-column-reference
+                bind entry, key-entry.column
+                bind scope, key-entry.scope-snapshot
+                bind dialect, dialect
+                bind parameters, parameters
+                bind depth, 0
+
+            sift key-entry.column.derived-expression
+              case some
+                firm alias-sql, quote-sql-identifier(key-entry.column.name)
+                select-clauses.push('{key-sql} AS {alias-sql}')
+              case none
+                select-clauses.push(key-sql)
+
+            output-columns.push
+              make column-schema
+                bind name, key-entry.column.name
+                bind column-type, key-entry.column.column-type
+                bind nullable, key-entry.column.nullable
+
+          walk group-aggregates
+            take agg-entry
+
+            firm agg-sql
+              emit-expression-node
+                bind arena, agg-entry.expression
+                bind node-index, agg-entry.expression.root-index
+                bind scope, agg-entry.scope-snapshot
+                bind dialect, dialect
+                bind parameters, parameters
+                bind depth, 0
+            firm alias-sql, quote-sql-identifier(agg-entry.alias)
+
+            select-clauses.push('{agg-sql} AS {alias-sql}')
+
+            output-columns.push
+              make column-schema
+                bind name, agg-entry.alias
+                bind column-type, agg-entry.column-type
+                bind nullable, true
+        miss
+          flex seen-projected
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk scope
+            take entry
+
+            sift entry.derived-expression
+              case some
+                take derived-arena
+
+                firm expr-sql
+                  emit-expression-node
+                    bind arena, derived-arena
+                    bind node-index, derived-arena.root-index
+                    bind scope, scope
+                    bind dialect, dialect
+                    bind parameters, parameters
+                    bind depth, 0
+                firm alias-sql, quote-sql-identifier(entry.name)
+
+                select-clauses.push('{expr-sql} AS {alias-sql}')
+                seen-projected.set(entry.name, true)
+
+                output-columns.push
+                  make column-schema
+                    bind name, entry.name
+                    bind column-type, entry.column-type
+                    bind nullable, entry.nullable
+              case none
+                firm column-sql, quote-sql-identifier('{entry.owner}.{entry.name}')
+
+                fork
+                  case seen-projected.has(entry.name)
+                    firm disambiguated, '{entry.owner}_{entry.name}'
+                    firm alias-sql, quote-sql-identifier(disambiguated)
+
+                    select-clauses.push('{column-sql} AS {alias-sql}')
+                    seen-projected.set(disambiguated, true)
+
+                    output-columns.push
+                      make column-schema
+                        bind name, disambiguated
+                        bind column-type, entry.column-type
+                        bind nullable, entry.nullable
+                  miss
+                    select-clauses.push(column-sql)
+                    seen-projected.set(entry.name, true)
+
+                    output-columns.push
+                      make column-schema
+                        bind name, entry.name
+                        bind column-type, entry.column-type
+                        bind nullable, entry.nullable
+
+      firm sql-builder, make-text-builder()
+
+      sql-builder.append('SELECT ')
+      sql-builder.append(join(select-clauses, ', '))
+      sql-builder.append(' FROM ')
+      sql-builder.append(quote-sql-identifier(pipeline.source-table))
+
+      case is-unequal(source-alias, pipeline.source-table)
+        sql-builder.append(' AS ')
+        sql-builder.append(quote-sql-identifier(source-alias))
+
+      walk joins
+        take join-entry
+
+        sift join-entry.join-kind
+          case join-inner
+            sql-builder.append(' INNER JOIN ')
+          case join-left
+            sql-builder.append(' LEFT JOIN ')
+
+        sql-builder.append(quote-sql-identifier(join-entry.target-table))
+
+        case is-unequal(join-entry.target-alias, join-entry.target-table)
+          sql-builder.append(' AS ')
+          sql-builder.append(quote-sql-identifier(join-entry.target-alias))
+
+        sql-builder.append(' ON ')
+        sql-builder.append(quote-sql-identifier('{join-entry.left-owner}.{join-entry.left-column}'))
+        sql-builder.append(' = ')
+        sql-builder.append(quote-sql-identifier('{join-entry.target-alias}.{join-entry.right-column}'))
+
+      case is-above(where-filters.length, 0)
+        flex where-parts, like list, like text
+          make list
+
+        walk where-filters
+          take item
+
+          where-parts.push
+            emit-expression-node
+              bind arena, item.expression
+              bind node-index, item.expression.root-index
+              bind scope, item.scope-snapshot
+              bind dialect, dialect
+              bind parameters, parameters
+              bind depth, 0
+
+        sql-builder.append(' WHERE ')
+        sql-builder.append(join(where-parts, ' AND '))
+
+      case is-above(group-keys.length, 0)
+        flex group-parts, like list, like text
+          make list
+
+        walk group-keys
+          take key-entry
+
+          group-parts.push
+            emit-column-reference
+              bind entry, key-entry.column
+              bind scope, key-entry.scope-snapshot
+              bind dialect, dialect
+              bind parameters, parameters
+              bind depth, 0
+
+        sql-builder.append(' GROUP BY ')
+        sql-builder.append(join(group-parts, ', '))
+
+      case is-above(having-filters.length, 0)
+        flex having-parts, like list, like text
+          make list
+
+        walk having-filters
+          take item
+
+          having-parts.push
+            emit-expression-node
+              bind arena, item.expression
+              bind node-index, item.expression.root-index
+              bind scope, item.scope-snapshot
+              bind dialect, dialect
+              bind parameters, parameters
+              bind depth, 0
+
+        sql-builder.append(' HAVING ')
+        sql-builder.append(join(having-parts, ' AND '))
+
+      case is-above(sort-entries.length, 0)
+        flex order-parts, like list, like text
+          make list
+
+        walk sort-entries
+          take sort-item
+
+          flex target-sql, quote-sql-identifier(sort-item.column)
+
+          case and(not(sort-item.is-alias), is-present(sort-item.owner))
+            save target-sql, quote-sql-identifier('{sort-item.owner}.{sort-item.column}')
+
+          sift sort-item.direction
+            case order-ascending
+              order-parts.push('{target-sql} ASC')
+            case order-descending
+              order-parts.push('{target-sql} DESC')
+
+        sql-builder.append(' ORDER BY ')
+        sql-builder.append(join(order-parts, ', '))
+
+      case has-limit
+        parameters.push(sql-number(row-limit))
+        sql-builder.append(' LIMIT ')
+        sql-builder.append(format-placeholder(dialect, parameters.length))
+
+      back
+        make okay
+          bind value
+            make compiled-pipeline-sql
+              bind sql, sql-builder.finish()
+              bind parameters, parameters
+              bind dialect, dialect
+              bind output-columns, output-columns

@@ -1,0 +1,870 @@
+# Static Multi-Pass Render-Graph Resource-Hazard, Conflict-Rule, and
+# Pipeline-Stage Latency Verifier for `@fate/graphics`.
+#
+# Verifies any multi-pass render graph fail-closed before GPU command
+# recording:
+#   1. Unique passes/resources and complete reference resolution.
+#   2. Kahn topological ordering with explicit elementary cycle
+#      witness extraction on cyclic graphs.
+#   3. Same-pass read/write aliasing bans on render targets and
+#      textures.
+#   4. Unsynchronized cross-pass RAW, WAR, and WAW hazard detection
+#      using transitive edge reachability.
+#   5. Guarded mutual-exclusion conflict-rule enforcement.
+#   6. Pipeline-stage latency alignment rejecting
+#      `producer.stage-depth + producer.latency > consumer.stage-depth`
+#      unless bridged by an explicit pipeline-register / delay buffer.
+#   7. Minimal non-redundant barrier and pipeline-stage transition
+#      schedule synthesis along the verified topological order.
+
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+# ---- Public render-graph specification and report forms ----
+
+# GPU resource classification participating in a multi-pass frame graph.
+form render-resource-kind
+  mark tag, name kind
+  case color-attachment
+  case depth-stencil
+  case storage-texture
+  case sampled-texture
+  case storage-buffer
+  case uniform-buffer
+  case indirect-buffer
+  case pipeline-register
+
+# Resource access mode declared by one pass usage.
+form render-resource-access
+  mark tag, name kind
+  case access-read
+  case access-write
+  case access-read-write
+
+# Pipeline execution stage of a pass or resource usage.
+form render-pipeline-stage
+  mark tag, name kind
+  case stage-vertex
+  case stage-fragment
+  case stage-compute
+  case stage-transfer
+  case stage-raytrace
+  case stage-present
+
+# Declared GPU resource inside a render graph. `delay-stages` is `0`
+# for same-frame transient resources and `>= 1` for explicit
+# pipeline-register / frame-delay buffers absorbing stage latency.
+form render-resource-spec
+  link name, like text
+  link kind, like render-resource-kind
+  link is-external, like boolean
+  link delay-stages, like number
+    fall 0
+
+# Single resource usage declared inside a render pass.
+form render-pass-usage
+  link resource-name, like text
+  link access, like render-resource-access
+  link stage, like render-pipeline-stage
+
+# Single render pass carrying logical pipeline `stage-depth`,
+# production `latency`, optional mutual-exclusion `guard-name`, and
+# declared resource `usages`.
+form render-pass-spec
+  link name, like text
+  link stage, like render-pipeline-stage
+  link stage-depth, like number
+  link latency, like number
+  link guard-name, like text
+    fall ''
+  link usages, like list, like render-pass-usage
+
+# Directed synchronization edge from `producer-pass` to `consumer-pass`.
+form render-graph-edge
+  link producer-pass, like text
+  link consumer-pass, like text
+  link resource-name, like text
+  link via-pipeline-register, like boolean
+    fall false
+
+# Mutual-exclusion conflict rule forbidding concurrent execution of
+# `first-pass` and `second-pass` unless ordered in the graph or
+# guarded by disjoint non-empty predicates when `required-disjoint-guard`
+# is true.
+form render-conflict-rule
+  link name, like text
+  link first-pass, like text
+  link second-pass, like text
+  link required-disjoint-guard, like boolean
+
+# Complete multi-pass render graph handed to `verify-render-graph`.
+form render-graph-spec
+  link name, like text
+  link resources, like list, like render-resource-spec
+  link passes, like list, like render-pass-spec
+  link edges, like list, like render-graph-edge
+  link conflict-rules, like list, like render-conflict-rule
+
+# Single hazard, cycle, aliasing, skew, or conflict violation.
+form render-hazard
+  link code, like text
+  link pass-name, like text
+  link other-pass-name, like text
+  link resource-name, like text
+  link message, like text
+
+# Synthesized minimal GPU barrier and stage-transition record.
+form render-barrier-transition
+  link resource-name, like text
+  link producer-pass, like text
+  link consumer-pass, like text
+  link source-stage, like render-pipeline-stage
+  link destination-stage, like render-pipeline-stage
+  link source-access, like render-resource-access
+  link destination-access, like render-resource-access
+  link barrier-kind, like text
+
+# Complete verification and barrier-synthesis report.
+form render-graph-report
+  link ok, like boolean
+  link graph-name, like text
+  link execution-order, like list, like text
+  link cycle-witness, like list, like text
+  link hazards, like list, like render-hazard
+  link barriers, like list, like render-barrier-transition
+  link diagnostic, like text
+
+# ---- Internal helpers ----
+
+form resource-usage-record, mark hide
+  link pass-name, like text
+  link stage, like render-pipeline-stage
+  link access, like render-resource-access
+
+task access-reads, mark private
+  take access, like render-resource-access
+  like boolean
+
+  sift access
+    case access-read
+      back true
+    case access-read-write
+      back true
+    case access-write
+      back false
+
+task access-writes, mark private
+  take access, like render-resource-access
+  like boolean
+
+  sift access
+    case access-write
+      back true
+    case access-read-write
+      back true
+    case access-read
+      back false
+
+task resource-kind-forbids-same-pass-read-write, mark private
+  take kind, like render-resource-kind
+  like boolean
+
+  sift kind
+    case color-attachment
+      back true
+    case depth-stencil
+      back true
+    case sampled-texture
+      back true
+    case storage-texture
+      back false
+    case storage-buffer
+      back false
+    case uniform-buffer
+      back false
+    case indirect-buffer
+      back false
+    case pipeline-register
+      back false
+
+task resource-is-pipeline-register, mark private
+  take kind, like render-resource-kind
+  like boolean
+
+  sift kind
+    case pipeline-register
+      back true
+    # miss-safe: only pipeline-register kind denotes an explicit stage delay register
+    miss
+      back false
+
+task add-render-hazard, mark private
+  take hazards, like list, like render-hazard
+  take code, like text
+  take pass-name, like text
+  take other-pass-name, like text
+  take resource-name, like text
+  take message, like text
+
+  hazards.push
+    make render-hazard
+      bind code, code
+      bind pass-name, pass-name
+      bind other-pass-name, other-pass-name
+      bind resource-name, resource-name
+      bind message, message
+
+# Extract an elementary directed cycle witness `[p_0, p_1, ..., p_0]`
+# from `adjacency` over `pass-names` using bounded 3-color iterative
+# DFS (zero recursion, guaranteed O(V + E)).
+task find-cycle-witness, mark private
+  take pass-names, like list, like text
+  take adjacency
+    like hash
+      like text
+      like list, like text
+  like list, like text
+
+  # Color encoding: 0 = unvisited, 1 = active on stack, 2 = finished.
+  flex colors
+    like hash
+      like text
+      like number
+    make hash
+
+  walk pass-names
+    take start-name
+
+    case is-same(colors.get-or(start-name, 0), 0)
+      flex stack-nodes, like list, like text
+        make list
+
+      flex stack-cursors, like list, like number
+        make list
+
+      stack-nodes.push(start-name)
+      stack-cursors.push(0)
+      colors.set(start-name, 1)
+
+      firm step-cap, add(multiply(pass-names.length, 4), 32)
+      flex steps, 0
+
+      walk case, and(is-above(stack-nodes.length, 0), is-below(steps, step-cap))
+        save steps, add(steps, 1)
+
+        firm top-index, subtract(stack-nodes.length, 1)
+        firm current-node, stack-nodes.get(top-index)
+        firm cursor, stack-cursors.get(top-index)
+        firm neighbors, adjacency.get-or(current-node, make list)
+
+        fork
+          case is-below(cursor, neighbors.length)
+            stack-cursors.set(top-index, add(cursor, 1))
+            firm neighbor, neighbors.get(cursor)
+            firm neighbor-color, colors.get-or(neighbor, 0)
+
+            fork
+              case is-same(neighbor-color, 1)
+                # Found back-edge `current-node -> neighbor`: slice cycle.
+                flex witness, like list, like text
+                  make list
+
+                flex collecting, false
+                flex path-index, 0
+
+                walk case, is-below(path-index, stack-nodes.length)
+                  firm node, stack-nodes.get(path-index)
+
+                  case is-same(node, neighbor)
+                    save collecting, true
+
+                  case collecting
+                    witness.push(node)
+
+                  save path-index, add(path-index, 1)
+
+                witness.push(neighbor)
+                back witness
+              case is-same(neighbor-color, 0)
+                colors.set(neighbor, 1)
+                stack-nodes.push(neighbor)
+                stack-cursors.push(0)
+              miss
+                save steps, steps
+          miss
+            colors.set(current-node, 2)
+            stack-nodes.pop()
+            stack-cursors.pop()
+
+  back make list
+
+# Compute whether `target-pass` is reachable from `source-pass` via
+# one or more directed edges in `adjacency` using bounded BFS.
+task pass-reaches, mark private
+  take source-pass, like text
+  take target-pass, like text
+  take adjacency
+    like hash
+      like text
+      like list, like text
+  take node-count, like number
+  like boolean
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex queue, like list, like text
+    make list
+
+  visited.set(source-pass, true)
+  queue.push(source-pass)
+
+  flex cursor, 0
+
+  walk case, and(is-below(cursor, queue.length), is-below(cursor, add(node-count, 4)))
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    walk adjacency.get-or(current, make list)
+      take neighbor
+
+      case is-same(neighbor, target-pass)
+        back true
+
+      case not(visited.has(neighbor))
+        visited.set(neighbor, true)
+        queue.push(neighbor)
+
+  back false
+
+# ---- Public multi-pass render-graph verifier ----
+
+# Verify `graph` for structural soundness, acyclicity (with explicit
+# cycle witness), same-pass read/write aliasing, unsynchronized
+# cross-pass RAW/WAR/WAW hazards, guarded mutual-exclusion conflicts,
+# and pipeline-stage latency alignment, and synthesize a minimal
+# barrier transition schedule when acyclic.
+task verify-render-graph
+  take graph, like render-graph-spec
+  like render-graph-report
+
+  flex hazards, like list, like render-hazard
+    make list
+
+  flex resource-by-name
+    like hash
+      like text
+      like render-resource-spec
+    make hash
+
+  walk graph.resources
+    take resource
+
+    fork
+      case resource-by-name.has(resource.name)
+        add-render-hazard
+          bind hazards, hazards
+          bind code, 'duplicate-resource'
+          bind pass-name, ''
+          bind other-pass-name, ''
+          bind resource-name, resource.name
+          bind message, 'duplicate render resource "{resource.name}"'
+      miss
+        resource-by-name.set(resource.name, resource)
+
+  flex pass-by-name
+    like hash
+      like text
+      like render-pass-spec
+    make hash
+
+  flex pass-names, like list, like text
+    make list
+
+  walk graph.passes
+    take pass-item
+
+    fork
+      case pass-by-name.has(pass-item.name)
+        add-render-hazard
+          bind hazards, hazards
+          bind code, 'duplicate-pass'
+          bind pass-name, pass-item.name
+          bind other-pass-name, ''
+          bind resource-name, ''
+          bind message, 'duplicate render pass "{pass-item.name}"'
+      miss
+        pass-by-name.set(pass-item.name, pass-item)
+        pass-names.push(pass-item.name)
+
+    case or(is-below(pass-item.stage-depth, 0), is-below(pass-item.latency, 0))
+      add-render-hazard
+        bind hazards, hazards
+        bind code, 'pipeline-stage-latency-skew'
+        bind pass-name, pass-item.name
+        bind other-pass-name, ''
+        bind resource-name, ''
+        bind message, 'render pass "{pass-item.name}" has negative stage-depth or latency'
+
+  # 1. Validate same-pass usages and reject same-pass read/write aliasing.
+  walk graph.passes
+    take pass-item
+
+    flex seen-read
+      like hash
+        like text
+        like boolean
+      make hash
+
+    flex seen-write
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk pass-item.usages
+      take usage
+
+      fork
+        case not(resource-by-name.has(usage.resource-name))
+          add-render-hazard
+            bind hazards, hazards
+            bind code, 'unknown-resource'
+            bind pass-name, pass-item.name
+            bind other-pass-name, ''
+            bind resource-name, usage.resource-name
+            bind message
+              'pass "{pass-item.name}" references undeclared resource "{usage.resource-name}"'
+        miss
+          firm resource, resource-by-name.get(usage.resource-name)
+          firm reads-now, access-reads(usage.access)
+          firm writes-now, access-writes(usage.access)
+
+          case and(reads-now, writes-now, resource-kind-forbids-same-pass-read-write(resource.kind))
+            add-render-hazard
+              bind hazards, hazards
+              bind code, 'same-pass-read-write-aliasing'
+              bind pass-name, pass-item.name
+              bind other-pass-name, pass-item.name
+              bind resource-name, usage.resource-name
+              bind message
+                'pass "{pass-item.name}" aliases resource "{usage.resource-name}" for simultaneous read and write'
+
+          case and(reads-now, seen-write.has(usage.resource-name))
+            add-render-hazard
+              bind hazards, hazards
+              bind code, 'same-pass-read-write-aliasing'
+              bind pass-name, pass-item.name
+              bind other-pass-name, pass-item.name
+              bind resource-name, usage.resource-name
+              bind message
+                'pass "{pass-item.name}" both reads and writes "{usage.resource-name}" within the same pass'
+
+          case and(writes-now, or(seen-read.has(usage.resource-name), seen-write.has(usage.resource-name)))
+            add-render-hazard
+              bind hazards, hazards
+              bind code, 'same-pass-read-write-aliasing'
+              bind pass-name, pass-item.name
+              bind other-pass-name, pass-item.name
+              bind resource-name, usage.resource-name
+              bind message
+                'pass "{pass-item.name}" aliases write access on "{usage.resource-name}" within the same pass'
+
+          case reads-now
+            seen-read.set(usage.resource-name, true)
+
+          case writes-now
+            seen-write.set(usage.resource-name, true)
+
+  # 2. Build adjacency graph, in-degree table, and validate edge endpoints
+  #    plus pipeline-stage latency alignment.
+  flex adjacency
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  flex in-degree
+    like hash
+      like text
+      like number
+    make hash
+
+  walk pass-names
+    take name
+    adjacency.set(name, make list)
+    in-degree.set(name, 0)
+
+  walk graph.edges
+    take edge
+
+    firm producer-exists, pass-by-name.has(edge.producer-pass)
+    firm consumer-exists, pass-by-name.has(edge.consumer-pass)
+
+    case or(not(producer-exists), not(consumer-exists))
+      add-render-hazard
+        bind hazards, hazards
+        bind code, 'unknown-pass-in-edge'
+        bind pass-name, edge.producer-pass
+        bind other-pass-name, edge.consumer-pass
+        bind resource-name, edge.resource-name
+        bind message
+          'edge "{edge.producer-pass}" -> "{edge.consumer-pass}" references an undeclared pass'
+
+    case and(is-present(edge.resource-name), not(resource-by-name.has(edge.resource-name)))
+      add-render-hazard
+        bind hazards, hazards
+        bind code, 'unknown-resource'
+        bind pass-name, edge.producer-pass
+        bind other-pass-name, edge.consumer-pass
+        bind resource-name, edge.resource-name
+        bind message
+          'edge "{edge.producer-pass}" -> "{edge.consumer-pass}" references undeclared resource "{edge.resource-name}"'
+
+    case and(producer-exists, consumer-exists)
+      adjacency.get(edge.producer-pass).push(edge.consumer-pass)
+      in-degree.set(edge.consumer-pass, add(in-degree.get-or(edge.consumer-pass, 0), 1))
+
+      # Pipeline-stage latency alignment check:
+      # `producer.stage-depth + producer.latency <= consumer.stage-depth`
+      # unless bridged by an explicit pipeline register or delay resource.
+      firm producer, pass-by-name.get(edge.producer-pass)
+      firm consumer, pass-by-name.get(edge.consumer-pass)
+      firm ready-depth, add(producer.stage-depth, producer.latency)
+
+      case is-above(ready-depth, consumer.stage-depth)
+        firm skew, subtract(ready-depth, consumer.stage-depth)
+        flex register-buffered, edge.via-pipeline-register
+
+        case and(not(register-buffered), is-present(edge.resource-name), resource-by-name.has(edge.resource-name))
+          firm edge-resource, resource-by-name.get(edge.resource-name)
+
+          case or(resource-is-pipeline-register(edge-resource.kind), is-minimum(edge-resource.delay-stages, skew))
+            save register-buffered, true
+
+        case not(register-buffered)
+          add-render-hazard
+            bind hazards, hazards
+            bind code, 'pipeline-stage-latency-skew'
+            bind pass-name, producer.name
+            bind other-pass-name, consumer.name
+            bind resource-name, edge.resource-name
+            bind message
+              'pipeline-stage skew: "{producer.name}" (depth {producer.stage-depth} + latency {producer.latency} = {ready-depth}) exceeds consumer "{consumer.name}" (depth {consumer.stage-depth}) without a pipeline register'
+
+  # 3. Kahn topological sort with explicit cycle witness on failure.
+  flex queue, like list, like text
+    make list
+
+  walk pass-names
+    take name
+
+    case is-same(in-degree.get-or(name, 0), 0)
+      queue.push(name)
+
+  flex execution-order, like list, like text
+    make list
+
+  flex queue-head, 0
+
+  walk case, is-below(queue-head, queue.length)
+    firm current, queue.get(queue-head)
+    save queue-head, add(queue-head, 1)
+    execution-order.push(current)
+
+    walk adjacency.get-or(current, make list)
+      take neighbor
+      firm next-degree, subtract(in-degree.get-or(neighbor, 0), 1)
+      in-degree.set(neighbor, next-degree)
+
+      case is-same(next-degree, 0)
+        queue.push(neighbor)
+
+  flex cycle-witness, like list, like text
+    make list
+
+  case is-below(execution-order.length, pass-names.length)
+    save cycle-witness, find-cycle-witness(pass-names, adjacency)
+    save execution-order, make list
+    firm cycle-text, cycle-witness.join(' -> ')
+
+    add-render-hazard
+      bind hazards, hazards
+      bind code, 'graph-cycle'
+      bind pass-name
+        fork
+          case is-above(cycle-witness.length, 0)
+            cycle-witness.get(0)
+          miss
+            ''
+      bind other-pass-name, ''
+      bind resource-name, ''
+      bind message, 'render graph contains a dependency cycle: {cycle-text}'
+
+  # 4. Cross-pass unsynchronized RAW / WAR / WAW hazard detection.
+  flex outer-index, 0
+
+  walk case, is-below(outer-index, graph.passes.length)
+    firm first-pass, graph.passes.get(outer-index)
+    flex inner-index, add(outer-index, 1)
+
+    walk case, is-below(inner-index, graph.passes.length)
+      firm second-pass, graph.passes.get(inner-index)
+
+      case is-different(first-pass.name, second-pass.name)
+        firm first-before-second
+          pass-reaches
+            bind source-pass, first-pass.name
+            bind target-pass, second-pass.name
+            bind adjacency, adjacency
+            bind node-count, pass-names.length
+
+        firm second-before-first
+          pass-reaches
+            bind source-pass, second-pass.name
+            bind target-pass, first-pass.name
+            bind adjacency, adjacency
+            bind node-count, pass-names.length
+
+        case and(not(first-before-second), not(second-before-first))
+          flex first-reads
+            like hash
+              like text
+              like boolean
+            make hash
+
+          flex first-writes
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk first-pass.usages
+            take usage
+
+            case access-reads(usage.access)
+              first-reads.set(usage.resource-name, true)
+
+            case access-writes(usage.access)
+              first-writes.set(usage.resource-name, true)
+
+          flex reported-pair-resources
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk second-pass.usages
+            take second-usage
+            firm resource-name, second-usage.resource-name
+
+            case not(reported-pair-resources.has(resource-name))
+              firm a-reads, first-reads.has(resource-name)
+              firm a-writes, first-writes.has(resource-name)
+              firm b-reads, access-reads(second-usage.access)
+              firm b-writes, access-writes(second-usage.access)
+
+              fork
+                case and(a-writes, b-writes)
+                  reported-pair-resources.set(resource-name, true)
+                  add-render-hazard
+                    bind hazards, hazards
+                    bind code, 'unsynchronized-waw-hazard'
+                    bind pass-name, first-pass.name
+                    bind other-pass-name, second-pass.name
+                    bind resource-name, resource-name
+                    bind message
+                      'unsynchronized WAW hazard on "{resource-name}" between "{first-pass.name}" and "{second-pass.name}"'
+                case and(a-writes, b-reads)
+                  reported-pair-resources.set(resource-name, true)
+                  add-render-hazard
+                    bind hazards, hazards
+                    bind code, 'unsynchronized-raw-hazard'
+                    bind pass-name, first-pass.name
+                    bind other-pass-name, second-pass.name
+                    bind resource-name, resource-name
+                    bind message
+                      'unsynchronized RAW hazard on "{resource-name}" between writer "{first-pass.name}" and reader "{second-pass.name}"'
+                case and(a-reads, b-writes)
+                  reported-pair-resources.set(resource-name, true)
+                  add-render-hazard
+                    bind hazards, hazards
+                    bind code, 'unsynchronized-war-hazard'
+                    bind pass-name, first-pass.name
+                    bind other-pass-name, second-pass.name
+                    bind resource-name, resource-name
+                    bind message
+                      'unsynchronized WAR hazard on "{resource-name}" between reader "{first-pass.name}" and writer "{second-pass.name}"'
+                miss
+                  save outer-index, outer-index
+
+      save inner-index, add(inner-index, 1)
+
+    save outer-index, add(outer-index, 1)
+
+  # 5. Guarded mutual-exclusion conflict-rule enforcement.
+  walk graph.conflict-rules
+    take rule
+
+    fork
+      case or(not(pass-by-name.has(rule.first-pass)), not(pass-by-name.has(rule.second-pass)))
+        add-render-hazard
+          bind hazards, hazards
+          bind code, 'unknown-pass-in-edge'
+          bind pass-name, rule.first-pass
+          bind other-pass-name, rule.second-pass
+          bind resource-name, ''
+          bind message, 'conflict rule "{rule.name}" references an undeclared pass'
+      miss
+        firm first-pass, pass-by-name.get(rule.first-pass)
+        firm second-pass, pass-by-name.get(rule.second-pass)
+
+        firm first-before-second
+          pass-reaches
+            bind source-pass, first-pass.name
+            bind target-pass, second-pass.name
+            bind adjacency, adjacency
+            bind node-count, pass-names.length
+
+        firm second-before-first
+          pass-reaches
+            bind source-pass, second-pass.name
+            bind target-pass, first-pass.name
+            bind adjacency, adjacency
+            bind node-count, pass-names.length
+
+        case and(not(first-before-second), not(second-before-first))
+          firm guards-disjoint
+            and
+              rule.required-disjoint-guard
+              is-present(first-pass.guard-name)
+              is-present(second-pass.guard-name)
+              is-different(first-pass.guard-name, second-pass.guard-name)
+
+          case not(guards-disjoint)
+            add-render-hazard
+              bind hazards, hazards
+              bind code, 'mutual-exclusion-conflict'
+              bind pass-name, first-pass.name
+              bind other-pass-name, second-pass.name
+              bind resource-name, ''
+              bind message
+                'conflict rule "{rule.name}" violated: "{first-pass.name}" and "{second-pass.name}" can execute concurrently without disjoint guards'
+
+  # 6. Minimal barrier and pipeline-stage transition schedule synthesis
+  #    along the verified topological order.
+  flex barriers, like list, like render-barrier-transition
+    make list
+
+  case is-above(execution-order.length, 0)
+    flex last-writer
+      like hash
+        like text
+        like resource-usage-record
+      make hash
+
+    flex readers-since-write
+      like hash
+        like text
+        like list, like resource-usage-record
+      make hash
+
+    walk execution-order
+      take pass-name
+      firm pass-item, pass-by-name.get(pass-name)
+
+      walk pass-item.usages
+        take usage
+        firm resource-name, usage.resource-name
+        firm reads-now, access-reads(usage.access)
+        firm writes-now, access-writes(usage.access)
+
+        case and(reads-now, not(writes-now))
+          case last-writer.has(resource-name)
+            firm writer, last-writer.get(resource-name)
+
+            barriers.push
+              make render-barrier-transition
+                bind resource-name, resource-name
+                bind producer-pass, writer.pass-name
+                bind consumer-pass, pass-item.name
+                bind source-stage, writer.stage
+                bind destination-stage, usage.stage
+                bind source-access, writer.access
+                bind destination-access, usage.access
+                bind barrier-kind, 'raw-write-to-read'
+
+          case not(readers-since-write.has(resource-name))
+            readers-since-write.set(resource-name, make list)
+
+          readers-since-write.get(resource-name).push
+            make resource-usage-record
+              bind pass-name, pass-item.name
+              bind stage, usage.stage
+              bind access, usage.access
+
+        case writes-now
+          firm prior-readers, readers-since-write.get-or(resource-name, make list)
+
+          case is-above(prior-readers.length, 0)
+            walk prior-readers
+              take reader
+
+              barriers.push
+                make render-barrier-transition
+                  bind resource-name, resource-name
+                  bind producer-pass, reader.pass-name
+                  bind consumer-pass, pass-item.name
+                  bind source-stage, reader.stage
+                  bind destination-stage, usage.stage
+                  bind source-access, reader.access
+                  bind destination-access, usage.access
+                  bind barrier-kind, 'war-read-to-write'
+
+            readers-since-write.set(resource-name, make list)
+
+          case and(is-same(prior-readers.length, 0), last-writer.has(resource-name))
+            firm writer, last-writer.get(resource-name)
+
+            barriers.push
+              make render-barrier-transition
+                bind resource-name, resource-name
+                bind producer-pass, writer.pass-name
+                bind consumer-pass, pass-item.name
+                bind source-stage, writer.stage
+                bind destination-stage, usage.stage
+                bind source-access, writer.access
+                bind destination-access, usage.access
+                bind barrier-kind, 'waw-write-to-write'
+
+          last-writer.set
+            resource-name
+            make resource-usage-record
+              bind pass-name, pass-item.name
+              bind stage, usage.stage
+              bind access, usage.access
+
+  firm diagnostic
+    fork
+      case is-same(hazards.length, 0)
+        ''
+      miss
+        hazards.get(0).message
+
+  back
+    make render-graph-report
+      bind ok, is-same(hazards.length, 0)
+      bind graph-name, graph.name
+      bind execution-order, execution-order
+      bind cycle-witness, cycle-witness
+      bind hazards, hazards
+      bind barriers, barriers
+      bind diagnostic, diagnostic

@@ -1,0 +1,1647 @@
+# Hierarchical sparse spatial fields with on-demand block
+# activation, Morton Z-order indexing, active-only iterators,
+# empty-block reclamation, and allocation telemetry.
+#
+# Supports 2D and 3D hierarchies combining four block storage
+# regimes from outermost root to innermost leaf:
+#   - `block-dense`: contiguous eager array storage
+#   - `block-bitmasked`: contiguous storage with 32-bit activity words
+#   - `block-pointer`: bitmask plus on-demand allocated child pointers
+#   - `block-hash`: sparse Morton-keyed map allocating only live slots
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/machine/memory/layout
+  find snode-coord-2d
+  find snode-coord-3d
+  find snode-morton-decode-2d
+  find snode-morton-decode-3d
+  find snode-morton-encode-2d
+  find snode-morton-encode-3d
+
+firm bits-per-mask-word, 32
+firm maximum-hierarchy-depth, 8
+firm maximum-branching-extent, 64
+firm pointer-slot-bytes, 8
+firm mask-word-bytes, 4
+firm hash-header-bytes, 32
+firm hash-entry-overhead-bytes, 16
+
+form sparse-block-kind
+  mark tag, name kind
+  case block-dense
+  case block-bitmasked
+  case block-pointer
+  case block-hash
+
+form sparse-level-descriptor
+  link name, like text
+  link block-kind, like sparse-block-kind
+  link branching-extent, like number
+
+form sparse-block-node
+  mark shared
+  link level-index, like number
+  link block-kind, like sparse-block-kind
+  link is-leaf, like boolean
+  link origin-x, like number
+  link origin-y, like number
+  link origin-z, like number
+  link morton-key, like number
+  link branching-extent, like number
+  link cells-per-block, like number
+  link bitmask-words, like list, like number
+  link active-cell-count, like number
+  link dense-values, like list, like float
+  link dense-children, like list, like maybe, like sparse-block-node
+  link sparse-values
+    like hash
+      like number
+      like float
+  link sparse-children
+    like hash
+      like number
+      like sparse-block-node
+
+form sparse-spatial-field
+  mark shared
+  link name, like text
+  link dimensions, like number
+  link default-value, like float
+  link leaf-payload-bytes, like number
+  link levels, like list, like sparse-level-descriptor
+  link level-shifts, like list, like number
+  link level-stride-shifts, like list, like number
+  link total-extent, like number
+  link root-block, like sparse-block-node
+
+form sparse-active-cell
+  link x, like number
+  link y, like number
+  link z, like number
+  link morton-code, like number
+  link value, like float
+
+form sparse-field-telemetry
+  link allocated-blocks, like number
+  link active-leaf-blocks, like number
+  link active-cells, like number
+  link virtual-cells, like number
+  link allocated-bytes, like number
+  link virtual-dense-bytes, like number
+  link compression-ratio, like float
+
+form telemetry-accumulator
+  mark shared
+  link allocated-blocks, like number
+  link active-leaf-blocks, like number
+  link active-cells, like number
+  link allocated-bytes, like number
+
+task is-power-of-two
+  mark private
+  take value, like number
+  like boolean
+
+  case is-below(value, 2)
+    back false
+
+  back is-same(bitwise-and(value, subtract(value, 1)), 0)
+
+task log-base-two
+  mark private
+  take value, like number
+  like number
+
+  flex shift, 0
+  flex cursor, value
+  flex guard, 0
+
+  walk case, and(is-above(cursor, 1), is-below(guard, 32))
+    save cursor, unsigned-shift-right(cursor, 1)
+    save shift, add(shift, 1)
+    save guard, add(guard, 1)
+
+  back shift
+
+task integer-power
+  mark private
+  take base-value, like number
+  take exponent-value, like number
+  like number
+
+  flex product, 1
+  flex step, 0
+
+  walk case, is-below(step, exponent-value)
+    save product, multiply(product, base-value)
+    save step, add(step, 1)
+
+  back product
+
+task make-zero-words
+  mark private
+  take word-count, like number
+  like list, like number
+
+  flex words, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, word-count)
+    words.push(0)
+    save index, add(index, 1)
+
+  back words
+
+task bitmask-word-count
+  mark private
+  take slot-count, like number
+  like number
+
+  back
+    divide add(slot-count, subtract(bits-per-mask-word, 1))
+      bits-per-mask-word
+
+task read-mask-bit
+  mark private
+  take words, like list, like number
+  take slot-index, like number
+  like boolean
+
+  firm word-index, divide(slot-index, bits-per-mask-word)
+  firm bit-offset, modulo(slot-index, bits-per-mask-word)
+
+  case or(is-below(word-index, 0), is-minimum(word-index, words.length))
+    back false
+
+  firm word-value, words.get(word-index)
+  firm bit-mask, shift-left(1, bit-offset)
+
+  back is-different(bitwise-and(word-value, bit-mask), 0)
+
+task set-mask-bit
+  mark private
+  take words, like list, like number
+  take slot-index, like number
+  like boolean
+
+  firm word-index, divide(slot-index, bits-per-mask-word)
+  firm bit-offset, modulo(slot-index, bits-per-mask-word)
+
+  case or(is-below(word-index, 0), is-minimum(word-index, words.length))
+    back false
+
+  firm previous-word, words.get(word-index)
+  firm bit-mask, shift-left(1, bit-offset)
+  firm was-set, is-different(bitwise-and(previous-word, bit-mask), 0)
+  firm updated-word, bitwise-or(previous-word, bit-mask)
+
+  words.set(word-index, updated-word)
+
+  back not(was-set)
+
+task clear-mask-bit
+  mark private
+  take words, like list, like number
+  take slot-index, like number
+  like boolean
+
+  firm word-index, divide(slot-index, bits-per-mask-word)
+  firm bit-offset, modulo(slot-index, bits-per-mask-word)
+
+  case or(is-below(word-index, 0), is-minimum(word-index, words.length))
+    back false
+
+  firm previous-word, words.get(word-index)
+  firm bit-mask, shift-left(1, bit-offset)
+  firm was-set, is-different(bitwise-and(previous-word, bit-mask), 0)
+  firm cleared-word, bitwise-and(previous-word, bitwise-not(bit-mask))
+
+  words.set(word-index, cleared-word)
+
+  back was-set
+
+task encode-local-morton
+  mark private
+  take dimensions, like number
+  take local-x, like number
+  take local-y, like number
+  take local-z, like number
+  like number
+
+  case is-same(dimensions, 2)
+    back snode-morton-encode-2d(local-x, local-y)
+
+  back
+    snode-morton-encode-3d
+      bind x, local-x
+      bind y, local-y
+      bind z, local-z
+
+task collect-sorted-numbers
+  mark private
+  take unsorted, like list, like number
+  like list, like number
+
+  flex sorted, like list, like number
+    make list
+
+  walk unsorted
+    take entry
+
+    sorted.push(entry)
+
+  firm count, sorted.length
+  flex outer, 1
+
+  walk case, is-below(outer, count)
+    firm current, sorted.get(outer)
+    flex scan, subtract(outer, 1)
+
+    walk case, and(is-minimum(scan, 0), is-above(sorted.get(scan), current))
+      sorted.set(add(scan, 1), sorted.get(scan))
+      save scan, subtract(scan, 1)
+
+    sorted.set(add(scan, 1), current)
+    save outer, add(outer, 1)
+
+  back sorted
+
+task allocate-block-node
+  mark private
+  take level-index, like number
+  take descriptor, like sparse-level-descriptor
+  take is-leaf, like boolean
+  take dimensions, like number
+  take default-value, like float
+  take origin-x, like number
+  take origin-y, like number
+  take origin-z, like number
+  take morton-key, like number
+  like sparse-block-node
+
+  firm extent, descriptor.branching-extent
+  firm cell-count, integer-power(extent, dimensions)
+
+  flex mask-words, like list, like number
+    make list
+
+  flex dense-values, like list, like float
+    make list
+
+  flex dense-children, like list, like maybe, like sparse-block-node
+    make list
+
+  flex sparse-values
+    like hash
+      like number
+      like float
+    make hash
+
+  flex sparse-children
+    like hash
+      like number
+      like sparse-block-node
+    make hash
+
+  sift descriptor.block-kind
+    case block-dense
+      save mask-words, make-zero-words(bitmask-word-count(cell-count))
+
+      fork
+        case is-leaf
+          flex cell-index, 0
+
+          walk case, is-below(cell-index, cell-count)
+            dense-values.push(default-value)
+            save cell-index, add(cell-index, 1)
+
+        miss
+          flex child-index, 0
+
+          walk case, is-below(child-index, cell-count)
+            firm empty-child, like maybe, like sparse-block-node
+              make none
+
+            dense-children.push(empty-child)
+            save child-index, add(child-index, 1)
+
+    case block-bitmasked
+      save mask-words, make-zero-words(bitmask-word-count(cell-count))
+
+      fork
+        case is-leaf
+          flex cell-index, 0
+
+          walk case, is-below(cell-index, cell-count)
+            dense-values.push(default-value)
+            save cell-index, add(cell-index, 1)
+
+        miss
+          flex child-index, 0
+
+          walk case, is-below(child-index, cell-count)
+            firm empty-child, like maybe, like sparse-block-node
+              make none
+
+            dense-children.push(empty-child)
+            save child-index, add(child-index, 1)
+
+    case block-pointer
+      save mask-words, make-zero-words(bitmask-word-count(cell-count))
+
+    case block-hash
+      save mask-words, make list
+
+  back
+    make sparse-block-node
+      bind level-index, level-index
+      bind block-kind, descriptor.block-kind
+      bind is-leaf, is-leaf
+      bind origin-x, origin-x
+      bind origin-y, origin-y
+      bind origin-z, origin-z
+      bind morton-key, morton-key
+      bind branching-extent, extent
+      bind cells-per-block, cell-count
+      bind bitmask-words, mask-words
+      bind active-cell-count, 0
+      bind dense-values, dense-values
+      bind dense-children, dense-children
+      bind sparse-values, sparse-values
+      bind sparse-children, sparse-children
+
+task validate-coordinates
+  mark private
+  take field, like sparse-spatial-field
+  take x, like number
+  take y, like number
+  take z, like number
+  like result
+    like boolean
+    like text
+
+  firm limit, field.total-extent
+
+  case or(is-below(x, 0), is-minimum(x, limit))
+    back
+      make error
+        bind value, 'x coordinate {x} is outside [0, {limit})'
+
+  case or(is-below(y, 0), is-minimum(y, limit))
+    back
+      make error
+        bind value, 'y coordinate {y} is outside [0, {limit})'
+
+  fork
+    case is-same(field.dimensions, 2)
+      case is-different(z, 0)
+        back
+          make error
+            bind value, '2D sparse spatial field requires z coordinate 0, received {z}'
+
+    miss
+      case or(is-below(z, 0), is-minimum(z, limit))
+        back
+          make error
+            bind value, 'z coordinate {z} is outside [0, {limit})'
+
+  back
+    make okay
+      bind value, true
+
+# Construct a validated 2D or 3D hierarchical sparse spatial
+# field combining any sequence of dense, bitmasked, pointer, and
+# hash block levels. Fails closed on invalid dimension, empty or
+# overly deep hierarchy, non-power-of-two branching, or Morton
+# coordinate overflow.
+task make-sparse-spatial-field
+  take name, like text
+  take dimensions, like number
+  take levels, like list, like sparse-level-descriptor
+  take default-value, like float
+  take leaf-payload-bytes, like number
+    fall 8
+  like result
+    like sparse-spatial-field
+    like text
+
+  firm valid-dimensions
+    or(is-same(dimensions, 2), is-same(dimensions, 3))
+
+  case not(valid-dimensions)
+    back
+      make error
+        bind value, 'sparse spatial field dimensions must be 2 or 3, received {dimensions}'
+
+  case is-same(levels.length, 0)
+    back
+      make error
+        bind value, 'sparse spatial field requires at least one hierarchy level'
+
+  case is-above(levels.length, maximum-hierarchy-depth)
+    back
+      make error
+        bind value, 'sparse spatial field exceeds maximum hierarchy depth of {maximum-hierarchy-depth}'
+
+  case is-below(leaf-payload-bytes, 1)
+    back
+      make error
+        bind value, 'sparse spatial field leaf payload bytes must be positive'
+
+  flex copied-levels, like list, like sparse-level-descriptor
+    make list
+
+  flex shifts, like list, like number
+    make list
+
+  flex total-shift, 0
+  flex total-extent, 1
+
+  walk levels
+    take descriptor
+
+    firm extent, descriptor.branching-extent
+
+    case not(is-power-of-two(extent))
+      back
+        make error
+          bind value
+            'sparse level "{descriptor.name}" branching extent {extent} must be a power of two >= 2'
+
+    case is-above(extent, maximum-branching-extent)
+      back
+        make error
+          bind value
+            'sparse level "{descriptor.name}" branching extent {extent} exceeds maximum {maximum-branching-extent}'
+
+    firm shift-bits, log-base-two(extent)
+
+    copied-levels.push(descriptor)
+    shifts.push(shift-bits)
+    save total-shift, add(total-shift, shift-bits)
+    save total-extent, multiply(total-extent, extent)
+
+  firm maximum-extent
+    fork
+      case is-same(dimensions, 2)
+        65536
+      miss
+        1024
+
+  case is-above(total-extent, maximum-extent)
+    back
+      make error
+        bind value
+          'sparse spatial field total extent {total-extent} exceeds {dimensions}D Morton limit {maximum-extent}'
+
+  flex stride-shifts, like list, like number
+    make list
+
+  flex remaining-shift, total-shift
+  flex level-cursor, 0
+
+  walk case, is-below(level-cursor, shifts.length)
+    save remaining-shift, subtract(remaining-shift, shifts.get(level-cursor))
+    stride-shifts.push(remaining-shift)
+    save level-cursor, add(level-cursor, 1)
+
+  firm root-descriptor, copied-levels.get(0)
+  firm root-is-leaf, is-same(copied-levels.length, 1)
+
+  firm root-block
+    allocate-block-node
+      bind level-index, 0
+      bind descriptor, root-descriptor
+      bind is-leaf, root-is-leaf
+      bind dimensions, dimensions
+      bind default-value, default-value
+      bind origin-x, 0
+      bind origin-y, 0
+      bind origin-z, 0
+      bind morton-key, 0
+
+  back
+    make okay
+      bind value
+        make sparse-spatial-field
+          bind name, name
+          bind dimensions, dimensions
+          bind default-value, default-value
+          bind leaf-payload-bytes, leaf-payload-bytes
+          bind levels, copied-levels
+          bind level-shifts, shifts
+          bind level-stride-shifts, stride-shifts
+          bind total-extent, total-extent
+          bind root-block, root-block
+
+task ensure-child-block
+  mark private
+  take field, like sparse-spatial-field
+  take parent, like sparse-block-node
+  take slot-index, like number
+  take child-level, like number
+  take child-origin-x, like number
+  take child-origin-y, like number
+  take child-origin-z, like number
+  like sparse-block-node
+
+  firm child-descriptor, field.levels.get(child-level)
+  firm child-is-leaf, is-same(child-level, subtract(field.levels.length, 1))
+
+  sift parent.block-kind
+    case block-dense
+      firm existing, parent.dense-children.get(slot-index)
+
+      sift existing
+        case some
+          take value, name child-node
+
+          back child-node
+        case none
+          firm created
+            allocate-block-node
+              bind level-index, child-level
+              bind descriptor, child-descriptor
+              bind is-leaf, child-is-leaf
+              bind dimensions, field.dimensions
+              bind default-value, field.default-value
+              bind origin-x, child-origin-x
+              bind origin-y, child-origin-y
+              bind origin-z, child-origin-z
+              bind morton-key, slot-index
+
+          parent.dense-children.set
+            slot-index
+            make some
+              bind value, created
+
+          case set-mask-bit(parent.bitmask-words, slot-index)
+            save parent.active-cell-count, add(parent.active-cell-count, 1)
+
+          back created
+
+    case block-bitmasked
+      firm existing, parent.dense-children.get(slot-index)
+
+      sift existing
+        case some
+          take value, name child-node
+
+          back child-node
+        case none
+          firm created
+            allocate-block-node
+              bind level-index, child-level
+              bind descriptor, child-descriptor
+              bind is-leaf, child-is-leaf
+              bind dimensions, field.dimensions
+              bind default-value, field.default-value
+              bind origin-x, child-origin-x
+              bind origin-y, child-origin-y
+              bind origin-z, child-origin-z
+              bind morton-key, slot-index
+
+          parent.dense-children.set
+            slot-index
+            make some
+              bind value, created
+
+          case set-mask-bit(parent.bitmask-words, slot-index)
+            save parent.active-cell-count, add(parent.active-cell-count, 1)
+
+          back created
+
+    case block-pointer
+      case parent.sparse-children.has(slot-index)
+        back parent.sparse-children.get(slot-index)
+
+      firm created
+        allocate-block-node
+          bind level-index, child-level
+          bind descriptor, child-descriptor
+          bind is-leaf, child-is-leaf
+          bind dimensions, field.dimensions
+          bind default-value, field.default-value
+          bind origin-x, child-origin-x
+          bind origin-y, child-origin-y
+          bind origin-z, child-origin-z
+          bind morton-key, slot-index
+
+      parent.sparse-children.set(slot-index, created)
+
+      case set-mask-bit(parent.bitmask-words, slot-index)
+        save parent.active-cell-count, add(parent.active-cell-count, 1)
+
+      back created
+
+    case block-hash
+      case parent.sparse-children.has(slot-index)
+        back parent.sparse-children.get(slot-index)
+
+      firm created
+        allocate-block-node
+          bind level-index, child-level
+          bind descriptor, child-descriptor
+          bind is-leaf, child-is-leaf
+          bind dimensions, field.dimensions
+          bind default-value, field.default-value
+          bind origin-x, child-origin-x
+          bind origin-y, child-origin-y
+          bind origin-z, child-origin-z
+          bind morton-key, slot-index
+
+      parent.sparse-children.set(slot-index, created)
+      save parent.active-cell-count, parent.sparse-children.keys().length
+
+      back created
+
+task lookup-child-block
+  mark private
+  take parent, like sparse-block-node
+  take slot-index, like number
+  like maybe, like sparse-block-node
+
+  sift parent.block-kind
+    case block-dense
+      back parent.dense-children.get(slot-index)
+    case block-bitmasked
+      case not(read-mask-bit(parent.bitmask-words, slot-index))
+        back make none
+
+      back parent.dense-children.get(slot-index)
+    case block-pointer
+      case not(read-mask-bit(parent.bitmask-words, slot-index))
+        back make none
+
+      case not(parent.sparse-children.has(slot-index))
+        back make none
+
+      back
+        make some
+          bind value, parent.sparse-children.get(slot-index)
+    case block-hash
+      case not(parent.sparse-children.has(slot-index))
+        back make none
+
+      back
+        make some
+          bind value, parent.sparse-children.get(slot-index)
+
+# Write a floating-point value at `(x, y, z)`, activating any
+# intermediate blocks and the leaf cell on demand. Returns
+# `okay(true)` if the cell became newly active, `okay(false)` if
+# updating an already-active cell, or `error(...)` when out of
+# bounds.
+task sparse-field-write
+  take field, like sparse-spatial-field
+  take x, like number
+  take y, like number
+  take z, like number
+  take cell-value, like float
+  like result
+    like boolean
+    like text
+
+  firm checked
+    validate-coordinates
+      bind field, field
+      bind x, x
+      bind y, y
+      bind z, z
+
+  sift checked
+    case error
+      take value, name message
+
+      back
+        make error
+          bind value, message
+    case okay
+      flex current, field.root-block
+      flex level-index, 0
+      firm last-level, subtract(field.levels.length, 1)
+
+      walk case, is-below(level-index, last-level)
+        firm stride-shift, field.level-stride-shifts.get(level-index)
+        firm extent, current.branching-extent
+        firm mask, subtract(extent, 1)
+        firm local-x, bitwise-and(unsigned-shift-right(x, stride-shift), mask)
+        firm local-y, bitwise-and(unsigned-shift-right(y, stride-shift), mask)
+        firm local-z, bitwise-and(unsigned-shift-right(z, stride-shift), mask)
+
+        firm slot-index
+          encode-local-morton
+            bind dimensions, field.dimensions
+            bind local-x, local-x
+            bind local-y, local-y
+            bind local-z, local-z
+
+        firm child-origin-x
+          add(current.origin-x, shift-left(local-x, stride-shift))
+        firm child-origin-y
+          add(current.origin-y, shift-left(local-y, stride-shift))
+        firm child-origin-z
+          add(current.origin-z, shift-left(local-z, stride-shift))
+
+        save current
+          ensure-child-block
+            bind field, field
+            bind parent, current
+            bind slot-index, slot-index
+            bind child-level, add(level-index, 1)
+            bind child-origin-x, child-origin-x
+            bind child-origin-y, child-origin-y
+            bind child-origin-z, child-origin-z
+
+        save level-index, add(level-index, 1)
+
+      firm leaf-mask, subtract(current.branching-extent, 1)
+      firm leaf-x, bitwise-and(x, leaf-mask)
+      firm leaf-y, bitwise-and(y, leaf-mask)
+      firm leaf-z, bitwise-and(z, leaf-mask)
+
+      firm leaf-slot
+        encode-local-morton
+          bind dimensions, field.dimensions
+          bind local-x, leaf-x
+          bind local-y, leaf-y
+          bind local-z, leaf-z
+
+      flex newly-activated, false
+
+      sift current.block-kind
+        case block-dense
+          current.dense-values.set(leaf-slot, cell-value)
+
+          case set-mask-bit(current.bitmask-words, leaf-slot)
+            save current.active-cell-count, add(current.active-cell-count, 1)
+            save newly-activated, true
+
+        case block-bitmasked
+          current.dense-values.set(leaf-slot, cell-value)
+
+          case set-mask-bit(current.bitmask-words, leaf-slot)
+            save current.active-cell-count, add(current.active-cell-count, 1)
+            save newly-activated, true
+
+        case block-pointer
+          current.sparse-values.set(leaf-slot, cell-value)
+
+          case set-mask-bit(current.bitmask-words, leaf-slot)
+            save current.active-cell-count, add(current.active-cell-count, 1)
+            save newly-activated, true
+
+        case block-hash
+          firm existed, current.sparse-values.has(leaf-slot)
+
+          current.sparse-values.set(leaf-slot, cell-value)
+
+          case not(existed)
+            save current.active-cell-count, current.sparse-values.keys().length
+            save newly-activated, true
+
+      back
+        make okay
+          bind value, newly-activated
+
+# Read the value at `(x, y, z)`, returning `field.default-value`
+# when any ancestor block or leaf cell is inactive. Fails closed
+# on out-of-bounds coordinates.
+task sparse-field-read
+  take field, like sparse-spatial-field
+  take x, like number
+  take y, like number
+  take z, like number
+  like result
+    like float
+    like text
+
+  firm checked
+    validate-coordinates
+      bind field, field
+      bind x, x
+      bind y, y
+      bind z, z
+
+  sift checked
+    case error
+      take message
+
+      back
+        make error
+          bind value, message
+    case okay
+      flex current, field.root-block
+      flex level-index, 0
+      firm last-level, subtract(field.levels.length, 1)
+
+      walk case, is-below(level-index, last-level)
+        firm stride-shift, field.level-stride-shifts.get(level-index)
+        firm mask, subtract(current.branching-extent, 1)
+        firm local-x, bitwise-and(unsigned-shift-right(x, stride-shift), mask)
+        firm local-y, bitwise-and(unsigned-shift-right(y, stride-shift), mask)
+        firm local-z, bitwise-and(unsigned-shift-right(z, stride-shift), mask)
+
+        firm slot-index
+          encode-local-morton
+            bind dimensions, field.dimensions
+            bind local-x, local-x
+            bind local-y, local-y
+            bind local-z, local-z
+
+        firm next-block, lookup-child-block(current, slot-index)
+
+        sift next-block
+          case none
+            back
+              make okay
+                bind value, field.default-value
+          case some
+            take child-node
+
+            save current, child-node
+
+        save level-index, add(level-index, 1)
+
+      firm leaf-mask, subtract(current.branching-extent, 1)
+      firm leaf-x, bitwise-and(x, leaf-mask)
+      firm leaf-y, bitwise-and(y, leaf-mask)
+      firm leaf-z, bitwise-and(z, leaf-mask)
+
+      firm leaf-slot
+        encode-local-morton
+          bind dimensions, field.dimensions
+          bind local-x, leaf-x
+          bind local-y, leaf-y
+          bind local-z, leaf-z
+
+      sift current.block-kind
+        case block-dense
+          case not(read-mask-bit(current.bitmask-words, leaf-slot))
+            back
+              make okay
+                bind value, field.default-value
+
+          back
+            make okay
+              bind value, current.dense-values.get(leaf-slot)
+
+        case block-bitmasked
+          case not(read-mask-bit(current.bitmask-words, leaf-slot))
+            back
+              make okay
+                bind value, field.default-value
+
+          back
+            make okay
+              bind value, current.dense-values.get(leaf-slot)
+
+        case block-pointer
+          case not(read-mask-bit(current.bitmask-words, leaf-slot))
+            back
+              make okay
+                bind value, field.default-value
+
+          back
+            make okay
+              bind value, current.sparse-values.get-or(leaf-slot, field.default-value)
+
+        case block-hash
+          back
+            make okay
+              bind value, current.sparse-values.get-or(leaf-slot, field.default-value)
+
+# Deactivate the leaf cell at `(x, y, z)` and reset it to
+# `field.default-value`. Returns `okay(true)` when a live cell
+# was deactivated, `okay(false)` when already inactive, or
+# `error(...)` when coordinates are out of bounds.
+task sparse-field-deactivate
+  take field, like sparse-spatial-field
+  take x, like number
+  take y, like number
+  take z, like number
+  like result
+    like boolean
+    like text
+
+  firm checked
+    validate-coordinates
+      bind field, field
+      bind x, x
+      bind y, y
+      bind z, z
+
+  sift checked
+    case error
+      take message
+
+      back
+        make error
+          bind value, message
+    case okay
+      flex current, field.root-block
+      flex level-index, 0
+      firm last-level, subtract(field.levels.length, 1)
+
+      walk case, is-below(level-index, last-level)
+        firm stride-shift, field.level-stride-shifts.get(level-index)
+        firm mask, subtract(current.branching-extent, 1)
+        firm local-x, bitwise-and(unsigned-shift-right(x, stride-shift), mask)
+        firm local-y, bitwise-and(unsigned-shift-right(y, stride-shift), mask)
+        firm local-z, bitwise-and(unsigned-shift-right(z, stride-shift), mask)
+
+        firm slot-index
+          encode-local-morton
+            bind dimensions, field.dimensions
+            bind local-x, local-x
+            bind local-y, local-y
+            bind local-z, local-z
+
+        firm next-block, lookup-child-block(current, slot-index)
+
+        sift next-block
+          case none
+            back
+              make okay
+                bind value, false
+          case some
+            take child-node
+
+            save current, child-node
+
+        save level-index, add(level-index, 1)
+
+      firm leaf-mask, subtract(current.branching-extent, 1)
+      firm leaf-x, bitwise-and(x, leaf-mask)
+      firm leaf-y, bitwise-and(y, leaf-mask)
+      firm leaf-z, bitwise-and(z, leaf-mask)
+
+      firm leaf-slot
+        encode-local-morton
+          bind dimensions, field.dimensions
+          bind local-x, leaf-x
+          bind local-y, leaf-y
+          bind local-z, leaf-z
+
+      flex deactivated, false
+
+      sift current.block-kind
+        case block-dense
+          case clear-mask-bit(current.bitmask-words, leaf-slot)
+            current.dense-values.set(leaf-slot, field.default-value)
+            save current.active-cell-count, subtract(current.active-cell-count, 1)
+            save deactivated, true
+
+        case block-bitmasked
+          case clear-mask-bit(current.bitmask-words, leaf-slot)
+            current.dense-values.set(leaf-slot, field.default-value)
+            save current.active-cell-count, subtract(current.active-cell-count, 1)
+            save deactivated, true
+
+        case block-pointer
+          case clear-mask-bit(current.bitmask-words, leaf-slot)
+            current.sparse-values.remove(leaf-slot)
+            save current.active-cell-count, subtract(current.active-cell-count, 1)
+            save deactivated, true
+
+        case block-hash
+          case current.sparse-values.remove(leaf-slot)
+            save current.active-cell-count, current.sparse-values.keys().length
+            save deactivated, true
+
+      back
+        make okay
+          bind value, deactivated
+
+task prune-block-subtree
+  mark private
+  # roam-reason: bounded tree recursion capped by maximum-hierarchy-depth
+  mark roam
+  take node, like sparse-block-node
+  take depth, like number
+  like number
+
+  case is-above(depth, maximum-hierarchy-depth)
+    back 0
+
+  case node.is-leaf
+    back 0
+
+  flex reclaimed, 0
+
+  sift node.block-kind
+    case block-dense
+      flex slot-index, 0
+
+      walk case, is-below(slot-index, node.dense-children.length)
+        firm child-maybe, node.dense-children.get(slot-index)
+
+        sift child-maybe
+          case some
+            take child-node
+
+            save reclaimed
+              add reclaimed
+                prune-block-subtree(child-node, add(depth, 1))
+
+            case is-same(child-node.active-cell-count, 0)
+              firm empty-slot, like maybe, like sparse-block-node
+                make none
+
+              node.dense-children.set(slot-index, empty-slot)
+
+              case clear-mask-bit(node.bitmask-words, slot-index)
+                save node.active-cell-count, subtract(node.active-cell-count, 1)
+
+              save reclaimed, add(reclaimed, 1)
+
+          case none
+            flex skip-empty, 0
+
+        save slot-index, add(slot-index, 1)
+
+    case block-bitmasked
+      flex word-index, 0
+
+      walk case, is-below(word-index, node.bitmask-words.length)
+        firm mask-word, node.bitmask-words.get(word-index)
+
+        case is-different(mask-word, 0)
+          flex bit-offset, 0
+
+          walk case, is-below(bit-offset, bits-per-mask-word)
+            firm bit-mask, shift-left(1, bit-offset)
+
+            case is-different(bitwise-and(mask-word, bit-mask), 0)
+              firm slot-index
+                add(multiply(word-index, bits-per-mask-word), bit-offset)
+              firm child-maybe, node.dense-children.get(slot-index)
+
+              sift child-maybe
+                case some
+                  take child-node
+
+                  save reclaimed
+                    add reclaimed
+                      prune-block-subtree(child-node, add(depth, 1))
+
+                  case is-same(child-node.active-cell-count, 0)
+                    firm empty-slot, like maybe, like sparse-block-node
+                      make none
+
+                    node.dense-children.set(slot-index, empty-slot)
+
+                    case clear-mask-bit(node.bitmask-words, slot-index)
+                      save node.active-cell-count, subtract(node.active-cell-count, 1)
+
+                    save reclaimed, add(reclaimed, 1)
+
+                case none
+                  flex skip-empty, 0
+
+            save bit-offset, add(bit-offset, 1)
+
+        save word-index, add(word-index, 1)
+
+    case block-pointer
+      firm keys, collect-sorted-numbers(node.sparse-children.keys())
+
+      walk keys
+        take slot-index
+
+        case node.sparse-children.has(slot-index)
+          firm child-node, node.sparse-children.get(slot-index)
+
+          save reclaimed
+            add reclaimed
+              prune-block-subtree(child-node, add(depth, 1))
+
+          case is-same(child-node.active-cell-count, 0)
+            node.sparse-children.remove(slot-index)
+
+            case clear-mask-bit(node.bitmask-words, slot-index)
+              save node.active-cell-count, subtract(node.active-cell-count, 1)
+
+            save reclaimed, add(reclaimed, 1)
+
+    case block-hash
+      firm keys, collect-sorted-numbers(node.sparse-children.keys())
+
+      walk keys
+        take slot-index
+
+        case node.sparse-children.has(slot-index)
+          firm child-node, node.sparse-children.get(slot-index)
+
+          save reclaimed
+            add reclaimed
+              prune-block-subtree(child-node, add(depth, 1))
+
+          case is-same(child-node.active-cell-count, 0)
+            node.sparse-children.remove(slot-index)
+            save node.active-cell-count, node.sparse-children.keys().length
+            save reclaimed, add(reclaimed, 1)
+
+  back reclaimed
+
+# Reclaim all non-root empty subtrees across the hierarchy,
+# returning the exact count of reclaimed blocks.
+task sparse-field-prune-empty
+  take field, like sparse-spatial-field
+  like number
+
+  back prune-block-subtree(field.root-block, 0)
+
+task collect-active-leaf-blocks
+  mark private
+  # roam-reason: bounded tree traversal capped by maximum-hierarchy-depth
+  mark roam
+  take node, like sparse-block-node
+  take depth, like number
+  take collected, like list, like sparse-block-node
+
+  case is-above(depth, maximum-hierarchy-depth)
+    back
+
+  case is-same(node.active-cell-count, 0)
+    back
+
+  case node.is-leaf
+    collected.push(node)
+    back
+
+  sift node.block-kind
+    case block-dense
+      flex word-index, 0
+
+      walk case, is-below(word-index, node.bitmask-words.length)
+        firm mask-word, node.bitmask-words.get(word-index)
+
+        case is-different(mask-word, 0)
+          flex bit-offset, 0
+
+          walk case, is-below(bit-offset, bits-per-mask-word)
+            firm bit-mask, shift-left(1, bit-offset)
+
+            case is-different(bitwise-and(mask-word, bit-mask), 0)
+              firm slot-index
+                add(multiply(word-index, bits-per-mask-word), bit-offset)
+              firm child-maybe, node.dense-children.get(slot-index)
+
+              sift child-maybe
+                case some
+                  take child-node
+
+                  collect-active-leaf-blocks
+                    bind node, child-node
+                    bind depth, add(depth, 1)
+                    bind collected, collected
+                case none
+                  flex skip-empty, 0
+
+            save bit-offset, add(bit-offset, 1)
+
+        save word-index, add(word-index, 1)
+
+    case block-bitmasked
+      flex word-index, 0
+
+      walk case, is-below(word-index, node.bitmask-words.length)
+        firm mask-word, node.bitmask-words.get(word-index)
+
+        case is-different(mask-word, 0)
+          flex bit-offset, 0
+
+          walk case, is-below(bit-offset, bits-per-mask-word)
+            firm bit-mask, shift-left(1, bit-offset)
+
+            case is-different(bitwise-and(mask-word, bit-mask), 0)
+              firm slot-index
+                add(multiply(word-index, bits-per-mask-word), bit-offset)
+              firm child-maybe, node.dense-children.get(slot-index)
+
+              sift child-maybe
+                case some
+                  take child-node
+
+                  collect-active-leaf-blocks
+                    bind node, child-node
+                    bind depth, add(depth, 1)
+                    bind collected, collected
+                case none
+                  flex skip-empty, 0
+
+            save bit-offset, add(bit-offset, 1)
+
+        save word-index, add(word-index, 1)
+
+    case block-pointer
+      firm keys, collect-sorted-numbers(node.sparse-children.keys())
+
+      walk keys
+        take slot-index
+
+        case node.sparse-children.has(slot-index)
+          firm child-node, node.sparse-children.get(slot-index)
+
+          collect-active-leaf-blocks
+            bind node, child-node
+            bind depth, add(depth, 1)
+            bind collected, collected
+
+    case block-hash
+      firm keys, collect-sorted-numbers(node.sparse-children.keys())
+
+      walk keys
+        take slot-index
+
+        case node.sparse-children.has(slot-index)
+          firm child-node, node.sparse-children.get(slot-index)
+
+          collect-active-leaf-blocks
+            bind node, child-node
+            bind depth, add(depth, 1)
+            bind collected, collected
+
+# Deterministic O(active) list of all leaf blocks with at least
+# one active cell, ordered by Morton traversal.
+task sparse-field-active-blocks
+  take field, like sparse-spatial-field
+  like list, like sparse-block-node
+
+  flex collected, like list, like sparse-block-node
+    make list
+
+  collect-active-leaf-blocks
+    bind node, field.root-block
+    bind depth, 0
+    bind collected, collected
+
+  back collected
+
+# Invoke `visitor` once per active leaf block in deterministic
+# Morton order, returning the number of visited blocks.
+task sparse-field-for-each-active-block
+  take field, like sparse-spatial-field
+  take visitor
+    like task
+      take block, like sparse-block-node
+  like number
+
+  firm active-blocks, sparse-field-active-blocks(field)
+  firm callback, read visitor
+
+  walk active-blocks
+    take leaf-block
+
+    callback(leaf-block)
+
+  back active-blocks.length
+
+task push-leaf-cell
+  mark private
+  take field, like sparse-spatial-field
+  take leaf-block, like sparse-block-node
+  take slot-index, like number
+  take cell-value, like float
+  take output, like list, like sparse-active-cell
+
+  flex world-x, leaf-block.origin-x
+  flex world-y, leaf-block.origin-y
+  flex world-z, leaf-block.origin-z
+
+  fork
+    case is-same(field.dimensions, 2)
+      firm decoded, snode-morton-decode-2d(slot-index)
+
+      save world-x, add(leaf-block.origin-x, decoded.x)
+      save world-y, add(leaf-block.origin-y, decoded.y)
+      save world-z, 0
+
+    miss
+      firm decoded, snode-morton-decode-3d(slot-index)
+
+      save world-x, add(leaf-block.origin-x, decoded.x)
+      save world-y, add(leaf-block.origin-y, decoded.y)
+      save world-z, add(leaf-block.origin-z, decoded.z)
+
+  firm world-morton
+    encode-local-morton
+      bind dimensions, field.dimensions
+      bind local-x, world-x
+      bind local-y, world-y
+      bind local-z, world-z
+
+  output.push
+    make sparse-active-cell
+      bind x, world-x
+      bind y, world-y
+      bind z, world-z
+      bind morton-code, world-morton
+      bind value, cell-value
+
+# Deterministic O(active) list of every active cell across all
+# active leaf blocks.
+task sparse-field-active-cells
+  take field, like sparse-spatial-field
+  like list, like sparse-active-cell
+
+  firm active-blocks, sparse-field-active-blocks(field)
+
+  flex cells, like list, like sparse-active-cell
+    make list
+
+  walk active-blocks
+    take leaf-block
+
+    sift leaf-block.block-kind
+      case block-dense
+        flex word-index, 0
+
+        walk case, is-below(word-index, leaf-block.bitmask-words.length)
+          firm mask-word, leaf-block.bitmask-words.get(word-index)
+
+          case is-different(mask-word, 0)
+            flex bit-offset, 0
+
+            walk case, is-below(bit-offset, bits-per-mask-word)
+              firm bit-mask, shift-left(1, bit-offset)
+
+              case is-different(bitwise-and(mask-word, bit-mask), 0)
+                firm slot-index
+                  add(multiply(word-index, bits-per-mask-word), bit-offset)
+
+                push-leaf-cell
+                  bind field, field
+                  bind leaf-block, leaf-block
+                  bind slot-index, slot-index
+                  bind cell-value, leaf-block.dense-values.get(slot-index)
+                  bind output, cells
+
+              save bit-offset, add(bit-offset, 1)
+
+          save word-index, add(word-index, 1)
+
+      case block-bitmasked
+        flex word-index, 0
+
+        walk case, is-below(word-index, leaf-block.bitmask-words.length)
+          firm mask-word, leaf-block.bitmask-words.get(word-index)
+
+          case is-different(mask-word, 0)
+            flex bit-offset, 0
+
+            walk case, is-below(bit-offset, bits-per-mask-word)
+              firm bit-mask, shift-left(1, bit-offset)
+
+              case is-different(bitwise-and(mask-word, bit-mask), 0)
+                firm slot-index
+                  add(multiply(word-index, bits-per-mask-word), bit-offset)
+
+                push-leaf-cell
+                  bind field, field
+                  bind leaf-block, leaf-block
+                  bind slot-index, slot-index
+                  bind cell-value, leaf-block.dense-values.get(slot-index)
+                  bind output, cells
+
+              save bit-offset, add(bit-offset, 1)
+
+          save word-index, add(word-index, 1)
+
+      case block-pointer
+        firm keys, collect-sorted-numbers(leaf-block.sparse-values.keys())
+
+        walk keys
+          take slot-index
+
+          push-leaf-cell
+            bind field, field
+            bind leaf-block, leaf-block
+            bind slot-index, slot-index
+            bind cell-value
+              leaf-block.sparse-values.get-or(slot-index, field.default-value)
+            bind output, cells
+
+      case block-hash
+        firm keys, collect-sorted-numbers(leaf-block.sparse-values.keys())
+
+        walk keys
+          take slot-index
+
+          push-leaf-cell
+            bind field, field
+            bind leaf-block, leaf-block
+            bind slot-index, slot-index
+            bind cell-value
+              leaf-block.sparse-values.get-or(slot-index, field.default-value)
+            bind output, cells
+
+  back cells
+
+task accumulate-block-telemetry
+  mark private
+  # roam-reason: bounded tree recursion capped by maximum-hierarchy-depth
+  mark roam
+  take node, like sparse-block-node
+  take leaf-payload-bytes, like number
+  take depth, like number
+  take accumulator, like telemetry-accumulator
+
+  case is-above(depth, maximum-hierarchy-depth)
+    back
+
+  save accumulator.allocated-blocks, add(accumulator.allocated-blocks, 1)
+
+  firm mask-bytes, multiply(node.bitmask-words.length, mask-word-bytes)
+
+  fork
+    case node.is-leaf
+      case is-above(node.active-cell-count, 0)
+        save accumulator.active-leaf-blocks
+          add(accumulator.active-leaf-blocks, 1)
+
+      save accumulator.active-cells
+        add(accumulator.active-cells, node.active-cell-count)
+
+      sift node.block-kind
+        case block-dense
+          firm dense-bytes
+            multiply(node.cells-per-block, leaf-payload-bytes)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, dense-bytes)
+
+        case block-bitmasked
+          firm payload-bytes
+            multiply(node.cells-per-block, leaf-payload-bytes)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, add(mask-bytes, payload-bytes))
+
+        case block-pointer
+          firm entry-stride, add(pointer-slot-bytes, leaf-payload-bytes)
+          firm active-bytes, multiply(node.active-cell-count, entry-stride)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, add(mask-bytes, active-bytes))
+
+        case block-hash
+          firm entry-stride
+            add(hash-entry-overhead-bytes, leaf-payload-bytes)
+          firm hash-bytes
+            add(hash-header-bytes, multiply(node.active-cell-count, entry-stride))
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, hash-bytes)
+
+    miss
+      sift node.block-kind
+        case block-dense
+          firm table-bytes
+            multiply(node.cells-per-block, pointer-slot-bytes)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, table-bytes)
+
+          flex child-index, 0
+
+          walk case, is-below(child-index, node.dense-children.length)
+            firm child-maybe, node.dense-children.get(child-index)
+
+            sift child-maybe
+              case some
+                take child-node
+
+                accumulate-block-telemetry
+                  bind node, child-node
+                  bind leaf-payload-bytes, leaf-payload-bytes
+                  bind depth, add(depth, 1)
+                  bind accumulator, accumulator
+              case none
+                flex skip-empty, 0
+
+            save child-index, add(child-index, 1)
+
+        case block-bitmasked
+          firm table-bytes
+            multiply(node.cells-per-block, pointer-slot-bytes)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, add(mask-bytes, table-bytes))
+
+          flex child-index, 0
+
+          walk case, is-below(child-index, node.dense-children.length)
+            firm child-maybe, node.dense-children.get(child-index)
+
+            sift child-maybe
+              case some
+                take child-node
+
+                accumulate-block-telemetry
+                  bind node, child-node
+                  bind leaf-payload-bytes, leaf-payload-bytes
+                  bind depth, add(depth, 1)
+                  bind accumulator, accumulator
+              case none
+                flex skip-empty, 0
+
+            save child-index, add(child-index, 1)
+
+        case block-pointer
+          firm table-bytes
+            multiply(node.cells-per-block, pointer-slot-bytes)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, add(mask-bytes, table-bytes))
+
+          walk node.sparse-children.values()
+            take child-node
+
+            accumulate-block-telemetry
+              bind node, child-node
+              bind leaf-payload-bytes, leaf-payload-bytes
+              bind depth, add(depth, 1)
+              bind accumulator, accumulator
+
+        case block-hash
+          firm entry-bytes
+            multiply
+              node.sparse-children.keys().length
+              add(hash-entry-overhead-bytes, pointer-slot-bytes)
+
+          save accumulator.allocated-bytes
+            add(accumulator.allocated-bytes, add(hash-header-bytes, entry-bytes))
+
+          walk node.sparse-children.values()
+            take child-node
+
+            accumulate-block-telemetry
+              bind node, child-node
+              bind leaf-payload-bytes, leaf-payload-bytes
+              bind depth, add(depth, 1)
+              bind accumulator, accumulator
+
+# Measure allocated block count, active leaf count, active cells,
+# allocated bytes, virtual dense bytes, and compression ratio.
+task measure-sparse-field-telemetry
+  take field, like sparse-spatial-field
+  like sparse-field-telemetry
+
+  firm accumulator
+    make telemetry-accumulator
+      bind allocated-blocks, 0
+      bind active-leaf-blocks, 0
+      bind active-cells, 0
+      bind allocated-bytes, 0
+
+  accumulate-block-telemetry
+    bind node, field.root-block
+    bind leaf-payload-bytes, field.leaf-payload-bytes
+    bind depth, 0
+    bind accumulator, accumulator
+
+  firm virtual-cells, integer-power(field.total-extent, field.dimensions)
+  firm virtual-bytes, multiply(virtual-cells, field.leaf-payload-bytes)
+
+  flex ratio, 0.0
+
+  case is-above(accumulator.allocated-bytes, 0)
+    save ratio
+      divide to-decimal(virtual-bytes)
+        to-decimal(accumulator.allocated-bytes)
+
+  back
+    make sparse-field-telemetry
+      bind allocated-blocks, accumulator.allocated-blocks
+      bind active-leaf-blocks, accumulator.active-leaf-blocks
+      bind active-cells, accumulator.active-cells
+      bind virtual-cells, virtual-cells
+      bind allocated-bytes, accumulator.allocated-bytes
+      bind virtual-dense-bytes, virtual-bytes
+      bind compression-ratio, ratio

@@ -1,0 +1,1458 @@
+# Declarative GPU Tile Schedule Algebra and Streaming WGSL / MSL
+# Shader Emitter for `@fate/machine`.
+#
+# Composes verified loop transformations (`split`, `tile`, `fuse`,
+# `reorder`, `vectorize`, `unroll`, `parallel`, `stage-buffer`,
+# `compute-at`, `bind-workgroup`, `bind-thread`, `stage-halo`)
+# inside a transactional `schedule-block` interpreter with fail-closed
+# rollback on any dependence or budget violation, lowers verified
+# schedules onto hardware-checked `tile-gpu-plan` plans with `+1`
+# shared-memory bank-conflict padding, and emits WebGPU WGSL and
+# Apple Metal Shading Language (MSL) exclusively via declarative
+# `lace` blocks.
+
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-compile-error
+  find gpu-type
+  find gpu-type-byte-stride
+
+load @fate/machine/tir/schedule
+  find make-schedule-program
+  find schedule-compute-at
+  find schedule-dependence-vector
+  find schedule-fuse
+  find schedule-loop-axis
+  find schedule-memory-tier
+  find schedule-parallel
+  find schedule-reorder
+  find schedule-split
+  find schedule-stage
+  find schedule-stage-buffer
+  find schedule-tile
+  find schedule-transform-result
+  find schedule-unroll
+  find schedule-vectorize
+  find verify-schedule-transform
+
+load ./tile-stage
+  find plan-gpu-tile-kernel
+  find tile-gpu-hardware-spec
+  find tile-gpu-kernel-kind
+  find tile-gpu-plan
+  find tile-gpu-program
+  find tile-gpu-stage-buffer
+
+# ---- Declarative schedule directives and GPU lowering forms ----
+
+# Single composable scheduling directive executed inside a
+# transactional `schedule-block`.
+form schedule-directive
+  mark tag, name kind
+  case split
+    link loop-identifier, like text
+    link factor, like number
+  case tile
+    link outer-loop-identifier, like text
+    link inner-loop-identifier, like text
+    link tile-x, like number
+    link tile-y, like number
+  case fuse
+    link outer-loop-identifier, like text
+    link inner-loop-identifier, like text
+    link fused-identifier, like text
+  case reorder
+    link permutation, like list, like number
+  case vectorize
+    link loop-identifier, like text
+    link width, like number
+  case unroll
+    link loop-identifier, like text
+    link factor, like number
+  case parallel
+    link loop-identifier, like text
+  case stage-buffer
+    link loop-identifier, like text
+    link tensor-name, like text
+    link memory-tier, like schedule-memory-tier
+    link element-bytes, like number
+  case compute-at
+    link producer-stage, like text
+    link consumer-stage, like text
+    link consumer-loop-identifier, like text
+  case bind-workgroup
+    link loop-identifier, like text
+    link dimension, like text
+  case bind-thread
+    link loop-identifier, like text
+    link dimension, like text
+  case stage-halo
+    link loop-identifier, like text
+    link tensor-name, like text
+    link halo-radius, like number
+    link element-bytes, like number
+
+# Recorded GPU workgroup or thread dimension binding on a loop axis.
+form gpu-axis-binding
+  link loop-identifier, like text
+  link scope, like text
+  link dimension, like text
+  link extent, like number
+
+# Recorded shared-memory halo staging annotation for stencil tiles.
+form gpu-halo-staging
+  link loop-identifier, like text
+  link tensor-name, like text
+  link halo-radius, like number
+  link element-bytes, like number
+  link halo-bytes, like number
+
+# Ordered declarative schedule block with an explicit fuel cap on
+# directives (`maximum-directives`).
+form schedule-block
+  link name, like text
+  link directives, like list, like schedule-directive
+  link maximum-directives, like number
+    fall 128
+
+# Result of transactional `apply-schedule-block` execution. When
+# `ok` is false, `rolled-back` is true and `stage` is guaranteed to
+# equal the unmodified input stage.
+form schedule-block-result
+  link ok, like boolean
+  link schedule-name, like text
+  link stage, like schedule-stage
+  link rolled-back, like boolean
+  link applied-count, like number
+  link failed-directive-index, like number
+  link workgroup-bindings, like list, like gpu-axis-binding
+  link thread-bindings, like list, like gpu-axis-binding
+  link halo-stagings, like list, like gpu-halo-staging
+  link applied-log, like list, like text
+  link diagnostic, like text
+
+# Verified bridge from a scheduled loop stage to a hardware-checked
+# GPU tile staging plan ready for WGSL or MSL emission.
+form scheduled-gpu-lowering
+  link ok, like boolean
+  link schedule-name, like text
+  link stage, like schedule-stage
+  link tile-plan, like tile-gpu-plan
+  link workgroup-bindings, like list, like gpu-axis-binding
+  link thread-bindings, like list, like gpu-axis-binding
+  link halo-stagings, like list, like gpu-halo-staging
+  link bank-padding-applied, like boolean
+  link total-staged-shared-bytes, like number
+  link diagnostic, like text
+
+# ---- Internal helpers ----
+
+task tile-schedule-axis-extent, mark private
+  take axis, like schedule-loop-axis
+  like number
+
+  case is-maximum(axis.upper-bound, axis.lower-bound)
+    back 0
+
+  firm safe-step
+    fork
+      case is-above(axis.step, 0)
+        axis.step
+      miss
+        1
+
+  firm span, subtract(axis.upper-bound, axis.lower-bound)
+
+  back divide(add(span, subtract(safe-step, 1)), safe-step)
+
+task tile-schedule-find-axis, mark private
+  take axes, like list, like schedule-loop-axis
+  take loop-identifier, like text
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, axes.length)
+    case is-same(axes.get(index).id, loop-identifier)
+      back index
+
+    save index, add(index, 1)
+
+  back subtract(0, 1)
+
+task tile-schedule-valid-dimension, mark private
+  take dimension, like text
+  like boolean
+
+  back
+    or
+      is-same(dimension, 'x')
+      is-same(dimension, 'y')
+      is-same(dimension, 'z')
+
+task tile-schedule-axis-is-race-free, mark private
+  take stage, like schedule-stage
+  take axis-index, like number
+  like boolean
+
+  walk stage.dependences
+    take dependence
+
+    case dependence.has-unknown-distance
+      back false
+
+    firm carried-along-axis
+      and
+        is-below(axis-index, dependence.distances.length)
+        is-different(dependence.distances.get(axis-index), 0)
+
+    case carried-along-axis
+      back false
+
+  back true
+
+task tile-schedule-rollback, mark private
+  take original-stage, like schedule-stage
+  take schedule-name, like text
+  take failed-index, like number
+  take diagnostic, like text
+  like schedule-block-result
+
+  back
+    make schedule-block-result
+      bind ok, false
+      bind schedule-name, schedule-name
+      bind stage, original-stage
+      bind rolled-back, true
+      bind applied-count, 0
+      bind failed-directive-index, failed-index
+      bind workgroup-bindings, make list
+      bind thread-bindings, make list
+      bind halo-stagings, make list
+      bind applied-log, make list
+      bind diagnostic, diagnostic
+
+task tile-schedule-wgsl-type, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'f32'
+    case i32
+      back 'i32'
+    case u32
+      back 'u32'
+    case vec4f
+      back 'vec4<f32>'
+    case bool
+      back 'bool'
+
+task tile-schedule-msl-type, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'float'
+    case i32
+      back 'int'
+    case u32
+      back 'uint'
+    case vec4f
+      back 'float4'
+    case bool
+      back 'bool'
+
+# ---- Transactional schedule-block interpreter ----
+
+# Execute an ordered `schedule-block` transactionally against
+# `stage`. If any directive fails dependence, bounds, dimension, or
+# budget checks, roll back atomically to the original `stage`.
+task apply-schedule-block
+  # roam-reason: calls verified loop-schedule transforms over a bounded directive list
+  mark roam
+  take stage, like schedule-stage
+  take block, like schedule-block
+  like schedule-block-result
+
+  firm directive-limit
+    fork
+      case is-above(block.maximum-directives, 0)
+        block.maximum-directives
+      miss
+        128
+
+  case is-above(block.directives.length, directive-limit)
+    back
+      tile-schedule-rollback
+        bind original-stage, stage
+        bind schedule-name, block.name
+        bind failed-index, 0
+        bind diagnostic
+          'schedule block "{block.name}" has {block.directives.length} directives, exceeding limit {directive-limit}'
+
+  flex current-stage, stage
+  flex workgroup-bindings, like list, like gpu-axis-binding
+    make list
+
+  flex thread-bindings, like list, like gpu-axis-binding
+    make list
+
+  flex halo-stagings, like list, like gpu-halo-staging
+    make list
+
+  flex applied-log, like list, like text
+    make list
+
+  flex bound-workgroup-dimensions
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex bound-thread-dimensions
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex bound-axes
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex directive-index, 0
+
+  walk case, is-below(directive-index, block.directives.length)
+    firm directive, block.directives.get(directive-index)
+
+    sift directive
+      case split
+        take loop-identifier
+        take factor
+        firm step
+          schedule-split
+            bind stage, current-stage
+            bind loop-id, loop-identifier
+            bind factor, factor
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('split({loop-identifier}, {factor})')
+
+      case tile
+        take outer-loop-identifier
+        take inner-loop-identifier
+        take tile-x
+        take tile-y
+        firm step
+          schedule-tile
+            bind stage, current-stage
+            bind outer-loop-id, outer-loop-identifier
+            bind inner-loop-id, inner-loop-identifier
+            bind tile-x, tile-x
+            bind tile-y, tile-y
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('tile({outer-loop-identifier}, {inner-loop-identifier}, {tile-x}, {tile-y})')
+
+      case fuse
+        take outer-loop-identifier
+        take inner-loop-identifier
+        take fused-identifier
+        firm step
+          schedule-fuse
+            bind stage, current-stage
+            bind outer-loop-identifier, outer-loop-identifier
+            bind inner-loop-identifier, inner-loop-identifier
+            bind fused-identifier, fused-identifier
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('fuse({outer-loop-identifier}, {inner-loop-identifier} -> {fused-identifier})')
+
+      case reorder
+        take permutation
+        firm step, schedule-reorder(current-stage, permutation)
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('reorder')
+
+      case vectorize
+        take loop-identifier
+        take width
+        firm step
+          schedule-vectorize
+            bind stage, current-stage
+            bind loop-id, loop-identifier
+            bind width, width
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('vectorize({loop-identifier}, {width})')
+
+      case unroll
+        take loop-identifier
+        take factor
+        firm step
+          schedule-unroll
+            bind stage, current-stage
+            bind loop-id, loop-identifier
+            bind factor, factor
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('unroll({loop-identifier}, {factor})')
+
+      case parallel
+        take loop-identifier
+        firm step, schedule-parallel(current-stage, loop-identifier)
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('parallel({loop-identifier})')
+
+      case stage-buffer
+        take loop-identifier
+        take tensor-name
+        take memory-tier
+        take element-bytes
+        firm step
+          schedule-stage-buffer
+            bind stage, current-stage
+            bind loop-id, loop-identifier
+            bind tensor-name, tensor-name
+            bind memory-tier, memory-tier
+            bind element-bytes, element-bytes
+
+        case not(step.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, step.diagnostic
+
+        save current-stage, step.stage
+        applied-log.push('stage-buffer({tensor-name}@{loop-identifier})')
+
+      case compute-at
+        take producer-stage
+        take consumer-stage
+        take consumer-loop-identifier
+
+        case or(is-absent(producer-stage), is-absent(consumer-stage))
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'compute-at requires non-empty producer and consumer stage names'
+
+        case is-different(consumer-stage, current-stage.name)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic
+                'compute-at consumer "{consumer-stage}" does not match active stage "{current-stage.name}"'
+
+        firm producer-stub
+          make schedule-stage
+            bind name, producer-stage
+            bind axes, current-stage.axes
+            bind dependences, make list
+            bind staged-buffers, make list
+            bind fusion-bindings, make list
+            bind source-function, make none
+
+        flex pair-stages, like list, like schedule-stage
+          make list
+
+        pair-stages.push(producer-stub)
+        pair-stages.push(current-stage)
+
+        firm pair-program, make-schedule-program(block.name, pair-stages)
+        firm fused-program
+          schedule-compute-at
+            bind program, pair-program
+            bind producer-name, producer-stage
+            bind consumer-name, consumer-stage
+            bind consumer-loop-id, consumer-loop-identifier
+
+        case not(fused-program.ok)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, fused-program.diagnostic
+
+        save current-stage, fused-program.program.stages.get(1)
+        applied-log.push('compute-at({producer-stage}, {consumer-stage}.{consumer-loop-identifier})')
+
+      case bind-workgroup
+        take loop-identifier
+        take dimension
+
+        case not(tile-schedule-valid-dimension(dimension))
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic
+                'bind-workgroup invalid dimension "{dimension}" (expected x, y, or z)'
+
+        case bound-workgroup-dimensions.has(dimension)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'bind-workgroup dimension "{dimension}" is already bound'
+
+        case bound-axes.has(loop-identifier)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'loop axis "{loop-identifier}" is already bound to a GPU dimension'
+
+        firm axis-index, tile-schedule-find-axis(current-stage.axes, loop-identifier)
+
+        case is-below(axis-index, 0)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'bind-workgroup unknown loop "{loop-identifier}"'
+
+        case not(tile-schedule-axis-is-race-free(current-stage, axis-index))
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic
+                'bind-workgroup refused: loop-carried dependence prevents mapping "{loop-identifier}" to workgroup.{dimension}'
+
+        firm extent, tile-schedule-axis-extent(current-stage.axes.get(axis-index))
+
+        bound-workgroup-dimensions.set(dimension, true)
+        bound-axes.set(loop-identifier, true)
+        workgroup-bindings.push
+          make gpu-axis-binding
+            bind loop-identifier, loop-identifier
+            bind scope, 'workgroup'
+            bind dimension, dimension
+            bind extent, extent
+
+        applied-log.push('bind-workgroup({loop-identifier} -> {dimension})')
+
+      case bind-thread
+        take loop-identifier
+        take dimension
+
+        case not(tile-schedule-valid-dimension(dimension))
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic
+                'bind-thread invalid dimension "{dimension}" (expected x, y, or z)'
+
+        case bound-thread-dimensions.has(dimension)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'bind-thread dimension "{dimension}" is already bound'
+
+        case bound-axes.has(loop-identifier)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'loop axis "{loop-identifier}" is already bound to a GPU dimension'
+
+        firm axis-index, tile-schedule-find-axis(current-stage.axes, loop-identifier)
+
+        case is-below(axis-index, 0)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'bind-thread unknown loop "{loop-identifier}"'
+
+        case not(tile-schedule-axis-is-race-free(current-stage, axis-index))
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic
+                'bind-thread refused: loop-carried dependence prevents mapping "{loop-identifier}" to thread.{dimension}'
+
+        firm extent, tile-schedule-axis-extent(current-stage.axes.get(axis-index))
+
+        bound-thread-dimensions.set(dimension, true)
+        bound-axes.set(loop-identifier, true)
+        thread-bindings.push
+          make gpu-axis-binding
+            bind loop-identifier, loop-identifier
+            bind scope, 'thread'
+            bind dimension, dimension
+            bind extent, extent
+
+        applied-log.push('bind-thread({loop-identifier} -> {dimension})')
+
+      case stage-halo
+        take loop-identifier
+        take tensor-name
+        take halo-radius
+        take element-bytes
+
+        case is-absent(tensor-name)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'stage-halo requires a non-empty tensor name'
+
+        case or(is-below(halo-radius, 1), is-below(element-bytes, 1))
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'stage-halo halo-radius and element-bytes must be positive'
+
+        firm axis-index, tile-schedule-find-axis(current-stage.axes, loop-identifier)
+
+        case is-below(axis-index, 0)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic, 'stage-halo unknown loop "{loop-identifier}"'
+
+        flex inner-elements, 1
+        flex inner-cursor, add(axis-index, 1)
+
+        walk case, is-below(inner-cursor, current-stage.axes.length)
+          firm inner-extent, tile-schedule-axis-extent(current-stage.axes.get(inner-cursor))
+          firm expanded, add(inner-extent, multiply(halo-radius, 2))
+          save inner-elements, multiply(inner-elements, expanded)
+          save inner-cursor, add(inner-cursor, 1)
+
+        firm halo-bytes, multiply(inner-elements, element-bytes)
+
+        case is-above(halo-bytes, 65536)
+          back
+            tile-schedule-rollback
+              bind original-stage, stage
+              bind schedule-name, block.name
+              bind failed-index, directive-index
+              bind diagnostic
+                'stage-halo "{tensor-name}" ({halo-bytes} bytes) exceeds 65536-byte shared scratchpad ceiling'
+
+        halo-stagings.push
+          make gpu-halo-staging
+            bind loop-identifier, loop-identifier
+            bind tensor-name, tensor-name
+            bind halo-radius, halo-radius
+            bind element-bytes, element-bytes
+            bind halo-bytes, halo-bytes
+
+        applied-log.push('stage-halo({tensor-name}, radius={halo-radius})')
+
+    save directive-index, add(directive-index, 1)
+
+  # Final composite schedule legality and equivalence gate.
+  firm composite-check, verify-schedule-transform(stage, current-stage)
+
+  case not(composite-check.ok)
+    back
+      tile-schedule-rollback
+        bind original-stage, stage
+        bind schedule-name, block.name
+        bind failed-index, subtract(block.directives.length, 1)
+        bind diagnostic, composite-check.diagnostic
+
+  back
+    make schedule-block-result
+      bind ok, true
+      bind schedule-name, block.name
+      bind stage, current-stage
+      bind rolled-back, false
+      bind applied-count, applied-log.length
+      bind failed-directive-index, subtract(0, 1)
+      bind workgroup-bindings, workgroup-bindings
+      bind thread-bindings, thread-bindings
+      bind halo-stagings, halo-stagings
+      bind applied-log, applied-log
+      bind diagnostic, ''
+
+# ---- Bridge verified schedule stage into hardware-checked GPU tile plan ----
+
+task tile-schedule-find-binding-extent, mark private
+  take bindings, like list, like gpu-axis-binding
+  take dimension, like text
+  like number
+
+  walk bindings
+    take binding
+
+    case is-same(binding.dimension, dimension)
+      back binding.extent
+
+  back 0
+
+task tile-schedule-extra-shared-bytes, mark private
+  take stage, like schedule-stage
+  like number
+
+  flex extra-bytes, 0
+
+  walk stage.staged-buffers
+    take buffer
+
+    sift buffer.memory-tier
+      case shared-scratchpad
+        save extra-bytes, add(extra-bytes, buffer.byte-size)
+      # miss-safe: only shared-scratchpad buffers consume GPU shared memory budget
+      miss
+        save extra-bytes, extra-bytes
+
+  back extra-bytes
+
+task resolve-effective-kernel-kind, mark private
+  take kernel-kind, like tile-gpu-kernel-kind
+  take halo-stagings, like list, like gpu-halo-staging
+  like tile-gpu-kernel-kind
+
+  sift kernel-kind
+    case stencil-2d-tiled
+      take halo-radius
+
+      case is-above(halo-stagings.length, 0)
+        back
+          make tile-gpu-kernel-kind.stencil-2d-tiled
+            bind halo-radius, halo-stagings.get(0).halo-radius
+
+      back
+        make tile-gpu-kernel-kind.stencil-2d-tiled
+          bind halo-radius, halo-radius
+    # miss-safe: matmul-tiled and reduction-tiled preserve their kind unchanged
+    miss
+      back kernel-kind
+
+# Lower a verified `schedule-block-result` into a hardware-checked
+# `tile-gpu-plan` (preserving `+1` bank-conflict padding and
+# enforcing both shared-memory and workgroup-thread budgets).
+task lower-scheduled-stage-to-tile-plan
+  take kernel-name, like text
+  take kernel-kind, like tile-gpu-kernel-kind
+  take element-type, like gpu-type
+  take block-result, like schedule-block-result
+  take hardware, like tile-gpu-hardware-spec
+  take enable-bank-padding, like boolean
+  like scheduled-gpu-lowering
+
+  firm fallback-program
+    make tile-gpu-program
+      bind kernel-name, kernel-name
+      bind kernel-kind, kernel-kind
+      bind element-type, element-type
+      bind tile-m, 1
+      bind tile-n, 1
+      bind tile-k, 1
+      bind use-subgroup-reduction, hardware.supports-subgroup-reduction
+      bind bank-conflict-padding, enable-bank-padding
+
+  case not(block-result.ok)
+    firm failed-plan
+      make tile-gpu-plan
+        bind passed, false
+        bind error-message, block-result.diagnostic
+        bind program, fallback-program
+        bind hardware, hardware
+        bind workgroup-x, 1
+        bind workgroup-y, 1
+        bind workgroup-z, 1
+        bind stage-buffers, make list
+        bind total-shared-memory-bytes, 0
+        bind shared-memory-budget-bytes, hardware.max-shared-memory-bytes
+        bind coalesced-load-width, 1
+        bind barrier-count, 0
+        bind operations, make list
+
+    back
+      make scheduled-gpu-lowering
+        bind ok, false
+        bind schedule-name, block-result.schedule-name
+        bind stage, block-result.stage
+        bind tile-plan, failed-plan
+        bind workgroup-bindings, block-result.workgroup-bindings
+        bind thread-bindings, block-result.thread-bindings
+        bind halo-stagings, block-result.halo-stagings
+        bind bank-padding-applied, false
+        bind total-staged-shared-bytes, 0
+        bind diagnostic, block-result.diagnostic
+
+  # Derive `(tile-m, tile-n, tile-k)` from bound thread axes first,
+  # falling back to innermost stage axes when threads are unbound.
+  firm bound-thread-x, tile-schedule-find-binding-extent(block-result.thread-bindings, 'x')
+  firm bound-thread-y, tile-schedule-find-binding-extent(block-result.thread-bindings, 'y')
+  firm bound-thread-z, tile-schedule-find-binding-extent(block-result.thread-bindings, 'z')
+  firm axis-count, block-result.stage.axes.length
+
+  flex tile-n, bound-thread-x
+  flex tile-m, bound-thread-y
+  flex tile-k, bound-thread-z
+
+  case and(is-maximum(tile-n, 0), is-above(axis-count, 0))
+    save tile-n
+      tile-schedule-axis-extent(block-result.stage.axes.get(subtract(axis-count, 1)))
+
+  case and(is-maximum(tile-m, 0), is-above(axis-count, 1))
+    save tile-m
+      tile-schedule-axis-extent(block-result.stage.axes.get(subtract(axis-count, 2)))
+
+  case is-maximum(tile-m, 0)
+    save tile-m, tile-n
+
+  case is-maximum(tile-k, 0)
+    fork
+      case is-above(axis-count, 2)
+        save tile-k
+          tile-schedule-axis-extent(block-result.stage.axes.get(subtract(axis-count, 1)))
+      miss
+        save tile-k, tile-n
+
+  firm effective-kind
+    resolve-effective-kernel-kind(kernel-kind, block-result.halo-stagings)
+
+  firm tile-program
+    make tile-gpu-program
+      bind kernel-name, kernel-name
+      bind kernel-kind, effective-kind
+      bind element-type, element-type
+      bind tile-m, tile-m
+      bind tile-n, tile-n
+      bind tile-k, tile-k
+      bind use-subgroup-reduction, hardware.supports-subgroup-reduction
+      bind bank-conflict-padding, enable-bank-padding
+
+  firm tile-plan, plan-gpu-tile-kernel(tile-program, hardware)
+  firm extra-shared, tile-schedule-extra-shared-bytes(block-result.stage)
+  firm total-shared, add(tile-plan.total-shared-memory-bytes, extra-shared)
+
+  flex any-bank-pad, false
+
+  walk tile-plan.stage-buffers
+    take staged
+
+    case is-above(staged.bank-pad, 0)
+      save any-bank-pad, true
+
+  case not(tile-plan.passed)
+    back
+      make scheduled-gpu-lowering
+        bind ok, false
+        bind schedule-name, block-result.schedule-name
+        bind stage, block-result.stage
+        bind tile-plan, tile-plan
+        bind workgroup-bindings, block-result.workgroup-bindings
+        bind thread-bindings, block-result.thread-bindings
+        bind halo-stagings, block-result.halo-stagings
+        bind bank-padding-applied, any-bank-pad
+        bind total-staged-shared-bytes, total-shared
+        bind diagnostic, tile-plan.error-message
+
+  case is-above(total-shared, hardware.max-shared-memory-bytes)
+    back
+      make scheduled-gpu-lowering
+        bind ok, false
+        bind schedule-name, block-result.schedule-name
+        bind stage, block-result.stage
+        bind tile-plan, tile-plan
+        bind workgroup-bindings, block-result.workgroup-bindings
+        bind thread-bindings, block-result.thread-bindings
+        bind halo-stagings, block-result.halo-stagings
+        bind bank-padding-applied, any-bank-pad
+        bind total-staged-shared-bytes, total-shared
+        bind diagnostic
+          'combined scheduled shared memory {total-shared} bytes exceeds hardware budget {hardware.max-shared-memory-bytes} bytes'
+
+  back
+    make scheduled-gpu-lowering
+      bind ok, true
+      bind schedule-name, block-result.schedule-name
+      bind stage, block-result.stage
+      bind tile-plan, tile-plan
+      bind workgroup-bindings, block-result.workgroup-bindings
+      bind thread-bindings, block-result.thread-bindings
+      bind halo-stagings, block-result.halo-stagings
+      bind bank-padding-applied, any-bank-pad
+      bind total-staged-shared-bytes, total-shared
+      bind diagnostic, ''
+
+# ---- Declarative `lace` WGSL and MSL emitters ----
+
+form scheduled-tile-render-view, mark hide
+  link schedule-name, like text
+  link hardware-label, like text
+  link total-shared-bytes, like number
+  link budget-bytes, like number
+  link kernel-name, like text
+  link kernel-kind, like tile-gpu-kernel-kind
+  link element-type-text, like text
+  link workgroup-x, like number
+  link workgroup-y, like number
+  link workgroup-z, like number
+  link tile-m, like number
+  link tile-n, like number
+  link tile-k, like number
+  link tile-k-minus-one, like number
+  link tile-a-stride, like number
+  link tile-b-stride, like number
+  link halo-stride, like number
+  link halo-radius, like number
+  link reduction-half-stride, like number
+  link workgroup-bindings, like list, like gpu-axis-binding
+  link thread-bindings, like list, like gpu-axis-binding
+  link stage-buffers, like list, like tile-gpu-stage-buffer
+
+lace render-scheduled-wgsl-template, mark private
+  mark braces, 2
+  take view, like scheduled-tile-render-view
+
+  '// Scheduled GPU WGSL kernel: {{view.schedule-name}} ({{view.hardware-label}})'
+  line
+  '// Shared memory: {{view.total-shared-bytes}} / {{view.budget-bytes}} bytes'
+  line
+  walk view.workgroup-bindings
+    take binding
+    '// bind-workgroup: {{binding.loop-identifier}} -> workgroup_id.{{binding.dimension}} (extent={{binding.extent}})'
+    line
+  walk view.thread-bindings
+    take binding
+    '// bind-thread: {{binding.loop-identifier}} -> local_invocation_id.{{binding.dimension}} (extent={{binding.extent}})'
+    line
+  sift view.kernel-kind
+    case matmul-tiled
+      'struct TileDimensions { m: u32, n: u32, k: u32, };'
+      line
+      '@group(0) @binding(0) var<uniform> dimensions: TileDimensions;'
+      line
+      '@group(0) @binding(1) var<storage, read> matrix_a: array<{{view.element-type-text}}>;'
+      line
+      '@group(0) @binding(2) var<storage, read> matrix_b: array<{{view.element-type-text}}>;'
+      line
+      '@group(0) @binding(3) var<storage, read_write> matrix_c: array<{{view.element-type-text}}>;'
+      line
+    case stencil-2d-tiled
+      'struct GridDimensions { rows: u32, cols: u32, };'
+      line
+      '@group(0) @binding(0) var<uniform> dimensions: GridDimensions;'
+      line
+      '@group(0) @binding(1) var<storage, read> grid_in: array<{{view.element-type-text}}>;'
+      line
+      '@group(0) @binding(2) var<storage, read_write> grid_out: array<{{view.element-type-text}}>;'
+      line
+    case reduction-tiled
+      'struct ReductionDimensions { count: u32, };'
+      line
+      '@group(0) @binding(0) var<uniform> dimensions: ReductionDimensions;'
+      line
+      '@group(0) @binding(1) var<storage, read> input_values: array<{{view.element-type-text}}>;'
+      line
+      '@group(0) @binding(2) var<storage, read_write> output_partials: array<{{view.element-type-text}}>;'
+      line
+  line
+  walk view.stage-buffers
+    take buffer
+    '// Staged {{buffer.name}}: {{buffer.rows}}x({{buffer.columns}}+{{buffer.bank-pad}}) padded_stride={{buffer.padded-stride}}'
+    line
+    'var<workgroup> {{buffer.name}}: array<{{view.element-type-text}}, {{buffer.total-elements}}>;'
+    line
+  line
+  '@compute @workgroup_size({{view.workgroup-x}}, {{view.workgroup-y}}, {{view.workgroup-z}})'
+  line
+  'fn {{view.kernel-name}}('
+  line
+  indent
+    '@builtin(global_invocation_id) global_id: vec3<u32>,'
+    line
+    '@builtin(local_invocation_id) local_id: vec3<u32>,'
+    line
+    '@builtin(workgroup_id) workgroup_id: vec3<u32>,'
+    line
+  ') {'
+  line
+  indent
+    sift view.kernel-kind
+      case matmul-tiled
+        'let row: u32 = workgroup_id.y * {{view.tile-m}}u + local_id.y;'
+        line
+        'let col: u32 = workgroup_id.x * {{view.tile-n}}u + local_id.x;'
+        line
+        'var accumulator: {{view.element-type-text}} = {{view.element-type-text}}(0);'
+        line
+        'let tile_count: u32 = (dimensions.k + {{view.tile-k-minus-one}}u) / {{view.tile-k}}u;'
+        line
+        'for (var tile_index: u32 = 0u; tile_index < tile_count; tile_index = tile_index + 1u) {'
+        line
+        indent
+          'let a_col: u32 = tile_index * {{view.tile-k}}u + local_id.x;'
+          line
+          'if (local_id.x < {{view.tile-k}}u) {'
+          line
+          indent
+            'var a_value: {{view.element-type-text}} = {{view.element-type-text}}(0);'
+            line
+            'if (row < dimensions.m && a_col < dimensions.k) { a_value = matrix_a[row * dimensions.k + a_col]; }'
+            line
+            'tile_a[local_id.y * {{view.tile-a-stride}}u + local_id.x] = a_value;'
+            line
+          '}'
+          line
+          'let b_row: u32 = tile_index * {{view.tile-k}}u + local_id.y;'
+          line
+          'if (local_id.y < {{view.tile-k}}u) {'
+          line
+          indent
+            'var b_value: {{view.element-type-text}} = {{view.element-type-text}}(0);'
+            line
+            'if (b_row < dimensions.k && col < dimensions.n) { b_value = matrix_b[b_row * dimensions.n + col]; }'
+            line
+            'tile_b[local_id.y * {{view.tile-b-stride}}u + local_id.x] = b_value;'
+            line
+          '}'
+          line
+          'workgroupBarrier();'
+          line
+          'for (var step: u32 = 0u; step < {{view.tile-k}}u; step = step + 1u) {'
+          line
+          indent
+            'let left_value: {{view.element-type-text}} = tile_a[local_id.y * {{view.tile-a-stride}}u + step];'
+            line
+            'let right_value: {{view.element-type-text}} = tile_b[step * {{view.tile-b-stride}}u + local_id.x];'
+            line
+            'accumulator = fma(left_value, right_value, accumulator);'
+            line
+          '}'
+          line
+          'workgroupBarrier();'
+          line
+        '}'
+        line
+        'if (row < dimensions.m && col < dimensions.n) {'
+        line
+        indent
+          'matrix_c[row * dimensions.n + col] = accumulator;'
+          line
+        '}'
+        line
+      case stencil-2d-tiled
+        'let row: u32 = global_id.y;'
+        line
+        'let col: u32 = global_id.x;'
+        line
+        'let shared_y: u32 = local_id.y + {{view.halo-radius}}u;'
+        line
+        'let shared_x: u32 = local_id.x + {{view.halo-radius}}u;'
+        line
+        'var center_value: {{view.element-type-text}} = {{view.element-type-text}}(0);'
+        line
+        'if (row < dimensions.rows && col < dimensions.cols) { center_value = grid_in[row * dimensions.cols + col]; }'
+        line
+        'tile_halo[shared_y * {{view.halo-stride}}u + shared_x] = center_value;'
+        line
+        'workgroupBarrier();'
+        line
+        'if (row < dimensions.rows && col < dimensions.cols) {'
+        line
+        indent
+          'let center: {{view.element-type-text}} = tile_halo[shared_y * {{view.halo-stride}}u + shared_x];'
+          line
+          'let north: {{view.element-type-text}} = tile_halo[(shared_y - 1u) * {{view.halo-stride}}u + shared_x];'
+          line
+          'let south: {{view.element-type-text}} = tile_halo[(shared_y + 1u) * {{view.halo-stride}}u + shared_x];'
+          line
+          'let west: {{view.element-type-text}} = tile_halo[shared_y * {{view.halo-stride}}u + (shared_x - 1u)];'
+          line
+          'let east: {{view.element-type-text}} = tile_halo[shared_y * {{view.halo-stride}}u + (shared_x + 1u)];'
+          line
+          'grid_out[row * dimensions.cols + col] = fma({{view.element-type-text}}(0.5), center, {{view.element-type-text}}(0.125) * (north + south + west + east));'
+          line
+        '}'
+        line
+      case reduction-tiled
+        'var loaded: {{view.element-type-text}} = {{view.element-type-text}}(0);'
+        line
+        'if (global_id.x < dimensions.count) { loaded = input_values[global_id.x]; }'
+        line
+        'tile_reduce[local_id.x] = loaded;'
+        line
+        'workgroupBarrier();'
+        line
+        'var stride: u32 = {{view.reduction-half-stride}}u;'
+        line
+        'while (stride > 0u) {'
+        line
+        indent
+          'if (local_id.x < stride) { tile_reduce[local_id.x] = tile_reduce[local_id.x] + tile_reduce[local_id.x + stride]; }'
+          line
+          'workgroupBarrier();'
+          line
+          'stride = stride >> 1u;'
+          line
+        '}'
+        line
+        'if (local_id.x == 0u) { output_partials[workgroup_id.x] = tile_reduce[0]; }'
+        line
+  '}'
+  line
+
+lace render-scheduled-msl-template, mark private
+  mark braces, 2
+  take view, like scheduled-tile-render-view
+
+  '#include <metal_stdlib>'
+  line
+  'using namespace metal;'
+  line
+  '// Scheduled GPU MSL kernel: {{view.schedule-name}} ({{view.hardware-label}})'
+  line
+  '// Threadgroup memory: {{view.total-shared-bytes}} / {{view.budget-bytes}} bytes'
+  line
+  walk view.workgroup-bindings
+    take binding
+    '// bind-workgroup: {{binding.loop-identifier}} -> threadgroup_position_in_grid.{{binding.dimension}} (extent={{binding.extent}})'
+    line
+  walk view.thread-bindings
+    take binding
+    '// bind-thread: {{binding.loop-identifier}} -> thread_position_in_threadgroup.{{binding.dimension}} (extent={{binding.extent}})'
+    line
+  sift view.kernel-kind
+    case matmul-tiled
+      'struct TileDimensions { uint m; uint n; uint k; };'
+      line
+      line
+      'kernel void {{view.kernel-name}}('
+      line
+      indent
+        'constant TileDimensions& dimensions [[buffer(0)]],'
+        line
+        'device const {{view.element-type-text}}* matrix_a [[buffer(1)]],'
+        line
+        'device const {{view.element-type-text}}* matrix_b [[buffer(2)]],'
+        line
+        'device {{view.element-type-text}}* matrix_c [[buffer(3)]],'
+        line
+        'uint3 local_id [[thread_position_in_threadgroup]],'
+        line
+        'uint3 workgroup_id [[threadgroup_position_in_grid]]'
+        line
+      ') {'
+      line
+      indent
+        walk view.stage-buffers
+          take buffer
+          'threadgroup {{view.element-type-text}} {{buffer.name}}[{{buffer.total-elements}}]; // {{buffer.rows}}x({{buffer.columns}}+{{buffer.bank-pad}}) stride={{buffer.padded-stride}}'
+          line
+        'const uint row = workgroup_id.y * {{view.tile-m}}u + local_id.y;'
+        line
+        'const uint col = workgroup_id.x * {{view.tile-n}}u + local_id.x;'
+        line
+        '{{view.element-type-text}} accumulator = {{view.element-type-text}}(0);'
+        line
+        'const uint tile_count = (dimensions.k + {{view.tile-k-minus-one}}u) / {{view.tile-k}}u;'
+        line
+        'for (uint tile_index = 0u; tile_index < tile_count; tile_index += 1u) {'
+        line
+        indent
+          'const uint a_col = tile_index * {{view.tile-k}}u + local_id.x;'
+          line
+          'if (local_id.x < {{view.tile-k}}u) {'
+          line
+          indent
+            'tile_a[local_id.y * {{view.tile-a-stride}}u + local_id.x] = (row < dimensions.m && a_col < dimensions.k) ? matrix_a[row * dimensions.k + a_col] : {{view.element-type-text}}(0);'
+            line
+          '}'
+          line
+          'const uint b_row = tile_index * {{view.tile-k}}u + local_id.y;'
+          line
+          'if (local_id.y < {{view.tile-k}}u) {'
+          line
+          indent
+            'tile_b[local_id.y * {{view.tile-b-stride}}u + local_id.x] = (b_row < dimensions.k && col < dimensions.n) ? matrix_b[b_row * dimensions.n + col] : {{view.element-type-text}}(0);'
+            line
+          '}'
+          line
+          'threadgroup_barrier(mem_flags::mem_threadgroup);'
+          line
+          'for (uint step = 0u; step < {{view.tile-k}}u; step += 1u) {'
+          line
+          indent
+            'accumulator = fma(tile_a[local_id.y * {{view.tile-a-stride}}u + step], tile_b[step * {{view.tile-b-stride}}u + local_id.x], accumulator);'
+            line
+          '}'
+          line
+          'threadgroup_barrier(mem_flags::mem_threadgroup);'
+          line
+        '}'
+        line
+        'if (row < dimensions.m && col < dimensions.n) { matrix_c[row * dimensions.n + col] = accumulator; }'
+        line
+      '}'
+      line
+    case stencil-2d-tiled
+      'struct GridDimensions { uint rows; uint cols; };'
+      line
+      line
+      'kernel void {{view.kernel-name}}('
+      line
+      indent
+        'constant GridDimensions& dimensions [[buffer(0)]],'
+        line
+        'device const {{view.element-type-text}}* grid_in [[buffer(1)]],'
+        line
+        'device {{view.element-type-text}}* grid_out [[buffer(2)]],'
+        line
+        'uint3 global_id [[thread_position_in_grid]],'
+        line
+        'uint3 local_id [[thread_position_in_threadgroup]]'
+        line
+      ') {'
+      line
+      indent
+        walk view.stage-buffers
+          take buffer
+          'threadgroup {{view.element-type-text}} {{buffer.name}}[{{buffer.total-elements}}]; // {{buffer.rows}}x({{buffer.columns}}+{{buffer.bank-pad}}) stride={{buffer.padded-stride}}'
+          line
+        'const uint shared_y = local_id.y + {{view.halo-radius}}u;'
+        line
+        'const uint shared_x = local_id.x + {{view.halo-radius}}u;'
+        line
+        'tile_halo[shared_y * {{view.halo-stride}}u + shared_x] = (global_id.y < dimensions.rows && global_id.x < dimensions.cols) ? grid_in[global_id.y * dimensions.cols + global_id.x] : {{view.element-type-text}}(0);'
+        line
+        'threadgroup_barrier(mem_flags::mem_threadgroup);'
+        line
+        'if (global_id.y < dimensions.rows && global_id.x < dimensions.cols) {'
+        line
+        indent
+          'const {{view.element-type-text}} center = tile_halo[shared_y * {{view.halo-stride}}u + shared_x];'
+          line
+          'const {{view.element-type-text}} neighbors = tile_halo[(shared_y - 1u) * {{view.halo-stride}}u + shared_x] + tile_halo[(shared_y + 1u) * {{view.halo-stride}}u + shared_x] + tile_halo[shared_y * {{view.halo-stride}}u + (shared_x - 1u)] + tile_halo[shared_y * {{view.halo-stride}}u + (shared_x + 1u)];'
+          line
+          'grid_out[global_id.y * dimensions.cols + global_id.x] = fma({{view.element-type-text}}(0.5), center, {{view.element-type-text}}(0.125) * neighbors);'
+          line
+        '}'
+        line
+      '}'
+      line
+    case reduction-tiled
+      'struct ReductionDimensions { uint count; };'
+      line
+      line
+      'kernel void {{view.kernel-name}}('
+      line
+      indent
+        'constant ReductionDimensions& dimensions [[buffer(0)]],'
+        line
+        'device const {{view.element-type-text}}* input_values [[buffer(1)]],'
+        line
+        'device {{view.element-type-text}}* output_partials [[buffer(2)]],'
+        line
+        'uint3 global_id [[thread_position_in_grid]],'
+        line
+        'uint3 local_id [[thread_position_in_threadgroup]],'
+        line
+        'uint3 workgroup_id [[threadgroup_position_in_grid]]'
+        line
+      ') {'
+      line
+      indent
+        walk view.stage-buffers
+          take buffer
+          'threadgroup {{view.element-type-text}} {{buffer.name}}[{{buffer.total-elements}}];'
+          line
+        'const {{view.element-type-text}} loaded = (global_id.x < dimensions.count) ? input_values[global_id.x] : {{view.element-type-text}}(0);'
+        line
+        'const {{view.element-type-text}} subgroup_total = simd_sum(loaded);'
+        line
+        'tile_reduce[local_id.x] = subgroup_total;'
+        line
+        'threadgroup_barrier(mem_flags::mem_threadgroup);'
+        line
+        'if (local_id.x == 0u) { output_partials[workgroup_id.x] = tile_reduce[0]; }'
+        line
+      '}'
+      line
+
+task extract-buffer-stride, mark private
+  take buffers, like list, like tile-gpu-stage-buffer
+  take index, like number
+  like number
+
+  case is-below(index, buffers.length)
+    back buffers.get(index).padded-stride
+
+  back 1
+
+task extract-halo-radius, mark private
+  take kernel-kind, like tile-gpu-kernel-kind
+  like number
+
+  sift kernel-kind
+    case stencil-2d-tiled
+      take halo-radius
+
+      case is-above(halo-radius, 0)
+        back halo-radius
+
+      back 1
+    # miss-safe: non-stencil kernels have halo radius 0
+    miss
+      back 0
+
+task build-scheduled-render-view, mark private
+  take lowering, like scheduled-gpu-lowering
+  take element-type-text, like text
+  like scheduled-tile-render-view
+
+  firm plan, lowering.tile-plan
+  firm program, plan.program
+
+  back
+    make scheduled-tile-render-view
+      bind schedule-name, lowering.schedule-name
+      bind hardware-label, plan.hardware.label
+      bind total-shared-bytes, lowering.total-staged-shared-bytes
+      bind budget-bytes, plan.shared-memory-budget-bytes
+      bind kernel-name, program.kernel-name
+      bind kernel-kind, program.kernel-kind
+      bind element-type-text, element-type-text
+      bind workgroup-x, plan.workgroup-x
+      bind workgroup-y, plan.workgroup-y
+      bind workgroup-z, plan.workgroup-z
+      bind tile-m, program.tile-m
+      bind tile-n, program.tile-n
+      bind tile-k, program.tile-k
+      bind tile-k-minus-one, subtract(program.tile-k, 1)
+      bind tile-a-stride, extract-buffer-stride(plan.stage-buffers, 0)
+      bind tile-b-stride, extract-buffer-stride(plan.stage-buffers, 1)
+      bind halo-stride, extract-buffer-stride(plan.stage-buffers, 0)
+      bind halo-radius, extract-halo-radius(program.kernel-kind)
+      bind reduction-half-stride, divide(plan.workgroup-x, 2)
+      bind workgroup-bindings, lowering.workgroup-bindings
+      bind thread-bindings, lowering.thread-bindings
+      bind stage-buffers, plan.stage-buffers
+
+# Emit a WebGPU WGSL compute shader for a verified
+# `scheduled-gpu-lowering` using declarative `lace`. Halts with
+# `gpu-compile-error` if `lowering.ok` is false.
+task emit-scheduled-tile-wgsl
+  take lowering, like scheduled-gpu-lowering
+  like text
+
+  case not(lowering.ok)
+    halt gpu-compile-error
+      bind detail, lowering.diagnostic
+
+  firm element-type-text, tile-schedule-wgsl-type(lowering.tile-plan.program.element-type)
+  firm render-view, build-scheduled-render-view(lowering, element-type-text)
+
+  back lace render-scheduled-wgsl-template(render-view)
+
+# Emit an Apple Metal Shading Language (MSL) compute kernel for a
+# verified `scheduled-gpu-lowering` using declarative `lace`. Halts
+# with `gpu-compile-error` if `lowering.ok` is false.
+task emit-scheduled-tile-msl
+  take lowering, like scheduled-gpu-lowering
+  like text
+
+  case not(lowering.ok)
+    halt gpu-compile-error
+      bind detail, lowering.diagnostic
+
+  firm element-type-text, tile-schedule-msl-type(lowering.tile-plan.program.element-type)
+  firm render-view, build-scheduled-render-view(lowering, element-type-text)
+
+  back lace render-scheduled-msl-template(render-view)

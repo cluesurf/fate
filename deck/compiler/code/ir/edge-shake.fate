@@ -1,0 +1,2373 @@
+# Whole-program edge dead-code elimination for Cloudflare Worker
+# TypeScript bundles and WebAssembly TIR/binary modules
+# (`@fate/compiler/ir/edge-shake`).
+#
+# - `shake-edge-program`: root-anchored reachability closure over
+#   `function`, `let`, `record-type`, `mask`, `instance`, `bind`,
+#   `native`, and `dock` (preserving native-shim record deps and
+#   public ABI exports), constructed-variant & dead-`sift`-arm
+#   pruning (never stripping `miss` catch-alls when any variant
+#   escapes to ABI), minimal surviving TypeScript runtime prelude
+#   and WASM helper sets, and a deterministic `edge-shake-report`.
+# - `shake-wasm-tir-with-report`: wraps `@fate/machine/wasm/dce`
+#   (`eliminate-dead-wasm-tir` + `strip-wasm-custom-sections`),
+#   prunes unreferenced `tir-module.records`, preserves
+#   `call-indirect` roots, and returns a deterministic savings
+#   report.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find length, name edge-shake-bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/compile/node
+  find binary-op
+  find catch-clause
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find map-entry
+  find match-case
+  find method-of
+  find native-kind
+  find statement
+  find statement-branch
+  find statement-span
+  find template-part
+  find type
+  find value-branch
+
+load @fate/compiler/compile/node/reach
+  find reach-statements
+
+load @fate/compiler/compile/node/rebuild
+  find node-rebuild-copy-statement
+
+load @fate/compiler/compile/wasm/compact-traps
+  find compute-wasm-reachable-helpers
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-field-type
+  find tir-function
+  find tir-global
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-record-schema
+  find tir-type
+
+load @fate/machine/wasm/dce
+  find eliminate-dead-wasm-tir
+  find strip-wasm-custom-sections
+
+# ---- Public Forms ----
+
+# Configuration controlling whole-program edge tree-shaking.
+form edge-shake-options
+  link entry-roots, like list, like text
+    fall make list
+  link keep-public-exports, like boolean
+    fall true
+  link prune-unconstructed-variants, like boolean
+    fall true
+  link target-name, like text
+    fall 'cloudflare-worker'
+
+# Deterministic savings and surviving-runtime report for
+# `shake-edge-program`.
+form edge-shake-report
+  link before-statements, like number
+  link after-statements, like number
+  link removed-functions, like number
+  link removed-forms, like number
+  link removed-variants, like number
+  link removed-match-arms, like number
+  link removed-docks, like number
+  link removed-preludes, like number
+  link before-estimated-bytes, like number
+  link after-estimated-bytes, like number
+  link saved-bytes, like number
+  link saved-percent, like number
+  link surviving-ts-preludes, like list, like text
+  link surviving-wasm-helpers, like list, like text
+
+# Output of `shake-edge-program`.
+form edge-shake-result
+  link program, like list, like statement
+  link report, like edge-shake-report
+
+# Deterministic savings report for `shake-wasm-tir-with-report`.
+form wasm-tir-shake-report
+  link before-functions, like number
+  link after-functions, like number
+  link removed-functions, like number
+  link before-globals, like number
+  link after-globals, like number
+  link removed-globals, like number
+  link before-rodata, like number
+  link after-rodata, like number
+  link removed-rodata, like number
+  link before-records, like number
+  link after-records, like number
+  link removed-records, like number
+  link preserved-indirect-targets, like boolean
+  link before-wasm-bytes, like number
+  link after-wasm-bytes, like number
+  link saved-wasm-bytes, like number
+
+# Output of `shake-wasm-tir-with-report`.
+form wasm-tir-shake-result
+  link module, like tir-module
+  link stripped-binary, like bytes
+  link report, like wasm-tir-shake-report
+
+# ---- Internal State Forms ----
+
+form edge-index-state, mark shared
+  link definitions
+    like hash
+      like text
+      like list, like statement
+  link reachable
+    like hash
+      like text
+      like boolean
+  link queue, like list, like text
+
+form variant-scan-state, mark shared
+  link constructed
+    like hash
+      like text
+      like boolean
+  link form-variants
+    like hash
+      like text
+      like list, like text
+  link variant-to-form
+    like hash
+      like text
+      like text
+
+form prelude-demand-state, mark shared
+  link needs-exception, like boolean
+  link needs-integer, like boolean
+  link needs-equal, like boolean
+  link needs-list, like boolean
+  link needs-text, like boolean
+  link needs-maybe, like boolean
+  link needs-form-walk, like boolean
+  link needs-bit, like boolean
+  link needs-byte-sink, like boolean
+  link needs-host-value, like boolean
+  link needs-parallel, like boolean
+  link needs-cover, like boolean
+
+form arm-prune-counter, mark shared
+  link removed-arms, like number
+
+# ---- Helpers ----
+
+task default-edge-shake-options
+  like edge-shake-options
+
+  back
+    make edge-shake-options
+      bind entry-roots, make list
+      bind keep-public-exports, true
+      bind prune-unconstructed-variants, true
+      bind target-name, 'cloudflare-worker'
+
+task statement-names-of, mark private
+  take node, like statement
+  like list, like text
+
+  flex single, like list, like statement
+    make list
+
+  single.push(node)
+
+  flex skip, like list, like text
+    make list
+
+  skip.push('span')
+
+  firm reached, reach-statements(single, skip)
+  back reached.names
+
+task add-indexed-definition, mark private
+  take state, like edge-index-state
+  take key, like text
+  take node, like statement
+
+  case is-absent(key)
+    back
+
+  flex bucket, like list, like statement
+    make list
+
+  case state.definitions.has(key)
+    save bucket, state.definitions.get(key)
+
+  bucket.push(node)
+  state.definitions.set(key, bucket)
+
+task statement-file-path, mark private
+  take node, like statement
+  like text
+
+  firm at, statement-span(node)
+
+  sift at.file
+    case some
+      take file-name
+      back file-name
+    case none
+      back ''
+
+task is-native-host-module, mark private
+  take kind, like maybe, like native-kind
+  like boolean
+
+  sift kind
+    case some
+      take declared
+
+      sift declared
+        case type
+          back false
+        miss
+          back true
+    case none
+      back true
+
+task is-exported-function, mark private
+  take node, like statement
+  like boolean
+
+  sift node
+    case function
+      take private, name is-private
+      take internal, name is-internal
+      take axiom, name is-axiom
+      take theorem, name is-theorem
+      take claim, name is-claim
+      take is-tactic
+      take is-cast
+      take method
+
+      flex has-method, false
+
+      sift method
+        case some
+          save has-method, true
+        case none
+          save has-method, false
+
+      back
+        and
+          not(is-private)
+          not(is-internal)
+          not(is-axiom)
+          not(is-theorem)
+          not(is-claim)
+          not(is-tactic)
+          not(is-cast)
+          not(has-method)
+    miss
+      back false
+
+task collect-type-names-from-type, mark private
+  # roam-reason: walks finite Fate type AST with explicit depth bound 64
+  mark roam
+  take value-type, like type
+  take out
+    like hash
+      like text
+      like boolean
+  take depth, like number
+
+  case is-above(depth, 64)
+    back
+
+  firm next-depth, add(depth, 1)
+
+  sift value-type
+    case array
+      take element
+
+      collect-type-names-from-type
+        bind value-type, element
+        bind out
+        bind depth, next-depth
+    case map
+      take key
+      take value
+
+      collect-type-names-from-type
+        bind value-type, key
+        bind out
+        bind depth, next-depth
+
+      collect-type-names-from-type
+        bind value-type, value
+        bind out
+        bind depth, next-depth
+    case named
+      take name
+      take args
+
+      out.set(name, true)
+
+      walk args
+        take arg-type
+
+        collect-type-names-from-type
+          bind value-type, arg-type
+          bind out
+          bind depth, next-depth
+    case function
+      take params
+      take result
+
+      walk params
+        take param-type
+
+        collect-type-names-from-type
+          bind value-type, param-type
+          bind out
+          bind depth, next-depth
+
+      collect-type-names-from-type
+        bind value-type, result
+        bind out
+        bind depth, next-depth
+    miss
+      back
+
+task collect-abi-escaping-forms, mark private
+  # roam-reason: fixed-point closure over finite record-type table bounded by form count
+  mark roam
+  take program, like list, like statement
+  like hash
+    like text
+    like boolean
+
+  flex escaping
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex records-by-name
+    like hash
+      like text
+      like statement
+    make hash
+
+  flex queue, like list, like text
+    make list
+
+  walk program
+    take node
+
+    sift node
+      case record-type
+        take name
+        records-by-name.set(name, node)
+
+      case function
+        take params
+        take result
+
+        case is-exported-function(node)
+          walk params
+            take param
+
+            sift param.type
+              case some
+                take p-type
+
+                collect-type-names-from-type
+                  bind value-type, p-type
+                  bind out, escaping
+                  bind depth, 0
+              case none
+                firm untyped-param, 0
+
+          sift result
+            case some
+              take r-type
+
+              collect-type-names-from-type
+                bind value-type, r-type
+                bind out, escaping
+                bind depth, 0
+            case none
+              firm void-result, 0
+
+      case bind
+        take params
+        take result
+
+        walk params
+          take param
+
+          sift param.type
+            case some
+              take p-type
+
+              collect-type-names-from-type
+                bind value-type, p-type
+                bind out, escaping
+                bind depth, 0
+            case none
+              firm untyped-bind-param, 0
+
+        sift result
+          case some
+            take r-type
+
+            collect-type-names-from-type
+              bind value-type, r-type
+              bind out, escaping
+              bind depth, 0
+          case none
+            firm void-bind-result, 0
+
+      miss
+        firm non-boundary-stmt, 0
+
+  walk escaping.keys()
+    take seed-name
+    queue.push(seed-name)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm active-name, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case records-by-name.has(active-name)
+      firm rec-stmt, records-by-name.get(active-name)
+
+      flex discovered
+        like hash
+          like text
+          like boolean
+        make hash
+
+      sift rec-stmt
+        case record-type
+          take fields
+          take variants
+
+          walk fields
+            take field
+
+            collect-type-names-from-type
+              bind value-type, field.type
+              bind out, discovered
+              bind depth, 0
+
+          walk variants
+            take variant-entry
+
+            walk variant-entry.fields
+              take v-field
+
+              collect-type-names-from-type
+                bind value-type, v-field.type
+                bind out, discovered
+                bind depth, 0
+        miss
+          firm not-record, 0
+
+      walk discovered.keys()
+        take nested-name
+
+        case not(escaping.has(nested-name))
+          escaping.set(nested-name, true)
+          queue.push(nested-name)
+
+  back escaping
+
+task scan-expression-constructions, mark private
+  # roam-reason: traverses finite expression AST with explicit depth bound 96
+  mark roam
+  take expr, like expression
+  take scan, like variant-scan-state
+  take demand, like prelude-demand-state
+  take depth, like number
+
+  case is-above(depth, 96)
+    back
+
+  firm next-depth, add(depth, 1)
+
+  sift expr
+    case integer
+      save demand.needs-integer, true
+    case string
+      save demand.needs-text, true
+    case template
+      take parts
+      save demand.needs-text, true
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            scan-expression-constructions
+              bind expr, inner
+              bind scan
+              bind demand
+              bind depth, next-depth
+          case chunk
+            firm chunk-part, 0
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case plus
+          save demand.needs-integer, true
+        case minus
+          save demand.needs-integer, true
+        case times
+          save demand.needs-integer, true
+        case divide
+          save demand.needs-integer, true
+        case remainder
+          save demand.needs-integer, true
+        case equal
+          save demand.needs-equal, true
+        case unequal
+          save demand.needs-equal, true
+        miss
+          firm other-binop, 0
+
+      scan-expression-constructions
+        bind expr, left
+        bind scan
+        bind demand
+        bind depth, next-depth
+
+      scan-expression-constructions
+        bind expr, right
+        bind scan
+        bind demand
+        bind depth, next-depth
+    case unary
+      take operand
+
+      scan-expression-constructions
+        bind expr, operand
+        bind scan
+        bind demand
+        bind depth, next-depth
+    case call
+      take callee
+      take args
+
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case
+            or
+              is-equal(callee-name, 'bitwise-and')
+              is-equal(callee-name, 'bitwise-or')
+              is-equal(callee-name, 'bitwise-exclusive-or')
+              is-equal(callee-name, 'shift-left')
+              is-equal(callee-name, 'shift-right')
+              is-equal(callee-name, 'unsigned-shift-right')
+
+            save demand.needs-bit, true
+
+          case
+            or
+              is-equal(callee-name, 'make-byte-sink')
+              is-equal(callee-name, 'from-text')
+              is-equal(callee-name, 'bytes-length')
+
+            save demand.needs-byte-sink, true
+
+          case
+            or
+              is-equal(callee-name, 'substring')
+              is-equal(callee-name, 'trim')
+              is-equal(callee-name, 'replace-all')
+              is-equal(callee-name, 'split')
+
+            save demand.needs-text, true
+
+          case
+            or
+              is-equal(callee-name, 'is-equal')
+              is-equal(callee-name, 'is-unequal')
+
+            save demand.needs-equal, true
+        miss
+          firm non-var-callee, 0
+
+      scan-expression-constructions
+        bind expr, callee
+        bind scan
+        bind demand
+        bind depth, next-depth
+
+      walk args
+        take arg
+
+        scan-expression-constructions
+          bind expr, arg
+          bind scan
+          bind demand
+          bind depth, next-depth
+    case array
+      take items
+      save demand.needs-list, true
+
+      walk items
+        take item
+
+        scan-expression-constructions
+          bind expr, item
+          bind scan
+          bind demand
+          bind depth, next-depth
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        scan-expression-constructions
+          bind expr, entry.key
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        scan-expression-constructions
+          bind expr, entry.value
+          bind scan
+          bind demand
+          bind depth, next-depth
+    case record
+      take name
+      take fields
+      take positional
+      take owner
+      take base
+
+      case or(is-equal(name, 'some'), is-equal(name, 'none'))
+        save demand.needs-maybe, true
+
+      case is-equal(name, 'list')
+        save demand.needs-list, true
+
+      scan.constructed.set(name, true)
+
+      case is-present(owner)
+        scan.constructed.set('{owner}.{name}', true)
+
+      walk fields
+        take field-val
+
+        scan-expression-constructions
+          bind expr, field-val.value
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+      walk positional
+        take pos-val
+
+        scan-expression-constructions
+          bind expr, pos-val
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+      sift base
+        case some
+          take base-expr
+
+          scan-expression-constructions
+            bind expr, base-expr
+            bind scan
+            bind demand
+            bind depth, next-depth
+        case none
+          firm no-base, 0
+    case member
+      take target
+      take name
+      take index
+
+      case scan.variant-to-form.has(name)
+        scan.constructed.set(name, true)
+
+      scan-expression-constructions
+        bind expr, target
+        bind scan
+        bind demand
+        bind depth, next-depth
+
+      sift index
+        case some
+          take idx-expr
+
+          scan-expression-constructions
+            bind expr, idx-expr
+            bind scan
+            bind demand
+            bind depth, next-depth
+        case none
+          firm no-index, 0
+    case await
+      take expr, name inner
+
+      scan-expression-constructions
+        bind expr, inner
+        bind scan
+        bind demand
+        bind depth, next-depth
+    case closure
+      take body
+
+      scan-statements-constructions
+        bind statements, body
+        bind scan
+        bind demand
+        bind depth, next-depth
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        scan-expression-constructions
+          bind expr, branch.cond
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        scan-expression-constructions
+          bind expr, branch.value
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+      sift otherwise
+        case some
+          take else-expr
+
+          scan-expression-constructions
+            bind expr, else-expr
+            bind scan
+            bind demand
+            bind depth, next-depth
+        case none
+          firm no-else, 0
+    miss
+      back
+
+task scan-statements-constructions, mark private
+  # roam-reason: traverses finite statement AST with explicit depth bound 96
+  mark roam
+  take statements, like list, like statement
+  take scan, like variant-scan-state
+  take demand, like prelude-demand-state
+  take depth, like number
+
+  case is-above(depth, 96)
+    back
+
+  firm next-depth, add(depth, 1)
+
+  walk statements
+    take node
+
+    sift node
+      case let
+        take init
+
+        scan-expression-constructions
+          bind expr, init
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case assign
+        take target
+        take value
+
+        scan-expression-constructions
+          bind expr, target
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        scan-expression-constructions
+          bind expr, value
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case expression
+        take expr
+
+        scan-expression-constructions
+          bind expr
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          scan-expression-constructions
+            bind expr, branch.cond
+            bind scan
+            bind demand
+            bind depth, next-depth
+
+          scan-statements-constructions
+            bind statements, branch.body
+            bind scan
+            bind demand
+            bind depth, next-depth
+
+        sift otherwise
+          case some
+            take else-body
+
+            scan-statements-constructions
+              bind statements, else-body
+              bind scan
+              bind demand
+              bind depth, next-depth
+          case none
+            firm no-else-body, 0
+      case while
+        take cond
+        take body
+
+        scan-expression-constructions
+          bind expr, cond
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        scan-statements-constructions
+          bind statements, body
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        scan-expression-constructions
+          bind expr, subject
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        walk cases
+          take arm
+
+          scan-statements-constructions
+            bind statements, arm.body
+            bind scan
+            bind demand
+            bind depth, next-depth
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-statements-constructions
+              bind statements, miss-body
+              bind scan
+              bind demand
+              bind depth, next-depth
+          case none
+            firm no-miss-body, 0
+      case for-each
+        take iterable
+        take body
+        take parallel
+
+        save demand.needs-form-walk, true
+
+        case parallel
+          save demand.needs-parallel, true
+
+        scan-expression-constructions
+          bind expr, iterable
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        scan-statements-constructions
+          bind statements, body
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case return
+        take value
+
+        sift value
+          case some
+            take ret-expr
+
+            scan-expression-constructions
+              bind expr, ret-expr
+              bind scan
+              bind demand
+              bind depth, next-depth
+          case none
+            firm void-return, 0
+      case guard
+        take body
+        take catches
+        take finally
+
+        save demand.needs-exception, true
+
+        scan-statements-constructions
+          bind statements, body
+          bind scan
+          bind demand
+          bind depth, next-depth
+
+        walk catches
+          take catch-item
+
+          scan-statements-constructions
+            bind statements, catch-item.body
+            bind scan
+            bind demand
+            bind depth, next-depth
+
+        sift finally
+          case some
+            take fin-body
+
+            scan-statements-constructions
+              bind statements, fin-body
+              bind scan
+              bind demand
+              bind depth, next-depth
+          case none
+            firm no-finally, 0
+      case throw
+        take value
+        save demand.needs-exception, true
+
+        scan-expression-constructions
+          bind expr, value
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case probe
+        save demand.needs-cover, true
+      case function
+        take body
+
+        scan-statements-constructions
+          bind statements, body
+          bind scan
+          bind demand
+          bind depth, next-depth
+      case native
+        save demand.needs-host-value, true
+      case bind
+        save demand.needs-host-value, true
+      miss
+        firm ignored-stmt, 0
+
+task prune-dead-match-arms-in-statements, mark private
+  # roam-reason: rewrites finite statement list pruning unconstructed internal sift arms with depth bound 96
+  mark roam
+  take statements, like list, like statement
+  take dead-variants
+    like hash
+      like text
+      like boolean
+  take counter, like arm-prune-counter
+  take depth, like number
+  like list, like statement
+
+  case is-above(depth, 96)
+    back statements
+
+  firm next-depth, add(depth, 1)
+
+  flex rewritten, like list, like statement
+    make list
+
+  walk statements
+    take node
+
+    sift node
+      case match
+        take subject
+        take cases
+        take otherwise
+        take span
+        take exception-arms
+        take closed
+        take type-arms
+        take place-row
+
+        flex surviving-arms, like list, like match-case
+          make list
+
+        walk cases
+          take arm
+
+          fork
+            case dead-variants.has(arm.label)
+              save counter.removed-arms, add(counter.removed-arms, 1)
+            miss
+              firm pruned-body
+                prune-dead-match-arms-in-statements
+                  bind statements, arm.body
+                  bind dead-variants
+                  bind counter
+                  bind depth, next-depth
+
+              surviving-arms.push
+                make match-case
+                  bind label, arm.label
+                  bind body, pruned-body
+                  bind binds, arm.binds
+                  bind bind-fields, arm.bind-fields
+                  bind bind-spans, arm.bind-spans
+                  bind type, arm.type
+                  bind guard, arm.guard
+
+        flex rewritten-otherwise, like maybe, like list, like statement
+          make none
+
+        sift otherwise
+          case some
+            take miss-body
+
+            save rewritten-otherwise
+              make some
+                bind value
+                  prune-dead-match-arms-in-statements
+                    bind statements, miss-body
+                    bind dead-variants
+                    bind counter
+                    bind depth, next-depth
+          case none
+            save rewritten-otherwise, make none
+
+        rewritten.push
+          make statement.match
+            bind subject
+            bind cases, surviving-arms
+            bind otherwise, rewritten-otherwise
+            bind span
+            bind exception-arms
+            bind closed
+            bind type-arms
+            bind place-row
+
+      case if
+        take branches
+        take otherwise
+        take span
+        take place-row
+
+        flex new-branches, like list, like statement-branch
+          make list
+
+        walk branches
+          take branch
+
+          new-branches.push
+            make statement-branch
+              bind cond, branch.cond
+              bind body
+                prune-dead-match-arms-in-statements
+                  bind statements, branch.body
+                  bind dead-variants
+                  bind counter
+                  bind depth, next-depth
+              bind name, branch.name
+
+        flex new-otherwise, like maybe, like list, like statement
+          make none
+
+        sift otherwise
+          case some
+            take else-body
+
+            save new-otherwise
+              make some
+                bind value
+                  prune-dead-match-arms-in-statements
+                    bind statements, else-body
+                    bind dead-variants
+                    bind counter
+                    bind depth, next-depth
+          case none
+            save new-otherwise, make none
+
+        rewritten.push
+          make statement.if
+            bind branches, new-branches
+            bind otherwise, new-otherwise
+            bind span
+            bind place-row
+
+      case while
+        take cond
+        take body
+        take span
+        take must
+        take down
+        take label
+        take place-row
+
+        rewritten.push
+          make statement.while
+            bind cond
+            bind body
+              prune-dead-match-arms-in-statements
+                bind statements, body
+                bind dead-variants
+                bind counter
+                bind depth, next-depth
+            bind span
+            bind must
+            bind down
+            bind label
+            bind place-row
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+        take span
+        take must
+        take label
+        take place-row
+        take parallel
+
+        rewritten.push
+          make statement.for-each
+            bind item
+            bind index
+            bind iterable
+            bind body
+              prune-dead-match-arms-in-statements
+                bind statements, body
+                bind dead-variants
+                bind counter
+                bind depth, next-depth
+            bind span
+            bind must
+            bind label
+            bind place-row
+            bind parallel
+
+      case function
+        take body
+
+        firm copied, node-rebuild-copy-statement(node)
+
+        firm new-body
+          prune-dead-match-arms-in-statements
+            bind statements, body
+            bind dead-variants
+            bind counter
+            bind depth, next-depth
+
+        sift copied
+          case function
+            take name
+            take params
+            take result
+            take result-width
+            take generics
+            take async
+            take private
+            take internal
+            take private-note
+            take stub
+            take stub-facts
+            take stub-writes
+            take stub-raises
+            take stub-shape
+            take stub-body
+            take stub-export
+            take claim
+            take open
+            take grounded
+            take axiom
+            take theorem
+            take universals
+            take roam
+            take deprecated
+            take method
+            take raises
+            take have
+            take must
+            take down
+            take declared
+            take span
+            take place-row
+            take simp
+            take ext
+            take mono
+            take twin-name
+            take twin-sort
+            take worker
+            take declared-pure
+            take declared-capabilities
+            take declared-unsafe
+            take host-name
+            take host-module
+            take host-alias
+            take host-owner
+            take hook-kind
+            take dispatch
+            take is-static
+            take is-mutate
+            take is-risk
+            take rule-sets
+            take rule-priority
+            take rule-scope
+            take rule-reverse
+            take rule-property
+            take is-cast
+            take is-tactic
+            take lace-spec
+
+            rewritten.push
+              make statement.function
+                bind name
+                bind params
+                bind body, new-body
+                bind result
+                bind result-width
+                bind generics
+                bind async
+                bind private
+                bind internal
+                bind private-note
+                bind stub
+                bind stub-facts
+                bind stub-writes
+                bind stub-raises
+                bind stub-shape
+                bind stub-body
+                bind stub-export
+                bind claim
+                bind open
+                bind grounded
+                bind axiom
+                bind theorem
+                bind universals
+                bind roam
+                bind deprecated
+                bind method
+                bind raises
+                bind have
+                bind must
+                bind down
+                bind declared
+                bind span
+                bind place-row
+                bind simp
+                bind ext
+                bind mono
+                bind twin-name
+                bind twin-sort
+                bind worker
+                bind declared-pure
+                bind declared-capabilities
+                bind declared-unsafe
+                bind host-name
+                bind host-module
+                bind host-alias
+                bind host-owner
+                bind hook-kind
+                bind dispatch
+                bind is-static
+                bind is-mutate
+                bind is-risk
+                bind rule-sets
+                bind rule-priority
+                bind rule-scope
+                bind rule-reverse
+                bind rule-property
+                bind is-cast
+                bind is-tactic
+                bind lace-spec
+          miss
+            rewritten.push(node)
+
+      miss
+        rewritten.push(node)
+
+  back rewritten
+
+task collect-surviving-ts-preludes, mark private
+  take demand, like prelude-demand-state
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  case demand.needs-exception
+    names.push('FateException')
+  case demand.needs-integer
+    names.push('int')
+  case demand.needs-equal
+    names.push('__fateEqual')
+  case demand.needs-list
+    names.push('__fateList')
+  case demand.needs-text
+    names.push('__fateText')
+  case demand.needs-maybe
+    names.push('__fateMaybe')
+  case demand.needs-form-walk
+    names.push('__fateWalk')
+  case demand.needs-bit
+    names.push('__fateBitAnd')
+  case demand.needs-byte-sink
+    names.push('ByteSink')
+  case demand.needs-host-value
+    names.push('__fateHostValue')
+  case demand.needs-parallel
+    names.push('__fateParallel')
+  case demand.needs-cover
+    names.push('__fateCover')
+
+  back names
+
+task estimate-program-bytes, mark private
+  # roam-reason: linear deterministic byte weight estimate over finite statement tree with depth bound 96
+  mark roam
+  take statements, like list, like statement
+  take depth, like number
+  like number
+
+  case is-above(depth, 96)
+    back 0
+
+  firm next-depth, add(depth, 1)
+  flex total, 0
+
+  walk statements
+    take node
+
+    sift node
+      case function
+        take params
+        take body
+
+        firm body-bytes, estimate-program-bytes(body, next-depth)
+        save total, add(total, add(64, add(multiply(params.length, 14), body-bytes)))
+      case record-type
+        take fields
+        take variants
+
+        save total, add(total, add(48, add(multiply(fields.length, 24), multiply(variants.length, 36))))
+      case mask
+        take methods
+
+        save total, add(total, add(40, multiply(methods.length, 20)))
+      case instance
+        take methods
+
+        save total, add(total, add(44, multiply(methods.length, 22)))
+      case let
+        save total, add(total, 42)
+      case native
+        save total, add(total, 96)
+      case bind
+        save total, add(total, 72)
+      case dock
+        save total, add(total, 128)
+      case match
+        take cases
+        take otherwise
+
+        save total, add(total, 36)
+
+        walk cases
+          take arm
+          save total, add(total, add(28, estimate-program-bytes(arm.body, next-depth)))
+
+        sift otherwise
+          case some
+            take miss-body
+            save total, add(total, add(20, estimate-program-bytes(miss-body, next-depth)))
+          case none
+            firm no-miss, 0
+      case if
+        take branches
+        take otherwise
+
+        save total, add(total, 24)
+
+        walk branches
+          take branch
+          save total, add(total, add(20, estimate-program-bytes(branch.body, next-depth)))
+
+        sift otherwise
+          case some
+            take else-body
+            save total, add(total, add(16, estimate-program-bytes(else-body, next-depth)))
+          case none
+            firm no-else, 0
+      case while
+        take body
+        save total, add(total, add(32, estimate-program-bytes(body, next-depth)))
+      case for-each
+        take body
+        save total, add(total, add(40, estimate-program-bytes(body, next-depth)))
+      case guard
+        take body
+        take catches
+
+        save total, add(total, add(48, estimate-program-bytes(body, next-depth)))
+
+        walk catches
+          take catch-item
+          save total, add(total, add(28, estimate-program-bytes(catch-item.body, next-depth)))
+      miss
+        save total, add(total, 24)
+
+  back total
+
+# Perform whole-program root-anchored dead-code elimination on a
+# Fate program for edge Worker and WASM bundles, pruning unused
+# functions, lets, forms, masks, instances, binds, native docks,
+# unconstructed internal variants, dead `sift` arms, and unused
+# TypeScript runtime preludes while preserving native-shim record
+# dependencies and public ABI invariants.
+task shake-edge-program
+  # roam-reason: BFS reachability closure visits each finite top-level symbol at most once
+  mark roam
+  take program, like list, like statement
+  take options, like edge-shake-options
+  like edge-shake-result
+
+  firm before-count, program.length
+  firm before-prelude-bytes, multiply(12, 180)
+  firm before-estimated-bytes
+    add(estimate-program-bytes(program, 0), before-prelude-bytes)
+
+  firm state
+    make edge-index-state
+      bind definitions, make hash
+      bind reachable, make hash
+      bind queue, make list
+
+  flex native-binding-files
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex forms-by-file
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  flex instances, like list, like statement
+    make list
+
+  # Pass 1: index all top-level definitions by symbol name(s).
+  walk program
+    take node
+
+    sift node
+      case function
+        take name
+        take method
+
+        add-indexed-definition
+          bind state
+          bind key, name
+          bind node
+
+        sift method
+          case some
+            take owner
+            add-indexed-definition
+              bind state
+              bind key, owner.name
+              bind node
+            add-indexed-definition
+              bind state
+              bind key, owner.form
+              bind node
+          case none
+            firm plain-fn, 0
+
+      case let
+        take name
+        add-indexed-definition
+          bind state
+          bind key, name
+          bind node
+
+      case record-type
+        take name
+        take variants
+
+        add-indexed-definition
+          bind state
+          bind key, name
+          bind node
+
+        walk variants
+          take variant-entry
+          add-indexed-definition
+            bind state
+            bind key, variant-entry.name
+            bind node
+
+        firm file-path, statement-file-path(node)
+
+        case is-present(file-path)
+          flex file-forms, like list, like text
+            make list
+
+          case forms-by-file.has(file-path)
+            save file-forms, forms-by-file.get(file-path)
+
+          file-forms.push(name)
+          forms-by-file.set(file-path, file-forms)
+
+      case mask
+        take name
+        add-indexed-definition
+          bind state
+          bind key, name
+          bind node
+
+      case instance
+        take mask, name mask-name
+        take target, name target-name
+
+        instances.push(node)
+        add-indexed-definition
+          bind state
+          bind key, mask-name
+          bind node
+        add-indexed-definition
+          bind state
+          bind key, target-name
+          bind node
+
+      case bind
+        take name
+        add-indexed-definition
+          bind state
+          bind key, name
+          bind node
+
+      case native
+        take alias
+        take kind
+
+        add-indexed-definition
+          bind state
+          bind key, alias
+          bind node
+
+        case is-native-host-module(kind)
+          firm file-path, statement-file-path(node)
+
+          case contains(file-path, '/native/')
+            native-binding-files.set(file-path, true)
+
+      case dock
+        take route
+        add-indexed-definition
+          bind state
+          bind key, route.path
+          bind node
+
+      miss
+        firm non-indexed-stmt, 0
+
+  # Pass 2: seed root queue.
+  flex rooted
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk options.entry-roots
+    take root-name
+
+    case is-present(root-name)
+      rooted.set(root-name, true)
+      state.queue.push(root-name)
+
+  firm should-seed-public
+    or
+      options.keep-public-exports
+      is-equal(options.entry-roots.length, 0)
+
+  case should-seed-public
+    walk program
+      take node
+
+      case is-exported-function(node)
+        sift node
+          case function
+            take name
+            rooted.set(name, true)
+            state.queue.push(name)
+          miss
+            firm not-fn, 0
+
+  # Pass 3: BFS reachability closure + native-shim record preservation.
+  flex reached-files
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex queue-cursor, 0
+
+  walk case, is-below(queue-cursor, state.queue.length)
+    firm active-name, state.queue.get(queue-cursor)
+    save queue-cursor, add(queue-cursor, 1)
+
+    case not(state.reachable.has(active-name))
+      state.reachable.set(active-name, true)
+
+      case state.definitions.has(active-name)
+        walk state.definitions.get(active-name)
+          take definition
+
+          firm def-file, statement-file-path(definition)
+
+          case
+            and
+              is-present(def-file)
+              native-binding-files.has(def-file)
+              not(reached-files.has(def-file))
+
+            reached-files.set(def-file, true)
+
+            case forms-by-file.has(def-file)
+              walk forms-by-file.get(def-file)
+                take shim-form-name
+
+                case not(state.reachable.has(shim-form-name))
+                  state.queue.push(shim-form-name)
+
+          walk statement-names-of(definition)
+            take mentioned
+
+            case not(state.reachable.has(mentioned))
+              state.queue.push(mentioned)
+
+  # Pass 4: filter surviving top-level statements and count drops.
+  flex surviving, like list, like statement
+    make list
+
+  flex removed-functions, 0
+  flex removed-forms, 0
+  flex removed-docks, 0
+
+  walk program
+    take node
+
+    sift node
+      case function
+        take name
+        take method
+
+        flex kept, or(state.reachable.has(name), rooted.has(name))
+
+        sift method
+          case some
+            take owner
+            save kept, or(kept, state.reachable.has(owner.name), state.reachable.has(owner.form))
+          case none
+            save kept, kept
+
+        fork
+          case kept
+            surviving.push(node)
+          miss
+            save removed-functions, add(removed-functions, 1)
+
+      case let
+        take name
+
+        case or(state.reachable.has(name), rooted.has(name))
+          surviving.push(node)
+
+      case record-type
+        take name
+        take variants
+
+        flex kept, or(state.reachable.has(name), rooted.has(name))
+
+        walk variants
+          take variant-entry
+
+          case state.reachable.has(variant-entry.name)
+            save kept, true
+
+        fork
+          case kept
+            surviving.push(node)
+          miss
+            save removed-forms, add(removed-forms, 1)
+
+      case mask
+        take name
+
+        case or(state.reachable.has(name), rooted.has(name))
+          surviving.push(node)
+
+      case instance
+        take mask, name mask-name
+        take target, name target-name
+
+        case or(state.reachable.has(mask-name), state.reachable.has(target-name))
+          surviving.push(node)
+
+      case bind
+        take name
+
+        fork
+          case or(state.reachable.has(name), rooted.has(name))
+            surviving.push(node)
+          miss
+            save removed-docks, add(removed-docks, 1)
+
+      case native
+        take alias
+
+        firm def-file, statement-file-path(node)
+
+        firm kept
+          or
+            state.reachable.has(alias)
+            rooted.has(alias)
+            and(is-present(def-file), reached-files.has(def-file))
+
+        fork
+          case kept
+            surviving.push(node)
+          miss
+            save removed-docks, add(removed-docks, 1)
+
+      case dock
+        take route
+
+        fork
+          case or(state.reachable.has(route.path), rooted.has(route.path))
+            surviving.push(node)
+          miss
+            save removed-docks, add(removed-docks, 1)
+
+      miss
+        surviving.push(node)
+
+  # Pass 5: scan surviving statements for constructed variants and TS prelude demand.
+  firm variant-scan
+    make variant-scan-state
+      bind constructed, make hash
+      bind form-variants, make hash
+      bind variant-to-form, make hash
+
+  walk surviving
+    take node
+
+    sift node
+      case record-type
+        take name
+        take variants
+
+        case is-above(variants.length, 0)
+          flex vnames, like list, like text
+            make list
+
+          walk variants
+            take variant-entry
+            vnames.push(variant-entry.name)
+            variant-scan.variant-to-form.set(variant-entry.name, name)
+
+          variant-scan.form-variants.set(name, vnames)
+      miss
+        firm not-tagged-form, 0
+
+  firm demand
+    make prelude-demand-state
+      bind needs-exception, false
+      bind needs-integer, false
+      bind needs-equal, false
+      bind needs-list, false
+      bind needs-text, false
+      bind needs-maybe, false
+      bind needs-form-walk, false
+      bind needs-bit, false
+      bind needs-byte-sink, false
+      bind needs-host-value, false
+      bind needs-parallel, false
+      bind needs-cover, false
+
+  scan-statements-constructions
+    bind statements, surviving
+    bind scan, variant-scan
+    bind demand
+    bind depth, 0
+
+  # Pass 6: constructed-variant & dead-sift-arm pruning (preserving ABI-escaping forms).
+  flex removed-variants, 0
+  flex removed-match-arms, 0
+  flex final-program, surviving
+
+  case options.prune-unconstructed-variants
+    firm escaping-forms, collect-abi-escaping-forms(surviving)
+
+    flex dead-variants
+      like hash
+        like text
+        like boolean
+      make hash
+
+    flex rewritten-forms, like list, like statement
+      make list
+
+    walk surviving
+      take node
+
+      sift node
+        case record-type
+          take name
+          take params
+          take indices
+          take fields
+          take variants
+          take alias
+          take tag
+          take text, name is-text
+          take extend
+          take pins
+          take chain
+          take props
+          take truncation
+          take shared
+          take function-free
+          take stub-export
+          take deprecated
+          take sole
+          take hide
+          take span
+          take place-row
+          take hold, name is-hold
+          take derive-ext
+          take simp
+          take twin-name
+          take twin-sort
+          take flow
+          take identity
+          take host-name
+          take flags
+          take lazy-pins
+          take pack-kind
+          take rule-sets
+          take rule-priority
+          take rule-property
+          take invariants
+
+          firm can-prune-variants
+            and
+              is-above(variants.length, 0)
+              not(escaping-forms.has(name))
+
+          fork
+            case can-prune-variants
+              flex kept-variants, like list, like form-variant
+                make list
+
+              walk variants
+                take variant-entry
+
+                firm is-live
+                  or
+                    variant-scan.constructed.has(variant-entry.name)
+                    variant-scan.constructed.has('{name}.{variant-entry.name}')
+
+                fork
+                  case is-live
+                    kept-variants.push(variant-entry)
+                  miss
+                    dead-variants.set(variant-entry.name, true)
+                    save removed-variants, add(removed-variants, 1)
+
+              rewritten-forms.push
+                make statement.record-type
+                  bind name
+                  bind params
+                  bind indices
+                  bind fields
+                  bind variants, kept-variants
+                  bind alias
+                  bind tag
+                  bind text, is-text
+                  bind extend
+                  bind pins
+                  bind chain
+                  bind props
+                  bind truncation
+                  bind shared
+                  bind function-free
+                  bind stub-export
+                  bind deprecated
+                  bind sole
+                  bind hide
+                  bind span
+                  bind place-row
+                  bind hold, is-hold
+                  bind derive-ext
+                  bind simp
+                  bind twin-name
+                  bind twin-sort
+                  bind flow
+                  bind identity
+                  bind host-name
+                  bind flags
+                  bind lazy-pins
+                  bind pack-kind
+                  bind rule-sets
+                  bind rule-priority
+                  bind rule-property
+                  bind invariants
+            miss
+              rewritten-forms.push(node)
+        miss
+          rewritten-forms.push(node)
+
+    firm arm-counter
+      make arm-prune-counter
+        bind removed-arms, 0
+
+    save final-program
+      prune-dead-match-arms-in-statements
+        bind statements, rewritten-forms
+        bind dead-variants
+        bind counter, arm-counter
+        bind depth, 0
+
+    save removed-match-arms, arm-counter.removed-arms
+
+  firm surviving-ts-preludes, collect-surviving-ts-preludes(demand)
+  firm removed-preludes, subtract(12, surviving-ts-preludes.length)
+
+  firm wasm-helpers, compute-wasm-reachable-helpers(final-program, true)
+  firm after-prelude-bytes, multiply(surviving-ts-preludes.length, 180)
+  firm after-estimated-bytes
+    add(estimate-program-bytes(final-program, 0), after-prelude-bytes)
+
+  flex saved-bytes, subtract(before-estimated-bytes, after-estimated-bytes)
+
+  case is-below(saved-bytes, 0)
+    save saved-bytes, 0
+
+  flex saved-percent, 0
+
+  case is-above(before-estimated-bytes, 0)
+    save saved-percent, divide(multiply(saved-bytes, 100), before-estimated-bytes)
+
+  firm report
+    make edge-shake-report
+      bind before-statements, before-count
+      bind after-statements, final-program.length
+      bind removed-functions
+      bind removed-forms
+      bind removed-variants
+      bind removed-match-arms
+      bind removed-docks
+      bind removed-preludes
+      bind before-estimated-bytes
+      bind after-estimated-bytes
+      bind saved-bytes
+      bind saved-percent
+      bind surviving-ts-preludes
+      bind surviving-wasm-helpers, wasm-helpers.helper-names
+
+  back
+    make edge-shake-result
+      bind program, final-program
+      bind report
+
+# ---- WebAssembly TIR & Binary DCE Wrapper ----
+
+task collect-tir-struct-names, mark private
+  # roam-reason: walks finite TIR type tree with explicit depth bound 64
+  mark roam
+  take value-type, like tir-type
+  take seen
+    like hash
+      like text
+      like boolean
+  take depth, like number
+
+  case is-above(depth, 64)
+    back
+
+  firm next-depth, add(depth, 1)
+
+  sift value-type
+    case ptr
+      take pointee
+
+      sift pointee
+        case some
+          take inner
+
+          collect-tir-struct-names
+            bind value-type, inner
+            bind seen
+            bind depth, next-depth
+        case none
+          firm opaque-ptr, 0
+    case array
+      take element
+
+      collect-tir-struct-names
+        bind value-type, element
+        bind seen
+        bind depth, next-depth
+    case span
+      take element
+
+      collect-tir-struct-names
+        bind value-type, element
+        bind seen
+        bind depth, next-depth
+    case struct
+      take name
+      take fields
+
+      seen.set(name, true)
+
+      walk fields
+        take field
+
+        collect-tir-struct-names
+          bind value-type, field.field-type
+          bind seen
+          bind depth, next-depth
+    miss
+      back
+
+task function-has-call-indirect, mark private
+  take func, like tir-function
+  like boolean
+
+  walk func.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case call-indirect
+          back true
+        miss
+          firm not-indirect, 0
+
+  back false
+
+# Shake a WebAssembly `tir-module` and optional `.wasm` binary by
+# wrapping `eliminate-dead-wasm-tir` and
+# `strip-wasm-custom-sections`, preserving `call-indirect` roots,
+# pruning unreferenced `tir-module.records`, and returning a
+# deterministic savings report.
+task shake-wasm-tir-with-report
+  take module, like tir-module
+  take entry-roots, like list, like text
+  take wasm-binary, like bytes
+  like wasm-tir-shake-result
+
+  firm before-functions, module.functions.length
+  firm before-globals, module.globals.length
+  firm before-rodata, module.rodata.length
+  firm before-records, module.records.length
+  firm before-wasm-bytes, edge-shake-bytes-length(wasm-binary)
+
+  # Detect whether any function uses `call-indirect`; if so,
+  # preserve all exported / table-callable targets in roots so
+  # indirect dispatch tables stay sound.
+  flex has-indirect, false
+
+  walk module.functions
+    take func
+
+    case function-has-call-indirect(func)
+      save has-indirect, true
+
+  flex effective-roots, like list, like text
+    make list
+
+  flex root-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk entry-roots
+    take root-name
+
+    case not(root-seen.has(root-name))
+      root-seen.set(root-name, true)
+      effective-roots.push(root-name)
+
+  case has-indirect
+    walk module.functions
+      take func
+
+      case and(func.is-exported, not(root-seen.has(func.name)))
+        root-seen.set(func.name, true)
+        effective-roots.push(func.name)
+
+  flex primary-entry, ''
+
+  case is-above(effective-roots.length, 0)
+    save primary-entry, effective-roots.get(0)
+
+  flex seeded-functions, like list, like tir-function
+    make list
+
+  flex original-export-flags
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk module.functions
+    take func
+
+    original-export-flags.set(func.name, func.is-exported)
+
+    firm root-promoted
+      or
+        func.is-exported
+        root-seen.has(func.name)
+
+    seeded-functions.push
+      make tir-function
+        bind name, func.name
+        bind parameters, func.parameters
+        bind return-type, func.return-type
+        bind blocks, func.blocks
+        bind next-value-id, func.next-value-id
+        bind alloc-zero, func.alloc-zero
+        bind leaf, func.leaf
+        bind calling-convention, func.calling-convention
+        bind proof-facts, func.proof-facts
+        bind is-exported, root-promoted
+
+  firm seeded-module
+    make tir-module
+      bind name, module.name
+      bind rodata, module.rodata
+      bind globals, module.globals
+      bind records, module.records
+      bind functions, seeded-functions
+      bind fragment-gaps, module.fragment-gaps
+      bind elided-checks, module.elided-checks
+
+  firm shaken
+    eliminate-dead-wasm-tir
+      bind module, seeded-module
+      bind entry-name, primary-entry
+      bind keep-all-exports, has-indirect
+
+  flex restored-functions, like list, like tir-function
+    make list
+
+  walk shaken.functions
+    take func
+
+    firm orig-exported, original-export-flags.get-or(func.name, func.is-exported)
+
+    restored-functions.push
+      make tir-function
+        bind name, func.name
+        bind parameters, func.parameters
+        bind return-type, func.return-type
+        bind blocks, func.blocks
+        bind next-value-id, func.next-value-id
+        bind alloc-zero, func.alloc-zero
+        bind leaf, func.leaf
+        bind calling-convention, func.calling-convention
+        bind proof-facts, func.proof-facts
+        bind is-exported, orig-exported
+
+  # Collect every `tir-record-schema` name referenced by any
+  # surviving function signature, block parameter, instruction,
+  # or global variable.
+  flex used-records
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk shaken.globals
+    take global-item
+
+    collect-tir-struct-names
+      bind value-type, global-item.global-type
+      bind seen, used-records
+      bind depth, 0
+
+  walk shaken.functions
+    take func
+
+    collect-tir-struct-names
+      bind value-type, func.return-type
+      bind seen, used-records
+      bind depth, 0
+
+    walk func.parameters
+      take param
+
+      collect-tir-struct-names
+        bind value-type, param.param-type
+        bind seen, used-records
+        bind depth, 0
+
+    walk func.blocks
+      take block
+
+      walk block.parameters
+        take block-param
+
+        collect-tir-struct-names
+          bind value-type, block-param.param-type
+          bind seen, used-records
+          bind depth, 0
+
+      walk block.instructions
+        take inst
+
+        collect-tir-struct-names
+          bind value-type, inst.result-type
+          bind seen, used-records
+          bind depth, 0
+
+        sift inst.op
+          case alloca
+            take allocated-type
+
+            collect-tir-struct-names
+              bind value-type, allocated-type
+              bind seen, used-records
+              bind depth, 0
+          case load
+            take value-type
+
+            collect-tir-struct-names
+              bind value-type
+              bind seen, used-records
+              bind depth, 0
+          case store
+            take value-type
+
+            collect-tir-struct-names
+              bind value-type
+              bind seen, used-records
+              bind depth, 0
+          miss
+            firm other-tir-op, 0
+
+  flex surviving-records, like list, like tir-record-schema
+    make list
+
+  walk shaken.records
+    take rec
+
+    case used-records.has(rec.name)
+      surviving-records.push(rec)
+
+  firm final-module
+    make tir-module
+      bind name, shaken.name
+      bind rodata, shaken.rodata
+      bind globals, shaken.globals
+      bind records, surviving-records
+      bind functions, restored-functions
+      bind fragment-gaps, shaken.fragment-gaps
+      bind elided-checks, shaken.elided-checks
+
+  firm stripped-binary, strip-wasm-custom-sections(wasm-binary)
+  firm after-wasm-bytes, edge-shake-bytes-length(stripped-binary)
+
+  flex saved-wasm-bytes, subtract(before-wasm-bytes, after-wasm-bytes)
+
+  case is-below(saved-wasm-bytes, 0)
+    save saved-wasm-bytes, 0
+
+  firm report
+    make wasm-tir-shake-report
+      bind before-functions
+      bind after-functions, final-module.functions.length
+      bind removed-functions, subtract(before-functions, final-module.functions.length)
+      bind before-globals
+      bind after-globals, final-module.globals.length
+      bind removed-globals, subtract(before-globals, final-module.globals.length)
+      bind before-rodata
+      bind after-rodata, final-module.rodata.length
+      bind removed-rodata, subtract(before-rodata, final-module.rodata.length)
+      bind before-records
+      bind after-records, final-module.records.length
+      bind removed-records, subtract(before-records, final-module.records.length)
+      bind preserved-indirect-targets, has-indirect
+      bind before-wasm-bytes
+      bind after-wasm-bytes
+      bind saved-wasm-bytes
+
+  back
+    make wasm-tir-shake-result
+      bind module, final-module
+      bind stripped-binary
+      bind report

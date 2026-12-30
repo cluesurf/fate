@@ -1,0 +1,2821 @@
+# Wasm Component Model (WIT) bidirectional compiler, fail-closed
+# allow-list validator, Fate binding generator, and Canonical ABI
+# flat-parameter / memory-layout planner (`@fate/compiler`).
+#
+# - `emit-wit-component-from-program`: extracts a typed
+#   `wit-document` directly from Fate `list<statement>`, enforces
+#   `boundary-lead.fate` fail-closed (`wit-non-executable-lead`),
+#   and renders canonical `.wit` via declarative `lace` under the
+#   `fate:<package>@<version>` namespace.
+# - `generate-fate-bindings-from-wit`: parses `.wit` via
+#   `@fate/grammar/text/wit/read`, validates imports fail-closed
+#   against an explicit allow-list, and renders typed Fate `form`,
+#   `mask`, and `bind` stubs with explicit `need <capability>`
+#   annotations via declarative `lace`.
+# - `compute-canonical-abi-layout` & `plan-canonical-abi-function`:
+#   computes exact Canonical ABI byte sizes, alignments,
+#   discriminant widths, flat parameter/result lists
+#   (`MAX_FLAT_PARAMS = 16`, `MAX_FLAT_RESULTS = 1`, `retptr`
+#   spill), UTF-8 `(ptr, len)` lifting/lowering, `cabi_realloc`,
+#   `cabi_post_<name>`, and renders lifting/lowering adapters via
+#   declarative `lace`.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all
+  find to-lower-case
+  find trim
+
+load @fate/compiler/compile/boundary-lead
+  find classify-boundary-leads
+  find has-non-executable-boundary-lead
+
+load @fate/compiler/compile/node
+  find form-field
+  find form-variant
+  find function-param
+  find mask-task
+  find method-of
+  find statement
+  find type
+
+load @fate/grammar/text/wit/form
+  find wit-document
+  find wit-enum-node
+  find wit-field-node
+  find wit-flags-node
+  find wit-func-node
+  find wit-interface-item-node
+  find wit-interface-node
+  find wit-package-header
+  find wit-param-node
+  find wit-record-node
+  find wit-resource-node
+  find wit-type-alias-node
+  find wit-type-node
+  find wit-use-node
+  find wit-variant-case-node
+  find wit-variant-node
+  find wit-world-item-node
+  find wit-world-node
+
+load @fate/grammar/text/wit/read
+  find parse-wit-document
+
+# ---- Public Forms ----
+
+# Fail-closed diagnostic reported during WIT emission or binding.
+form wit-component-diagnostic
+  link symbol, like text
+  link code, like text
+  link message, like text
+  link hint, like text
+
+# Complete result of emitting a `.wit` component interface from a
+# Fate program.
+form wit-component-bundle
+  link ok, like boolean
+  link package-namespace, like text
+  link package-name, like text
+  link version, like text
+  link document, like wit-document
+  link wit-source, like text
+  link diagnostics, like list, like wit-component-diagnostic
+
+# Configuration controlling Fate binding generation from `.wit`.
+form wit-bind-options
+  link module-name, like text
+    fall 'component-bindings'
+  link required-capability, like text
+    fall 'component-call'
+  link allowed-interfaces, like list, like text
+    fall make list
+  link enforce-allow-list, like boolean
+    fall false
+
+# Complete result of generating Fate bindings from a `.wit` file.
+form wit-bind-result
+  link ok, like boolean
+  link fate-source, like text
+  link bound-interfaces, like list, like text
+  link bound-types, like list, like text
+  link bound-functions, like list, like text
+  link diagnostics, like list, like wit-component-diagnostic
+
+# Core WebAssembly scalar value type used in Canonical ABI
+# flattening.
+form canonical-abi-core-type
+  case core-i32
+  case core-i64
+  case core-f32
+  case core-f64
+
+# Computed Canonical ABI linear-memory layout and flattened core
+# types for one WIT type.
+form canonical-abi-layout
+  link byte-size, like number
+  link alignment, like number
+  link discriminant-bytes, like number
+  link payload-offset, like number
+  link flat-types, like list, like canonical-abi-core-type
+  link uses-memory, like boolean
+
+# Planned Canonical ABI lowering for a single WIT parameter.
+form canonical-abi-param-plan
+  link name, like text
+  link rendered-wit-type, like text
+  link flat-types, like list, like canonical-abi-core-type
+  link uses-utf8-pair, like boolean
+  link uses-list-pair, like boolean
+  link byte-size, like number
+  link alignment, like number
+
+# Complete Canonical ABI lifting/lowering plan for one WIT func.
+form canonical-abi-function-plan
+  link name, like text
+  link params, like list, like canonical-abi-param-plan
+  link flat-param-types, like list, like canonical-abi-core-type
+  link spills-params-to-memory, like boolean
+  link flat-result-types, like list, like canonical-abi-core-type
+  link spills-result-to-retptr, like boolean
+  link needs-cabi-realloc, like boolean
+  link needs-post-return, like boolean
+  link post-return-symbol, like text
+  link max-flat-params, like number
+  link max-flat-results, like number
+  link adapter-source, like text
+
+# Pre-rendered line structures passed into declarative `lace`
+# templates (avoiding manual indentation strings).
+form wit-rendered-field, mark hide
+  link name, like text
+  link rendered-type, like text
+
+form wit-rendered-case, mark hide
+  link name, like text
+  link has-payload, like boolean
+  link payload-type, like text
+
+form wit-rendered-func, mark hide
+  link name, like text
+  link param-list, like text
+  link has-result, like boolean
+  link result-type, like text
+  link is-constructor, like boolean
+  link is-static, like boolean
+
+form wit-rendered-block, mark hide
+  link kind, like text
+  link name, like text
+  link fields, like list, like wit-rendered-field
+  link cases, like list, like wit-rendered-case
+  link names, like list, like text
+  link alias-target, like text
+  link methods, like list, like wit-rendered-func
+  link func-entry, like maybe, like wit-rendered-func
+
+form wit-rendered-interface, mark hide
+  link name, like text
+  link blocks, like list, like wit-rendered-block
+
+form wit-rendered-world, mark hide
+  link name, like text
+  link imports, like list, like text
+  link exports, like list, like text
+
+form fate-bound-field, mark hide
+  link name, like text
+  link fate-type, like text
+
+form fate-bound-variant-case, mark hide
+  link name, like text
+  link has-payload, like boolean
+  link payload-type, like text
+
+form fate-bound-type-decl, mark hide
+  link kind, like text
+  link name, like text
+  link fields, like list, like fate-bound-field
+  link cases, like list, like fate-bound-variant-case
+  link names, like list, like text
+  link alias-type, like text
+
+form fate-bound-param, mark hide
+  link name, like text
+  link fate-type, like text
+
+form fate-bound-func, mark hide
+  link fate-name, like text
+  link wit-symbol, like text
+  link params, like list, like fate-bound-param
+  link has-result, like boolean
+  link result-type, like text
+  link capability, like text
+
+form fate-bound-mask, mark hide
+  link name, like text
+  link functions, like list, like fate-bound-func
+
+form canonical-abi-adapter-line, mark hide
+  link name, like text
+  link kind, like text
+  link core-signature, like text
+
+# Canonical ABI constants.
+firm canonical-abi-max-flat-params, 16
+
+firm canonical-abi-max-flat-results, 1
+
+# ---- Naming Helpers ----
+
+task sanitize-wit-identifier
+  take raw, like text
+  like text
+
+  firm lowered, to-lower-case(trim(raw))
+
+  case is-absent(lowered)
+    back 'fate-component'
+
+  firm underscored
+    replace-all
+      bind value, lowered
+      bind search, '_'
+      bind replacement, '-'
+
+  firm dotted
+    replace-all
+      bind value, underscored
+      bind search, '.'
+      bind replacement, '-'
+
+  firm slashed
+    replace-all
+      bind value, dotted
+      bind search, '/'
+      bind replacement, '-'
+
+  firm spaced
+    replace-all
+      bind value, slashed
+      bind search, ' '
+      bind replacement, '-'
+
+  back spaced
+
+task sanitize-fate-identifier, mark private
+  take raw, like text
+  like text
+
+  firm clean, sanitize-wit-identifier(raw)
+
+  sift clean
+    case 'type'
+      back 'wit-type-value'
+    case 'form'
+      back 'wit-form-value'
+    case 'task'
+      back 'wit-task-value'
+    case 'case'
+      back 'wit-case-value'
+    case 'list'
+      back 'wit-list-value'
+    case 'result'
+      back 'wit-result-value'
+    case 'bind'
+      back 'wit-bind-value'
+    case 'link'
+      back 'wit-link-value'
+    case 'take'
+      back 'wit-take-value'
+    case 'back'
+      back 'wit-back-value'
+    case 'make'
+      back 'wit-make-value'
+    case 'save'
+      back 'wit-save-value'
+    miss
+      back clean
+
+task is-some-method, mark private
+  take maybe-method, like maybe, like method-of
+  like boolean
+
+  sift maybe-method
+    case some
+      back true
+    case none
+      back false
+
+# ---- WIT Type Rendering ----
+
+# Render a `wit-type-node` into canonical WIT type syntax.
+task render-wit-type-node
+  # roam-reason: walks finite WIT type AST with explicit depth bound 64
+  mark roam
+  take value-type, like wit-type-node
+  take depth, like number
+    fall 0
+  like text
+
+  case is-above(depth, 64)
+    back 's64'
+
+  firm next-depth, add(depth, 1)
+
+  sift value-type
+    case bool-kind
+      back 'bool'
+    case u8-kind
+      back 'u8'
+    case u16-kind
+      back 'u16'
+    case u32-kind
+      back 'u32'
+    case u64-kind
+      back 'u64'
+    case s8-kind
+      back 's8'
+    case s16-kind
+      back 's16'
+    case s32-kind
+      back 's32'
+    case s64-kind
+      back 's64'
+    case f32-kind
+      back 'f32'
+    case f64-kind
+      back 'f64'
+    case char-kind
+      back 'char'
+    case string-kind
+      back 'string'
+    case list-kind
+      take element-type
+      firm inner, render-wit-type-node(element-type, next-depth)
+      back 'list<{inner}>'
+    case option-kind
+      take inner-type
+      firm inner, render-wit-type-node(inner-type, next-depth)
+      back 'option<{inner}>'
+    case result-kind
+      take okay-type
+      take error-type
+
+      flex has-ok, false
+      flex ok-text, '_'
+
+      sift okay-type
+        case some
+          take ok-node
+          save has-ok, true
+          save ok-text, render-wit-type-node(ok-node, next-depth)
+        case none
+          save has-ok, false
+
+      flex has-err, false
+      flex err-text, ''
+
+      sift error-type
+        case some
+          take err-node
+          save has-err, true
+          save err-text, render-wit-type-node(err-node, next-depth)
+        case none
+          save has-err, false
+
+      case and(not(has-ok), not(has-err))
+        back 'result'
+      case and(has-ok, not(has-err))
+        back 'result<{ok-text}>'
+
+      back 'result<{ok-text}, {err-text}>'
+    case tuple-kind
+      take element-types
+
+      flex parts, like list, like text
+        make list
+
+      walk element-types
+        take elem
+        parts.push(render-wit-type-node(elem, next-depth))
+
+      firm joined, parts.join(', ')
+      back 'tuple<{joined}>'
+    case own-kind
+      take resource-name
+      back 'own<{resource-name}>'
+    case borrow-kind
+      take resource-name
+      back 'borrow<{resource-name}>'
+    case named-kind
+      take type-name
+      back sanitize-wit-identifier(type-name)
+
+# ---- Fate AST -> WIT Extraction ----
+
+task map-width-to-wit-type, mark private
+  take width, like text
+  like wit-type-node
+
+  sift trim(width)
+    case 'u8'
+      back make wit-type-node.u8-kind
+    case 'u16'
+      back make wit-type-node.u16-kind
+    case 'u32'
+      back make wit-type-node.u32-kind
+    case 'u64'
+      back make wit-type-node.u64-kind
+    case 'i8'
+      back make wit-type-node.s8-kind
+    case 'i16'
+      back make wit-type-node.s16-kind
+    case 'i32'
+      back make wit-type-node.s32-kind
+    case 'i64'
+      back make wit-type-node.s64-kind
+    case 'f32'
+      back make wit-type-node.f32-kind
+    case 'f64'
+      back make wit-type-node.f64-kind
+    miss
+      back make wit-type-node.s64-kind
+
+task map-fate-type-to-wit, mark private
+  # roam-reason: maps finite Fate type AST with explicit depth bound 64
+  mark roam
+  take value-type, like type
+  take explicit-width, like text
+  take depth, like number
+  like wit-type-node
+
+  case is-above(depth, 64)
+    back make wit-type-node.s64-kind
+
+  firm next-depth, add(depth, 1)
+
+  sift value-type
+    case number
+      take width
+
+      case is-present(explicit-width)
+        back map-width-to-wit-type(explicit-width)
+
+      case is-present(width)
+        back map-width-to-wit-type(width)
+
+      back make wit-type-node.s64-kind
+    case float
+      case is-equal(explicit-width, 'f32')
+        back make wit-type-node.f32-kind
+      back make wit-type-node.f64-kind
+    case boolean
+      back make wit-type-node.bool-kind
+    case string
+      back make wit-type-node.string-kind
+    case bytes
+      back
+        make wit-type-node.list-kind
+          bind element-type, make wit-type-node.u8-kind
+    case array
+      take element
+
+      firm mapped-elem
+        map-fate-type-to-wit
+          bind value-type, element
+          bind explicit-width, ''
+          bind depth, next-depth
+
+      back
+        make wit-type-node.list-kind
+          bind element-type, mapped-elem
+    case named
+      take name
+      take args
+
+      sift name
+        case 'text'
+          back make wit-type-node.string-kind
+        case 'boolean'
+          back make wit-type-node.bool-kind
+        case 'float'
+          back make wit-type-node.f64-kind
+        case 'number'
+          back map-width-to-wit-type(explicit-width)
+        case 'rune'
+          back make wit-type-node.char-kind
+        case 'bytes'
+          back
+            make wit-type-node.list-kind
+              bind element-type, make wit-type-node.u8-kind
+        case 'u8'
+          back make wit-type-node.u8-kind
+        case 'u16'
+          back make wit-type-node.u16-kind
+        case 'u32'
+          back make wit-type-node.u32-kind
+        case 'u64'
+          back make wit-type-node.u64-kind
+        case 'i8'
+          back make wit-type-node.s8-kind
+        case 'i16'
+          back make wit-type-node.s16-kind
+        case 'i32'
+          back make wit-type-node.s32-kind
+        case 'i64'
+          back make wit-type-node.s64-kind
+        case 'f32'
+          back make wit-type-node.f32-kind
+        case 'f64'
+          back make wit-type-node.f64-kind
+        case 'maybe'
+          flex inner-wit, like wit-type-node
+            make wit-type-node.s64-kind
+
+          case is-above(args.length, 0)
+            save inner-wit
+              map-fate-type-to-wit
+                bind value-type, args.get(0)
+                bind explicit-width, ''
+                bind depth, next-depth
+
+          back
+            make wit-type-node.option-kind
+              bind inner-type, inner-wit
+        case 'list'
+          flex elem-wit, like wit-type-node
+            make wit-type-node.s64-kind
+
+          case is-above(args.length, 0)
+            save elem-wit
+              map-fate-type-to-wit
+                bind value-type, args.get(0)
+                bind explicit-width, ''
+                bind depth, next-depth
+
+          back
+            make wit-type-node.list-kind
+              bind element-type, elem-wit
+        case 'result'
+          flex ok-maybe, like maybe, like wit-type-node
+            make none
+
+          flex err-maybe, like maybe, like wit-type-node
+            make none
+
+          case is-above(args.length, 0)
+            save ok-maybe
+              make some
+                bind value
+                  map-fate-type-to-wit
+                    bind value-type, args.get(0)
+                    bind explicit-width, ''
+                    bind depth, next-depth
+
+          case is-above(args.length, 1)
+            save err-maybe
+              make some
+                bind value
+                  map-fate-type-to-wit
+                    bind value-type, args.get(1)
+                    bind explicit-width, ''
+                    bind depth, next-depth
+
+          back
+            make wit-type-node.result-kind
+              bind okay-type, ok-maybe
+              bind error-type, err-maybe
+        miss
+          back
+            make wit-type-node.named-kind
+              bind type-name, sanitize-wit-identifier(name)
+    miss
+      back make wit-type-node.s64-kind
+
+task is-unit-fate-type, mark private
+  take value-type, like type
+  like boolean
+
+  sift value-type
+    case unit
+      back true
+    case named
+      take name
+      back or(is-equal(name, 'void'), is-equal(name, 'unit'))
+    miss
+      back false
+
+# ---- Declarative `lace` Templates for WIT Emission ----
+
+lace wit-func-signature-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take entry, like wit-rendered-func
+
+  fork
+    case entry.is-constructor
+      'constructor({{entry.param-list}});'
+      line
+    case entry.is-static
+      fork
+        case entry.has-result
+          '{{entry.name}}: static func({{entry.param-list}}) -> {{entry.result-type}};'
+          line
+        miss
+          '{{entry.name}}: static func({{entry.param-list}});'
+          line
+    miss
+      fork
+        case entry.has-result
+          '{{entry.name}}: func({{entry.param-list}}) -> {{entry.result-type}};'
+          line
+        miss
+          '{{entry.name}}: func({{entry.param-list}});'
+          line
+
+lace wit-block-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take block, like wit-rendered-block
+
+  sift block.kind
+    case 'record'
+      'record {{block.name}} {'
+      line
+      indent
+        walk block.fields
+          take field
+          '{{field.name}}: {{field.rendered-type}},'
+          line
+      '}'
+      line
+    case 'variant'
+      'variant {{block.name}} {'
+      line
+      indent
+        walk block.cases
+          take entry
+          fork
+            case entry.has-payload
+              '{{entry.name}}({{entry.payload-type}}),'
+              line
+            miss
+              '{{entry.name}},'
+              line
+      '}'
+      line
+    case 'enum'
+      'enum {{block.name}} {'
+      line
+      indent
+        walk block.names
+          take item-name
+          '{{item-name}},'
+          line
+      '}'
+      line
+    case 'flags'
+      'flags {{block.name}} {'
+      line
+      indent
+        walk block.names
+          take item-name
+          '{{item-name}},'
+          line
+      '}'
+      line
+    case 'alias'
+      'type {{block.name}} = {{block.alias-target}};'
+      line
+    case 'resource'
+      fork
+        case is-equal(block.methods.length, 0)
+          'resource {{block.name}};'
+          line
+        miss
+          'resource {{block.name}} {'
+          line
+          indent
+            walk block.methods
+              take method-entry
+              lace wit-func-signature-lace
+                bind entry, method-entry
+          '}'
+          line
+    case 'func'
+      walk block.methods
+        take entry
+        lace wit-func-signature-lace
+          bind entry
+    miss
+      ''
+
+lace wit-document-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take package-namespace, like text
+  take package-name, like text
+  take version, like text
+  take interfaces, like list, like wit-rendered-interface
+  take worlds, like list, like wit-rendered-world
+
+  fork
+    case is-present(version)
+      'package {{package-namespace}}:{{package-name}}@{{version}};'
+      line
+    miss
+      'package {{package-namespace}}:{{package-name}};'
+      line
+
+  walk interfaces
+    take iface
+    line
+    'interface {{iface.name}} {'
+    line
+    indent
+      walk iface.blocks
+        take block
+        lace wit-block-lace
+          bind block
+    '}'
+    line
+
+  walk worlds
+    take world-item
+    line
+    'world {{world-item.name}} {'
+    line
+    indent
+      walk world-item.imports
+        take import-path
+        'import {{import-path}};'
+        line
+      walk world-item.exports
+        take export-path
+        'export {{export-path}};'
+        line
+    '}'
+    line
+
+task prepare-rendered-func, mark private
+  take item, like wit-func-node
+  like wit-rendered-func
+
+  flex param-texts, like list, like text
+    make list
+
+  walk item.params
+    take param
+    firm type-text, render-wit-type-node(param.param-type, 0)
+    param-texts.push('{param.name}: {type-text}')
+
+  flex has-result, false
+  flex result-text, ''
+
+  sift item.result-type
+    case some
+      take ret-type
+      save has-result, true
+      save result-text, render-wit-type-node(ret-type, 0)
+    case none
+      save has-result, false
+
+  back
+    make wit-rendered-func
+      bind name, item.name
+      bind param-list, param-texts.join(', ')
+      bind has-result
+      bind result-type, result-text
+      bind is-constructor, item.is-constructor
+      bind is-static, item.is-static
+
+# Render a complete `wit-document` via declarative `lace`.
+task render-wit-document
+  take document, like wit-document
+  like text
+
+  flex pkg-namespace, 'fate'
+  flex pkg-name, 'component'
+  flex pkg-version, '0.1.0'
+
+  sift document.package
+    case some
+      take pkg
+      save pkg-namespace, pkg.namespace
+      save pkg-name, pkg.name
+      save pkg-version, pkg.version
+    case none
+      save pkg-namespace, 'fate'
+
+  flex rendered-interfaces, like list, like wit-rendered-interface
+    make list
+
+  walk document.interfaces
+    take iface
+
+    flex blocks, like list, like wit-rendered-block
+      make list
+
+    walk iface.items
+      take item
+
+      sift item
+        case record-item
+          take rec
+
+          flex fields, like list, like wit-rendered-field
+            make list
+
+          walk rec.fields
+            take field
+
+            fields.push
+              make wit-rendered-field
+                bind name, field.name
+                bind rendered-type, render-wit-type-node(field.field-type, 0)
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'record'
+              bind name, rec.name
+              bind fields
+              bind cases, make list
+              bind names, make list
+              bind alias-target, ''
+              bind methods, make list
+              bind func-entry, make none
+
+        case variant-item
+          take variant-node
+
+          flex cases, like list, like wit-rendered-case
+            make list
+
+          walk variant-node.cases
+            take entry
+
+            flex has-payload, false
+            flex payload-text, ''
+
+            sift entry.payload
+              case some
+                take payload-node
+                save has-payload, true
+                save payload-text, render-wit-type-node(payload-node, 0)
+              case none
+                save has-payload, false
+
+            cases.push
+              make wit-rendered-case
+                bind name, entry.name
+                bind has-payload
+                bind payload-type, payload-text
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'variant'
+              bind name, variant-node.name
+              bind fields, make list
+              bind cases
+              bind names, make list
+              bind alias-target, ''
+              bind methods, make list
+              bind func-entry, make none
+
+        case enum-item
+          take enum-node
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'enum'
+              bind name, enum-node.name
+              bind fields, make list
+              bind cases, make list
+              bind names, enum-node.cases
+              bind alias-target, ''
+              bind methods, make list
+              bind func-entry, make none
+
+        case flags-item
+          take flags-node
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'flags'
+              bind name, flags-node.name
+              bind fields, make list
+              bind cases, make list
+              bind names, flags-node.members
+              bind alias-target, ''
+              bind methods, make list
+              bind func-entry, make none
+
+        case type-alias-item
+          take alias-node
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'alias'
+              bind name, alias-node.name
+              bind fields, make list
+              bind cases, make list
+              bind names, make list
+              bind alias-target, render-wit-type-node(alias-node.target, 0)
+              bind methods, make list
+              bind func-entry, make none
+
+        case resource-item
+          take res-node
+
+          flex methods, like list, like wit-rendered-func
+            make list
+
+          walk res-node.methods
+            take method-item
+            methods.push(prepare-rendered-func(method-item))
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'resource'
+              bind name, res-node.name
+              bind fields, make list
+              bind cases, make list
+              bind names, make list
+              bind alias-target, ''
+              bind methods
+              bind func-entry, make none
+
+        case func-item
+          take func-node
+
+          flex single-func, like list, like wit-rendered-func
+            make list
+
+          single-func.push(prepare-rendered-func(func-node))
+
+          blocks.push
+            make wit-rendered-block
+              bind kind, 'func'
+              bind name, func-node.name
+              bind fields, make list
+              bind cases, make list
+              bind names, make list
+              bind alias-target, ''
+              bind methods, single-func
+              bind func-entry, make none
+
+        case use-item
+          firm use-skipped, 0
+
+    rendered-interfaces.push
+      make wit-rendered-interface
+        bind name, iface.name
+        bind blocks
+
+  flex rendered-worlds, like list, like wit-rendered-world
+    make list
+
+  walk document.worlds
+    take world-node
+
+    flex imports, like list, like text
+      make list
+
+    flex exports, like list, like text
+      make list
+
+    walk world-node.items
+      take world-item
+
+      sift world-item
+        case import-interface
+          take path
+          imports.push(path)
+        case export-interface
+          take path
+          exports.push(path)
+        miss
+          firm other-world-item, 0
+
+    rendered-worlds.push
+      make wit-rendered-world
+        bind name, world-node.name
+        bind imports
+        bind exports
+
+  back
+    lace wit-document-lace
+      bind package-namespace, pkg-namespace
+      bind package-name, pkg-name
+      bind version, pkg-version
+      bind interfaces, rendered-interfaces
+      bind worlds, rendered-worlds
+
+# Extract a rich typed `wit-document` from Fate `list<statement>`,
+# enforce fail-closed `boundary-lead.fate` verification on all
+# exported functions, and emit canonical `.wit` via declarative
+# `lace` under the `fate:<package>@<version>` namespace.
+task emit-wit-component-from-program
+  take program, like list, like statement
+  take package-name, like text
+  take version, like text
+    fall '0.1.0'
+  like wit-component-bundle
+
+  firm clean-package, sanitize-wit-identifier(package-name)
+  firm clean-version, trim(version)
+  firm boundary-leads, classify-boundary-leads(program)
+
+  flex diagnostics, like list, like wit-component-diagnostic
+    make list
+
+  flex export-items, like list, like wit-interface-item-node
+    make list
+
+  flex extra-interfaces, like list, like wit-interface-node
+    make list
+
+  walk program
+    take node
+
+    sift node
+      case record-type
+        take name
+        take params
+        take fields
+        take variants
+        take alias
+        take flags
+        take hold, name is-hold
+
+        firm skip-form
+          or
+            is-hold
+            is-above(params.length, 0)
+
+        case not(skip-form)
+          firm wit-name, sanitize-wit-identifier(name)
+
+          sift alias
+            case some
+              take alias-target
+
+              firm mapped-alias
+                map-fate-type-to-wit
+                  bind value-type, alias-target
+                  bind explicit-width, ''
+                  bind depth, 0
+
+              export-items.push
+                make wit-interface-item-node.type-alias-item
+                  bind value
+                    make wit-type-alias-node
+                      bind name, wit-name
+                      bind target, mapped-alias
+            case none
+              fork
+                case is-above(variants.length, 0)
+                  flex has-payload, false
+
+                  walk variants
+                    take variant-entry
+
+                    case is-above(variant-entry.fields.length, 0)
+                      save has-payload, true
+
+                  fork
+                    case and(flags, not(has-payload))
+                      flex flag-names, like list, like text
+                        make list
+
+                      walk variants
+                        take variant-entry
+                        flag-names.push(sanitize-wit-identifier(variant-entry.name))
+
+                      export-items.push
+                        make wit-interface-item-node.flags-item
+                          bind value
+                            make wit-flags-node
+                              bind name, wit-name
+                              bind members, flag-names
+                    case not(has-payload)
+                      flex enum-names, like list, like text
+                        make list
+
+                      walk variants
+                        take variant-entry
+                        enum-names.push(sanitize-wit-identifier(variant-entry.name))
+
+                      export-items.push
+                        make wit-interface-item-node.enum-item
+                          bind value
+                            make wit-enum-node
+                              bind name, wit-name
+                              bind cases, enum-names
+                    miss
+                      flex variant-cases, like list, like wit-variant-case-node
+                        make list
+
+                      walk variants
+                        take variant-entry
+
+                        flex payload, like maybe, like wit-type-node
+                          make none
+
+                        case is-equal(variant-entry.fields.length, 1)
+                          firm single-field, variant-entry.fields.get(0)
+
+                          save payload
+                            make some
+                              bind value
+                                map-fate-type-to-wit
+                                  bind value-type, single-field.type
+                                  bind explicit-width, single-field.width
+                                  bind depth, 0
+
+                        case is-above(variant-entry.fields.length, 1)
+                          flex tuple-elems, like list, like wit-type-node
+                            make list
+
+                          walk variant-entry.fields
+                            take tuple-field
+
+                            tuple-elems.push
+                              map-fate-type-to-wit
+                                bind value-type, tuple-field.type
+                                bind explicit-width, tuple-field.width
+                                bind depth, 0
+
+                          save payload
+                            make some
+                              bind value
+                                make wit-type-node.tuple-kind
+                                  bind element-types, tuple-elems
+
+                        variant-cases.push
+                          make wit-variant-case-node
+                            bind name, sanitize-wit-identifier(variant-entry.name)
+                            bind payload
+
+                      export-items.push
+                        make wit-interface-item-node.variant-item
+                          bind value
+                            make wit-variant-node
+                              bind name, wit-name
+                              bind cases, variant-cases
+                miss
+                  flex wit-fields, like list, like wit-field-node
+                    make list
+
+                  walk fields
+                    take field
+
+                    case not(field.ghost)
+                      firm mapped-field-type
+                        map-fate-type-to-wit
+                          bind value-type, field.type
+                          bind explicit-width, field.width
+                          bind depth, 0
+
+                      wit-fields.push
+                        make wit-field-node
+                          bind name, sanitize-wit-identifier(field.name)
+                          bind field-type, mapped-field-type
+
+                  export-items.push
+                    make wit-interface-item-node.record-item
+                      bind value
+                        make wit-record-node
+                          bind name, wit-name
+                          bind fields, wit-fields
+
+      case mask
+        take name
+        take tasks
+
+        flex mask-items, like list, like wit-interface-item-node
+          make list
+
+        walk tasks
+          take task-entry
+
+          flex mask-params, like list, like wit-param-node
+            make list
+
+          flex param-index, 0
+
+          walk task-entry.signature.params
+            take declared-param
+
+            sift declared-param.type
+              case some
+                take p-type
+
+                mask-params.push
+                  make wit-param-node
+                    bind name, 'parameter-{param-index}'
+                    bind param-type
+                      map-fate-type-to-wit
+                        bind value-type, p-type
+                        bind explicit-width, ''
+                        bind depth, 0
+              case none
+                firm self-param-skipped, 0
+
+            save param-index, add(param-index, 1)
+
+          flex mask-result, like maybe, like wit-type-node
+            make none
+
+          sift task-entry.signature.result
+            case some
+              take ret-type
+
+              case not(is-unit-fate-type(ret-type))
+                save mask-result
+                  make some
+                    bind value
+                      map-fate-type-to-wit
+                        bind value-type, ret-type
+                        bind explicit-width, ''
+                        bind depth, 0
+            case none
+              firm void-mask-task, 0
+
+          mask-items.push
+            make wit-interface-item-node.func-item
+              bind value
+                make wit-func-node
+                  bind name, sanitize-wit-identifier(task-entry.name)
+                  bind params, mask-params
+                  bind result-type, mask-result
+                  bind is-constructor, false
+                  bind is-static, false
+
+        extra-interfaces.push
+          make wit-interface-node
+            bind name, sanitize-wit-identifier(name)
+            bind items, mask-items
+
+      case function
+        take name
+        take params
+        take result
+        take result-width
+        take generics
+        take private, name is-private
+        take internal, name is-internal
+        take stub, name is-stub
+        take axiom, name is-axiom
+        take theorem, name is-theorem
+        take claim, name is-claim
+        take is-tactic
+        take is-cast
+        take method
+
+        firm is-exported
+          and
+            not(is-private)
+            not(is-internal)
+            not(is-stub)
+            not(is-axiom)
+            not(is-theorem)
+            not(is-claim)
+            not(is-tactic)
+            not(is-cast)
+            not(is-some-method(method))
+            is-equal(generics.length, 0)
+
+        case is-exported
+          case has-non-executable-boundary-lead(boundary-leads, name)
+            diagnostics.push
+              make wit-component-diagnostic
+                bind symbol, name
+                bind code, 'wit-non-executable-lead'
+                bind message, 'exported WIT function "{name}" has a non-executable lead precondition that cannot be enforced at the Wasm Component boundary'
+                bind hint, 'rewrite the lead clause as a runtime-executable predicate or mark the task private'
+
+          flex wit-params, like list, like wit-param-node
+            make list
+
+          walk params
+            take param
+
+            case not(param.ghost)
+              flex param-wit-type, like wit-type-node
+                make wit-type-node.s64-kind
+
+              sift param.type
+                case some
+                  take declared-type
+
+                  save param-wit-type
+                    map-fate-type-to-wit
+                      bind value-type, declared-type
+                      bind explicit-width, param.width
+                      bind depth, 0
+                case none
+                  save param-wit-type, map-width-to-wit-type(param.width)
+
+              wit-params.push
+                make wit-param-node
+                  bind name, sanitize-wit-identifier(param.name)
+                  bind param-type, param-wit-type
+
+          flex wit-result, like maybe, like wit-type-node
+            make none
+
+          sift result
+            case some
+              take declared-result
+
+              case not(is-unit-fate-type(declared-result))
+                save wit-result
+                  make some
+                    bind value
+                      map-fate-type-to-wit
+                        bind value-type, declared-result
+                        bind explicit-width, result-width
+                        bind depth, 0
+            case none
+              firm void-func, 0
+
+          export-items.push
+            make wit-interface-item-node.func-item
+              bind value
+                make wit-func-node
+                  bind name, sanitize-wit-identifier(name)
+                  bind params, wit-params
+                  bind result-type, wit-result
+                  bind is-constructor, false
+                  bind is-static, false
+
+      miss
+        firm other-stmt, 0
+
+  flex interfaces, like list, like wit-interface-node
+    make list
+
+  interfaces.push
+    make wit-interface-node
+      bind name, 'exports'
+      bind items, export-items
+
+  walk extra-interfaces
+    take mask-iface
+    interfaces.push(mask-iface)
+
+  flex world-items, like list, like wit-world-item-node
+    make list
+
+  firm version-suffix
+    fork
+      case is-present(clean-version)
+        '@{clean-version}'
+      miss
+        ''
+
+  walk interfaces
+    take iface
+
+    world-items.push
+      make wit-world-item-node.export-interface
+        bind path, 'fate:{clean-package}/{iface.name}{version-suffix}'
+
+  flex worlds, like list, like wit-world-node
+    make list
+
+  worlds.push
+    make wit-world-node
+      bind name, clean-package
+      bind items, world-items
+
+  firm pkg-header
+    make wit-package-header
+      bind namespace, 'fate'
+      bind name, clean-package
+      bind version, clean-version
+
+  firm document
+    make wit-document
+      bind ok, is-equal(diagnostics.length, 0)
+      bind package
+        make some
+          bind value, pkg-header
+      bind interfaces
+      bind worlds
+      bind top-uses, make list
+      bind problems, make list
+
+  case is-above(diagnostics.length, 0)
+    back
+      make wit-component-bundle
+        bind ok, false
+        bind package-namespace, 'fate'
+        bind package-name, clean-package
+        bind version, clean-version
+        bind document
+        bind wit-source, ''
+        bind diagnostics
+
+  firm rendered, render-wit-document(document)
+
+  back
+    make wit-component-bundle
+      bind ok, true
+      bind package-namespace, 'fate'
+      bind package-name, clean-package
+      bind version, clean-version
+      bind document
+      bind wit-source, rendered
+      bind diagnostics
+
+# ---- Fail-Closed WIT Allow-List Validation & Fate Bindings ----
+
+# Validate that every world import in `document` is explicitly
+# authorized by `allowed-interfaces`, failing closed otherwise.
+task validate-wit-allow-list
+  take document, like wit-document
+  take allowed-interfaces, like list, like text
+  like list, like wit-component-diagnostic
+
+  flex allow-map
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk allowed-interfaces
+    take entry
+    allow-map.set(trim(entry), true)
+
+  flex diagnostics, like list, like wit-component-diagnostic
+    make list
+
+  walk document.worlds
+    take world-node
+
+    walk world-node.items
+      take item
+
+      sift item
+        case import-interface
+          take path
+
+          case not(allow-map.has(path))
+            diagnostics.push
+              make wit-component-diagnostic
+                bind symbol, path
+                bind code, 'wit-disallowed-import'
+                bind message, 'world "{world-node.name}" imports interface "{path}" which is not in the host allow-list'
+                bind hint, 'add "{path}" to allowed-interfaces or remove the unauthorized import'
+        miss
+          firm not-iface-import, 0
+
+  back diagnostics
+
+task map-wit-type-to-fate-text, mark private
+  # roam-reason: maps finite WIT type AST to Fate type text with depth bound 64
+  mark roam
+  take value-type, like wit-type-node
+  take depth, like number
+  like text
+
+  case is-above(depth, 64)
+    back 'number'
+
+  firm next-depth, add(depth, 1)
+
+  sift value-type
+    case bool-kind
+      back 'boolean'
+    case u8-kind
+      back 'u8'
+    case u16-kind
+      back 'u16'
+    case u32-kind
+      back 'u32'
+    case u64-kind
+      back 'u64'
+    case s8-kind
+      back 'i8'
+    case s16-kind
+      back 'i16'
+    case s32-kind
+      back 'i32'
+    case s64-kind
+      back 'i64'
+    case f32-kind
+      back 'float'
+    case f64-kind
+      back 'float'
+    case char-kind
+      back 'rune'
+    case string-kind
+      back 'text'
+    case list-kind
+      take element-type
+
+      sift element-type
+        case u8-kind
+          back 'bytes'
+        miss
+          firm inner, map-wit-type-to-fate-text(element-type, next-depth)
+          back 'list {inner}'
+    case option-kind
+      take inner-type
+      firm inner, map-wit-type-to-fate-text(inner-type, next-depth)
+      back 'maybe {inner}'
+    case result-kind
+      take okay-type
+      take error-type
+
+      flex ok-text, 'void'
+
+      sift okay-type
+        case some
+          take ok-node
+          save ok-text, map-wit-type-to-fate-text(ok-node, next-depth)
+        case none
+          save ok-text, 'void'
+
+      flex err-text, 'text'
+
+      sift error-type
+        case some
+          take err-node
+          save err-text, map-wit-type-to-fate-text(err-node, next-depth)
+        case none
+          save err-text, 'text'
+
+      back 'result {ok-text}, {err-text}'
+    case tuple-kind
+      back 'list number'
+    case own-kind
+      take resource-name
+      back sanitize-fate-identifier(resource-name)
+    case borrow-kind
+      take resource-name
+      back sanitize-fate-identifier(resource-name)
+    case named-kind
+      take type-name
+      back sanitize-fate-identifier(type-name)
+
+lace wit-fate-bindings-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take module-name, like text
+  take type-decls, like list, like fate-bound-type-decl
+  take masks, like list, like fate-bound-mask
+  take functions, like list, like fate-bound-func
+
+  '# Auto-generated Fate component bindings for {{module-name}}.'
+  line
+  'mark stable'
+  line
+  line
+  'load @fate/base/bytes'
+  line
+  indent
+    'find bytes'
+    line
+  line
+  'load @fate/base/list'
+  line
+  indent
+    'find list'
+    line
+  line
+  'load @fate/base/maybe'
+  line
+  indent
+    'find maybe'
+    line
+  line
+  'load @fate/base/result'
+  line
+  indent
+    'find result'
+    line
+
+  walk type-decls
+    take decl
+    line
+    sift decl.kind
+      case 'record'
+        'form {{decl.name}}'
+        line
+        indent
+          walk decl.fields
+            take field
+            'link {{field.name}}, like {{field.fate-type}}'
+            line
+      case 'variant'
+        'form {{decl.name}}'
+        line
+        indent
+          walk decl.cases
+            take entry
+            'case {{entry.name}}'
+            line
+            case entry.has-payload
+              indent
+                'link value, like {{entry.payload-type}}'
+                line
+      case 'enum'
+        'form {{decl.name}}'
+        line
+        indent
+          walk decl.names
+            take item-name
+            'case {{item-name}}'
+            line
+      case 'flags'
+        'form {{decl.name}}, mark flags'
+        line
+        indent
+          walk decl.names
+            take item-name
+            'case {{item-name}}'
+            line
+      case 'resource'
+        'form {{decl.name}}, mark sole'
+        line
+        indent
+          'link handle, like u32'
+          line
+      case 'alias'
+        'form {{decl.name}}'
+        line
+        indent
+          'link value, like {{decl.alias-type}}'
+          line
+      miss
+        ''
+
+  walk masks
+    take mask-decl
+    line
+    'mask {{mask-decl.name}}'
+    line
+    indent
+      walk mask-decl.functions
+        take func-decl
+        'task {{func-decl.fate-name}}'
+        line
+        indent
+          walk func-decl.params
+            take param
+            'take {{param.name}}, like {{param.fate-type}}'
+            line
+          case func-decl.has-result
+            'like {{func-decl.result-type}}'
+            line
+          'need {{func-decl.capability}}'
+          line
+
+  walk functions
+    take func-decl
+    line
+    'bind {{func-decl.fate-name}}'
+    line
+    indent
+      'name \'{{func-decl.wit-symbol}}\''
+      line
+      walk func-decl.params
+        take param
+        'take {{param.name}}, like {{param.fate-type}}'
+        line
+      case func-decl.has-result
+        'like {{func-decl.result-type}}'
+        line
+      'need {{func-decl.capability}}'
+      line
+
+# Parse `.wit` source via `@fate/grammar/text/wit/read`, validate
+# imports against `options.allowed-interfaces`, and emit typed
+# Fate `form`, `mask`, and `bind` stubs with explicit `need`
+# capability annotations via declarative `lace`.
+task generate-fate-bindings-from-wit
+  take wit-source, like text
+  take options, like wit-bind-options
+  like wit-bind-result
+
+  firm parsed, parse-wit-document(wit-source)
+  flex diagnostics, like list, like wit-component-diagnostic
+    make list
+
+  case not(parsed.ok)
+    walk parsed.problems
+      take problem
+
+      diagnostics.push
+        make wit-component-diagnostic
+          bind symbol, options.module-name
+          bind code, problem.code
+          bind message, problem.message
+          bind hint, problem.hint
+
+    back
+      make wit-bind-result
+        bind ok, false
+        bind fate-source, ''
+        bind bound-interfaces, make list
+        bind bound-types, make list
+        bind bound-functions, make list
+        bind diagnostics
+
+  case options.enforce-allow-list
+    firm allow-errors
+      validate-wit-allow-list(parsed, options.allowed-interfaces)
+
+    walk allow-errors
+      take err
+      diagnostics.push(err)
+
+    case is-above(diagnostics.length, 0)
+      back
+        make wit-bind-result
+          bind ok, false
+          bind fate-source, ''
+          bind bound-interfaces, make list
+          bind bound-types, make list
+          bind bound-functions, make list
+          bind diagnostics
+
+  flex bound-interfaces, like list, like text
+    make list
+
+  flex bound-types, like list, like text
+    make list
+
+  flex bound-functions, like list, like text
+    make list
+
+  flex type-decls, like list, like fate-bound-type-decl
+    make list
+
+  flex masks, like list, like fate-bound-mask
+    make list
+
+  flex functions, like list, like fate-bound-func
+    make list
+
+  walk parsed.interfaces
+    take iface
+
+    bound-interfaces.push(iface.name)
+
+    flex iface-funcs, like list, like fate-bound-func
+      make list
+
+    walk iface.items
+      take item
+
+      sift item
+        case record-item
+          take rec
+
+          firm fate-name, sanitize-fate-identifier(rec.name)
+          bound-types.push(fate-name)
+
+          flex fields, like list, like fate-bound-field
+            make list
+
+          walk rec.fields
+            take field
+
+            fields.push
+              make fate-bound-field
+                bind name, sanitize-fate-identifier(field.name)
+                bind fate-type, map-wit-type-to-fate-text(field.field-type, 0)
+
+          type-decls.push
+            make fate-bound-type-decl
+              bind kind, 'record'
+              bind name, fate-name
+              bind fields
+              bind cases, make list
+              bind names, make list
+              bind alias-type, ''
+
+        case variant-item
+          take variant-node
+
+          firm fate-name, sanitize-fate-identifier(variant-node.name)
+          bound-types.push(fate-name)
+
+          flex cases, like list, like fate-bound-variant-case
+            make list
+
+          walk variant-node.cases
+            take entry
+
+            flex has-payload, false
+            flex payload-text, ''
+
+            sift entry.payload
+              case some
+                take payload-node
+                save has-payload, true
+                save payload-text, map-wit-type-to-fate-text(payload-node, 0)
+              case none
+                save has-payload, false
+
+            cases.push
+              make fate-bound-variant-case
+                bind name, sanitize-fate-identifier(entry.name)
+                bind has-payload
+                bind payload-type, payload-text
+
+          type-decls.push
+            make fate-bound-type-decl
+              bind kind, 'variant'
+              bind name, fate-name
+              bind fields, make list
+              bind cases
+              bind names, make list
+              bind alias-type, ''
+
+        case enum-item
+          take enum-node
+
+          firm fate-name, sanitize-fate-identifier(enum-node.name)
+          bound-types.push(fate-name)
+
+          flex enum-names, like list, like text
+            make list
+
+          walk enum-node.cases
+            take case-name
+            enum-names.push(sanitize-fate-identifier(case-name))
+
+          type-decls.push
+            make fate-bound-type-decl
+              bind kind, 'enum'
+              bind name, fate-name
+              bind fields, make list
+              bind cases, make list
+              bind names, enum-names
+              bind alias-type, ''
+
+        case flags-item
+          take flags-node
+
+          firm fate-name, sanitize-fate-identifier(flags-node.name)
+          bound-types.push(fate-name)
+
+          flex flag-names, like list, like text
+            make list
+
+          walk flags-node.members
+            take member-name
+            flag-names.push(sanitize-fate-identifier(member-name))
+
+          type-decls.push
+            make fate-bound-type-decl
+              bind kind, 'flags'
+              bind name, fate-name
+              bind fields, make list
+              bind cases, make list
+              bind names, flag-names
+              bind alias-type, ''
+
+        case resource-item
+          take res-node
+
+          firm fate-name, sanitize-fate-identifier(res-node.name)
+          bound-types.push(fate-name)
+
+          type-decls.push
+            make fate-bound-type-decl
+              bind kind, 'resource'
+              bind name, fate-name
+              bind fields, make list
+              bind cases, make list
+              bind names, make list
+              bind alias-type, ''
+
+        case type-alias-item
+          take alias-node
+
+          firm fate-name, sanitize-fate-identifier(alias-node.name)
+          bound-types.push(fate-name)
+
+          type-decls.push
+            make fate-bound-type-decl
+              bind kind, 'alias'
+              bind name, fate-name
+              bind fields, make list
+              bind cases, make list
+              bind names, make list
+              bind alias-type, map-wit-type-to-fate-text(alias-node.target, 0)
+
+        case func-item
+          take func-node
+
+          firm fate-func-name, sanitize-fate-identifier(func-node.name)
+          bound-functions.push(fate-func-name)
+
+          flex bound-params, like list, like fate-bound-param
+            make list
+
+          walk func-node.params
+            take param
+
+            bound-params.push
+              make fate-bound-param
+                bind name, sanitize-fate-identifier(param.name)
+                bind fate-type, map-wit-type-to-fate-text(param.param-type, 0)
+
+          flex has-result, false
+          flex result-text, ''
+
+          sift func-node.result-type
+            case some
+              take ret-node
+              save has-result, true
+              save result-text, map-wit-type-to-fate-text(ret-node, 0)
+            case none
+              save has-result, false
+
+          firm bound-entry
+            make fate-bound-func
+              bind fate-name, fate-func-name
+              bind wit-symbol, '{iface.name}#{func-node.name}'
+              bind params, bound-params
+              bind has-result
+              bind result-type, result-text
+              bind capability, options.required-capability
+
+          iface-funcs.push(bound-entry)
+          functions.push(bound-entry)
+
+        case use-item
+          firm use-entry-ok, 0
+
+    case is-above(iface-funcs.length, 0)
+      masks.push
+        make fate-bound-mask
+          bind name, sanitize-fate-identifier(iface.name)
+          bind functions, iface-funcs
+
+  firm fate-source
+    lace wit-fate-bindings-lace
+      bind module-name, options.module-name
+      bind type-decls
+      bind masks
+      bind functions
+
+  back
+    make wit-bind-result
+      bind ok, true
+      bind fate-source
+      bind bound-interfaces
+      bind bound-types
+      bind bound-functions
+      bind diagnostics
+
+# ---- Canonical ABI Layout & Flattening Planner ----
+
+task abi-align-up, mark private
+  take offset, like number
+  take alignment, like number
+  like number
+
+  case is-maximum(alignment, 1)
+    back offset
+
+  firm remainder, modulo(offset, alignment)
+
+  case is-equal(remainder, 0)
+    back offset
+
+  back add(offset, subtract(alignment, remainder))
+
+task abi-max, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task discriminant-byte-width
+  take case-count, like number
+  like number
+
+  case is-maximum(case-count, 256)
+    back 1
+  case is-maximum(case-count, 65536)
+    back 2
+
+  back 4
+
+task core-type-label
+  take core-type, like canonical-abi-core-type
+  like text
+
+  sift core-type
+    case core-i32
+      back 'i32'
+    case core-i64
+      back 'i64'
+    case core-f32
+      back 'f32'
+    case core-f64
+      back 'f64'
+
+task join-core-type, mark private
+  take left, like canonical-abi-core-type
+  take right, like canonical-abi-core-type
+  like canonical-abi-core-type
+
+  firm left-name, core-type-label(left)
+  firm right-name, core-type-label(right)
+
+  case is-equal(left-name, right-name)
+    back left
+
+  case
+    or
+      and(is-equal(left-name, 'i32'), is-equal(right-name, 'f32'))
+      and(is-equal(left-name, 'f32'), is-equal(right-name, 'i32'))
+
+    back make canonical-abi-core-type.core-i32
+
+  back make canonical-abi-core-type.core-i64
+
+task join-flat-type-lists, mark private
+  take current, like list, like canonical-abi-core-type
+  take incoming, like list, like canonical-abi-core-type
+  like list, like canonical-abi-core-type
+
+  flex merged, like list, like canonical-abi-core-type
+    make list
+
+  firm total, abi-max(current.length, incoming.length)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm has-left, is-below(index, current.length)
+    firm has-right, is-below(index, incoming.length)
+
+    fork
+      case and(has-left, has-right)
+        merged.push(join-core-type(current.get(index), incoming.get(index)))
+      case has-left
+        merged.push(current.get(index))
+      miss
+        merged.push(incoming.get(index))
+
+    save index, add(index, 1)
+
+  back merged
+
+# Index named WIT type declarations inside a `wit-document` for
+# Canonical ABI layout resolution.
+task index-wit-type-definitions
+  take document, like wit-document
+  like hash
+    like text
+    like wit-interface-item-node
+
+  flex defs
+    like hash
+      like text
+      like wit-interface-item-node
+    make hash
+
+  walk document.interfaces
+    take iface
+
+    walk iface.items
+      take item
+
+      sift item
+        case record-item
+          take rec
+          defs.set(rec.name, item)
+        case variant-item
+          take var
+          defs.set(var.name, item)
+        case enum-item
+          take en
+          defs.set(en.name, item)
+        case flags-item
+          take fl
+          defs.set(fl.name, item)
+        case type-alias-item
+          take al
+          defs.set(al.name, item)
+        miss
+          firm non-type-item, 0
+
+  back defs
+
+task make-scalar-layout, mark private
+  take byte-size, like number
+  take alignment, like number
+  take flat-type, like canonical-abi-core-type
+  like canonical-abi-layout
+
+  flex flat-types, like list, like canonical-abi-core-type
+    make list
+
+  flat-types.push(flat-type)
+
+  back
+    make canonical-abi-layout
+      bind byte-size
+      bind alignment
+      bind discriminant-bytes, 0
+      bind payload-offset, 0
+      bind flat-types
+      bind uses-memory, false
+
+# Compute exact Canonical ABI byte size, alignment, discriminant
+# width, payload offset, and flattened core types for `value-type`.
+task compute-canonical-abi-layout
+  # roam-reason: walks finite WIT type graph with explicit depth bound 64
+  mark roam
+  take value-type, like wit-type-node
+  take type-defs
+    like hash
+      like text
+      like wit-interface-item-node
+  take depth, like number
+    fall 0
+  like canonical-abi-layout
+
+  case is-above(depth, 64)
+    back
+      make-scalar-layout
+        bind byte-size, 4
+        bind alignment, 4
+        bind flat-type, make canonical-abi-core-type.core-i32
+
+  firm next-depth, add(depth, 1)
+
+  sift value-type
+    case bool-kind
+      back
+        make-scalar-layout
+          bind byte-size, 1
+          bind alignment, 1
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case u8-kind
+      back
+        make-scalar-layout
+          bind byte-size, 1
+          bind alignment, 1
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case s8-kind
+      back
+        make-scalar-layout
+          bind byte-size, 1
+          bind alignment, 1
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case u16-kind
+      back
+        make-scalar-layout
+          bind byte-size, 2
+          bind alignment, 2
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case s16-kind
+      back
+        make-scalar-layout
+          bind byte-size, 2
+          bind alignment, 2
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case u32-kind
+      back
+        make-scalar-layout
+          bind byte-size, 4
+          bind alignment, 4
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case s32-kind
+      back
+        make-scalar-layout
+          bind byte-size, 4
+          bind alignment, 4
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case char-kind
+      back
+        make-scalar-layout
+          bind byte-size, 4
+          bind alignment, 4
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case u64-kind
+      back
+        make-scalar-layout
+          bind byte-size, 8
+          bind alignment, 8
+          bind flat-type, make canonical-abi-core-type.core-i64
+    case s64-kind
+      back
+        make-scalar-layout
+          bind byte-size, 8
+          bind alignment, 8
+          bind flat-type, make canonical-abi-core-type.core-i64
+    case f32-kind
+      back
+        make-scalar-layout
+          bind byte-size, 4
+          bind alignment, 4
+          bind flat-type, make canonical-abi-core-type.core-f32
+    case f64-kind
+      back
+        make-scalar-layout
+          bind byte-size, 8
+          bind alignment, 8
+          bind flat-type, make canonical-abi-core-type.core-f64
+    case own-kind
+      back
+        make-scalar-layout
+          bind byte-size, 4
+          bind alignment, 4
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case borrow-kind
+      back
+        make-scalar-layout
+          bind byte-size, 4
+          bind alignment, 4
+          bind flat-type, make canonical-abi-core-type.core-i32
+    case string-kind
+      flex flat-pair, like list, like canonical-abi-core-type
+        make list
+
+      flat-pair.push(make canonical-abi-core-type.core-i32)
+      flat-pair.push(make canonical-abi-core-type.core-i32)
+
+      back
+        make canonical-abi-layout
+          bind byte-size, 8
+          bind alignment, 4
+          bind discriminant-bytes, 0
+          bind payload-offset, 0
+          bind flat-types, flat-pair
+          bind uses-memory, true
+    case list-kind
+      flex flat-pair, like list, like canonical-abi-core-type
+        make list
+
+      flat-pair.push(make canonical-abi-core-type.core-i32)
+      flat-pair.push(make canonical-abi-core-type.core-i32)
+
+      back
+        make canonical-abi-layout
+          bind byte-size, 8
+          bind alignment, 4
+          bind discriminant-bytes, 0
+          bind payload-offset, 0
+          bind flat-types, flat-pair
+          bind uses-memory, true
+    case option-kind
+      take inner-type
+
+      firm inner
+        compute-canonical-abi-layout
+          bind value-type, inner-type
+          bind type-defs
+          bind depth, next-depth
+
+      firm align, abi-max(1, inner.alignment)
+      firm payload-off, abi-align-up(1, inner.alignment)
+      firm total-size, abi-align-up(add(payload-off, inner.byte-size), align)
+
+      flex flat-types, like list, like canonical-abi-core-type
+        make list
+
+      flat-types.push(make canonical-abi-core-type.core-i32)
+
+      walk inner.flat-types
+        take elem
+        flat-types.push(elem)
+
+      back
+        make canonical-abi-layout
+          bind byte-size, total-size
+          bind alignment, align
+          bind discriminant-bytes, 1
+          bind payload-offset, payload-off
+          bind flat-types
+          bind uses-memory, inner.uses-memory
+    case result-kind
+      take okay-type
+      take error-type
+
+      flex max-payload-size, 0
+      flex max-payload-align, 1
+      flex payload-flat, like list, like canonical-abi-core-type
+        make list
+      flex uses-mem, false
+
+      sift okay-type
+        case some
+          take ok-node
+
+          firm ok-layout
+            compute-canonical-abi-layout
+              bind value-type, ok-node
+              bind type-defs
+              bind depth, next-depth
+
+          save max-payload-size, abi-max(max-payload-size, ok-layout.byte-size)
+          save max-payload-align, abi-max(max-payload-align, ok-layout.alignment)
+          save payload-flat, join-flat-type-lists(payload-flat, ok-layout.flat-types)
+          save uses-mem, or(uses-mem, ok-layout.uses-memory)
+        case none
+          firm empty-ok, 0
+
+      sift error-type
+        case some
+          take err-node
+
+          firm err-layout
+            compute-canonical-abi-layout
+              bind value-type, err-node
+              bind type-defs
+              bind depth, next-depth
+
+          save max-payload-size, abi-max(max-payload-size, err-layout.byte-size)
+          save max-payload-align, abi-max(max-payload-align, err-layout.alignment)
+          save payload-flat, join-flat-type-lists(payload-flat, err-layout.flat-types)
+          save uses-mem, or(uses-mem, err-layout.uses-memory)
+        case none
+          firm empty-err, 0
+
+      firm align, abi-max(1, max-payload-align)
+      firm payload-off, abi-align-up(1, max-payload-align)
+      firm total-size, abi-align-up(add(payload-off, max-payload-size), align)
+
+      flex flat-types, like list, like canonical-abi-core-type
+        make list
+
+      flat-types.push(make canonical-abi-core-type.core-i32)
+
+      walk payload-flat
+        take elem
+        flat-types.push(elem)
+
+      back
+        make canonical-abi-layout
+          bind byte-size, total-size
+          bind alignment, align
+          bind discriminant-bytes, 1
+          bind payload-offset, payload-off
+          bind flat-types
+          bind uses-memory, uses-mem
+    case tuple-kind
+      take element-types
+
+      flex cursor, 0
+      flex max-align, 1
+      flex flat-types, like list, like canonical-abi-core-type
+        make list
+      flex uses-mem, false
+
+      walk element-types
+        take elem
+
+        firm elem-layout
+          compute-canonical-abi-layout
+            bind value-type, elem
+            bind type-defs
+            bind depth, next-depth
+
+        save cursor, abi-align-up(cursor, elem-layout.alignment)
+        save cursor, add(cursor, elem-layout.byte-size)
+        save max-align, abi-max(max-align, elem-layout.alignment)
+        save uses-mem, or(uses-mem, elem-layout.uses-memory)
+
+        walk elem-layout.flat-types
+          take ft
+          flat-types.push(ft)
+
+      firm total-size, abi-align-up(cursor, max-align)
+
+      back
+        make canonical-abi-layout
+          bind byte-size, total-size
+          bind alignment, max-align
+          bind discriminant-bytes, 0
+          bind payload-offset, 0
+          bind flat-types
+          bind uses-memory, uses-mem
+    case named-kind
+      take type-name
+
+      case not(type-defs.has(type-name))
+        back
+          make-scalar-layout
+            bind byte-size, 4
+            bind alignment, 4
+            bind flat-type, make canonical-abi-core-type.core-i32
+
+      firm def, type-defs.get(type-name)
+
+      sift def
+        case type-alias-item
+          take alias-node
+
+          back
+            compute-canonical-abi-layout
+              bind value-type, alias-node.target
+              bind type-defs
+              bind depth, next-depth
+        case record-item
+          take rec-node
+
+          flex cursor, 0
+          flex max-align, 1
+          flex flat-types, like list, like canonical-abi-core-type
+            make list
+          flex uses-mem, false
+
+          walk rec-node.fields
+            take field
+
+            firm field-layout
+              compute-canonical-abi-layout
+                bind value-type, field.field-type
+                bind type-defs
+                bind depth, next-depth
+
+            save cursor, abi-align-up(cursor, field-layout.alignment)
+            save cursor, add(cursor, field-layout.byte-size)
+            save max-align, abi-max(max-align, field-layout.alignment)
+            save uses-mem, or(uses-mem, field-layout.uses-memory)
+
+            walk field-layout.flat-types
+              take ft
+              flat-types.push(ft)
+
+          firm total-size, abi-align-up(cursor, max-align)
+
+          back
+            make canonical-abi-layout
+              bind byte-size, total-size
+              bind alignment, max-align
+              bind discriminant-bytes, 0
+              bind payload-offset, 0
+              bind flat-types
+              bind uses-memory, uses-mem
+        case enum-item
+          take enum-node
+
+          firm disc, discriminant-byte-width(enum-node.cases.length)
+
+          flex flat-types, like list, like canonical-abi-core-type
+            make list
+
+          flat-types.push(make canonical-abi-core-type.core-i32)
+
+          back
+            make canonical-abi-layout
+              bind byte-size, disc
+              bind alignment, disc
+              bind discriminant-bytes, disc
+              bind payload-offset, disc
+              bind flat-types
+              bind uses-memory, false
+        case flags-item
+          take flags-node
+
+          firm count, flags-node.members.length
+          flex byte-size, 4
+          flex align, 4
+          flex word-count, 1
+
+          fork
+            case is-maximum(count, 8)
+              save byte-size, 1
+              save align, 1
+            case is-maximum(count, 16)
+              save byte-size, 2
+              save align, 2
+            case is-maximum(count, 32)
+              save byte-size, 4
+              save align, 4
+            miss
+              save word-count, divide(add(count, 31), 32)
+              save byte-size, multiply(word-count, 4)
+              save align, 4
+
+          flex flat-types, like list, like canonical-abi-core-type
+            make list
+
+          flex idx, 0
+
+          walk case, is-below(idx, word-count)
+            flat-types.push(make canonical-abi-core-type.core-i32)
+            save idx, add(idx, 1)
+
+          back
+            make canonical-abi-layout
+              bind byte-size
+              bind alignment, align
+              bind discriminant-bytes, 0
+              bind payload-offset, 0
+              bind flat-types
+              bind uses-memory, false
+        case variant-item
+          take var-node
+
+          firm disc, discriminant-byte-width(var-node.cases.length)
+          flex max-payload-size, 0
+          flex max-payload-align, 1
+          flex payload-flat, like list, like canonical-abi-core-type
+            make list
+          flex uses-mem, false
+
+          walk var-node.cases
+            take entry
+
+            sift entry.payload
+              case some
+                take payload-node
+
+                firm payload-layout
+                  compute-canonical-abi-layout
+                    bind value-type, payload-node
+                    bind type-defs
+                    bind depth, next-depth
+
+                save max-payload-size, abi-max(max-payload-size, payload-layout.byte-size)
+                save max-payload-align, abi-max(max-payload-align, payload-layout.alignment)
+                save payload-flat, join-flat-type-lists(payload-flat, payload-layout.flat-types)
+                save uses-mem, or(uses-mem, payload-layout.uses-memory)
+              case none
+                firm unit-variant-case, 0
+
+          firm align, abi-max(disc, max-payload-align)
+          firm payload-off, abi-align-up(disc, max-payload-align)
+          firm total-size, abi-align-up(add(payload-off, max-payload-size), align)
+
+          flex flat-types, like list, like canonical-abi-core-type
+            make list
+
+          flat-types.push(make canonical-abi-core-type.core-i32)
+
+          walk payload-flat
+            take ft
+            flat-types.push(ft)
+
+          back
+            make canonical-abi-layout
+              bind byte-size, total-size
+              bind alignment, align
+              bind discriminant-bytes, disc
+              bind payload-offset, payload-off
+              bind flat-types
+              bind uses-memory, uses-mem
+        miss
+          back
+            make-scalar-layout
+              bind byte-size, 4
+              bind alignment, 4
+              bind flat-type, make canonical-abi-core-type.core-i32
+
+lace canonical-abi-adapter-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take func-name, like text
+  take core-params-signature, like text
+  take core-result-signature, like text
+  take spills-params, like boolean
+  take spills-result, like boolean
+  take needs-realloc, like boolean
+  take needs-post-return, like boolean
+  take post-return-symbol, like text
+  take lift-lines, like list, like canonical-abi-adapter-line
+
+  ';; Canonical ABI adapter for {{func-name}}'
+  line
+  case needs-realloc
+    '(import "env" "cabi_realloc" (func $cabi_realloc (param i32 i32 i32 i32) (result i32)))'
+    line
+  '(func (export "{{func-name}}") {{core-params-signature}}{{core-result-signature}}'
+  line
+  indent
+    case spills-params
+      ';; flat params > 16: load spilled parameter frame from linear memory pointer'
+      line
+    walk lift-lines
+      take item
+      ';; lift {{item.kind}} parameter {{item.name}} ({{item.core-signature}})'
+      line
+    case spills-result
+      ';; flat results > 1: store lowered result into retptr linear memory slot'
+      line
+    '(call ${{func-name}}_inner)'
+    line
+  ')'
+  line
+  case needs-post-return
+    '(func (export "{{post-return-symbol}}") (param $retptr i32)'
+    line
+    indent
+      ';; release linear-memory allocations returned by {{func-name}}'
+      line
+      '(nop)'
+      line
+    ')'
+    line
+
+# Plan Canonical ABI flattening, `retptr` / parameter-pointer
+# spilling, UTF-8 / list `(ptr, len)` lifting/lowering,
+# `cabi_realloc`, `cabi_post_<name>`, and declarative `lace`
+# adapter emission for one WIT function.
+task plan-canonical-abi-function
+  take func, like wit-func-node
+  take type-defs
+    like hash
+      like text
+      like wit-interface-item-node
+  like canonical-abi-function-plan
+
+  flex param-plans, like list, like canonical-abi-param-plan
+    make list
+
+  flex raw-flat-params, like list, like canonical-abi-core-type
+    make list
+
+  flex lift-lines, like list, like canonical-abi-adapter-line
+    make list
+
+  flex needs-realloc, false
+
+  walk func.params
+    take param
+
+    firm layout
+      compute-canonical-abi-layout
+        bind value-type, param.param-type
+        bind type-defs
+        bind depth, 0
+
+    flex is-utf8-pair, false
+    flex is-list-pair, false
+
+    sift param.param-type
+      case string-kind
+        save is-utf8-pair, true
+      case list-kind
+        save is-list-pair, true
+      miss
+        save is-utf8-pair, false
+
+    case layout.uses-memory
+      save needs-realloc, true
+
+    flex core-labels, like list, like text
+      make list
+
+    walk layout.flat-types
+      take ft
+      raw-flat-params.push(ft)
+      core-labels.push(core-type-label(ft))
+
+    firm lift-kind
+      fork
+        case is-utf8-pair
+          'utf8-pair'
+        case is-list-pair
+          'list-pair'
+        miss
+          'flat'
+
+    lift-lines.push
+      make canonical-abi-adapter-line
+        bind name, param.name
+        bind kind, lift-kind
+        bind core-signature, core-labels.join(', ')
+
+    param-plans.push
+      make canonical-abi-param-plan
+        bind name, param.name
+        bind rendered-wit-type, render-wit-type-node(param.param-type, 0)
+        bind flat-types, layout.flat-types
+        bind uses-utf8-pair, is-utf8-pair
+        bind uses-list-pair, is-list-pair
+        bind byte-size, layout.byte-size
+        bind alignment, layout.alignment
+
+  firm spills-params, is-above(raw-flat-params.length, canonical-abi-max-flat-params)
+
+  flex effective-flat-params, like list, like canonical-abi-core-type
+    make list
+
+  fork
+    case spills-params
+      save needs-realloc, true
+      effective-flat-params.push(make canonical-abi-core-type.core-i32)
+    miss
+      walk raw-flat-params
+        take ft
+        effective-flat-params.push(ft)
+
+  flex raw-flat-results, like list, like canonical-abi-core-type
+    make list
+
+  flex result-uses-memory, false
+
+  sift func.result-type
+    case some
+      take ret-type
+
+      firm ret-layout
+        compute-canonical-abi-layout
+          bind value-type, ret-type
+          bind type-defs
+          bind depth, 0
+
+      save result-uses-memory, ret-layout.uses-memory
+
+      walk ret-layout.flat-types
+        take ft
+        raw-flat-results.push(ft)
+    case none
+      save result-uses-memory, false
+
+  firm spills-result, is-above(raw-flat-results.length, canonical-abi-max-flat-results)
+
+  flex effective-flat-results, like list, like canonical-abi-core-type
+    make list
+
+  fork
+    case spills-result
+      save needs-realloc, true
+      effective-flat-params.push(make canonical-abi-core-type.core-i32)
+    miss
+      walk raw-flat-results
+        take ft
+        effective-flat-results.push(ft)
+
+  firm needs-post-return, or(result-uses-memory, spills-result)
+
+  firm post-return-symbol
+    fork
+      case needs-post-return
+        'cabi_post_{func.name}'
+      miss
+        ''
+
+  flex core-param-parts, like list, like text
+    make list
+
+  walk effective-flat-params
+    take ft
+    core-param-parts.push('(param {core-type-label(ft)})')
+
+  flex core-result-sig, ''
+
+  case is-above(effective-flat-results.length, 0)
+    firm first-ret, core-type-label(effective-flat-results.get(0))
+    save core-result-sig, ' (result {first-ret})'
+
+  firm adapter-source
+    lace canonical-abi-adapter-lace
+      bind func-name, func.name
+      bind core-params-signature, core-param-parts.join(' ')
+      bind core-result-signature, core-result-sig
+      bind spills-params
+      bind spills-result
+      bind needs-realloc
+      bind needs-post-return
+      bind post-return-symbol
+      bind lift-lines
+
+  back
+    make canonical-abi-function-plan
+      bind name, func.name
+      bind params, param-plans
+      bind flat-param-types, effective-flat-params
+      bind spills-params-to-memory, spills-params
+      bind flat-result-types, effective-flat-results
+      bind spills-result-to-retptr, spills-result
+      bind needs-cabi-realloc, needs-realloc
+      bind needs-post-return
+      bind post-return-symbol
+      bind max-flat-params, canonical-abi-max-flat-params
+      bind max-flat-results, canonical-abi-max-flat-results
+      bind adapter-source

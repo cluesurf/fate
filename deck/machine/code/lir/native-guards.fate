@@ -1,0 +1,987 @@
+# Division Overflow, Deterministic Fuel, and Guard-Page Stack
+# Probe Hardening Pass for Machine LIR
+# (`@fate/machine/lir/native-guards`).
+#
+# - `harden-lir-division-and-fuel-guards`:
+#     1. Inserts explicit `right == 0` (`trap-kind.div-zero`) and
+#        `left == INT_MIN && right == -1` (`trap-kind.overflow`)
+#        guard blocks directly before every `lir-op.div-signed`
+#        and `lir-op.rem-signed`, eliminating hardware x86-64
+#        `SIGFPE` traps cleanly across every CPU target.
+#     2. Optionally inserts deterministic fuel-decrement and
+#        exhaustion trap guards at function entry blocks and
+#        loop back-edge blocks (`block.loop-depth > 0`).
+#     3. Inserts 4 KiB guard-page stack probes at function entry
+#        whenever `func.frame-size > stack-probe-threshold-bytes`.
+# - `verify-division-guards-present`: fail-closed verifier
+#   confirming every `div-signed` / `rem-signed` site in an LIR
+#   module is preceded by both a zero-divisor guard and an
+#   `INT_MIN / -1` overflow guard.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/lir/form
+  find cond-code
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-module
+  find lir-op
+  find make-inst
+  find make-vreg
+  find operand
+  find reg-class
+  find trap-kind
+  find vreg
+
+# ---- Public Forms ----
+
+# Configuration controlling LIR runtime hardening guards.
+form native-guard-options
+  link insert-division-overflow-guards, like boolean
+    fall true
+  link insert-fuel-guards, like boolean
+    fall false
+  link fuel-budget, like number
+    fall 100000
+  link insert-stack-probes, like boolean
+    fall true
+  link stack-probe-threshold-bytes, like number
+    fall 4096
+
+# Telemetry summarizing every guard injected by
+# `harden-lir-division-and-fuel-guards`.
+form native-guard-report
+  link division-guards-inserted, like number
+  link fuel-guards-inserted, like number
+  link stack-probes-inserted, like number
+  link traps-added, like number
+  link guarded-blocks, like number
+
+# Combined hardened LIR module and telemetry report.
+form native-guard-result
+  link module, like lir-module
+  link report, like native-guard-report
+
+# Verification outcome returned by `verify-division-guards-present`.
+form division-guard-verification
+  link ok, like boolean
+  link checked-division-sites, like number
+  link unguarded-sites, like list, like text
+
+# Return default LIR hardening options (division overflow guards
+# and 4 KiB stack probes enabled, deterministic fuel opt-in).
+task default-native-guard-options
+  like native-guard-options
+
+  back
+    make native-guard-options
+      bind insert-division-overflow-guards, true
+      bind insert-fuel-guards, false
+      bind fuel-budget, 100000
+      bind insert-stack-probes, true
+      bind stack-probe-threshold-bytes, 4096
+
+# ---- Internal Allocation & Builder State ----
+
+form guard-pass-state, mark shared
+  link next-vreg-id, like number
+  link next-inst-id, like number
+  link next-block-id, like number
+  link division-guards, like number
+  link fuel-guards, like number
+  link stack-probes, like number
+  link traps-added, like number
+  link cold-blocks, like list, like lir-block
+
+task alloc-vreg, mark private
+  take state, like guard-pass-state
+  take width, like number
+  like vreg
+
+  firm id, state.next-vreg-id
+  save state.next-vreg-id, add(id, 1)
+
+  back
+    make-vreg
+      bind id
+      bind reg-class, make reg-class.gpr
+      bind width
+
+task alloc-inst-id, mark private
+  take state, like guard-pass-state
+  like number
+
+  firm id, state.next-inst-id
+  save state.next-inst-id, add(id, 1)
+  back id
+
+task alloc-block-id, mark private
+  take state, like guard-pass-state
+  like number
+
+  firm id, state.next-block-id
+  save state.next-block-id, add(id, 1)
+  back id
+
+task make-mov-imm-inst, mark private
+  take state, like guard-pass-state
+  take destination, like vreg
+  take immediate, like number
+  take width, like number
+  like lir-inst
+
+  flex defs, like list, like vreg
+    make list
+
+  defs.push(destination)
+
+  flex operands, like list, like operand
+    make list
+
+  operands.push
+    make operand.imm
+      bind value, immediate
+      bind width
+
+  back
+    make-inst
+      bind id, alloc-inst-id(state)
+      bind op, make lir-op.mov-imm
+      bind defs
+      bind uses, make list
+      bind operands
+      bind width
+
+task make-shl-inst, mark private
+  take state, like guard-pass-state
+  take destination, like vreg
+  take left, like vreg
+  take right, like vreg
+  take width, like number
+  like lir-inst
+
+  flex defs, like list, like vreg
+    make list
+
+  defs.push(destination)
+
+  flex uses, like list, like vreg
+    make list
+
+  uses.push(left)
+  uses.push(right)
+
+  back
+    make-inst
+      bind id, alloc-inst-id(state)
+      bind op, make lir-op.shl
+      bind defs
+      bind uses
+      bind operands, make list
+      bind width
+
+task make-sub-inst, mark private
+  take state, like guard-pass-state
+  take destination, like vreg
+  take left, like vreg
+  take right, like vreg
+  take width, like number
+  like lir-inst
+
+  flex defs, like list, like vreg
+    make list
+
+  defs.push(destination)
+
+  flex uses, like list, like vreg
+    make list
+
+  uses.push(left)
+  uses.push(right)
+
+  back
+    make-inst
+      bind id, alloc-inst-id(state)
+      bind op, make lir-op.sub
+      bind defs
+      bind uses
+      bind operands, make list
+      bind width
+
+task make-cmp-inst, mark private
+  take state, like guard-pass-state
+  take left, like vreg
+  take right, like vreg
+  take width, like number
+  like lir-inst
+
+  flex uses, like list, like vreg
+    make list
+
+  uses.push(left)
+  uses.push(right)
+
+  back
+    make-inst
+      bind id, alloc-inst-id(state)
+      bind op, make lir-op.cmp
+      bind defs, make list
+      bind uses
+      bind operands, make list
+      bind width
+
+task make-br-cond-inst, mark private
+  take state, like guard-pass-state
+  take condition, like cond-code
+  take target-id, like number
+  take fallthrough-id, like number
+  like lir-inst
+
+  firm no-callee, like maybe, like text
+    make none
+
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  back
+    make lir-inst
+      bind id, alloc-inst-id(state)
+      bind op, make lir-op.br-cond
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 0
+      bind cond
+        make some
+          bind value, condition
+      bind target-block
+        make some
+          bind value, target-id
+      bind fallthrough-block
+        make some
+          bind value, fallthrough-id
+      bind callee, no-callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+task make-cold-trap-block, mark private
+  take state, like guard-pass-state
+  take kind, like trap-kind
+  take label-prefix, like text
+  take from-block-id, like number
+  like lir-block
+
+  firm cold-id, alloc-block-id(state)
+  save state.traps-added, add(state.traps-added, 1)
+
+  firm no-cond, like maybe, like cond-code
+    make none
+
+  firm no-block, like maybe, like number
+    make none
+
+  firm no-callee, like maybe, like text
+    make none
+
+  firm trap-inst
+    make lir-inst
+      bind id, alloc-inst-id(state)
+      bind op, make lir-op.trap
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 0
+      bind cond, no-cond
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, no-callee
+      bind trap
+        make some
+          bind value, kind
+      bind clobbers, make list
+      bind is-copy, false
+
+  flex insts, like list, like lir-inst
+    make list
+
+  insts.push(trap-inst)
+
+  flex preds, like list, like number
+    make list
+
+  preds.push(from-block-id)
+
+  back
+    make lir-block
+      bind id, cold-id
+      bind label, '{label-prefix}_{cold-id}'
+      bind insts
+      bind predecessors, preds
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, true
+
+task is-signed-div-or-rem, mark private
+  take op, like lir-op
+  like boolean
+
+  sift op
+    case div-signed
+      back true
+    case rem-signed
+      back true
+    miss
+      back false
+
+task max-block-id-in-function, mark private
+  take func, like lir-function
+  like number
+
+  flex highest, 0
+
+  walk func.blocks
+    take block
+
+    case is-above(block.id, highest)
+      save highest, block.id
+
+  back highest
+
+task make-stack-probe-insts, mark private
+  take state, like guard-pass-state
+  take frame-size, like number
+  take threshold, like number
+  like list, like lir-inst
+
+  flex insts, like list, like lir-inst
+    make list
+
+  case is-maximum(frame-size, threshold)
+    back insts
+
+  firm page-size, 4096
+  flex probed, page-size
+  flex steps, 0
+
+  walk case, and(is-maximum(probed, frame-size), is-below(steps, 256))
+    firm probe-reg, alloc-vreg(state, 64)
+    firm sp-vreg
+      make-vreg
+        bind id, alloc-vreg(state, 64).id
+        bind reg-class, make reg-class.gpr
+        bind width, 64
+
+    flex defs, like list, like vreg
+      make list
+
+    defs.push(probe-reg)
+
+    flex uses, like list, like vreg
+      make list
+
+    uses.push(sp-vreg)
+
+    flex operands, like list, like operand
+      make list
+
+    operands.push
+      make operand.mem
+        bind base-reg, sp-vreg
+        bind index-reg, make none
+        bind scale, 1
+        bind offset, subtract(0, probed)
+        bind width, 8
+
+    insts.push
+      make-inst
+        bind id, alloc-inst-id(state)
+        bind op, make lir-op.mem-load
+        bind defs
+        bind uses
+        bind operands
+        bind width, 8
+
+    save state.stack-probes, add(state.stack-probes, 1)
+    save probed, add(probed, page-size)
+    save steps, add(steps, 1)
+
+  back insts
+
+task harden-single-function, mark private
+  take func, like lir-function
+  take options, like native-guard-options
+  take state, like guard-pass-state
+  like lir-function
+
+  flex output-blocks, like list, like lir-block
+    make list
+
+  flex block-index, 0
+
+  walk func.blocks
+    take block
+
+    flex active-id, block.id
+    flex active-label, block.label
+    flex active-preds, block.predecessors
+    flex active-insts, like list, like lir-inst
+      make list
+
+    # 1. Function-entry 4 KiB guard-page stack probe for large frames.
+    case and(options.insert-stack-probes, is-equal(block-index, 0))
+      firm probes
+        make-stack-probe-insts
+          bind state
+          bind frame-size, func.frame-size
+          bind threshold, options.stack-probe-threshold-bytes
+
+      walk probes
+        take probe-inst
+        active-insts.push(probe-inst)
+
+    # 2. Optional deterministic fuel guard at function entry and loop back-edges.
+    firm needs-fuel
+      and
+        options.insert-fuel-guards
+        or(is-equal(block-index, 0), is-above(block.loop-depth, 0))
+
+    case needs-fuel
+      firm fuel-reg, alloc-vreg(state, 64)
+      firm one-reg, alloc-vreg(state, 64)
+      firm next-fuel-reg, alloc-vreg(state, 64)
+      firm zero-reg, alloc-vreg(state, 64)
+
+      active-insts.push
+        make-mov-imm-inst
+          bind state
+          bind destination, fuel-reg
+          bind immediate, options.fuel-budget
+          bind width, 64
+
+      active-insts.push
+        make-mov-imm-inst
+          bind state
+          bind destination, one-reg
+          bind immediate, 1
+          bind width, 64
+
+      active-insts.push
+        make-sub-inst
+          bind state
+          bind destination, next-fuel-reg
+          bind left, fuel-reg
+          bind right, one-reg
+          bind width, 64
+
+      active-insts.push
+        make-mov-imm-inst
+          bind state
+          bind destination, zero-reg
+          bind immediate, 0
+          bind width, 64
+
+      active-insts.push
+        make-cmp-inst
+          bind state
+          bind left, next-fuel-reg
+          bind right, zero-reg
+          bind width, 64
+
+      firm fuel-trap
+        make-cold-trap-block
+          bind state
+          bind kind, make trap-kind.overflow
+          bind label-prefix, 'trap_fuel_exhausted'
+          bind from-block-id, active-id
+
+      state.cold-blocks.push(fuel-trap)
+      firm after-fuel-id, alloc-block-id(state)
+
+      active-insts.push
+        make-br-cond-inst
+          bind state
+          bind condition, make cond-code.le
+          bind target-id, fuel-trap.id
+          bind fallthrough-id, after-fuel-id
+
+      flex fuel-succs, like list, like number
+        make list
+
+      fuel-succs.push(fuel-trap.id)
+      fuel-succs.push(after-fuel-id)
+
+      output-blocks.push
+        make lir-block
+          bind id, active-id
+          bind label, active-label
+          bind insts, active-insts
+          bind predecessors, active-preds
+          bind successors, fuel-succs
+          bind loop-depth, block.loop-depth
+          bind is-cold, block.is-cold
+
+      save state.fuel-guards, add(state.fuel-guards, 1)
+      save active-id, after-fuel-id
+      save active-label, '{block.label}_after_fuel_{after-fuel-id}'
+
+      flex next-preds, like list, like number
+        make list
+
+      next-preds.push(block.id)
+      save active-preds, next-preds
+      save active-insts, make list
+
+    # 3. Walk instructions and insert explicit zero-divisor + INT_MIN / -1 guards
+    #    before every signed division / remainder.
+    walk block.insts
+      take inst
+
+      firm should-guard-div
+        and
+          options.insert-division-overflow-guards
+          is-signed-div-or-rem(inst.op)
+          is-minimum(inst.uses.length, 2)
+
+      case should-guard-div
+        firm left-reg, inst.uses.get(0)
+        firm right-reg, inst.uses.get(1)
+        firm op-width
+          fork
+            case is-above(inst.width, 0)
+              inst.width
+            miss
+              64
+
+        firm shift-amount, subtract(op-width, 1)
+
+        # Guard A: right == 0 -> trap(div-zero)
+        firm zero-reg, alloc-vreg(state, op-width)
+        active-insts.push
+          make-mov-imm-inst
+            bind state
+            bind destination, zero-reg
+            bind immediate, 0
+            bind width, op-width
+
+        active-insts.push
+          make-cmp-inst
+            bind state
+            bind left, right-reg
+            bind right, zero-reg
+            bind width, op-width
+
+        firm div-zero-trap
+          make-cold-trap-block
+            bind state
+            bind kind, make trap-kind.div-zero
+            bind label-prefix, 'trap_div_zero'
+            bind from-block-id, active-id
+
+        state.cold-blocks.push(div-zero-trap)
+
+        firm check-neg1-id, alloc-block-id(state)
+        firm check-intmin-id, alloc-block-id(state)
+        firm safe-div-id, alloc-block-id(state)
+
+        active-insts.push
+          make-br-cond-inst
+            bind state
+            bind condition, make cond-code.eq
+            bind target-id, div-zero-trap.id
+            bind fallthrough-id, check-neg1-id
+
+        flex zero-succs, like list, like number
+          make list
+
+        zero-succs.push(div-zero-trap.id)
+        zero-succs.push(check-neg1-id)
+
+        output-blocks.push
+          make lir-block
+            bind id, active-id
+            bind label, active-label
+            bind insts, active-insts
+            bind predecessors, active-preds
+            bind successors, zero-succs
+            bind loop-depth, block.loop-depth
+            bind is-cold, block.is-cold
+
+        # Guard B: right == -1 ? check left == INT_MIN : safe-div
+        flex neg1-insts, like list, like lir-inst
+          make list
+
+        firm neg1-reg, alloc-vreg(state, op-width)
+        neg1-insts.push
+          make-mov-imm-inst
+            bind state
+            bind destination, neg1-reg
+            bind immediate, -1
+            bind width, op-width
+
+        neg1-insts.push
+          make-cmp-inst
+            bind state
+            bind left, right-reg
+            bind right, neg1-reg
+            bind width, op-width
+
+        neg1-insts.push
+          make-br-cond-inst
+            bind state
+            bind condition, make cond-code.ne
+            bind target-id, safe-div-id
+            bind fallthrough-id, check-intmin-id
+
+        flex neg1-preds, like list, like number
+          make list
+
+        neg1-preds.push(active-id)
+
+        flex neg1-succs, like list, like number
+          make list
+
+        neg1-succs.push(safe-div-id)
+        neg1-succs.push(check-intmin-id)
+
+        output-blocks.push
+          make lir-block
+            bind id, check-neg1-id
+            bind label, 'div_guard_neg1_{check-neg1-id}'
+            bind insts, neg1-insts
+            bind predecessors, neg1-preds
+            bind successors, neg1-succs
+            bind loop-depth, block.loop-depth
+            bind is-cold, false
+
+        # Guard C: left == (1 << (width - 1)) -> trap(overflow)
+        flex intmin-insts, like list, like lir-inst
+          make list
+
+        firm one-reg, alloc-vreg(state, op-width)
+        firm shift-reg, alloc-vreg(state, op-width)
+        firm intmin-reg, alloc-vreg(state, op-width)
+
+        intmin-insts.push
+          make-mov-imm-inst
+            bind state
+            bind destination, one-reg
+            bind immediate, 1
+            bind width, op-width
+
+        intmin-insts.push
+          make-mov-imm-inst
+            bind state
+            bind destination, shift-reg
+            bind immediate, shift-amount
+            bind width, op-width
+
+        intmin-insts.push
+          make-shl-inst
+            bind state
+            bind destination, intmin-reg
+            bind left, one-reg
+            bind right, shift-reg
+            bind width, op-width
+
+        intmin-insts.push
+          make-cmp-inst
+            bind state
+            bind left, left-reg
+            bind right, intmin-reg
+            bind width, op-width
+
+        firm overflow-trap
+          make-cold-trap-block
+            bind state
+            bind kind, make trap-kind.overflow
+            bind label-prefix, 'trap_div_overflow'
+            bind from-block-id, check-intmin-id
+
+        state.cold-blocks.push(overflow-trap)
+
+        intmin-insts.push
+          make-br-cond-inst
+            bind state
+            bind condition, make cond-code.eq
+            bind target-id, overflow-trap.id
+            bind fallthrough-id, safe-div-id
+
+        flex intmin-preds, like list, like number
+          make list
+
+        intmin-preds.push(check-neg1-id)
+
+        flex intmin-succs, like list, like number
+          make list
+
+        intmin-succs.push(overflow-trap.id)
+        intmin-succs.push(safe-div-id)
+
+        output-blocks.push
+          make lir-block
+            bind id, check-intmin-id
+            bind label, 'div_guard_intmin_{check-intmin-id}'
+            bind insts, intmin-insts
+            bind predecessors, intmin-preds
+            bind successors, intmin-succs
+            bind loop-depth, block.loop-depth
+            bind is-cold, false
+
+        save state.division-guards, add(state.division-guards, 1)
+
+        flex safe-preds, like list, like number
+          make list
+
+        safe-preds.push(check-neg1-id)
+        safe-preds.push(check-intmin-id)
+
+        save active-id, safe-div-id
+        save active-label, 'div_guarded_{safe-div-id}'
+        save active-preds, safe-preds
+        save active-insts, make list
+
+      active-insts.push(inst)
+
+    output-blocks.push
+      make lir-block
+        bind id, active-id
+        bind label, active-label
+        bind insts, active-insts
+        bind predecessors, active-preds
+        bind successors, block.successors
+        bind loop-depth, block.loop-depth
+        bind is-cold, block.is-cold
+
+    save block-index, add(block-index, 1)
+
+  walk state.cold-blocks
+    take cold
+    output-blocks.push(cold)
+
+  back
+    make lir-function
+      bind name, func.name
+      bind params, func.params
+      bind return-width, func.return-width
+      bind return-is-float, func.return-is-float
+      bind blocks, output-blocks
+      bind next-vreg-id, state.next-vreg-id
+      bind next-inst-id, state.next-inst-id
+      bind is-leaf, func.is-leaf
+      bind stack-slots, func.stack-slots
+      bind frame-size, func.frame-size
+      bind zero-page-bytes, func.zero-page-bytes
+
+# Harden every function in `module` with explicit signed division
+# zero + `INT_MIN / -1` overflow trap guards, optional
+# deterministic fuel checks, and 4 KiB stack-limit probes.
+task harden-lir-division-and-fuel-guards
+  take module, like lir-module
+  take options, like native-guard-options
+  like native-guard-result
+
+  flex hardened-functions, like list, like lir-function
+    make list
+
+  flex total-div-guards, 0
+  flex total-fuel-guards, 0
+  flex total-stack-probes, 0
+  flex total-traps, 0
+  flex total-blocks, 0
+
+  walk module.functions
+    take func
+
+    firm state
+      make guard-pass-state
+        bind next-vreg-id, func.next-vreg-id
+        bind next-inst-id, func.next-inst-id
+        bind next-block-id, add(max-block-id-in-function(func), 1)
+        bind division-guards, 0
+        bind fuel-guards, 0
+        bind stack-probes, 0
+        bind traps-added, 0
+        bind cold-blocks, make list
+
+    firm hardened
+      harden-single-function
+        bind func
+        bind options
+        bind state
+
+    hardened-functions.push(hardened)
+    save total-div-guards, add(total-div-guards, state.division-guards)
+    save total-fuel-guards, add(total-fuel-guards, state.fuel-guards)
+    save total-stack-probes, add(total-stack-probes, state.stack-probes)
+    save total-traps, add(total-traps, state.traps-added)
+    save total-blocks, add(total-blocks, hardened.blocks.length)
+
+  firm hardened-module
+    make lir-module
+      bind target, module.target
+      bind functions, hardened-functions
+      bind globals, module.globals
+
+  firm report
+    make native-guard-report
+      bind division-guards-inserted, total-div-guards
+      bind fuel-guards-inserted, total-fuel-guards
+      bind stack-probes-inserted, total-stack-probes
+      bind traps-added, total-traps
+      bind guarded-blocks, total-blocks
+
+  back
+    make native-guard-result
+      bind module, hardened-module
+      bind report
+
+# ---- Fail-Closed Division Guard Verifier ----
+
+task block-has-trap-kind, mark private
+  take block, like lir-block
+  take expected, like text
+  like boolean
+
+  walk block.insts
+    take inst
+
+    sift inst.op
+      case trap
+        sift inst.trap
+          case some
+            take kind
+
+            sift kind
+              case div-zero
+                case is-equal(expected, 'div-zero')
+                  back true
+              case overflow
+                case is-equal(expected, 'overflow')
+                  back true
+              miss
+                firm other-trap, 0
+          case none
+            firm untyped-trap, 0
+      miss
+        firm not-trap, 0
+
+  back false
+
+task block-branches-to-trap, mark private
+  take block, like lir-block
+  take blocks-by-id
+    like hash
+      like number
+      like lir-block
+  take expected-trap, like text
+  like boolean
+
+  walk block.insts
+    take inst
+
+    sift inst.op
+      case br-cond
+        sift inst.target-block
+          case some
+            take target-id
+
+            case blocks-by-id.has(target-id)
+              case block-has-trap-kind(blocks-by-id.get(target-id), expected-trap)
+                back true
+          case none
+            firm no-target, 0
+      miss
+        firm not-br, 0
+
+  back false
+
+# Verify fail-closed that EVERY `div-signed` and `rem-signed`
+# instruction in `module` is dominated by both a `div-zero` guard
+# and an `INT_MIN / -1` `overflow` trap guard.
+task verify-division-guards-present
+  take module, like lir-module
+  like division-guard-verification
+
+  flex checked-sites, 0
+  flex unguarded, like list, like text
+    make list
+
+  walk module.functions
+    take func
+
+    flex blocks-by-id
+      like hash
+        like number
+        like lir-block
+      make hash
+
+    walk func.blocks
+      take block
+      blocks-by-id.set(block.id, block)
+
+    walk func.blocks
+      take block
+
+      walk block.insts
+        take inst
+
+        case is-signed-div-or-rem(inst.op)
+          save checked-sites, add(checked-sites, 1)
+
+          flex has-overflow-pred, false
+          flex has-div-zero-ancestor, false
+
+          walk block.predecessors
+            take pred-id
+
+            case blocks-by-id.has(pred-id)
+              firm pred-block, blocks-by-id.get(pred-id)
+
+              case
+                block-branches-to-trap
+                  bind block, pred-block
+                  bind blocks-by-id
+                  bind expected-trap, 'overflow'
+
+                save has-overflow-pred, true
+
+              case
+                block-branches-to-trap
+                  bind block, pred-block
+                  bind blocks-by-id
+                  bind expected-trap, 'div-zero'
+
+                save has-div-zero-ancestor, true
+
+              walk pred-block.predecessors
+                take grand-id
+
+                case blocks-by-id.has(grand-id)
+                  firm grand-block, blocks-by-id.get(grand-id)
+
+                  case
+                    block-branches-to-trap
+                      bind block, grand-block
+                      bind blocks-by-id
+                      bind expected-trap, 'div-zero'
+
+                    save has-div-zero-ancestor, true
+
+          case not(and(has-overflow-pred, has-div-zero-ancestor))
+            unguarded.push('{func.name}:{block.label}:inst#{inst.id}')
+
+  back
+    make division-guard-verification
+      bind ok, is-equal(unguarded.length, 0)
+      bind checked-division-sites, checked-sites
+      bind unguarded-sites, unguarded

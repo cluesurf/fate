@@ -1,0 +1,550 @@
+# Freestanding Windows x86-64 Callback Bridge, Virtual FD Table,
+# and `crypt32.dll` Root Certificate Store IAT Descriptors
+# (`@fate/machine/runtime/windows-callback-bridge`).
+#
+# Provides three freestanding Windows x86-64 runtime components:
+#   1. Incoming Win64 -> SysV AMD64 callback prologue/epilogue
+#      emitter saving and restoring all 10 Win64 non-volatile
+#      SIMD registers (`xmm6..xmm15`, 160-byte aligned frame)
+#      plus Win64 non-volatile GPRs (`rbx`, `rbp`, `rdi`, `rsi`,
+#      `r12..r15`) and translating Win64 arguments
+#      (`rcx, rdx, r8, r9`) -> SysV (`rdi, rsi, rdx, rcx`) with
+#      strict 16-byte stack alignment.
+#   2. Freestanding Virtual FD table mapping POSIX-style integer
+#      file descriptors to Win32 `HANDLE`, Winsock `SOCKET`, or
+#      in-memory buffer (`membuf`) slots with bounded capacity.
+#   3. Live Windows root certificate store `crypt32.dll` PE IAT
+#      descriptors (`CertOpenSystemStoreW`,
+#      `CertEnumCertificatesInStore`,
+#      `CertFreeCertificateContext`, `CertCloseStore`).
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find length, name win-bridge-bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/isa/x86-64/encode
+  find encode-x64-function
+
+load @fate/machine/isa/x86-64/form
+  find x64-alu-op
+  find x64-encoded
+  find x64-inst
+  find x64-mem
+  find x64-reg
+  find x64-width
+
+load @fate/machine/isa/x86-64/print
+  find print-x64-function
+
+load @fate/machine/runtime/windows
+  find windows-import-descriptor
+  find windows-kernel32-imports
+  find windows-std-error-handle
+  find windows-std-input-handle
+  find windows-std-output-handle
+  find windows-ws2-32-dll
+  find windows-ws2-32-imports
+
+# ---- Constants ----
+
+firm windows-crypt32-dll, 'crypt32.dll'
+
+firm win64-xmm-save-bytes, 160
+
+firm win64-shadow-space-bytes, 32
+
+firm win64-stack-alignment-bytes, 16
+
+firm windows-virtual-fd-capacity, 4096
+
+# ---- Public Forms ----
+
+# Frame layout metadata for an incoming Win64 callback bridge.
+form win64-callback-frame-layout
+  link saved-gpr-count, like number
+  link saved-xmm-count, like number
+  link xmm-save-bytes, like number
+  link shadow-space-bytes, like number
+  link stack-adjust-bytes, like number
+  link total-frame-alignment, like number
+  link is-stack-16-aligned, like boolean
+
+# Complete encoded + printed Win64 callback trampoline plan.
+form win64-callback-bridge-plan
+  link target-symbol, like text
+  link layout, like win64-callback-frame-layout
+  link instructions, like list, like x64-inst
+  link encoded, like x64-encoded
+  link assembly, like text
+  link byte-size, like number
+
+# Backing resource category stored inside the freestanding
+# Windows Virtual FD table.
+form windows-virtual-fd-kind
+  case handle
+  case socket
+  case membuf
+
+# Single entry inside the freestanding Windows Virtual FD table.
+form windows-virtual-fd-entry
+  link fd, like number
+  link kind, like windows-virtual-fd-kind
+  link native-handle, like number
+  link byte-length, like number
+  link cursor-offset, like number
+  link is-open, like boolean
+  link label, like text
+
+# Freestanding Virtual FD table mapping integer FDs (`0..4095`)
+# to Win32 handles, Winsock sockets, or memory buffers.
+form windows-virtual-fd-table, mark shared
+  link capacity, like number
+  link next-fd, like number
+  link entries
+    like hash
+      like number
+      like windows-virtual-fd-entry
+
+# ---- Win64 -> SysV Callback Bridge ----
+
+task make-rsp-mem, mark private
+  take displacement, like number
+  like x64-mem
+
+  firm no-index, like maybe, like x64-reg
+    make none
+
+  back
+    make x64-mem.indexed
+      bind base, make x64-reg.rsp
+      bind index, no-index
+      bind scale, 1
+      bind displacement
+
+task win64-nonvolatile-xmms, mark private
+  like list, like x64-reg
+
+  flex regs, like list, like x64-reg
+    make list
+
+  regs.push(make x64-reg.xmm6)
+  regs.push(make x64-reg.xmm7)
+  regs.push(make x64-reg.xmm8)
+  regs.push(make x64-reg.xmm9)
+  regs.push(make x64-reg.xmm10)
+  regs.push(make x64-reg.xmm11)
+  regs.push(make x64-reg.xmm12)
+  regs.push(make x64-reg.xmm13)
+  regs.push(make x64-reg.xmm14)
+  regs.push(make x64-reg.xmm15)
+
+  back regs
+
+# Compute the exact 16-byte aligned stack layout for a Win64
+# incoming callback wrapper:
+#   - On entry from Win64 caller, `rsp % 16 == 8` (return address
+#     pushed).
+#   - Pushing 7 callee-saved GPRs (`rbx, rbp, rdi, rsi, r12, r13,
+#     r14`) + `r15` = 8 pushes (64 bytes -> `rsp % 16 == 8`).
+#   - Subtracting `160` (XMM save area) + `8` (alignment pad) =
+#     `168` bytes restores `rsp % 16 == 0` for aligned `movaps`
+#     stores at `[rsp + 0 .. rsp + 144]` and guarantees 16-byte
+#     alignment before `call target`.
+task compute-win64-callback-frame-layout
+  like win64-callback-frame-layout
+
+  # 8 pushed GPRs (64 bytes) + 8-byte return addr = 72 bytes;
+  # + 168 bytes frame (160 XMM save + 8 align pad) = 240 bytes
+  # (240 % 16 == 0 -> exact 16-byte alignment!).
+  firm stack-adjust, 168
+  firm total-delta, add(8, add(multiply(8, 8), stack-adjust))
+  firm aligned, is-equal(modulo(total-delta, 16), 0)
+
+  back
+    make win64-callback-frame-layout
+      bind saved-gpr-count, 8
+      bind saved-xmm-count, 10
+      bind xmm-save-bytes, win64-xmm-save-bytes
+      bind shadow-space-bytes, win64-shadow-space-bytes
+      bind stack-adjust-bytes, stack-adjust
+      bind total-frame-alignment, win64-stack-alignment-bytes
+      bind is-stack-16-aligned, aligned
+
+# Emit the incoming Win64 callback prologue: saves all 8 Win64
+# non-volatile GPRs, allocates the 16-byte aligned 160-byte XMM
+# save area, saves `xmm6..xmm15` via aligned `movaps`, and
+# translates Win64 integer arguments (`rcx, rdx, r8, r9`) into
+# SysV AMD64 argument registers (`rdi, rsi, rdx, rcx`) without
+# clobbering any live register.
+task emit-win64-callback-prologue
+  like list, like x64-inst
+
+  firm layout, compute-win64-callback-frame-layout()
+
+  flex insts, like list, like x64-inst
+    make list
+
+  # Save 8 non-volatile Win64 GPRs (rbx, rbp, rdi, rsi, r12..r15).
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.rbp
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.rbx
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.rdi
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.rsi
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.r12
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.r13
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.r14
+  insts.push
+    make x64-inst.push-r
+      bind register, make x64-reg.r15
+
+  # Allocate 16-byte aligned 160-byte XMM save area (+ 8 pad).
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, layout.stack-adjust-bytes
+
+  # Save xmm6..xmm15 into [rsp + 0 .. rsp + 144].
+  flex offset, 0
+
+  walk win64-nonvolatile-xmms()
+    take xmm-reg
+
+    insts.push
+      make x64-inst.movaps-mr
+        bind memory, make-rsp-mem(offset)
+        bind source, xmm-reg
+
+    save offset, add(offset, 16)
+
+  # Translate Win64 integer args (rcx, rdx, r8, r9) -> SysV (rdi, rsi, rdx, rcx).
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind source, make x64-reg.rcx
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsi
+      bind source, make x64-reg.rdx
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.r8
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.r9
+
+  back insts
+
+# Emit the matching Win64 callback epilogue restoring
+# `xmm6..xmm15`, tearing down the 16-byte aligned frame, popping
+# all 8 non-volatile GPRs in reverse order, and returning via
+# `ret` (preserving the return value in `rax`).
+task emit-win64-callback-epilogue
+  like list, like x64-inst
+
+  firm layout, compute-win64-callback-frame-layout()
+
+  flex insts, like list, like x64-inst
+    make list
+
+  flex offset, 0
+
+  walk win64-nonvolatile-xmms()
+    take xmm-reg
+
+    insts.push
+      make x64-inst.movaps-rm
+        bind destination, xmm-reg
+        bind memory, make-rsp-mem(offset)
+
+    save offset, add(offset, 16)
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, layout.stack-adjust-bytes
+
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r15
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r14
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r13
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r12
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rsi
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rdi
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rbx
+  insts.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rbp
+  insts.push(make x64-inst.ret)
+
+  back insts
+
+# Build, encode, and print a complete incoming Win64 callback
+# bridge targeting `target-symbol`.
+task plan-win64-callback-bridge
+  take target-symbol, like text
+  like win64-callback-bridge-plan
+
+  firm layout, compute-win64-callback-frame-layout()
+
+  flex insts, like list, like x64-inst
+    make list
+
+  insts.push
+    make x64-inst.label
+      bind name, 'win64_cb_{target-symbol}'
+
+  walk emit-win64-callback-prologue()
+    take inst
+    insts.push(inst)
+
+  insts.push
+    make x64-inst.call-label
+      bind target, target-symbol
+
+  walk emit-win64-callback-epilogue()
+    take inst
+    insts.push(inst)
+
+  firm encoded, encode-x64-function(insts)
+  firm assembly, print-x64-function(insts)
+
+  back
+    make win64-callback-bridge-plan
+      bind target-symbol
+      bind layout
+      bind instructions, insts
+      bind encoded
+      bind assembly
+      bind byte-size, win-bridge-bytes-length(encoded.bytes)
+
+# ---- Freestanding Virtual FD Table ----
+
+# Create a freestanding Windows Virtual FD table pre-populated
+# with POSIX standard descriptors `0` (stdin), `1` (stdout), and
+# `2` (stderr) backed by Win32 console handles.
+task make-windows-virtual-fd-table
+  take capacity, like number
+    fall windows-virtual-fd-capacity
+  like windows-virtual-fd-table
+
+  flex entries
+    like hash
+      like number
+      like windows-virtual-fd-entry
+    make hash
+
+  entries.set
+    0
+    make windows-virtual-fd-entry
+      bind fd, 0
+      bind kind, make windows-virtual-fd-kind.handle
+      bind native-handle, windows-std-input-handle
+      bind byte-length, 0
+      bind cursor-offset, 0
+      bind is-open, true
+      bind label, 'stdin'
+
+  entries.set
+    1
+    make windows-virtual-fd-entry
+      bind fd, 1
+      bind kind, make windows-virtual-fd-kind.handle
+      bind native-handle, windows-std-output-handle
+      bind byte-length, 0
+      bind cursor-offset, 0
+      bind is-open, true
+      bind label, 'stdout'
+
+  entries.set
+    2
+    make windows-virtual-fd-entry
+      bind fd, 2
+      bind kind, make windows-virtual-fd-kind.handle
+      bind native-handle, windows-std-error-handle
+      bind byte-length, 0
+      bind cursor-offset, 0
+      bind is-open, true
+      bind label, 'stderr'
+
+  back
+    make windows-virtual-fd-table
+      bind capacity
+      bind next-fd, 3
+      bind entries
+
+# Allocate a fresh Virtual FD slot in `table` for a Win32
+# `handle`, Winsock `socket`, or in-memory `membuf`. Returns `-1`
+# fail-closed when the table reaches `capacity`.
+task allocate-virtual-fd
+  take table, like windows-virtual-fd-table
+  take kind, like windows-virtual-fd-kind
+  take native-handle, like number
+  take byte-length, like number
+  take label, like text
+  like number
+
+  case is-minimum(table.next-fd, table.capacity)
+    back -1
+
+  firm assigned, table.next-fd
+  save table.next-fd, add(assigned, 1)
+
+  table.entries.set
+    assigned
+    make windows-virtual-fd-entry
+      bind fd, assigned
+      bind kind
+      bind native-handle
+      bind byte-length
+      bind cursor-offset, 0
+      bind is-open, true
+      bind label
+
+  back assigned
+
+# Look up an open Virtual FD entry by integer descriptor.
+task lookup-virtual-fd
+  take table, like windows-virtual-fd-table
+  take fd, like number
+  like maybe, like windows-virtual-fd-entry
+
+  case not(table.entries.has(fd))
+    back make none
+
+  firm entry, table.entries.get(fd)
+
+  case not(entry.is-open)
+    back make none
+
+  back
+    make some
+      bind value, entry
+
+# Close an open Virtual FD slot, returning `true` if it was open.
+task close-virtual-fd
+  take table, like windows-virtual-fd-table
+  take fd, like number
+  like boolean
+
+  case not(table.entries.has(fd))
+    back false
+
+  firm entry, table.entries.get(fd)
+
+  case not(entry.is-open)
+    back false
+
+  table.entries.set
+    fd
+    make windows-virtual-fd-entry
+      bind fd, entry.fd
+      bind kind, entry.kind
+      bind native-handle, entry.native-handle
+      bind byte-length, entry.byte-length
+      bind cursor-offset, entry.cursor-offset
+      bind is-open, false
+      bind label, entry.label
+
+  back true
+
+# ---- Windows `crypt32.dll` Live Root-Store IAT Descriptors ----
+
+task make-crypt32-import, mark private
+  take symbol-name, like text
+  take argument-count, like number
+  like windows-import-descriptor
+
+  back
+    make windows-import-descriptor
+      bind library-name, windows-crypt32-dll
+      bind symbol-name
+      bind hint, 0
+      bind argument-count
+      bind category, 'tls-trust'
+
+# Live Windows OS root certificate store (`crypt32.dll`) PE IAT
+# descriptors for freestanding TLS verification without bundled
+# static PEM stores.
+task windows-crypt32-imports
+  like list, like windows-import-descriptor
+
+  flex imports, like list, like windows-import-descriptor
+    make list
+
+  imports.push(make-crypt32-import('CertOpenSystemStoreW', 2))
+  imports.push(make-crypt32-import('CertEnumCertificatesInStore', 2))
+  imports.push(make-crypt32-import('CertFreeCertificateContext', 1))
+  imports.push(make-crypt32-import('CertCloseStore', 2))
+
+  back imports
+
+# Combined freestanding Windows PE IAT descriptor list across
+# `kernel32.dll`, `ws2_32.dll`, and `crypt32.dll`.
+task windows-freestanding-iat-imports
+  like list, like windows-import-descriptor
+
+  flex combined, like list, like windows-import-descriptor
+    make list
+
+  walk windows-kernel32-imports()
+    take item
+    combined.push(item)
+
+  walk windows-ws2-32-imports()
+    take item
+    combined.push(item)
+
+  walk windows-crypt32-imports()
+    take item
+    combined.push(item)
+
+  back combined
