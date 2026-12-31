@@ -447,26 +447,140 @@ task write-text, mark private
 
   write-text-if-changed(file, body)
 
+task macho-u32-le, mark private
+  take raw, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero
+    byte-at-or
+      bind value, raw
+      bind index, offset
+      bind fallback, 0
+
+  firm byte-one
+    byte-at-or
+      bind value, raw
+      bind index, add(offset, 1)
+      bind fallback, 0
+
+  firm byte-two
+    byte-at-or
+      bind value, raw
+      bind index, add(offset, 2)
+      bind fallback, 0
+
+  firm byte-three
+    byte-at-or
+      bind value, raw
+      bind index, add(offset, 3)
+      bind fallback, 0
+
+  back
+    add
+      add(byte-zero, multiply(byte-one, 256))
+      add(multiply(byte-two, 65536), multiply(byte-three, 16777216))
+
+# Return true when a freshly linked Mach-O 64-bit executable already
+# carries an embedded `LC_CODE_SIGNATURE` SuperBlob (`0xfade0cc0`),
+# as Apple `ld` and modern `ld64.lld` emit automatically on arm64.
+task macho-has-code-signature, mark private
+  take binary, like text
+  like boolean
+
+  fork
+    mark unsafe
+    firm raw, building-read-bytes(binary)
+    firm total, bytes-length(raw)
+
+    case is-below(total, 32)
+      back false
+
+    # MH_MAGIC_64 (0xfeedfacf little-endian)
+    case is-unequal(macho-u32-le(raw, 0), 4277009103)
+      back false
+
+    firm command-count, macho-u32-le(raw, 16)
+    firm commands-size, macho-u32-le(raw, 20)
+    firm commands-end, add(32, commands-size)
+
+    case is-above(commands-end, total)
+      back false
+
+    flex offset, 32
+    flex command-index, 0
+
+    walk case
+      and
+        is-below(command-index, command-count)
+        is-maximum(add(offset, 8), commands-end)
+
+      firm command-id, macho-u32-le(raw, offset)
+      firm command-size, macho-u32-le(raw, add(offset, 4))
+
+      case
+        or
+          is-below(command-size, 8)
+          is-above(add(offset, command-size), commands-end)
+
+        back false
+
+      # LC_CODE_SIGNATURE = 0x1d (29) with embedded SuperBlob magic 0xfade0cc0
+      case and(is-equal(command-id, 29), is-minimum(command-size, 16))
+        firm data-offset, macho-u32-le(raw, add(offset, 8))
+        firm data-size, macho-u32-le(raw, add(offset, 12))
+
+        case
+          and
+            is-minimum(data-size, 12)
+            is-maximum(add(data-offset, data-size), total)
+            is-equal(macho-u32-le(raw, data-offset), 3222068986)
+
+          back true
+
+      save offset, add(offset, command-size)
+      save command-index, add(command-index, 1)
+
+    back false
+
+  halt take
+    take problem
+
+    back false
+
+  back false
+
 # Best-effort ad-hoc codesign on macOS so freshly linked or
 # installed Mach-O binaries always carry a valid signature and
-# never trigger AMFI `Killed: 9`.
+# never trigger AMFI `Killed: 9`. Skips spawning `codesign` when a
+# freshly linked Mach-O 64-bit binary already carries an embedded
+# `LC_CODE_SIGNATURE` SuperBlob unless `force` is true.
 task sign-binary-darwin
   take binary, like text
+  take force, like boolean
+    fall false
   like void
 
   case is-unequal(read-platform(), 'darwin')
     back
 
-  flex args, make list
+  case and(not(force), macho-has-code-signature(binary))
+    back
 
-  args.push('-s')
-  args.push('-')
-  args.push('--force')
-  args.push(binary)
+  flex arguments, make list
+
+  arguments.push('-s')
+  arguments.push('-')
+  arguments.push('--force')
+  arguments.push(binary)
 
   fork
     mark unsafe
-    run-wait('codesign', args, '', '')
+    run-wait
+      bind command, 'codesign'
+      bind argument-list, arguments
+      bind input, ''
+      bind directory, ''
 
   halt take
     take problem
@@ -520,7 +634,7 @@ task install-binary-atomic
     remove-quietly(temp)
 
     case not(is-windows)
-      sign-binary-darwin(dest)
+      sign-binary-darwin(dest, true)
 
 # Resolve the Rust build profile (`dev`, `standard`, `release`,
 # or `distro`): explicit ask takes precedence over
@@ -1043,6 +1157,8 @@ task cargo-manifest-text
     fall 'release'
   take workspace-section, like text
     fall ''
+  take release-codegen-units, like number
+    fall 16
   like text
 
   flex lto-value, '"{lto-mode}"'
@@ -1083,7 +1199,7 @@ task cargo-manifest-text
 
     back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
 
-  back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = 3\nlto = {lto-value}\ncodegen-units = 16\npanic = "{panic-mode}"\nstrip = "symbols"\n'
+  back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = 3\nlto = {lto-value}\ncodegen-units = {release-codegen-units}\npanic = "{panic-mode}"\nstrip = "symbols"\n'
 
 # select the Rust WebAssembly target triple for `--emit wasm`:
 #
@@ -1449,8 +1565,9 @@ task which-tool-path, mark private
 
   back ''
 
-# Probes standard Homebrew LLVM/lld directories and sibling
-# directories of `lld` on PATH on macOS for `ld64.lld`.
+# Probes standard Homebrew LLVM/lld directories first via fast stat
+# checks, then sibling directories of `lld` on PATH on macOS for
+# `ld64.lld`.
 task darwin-lld-directory
   like text
 
@@ -1470,23 +1587,6 @@ task darwin-lld-directory
     candidate-directories.push(path-join(homebrew-prefix, 'opt/lld/bin'))
     candidate-directories.push(path-join(homebrew-prefix, 'bin'))
 
-  firm lld-on-path, which-tool-path('lld')
-
-  case is-present(lld-on-path)
-    candidate-directories.push(path-directory(lld-on-path))
-
-    fork
-      mark unsafe
-      firm resolved-lld, resolve-real(lld-on-path)
-
-      case is-present(resolved-lld)
-        candidate-directories.push(path-directory(resolved-lld))
-
-    halt take
-      take ignored-problem
-
-      firm skipped-real, ignored-problem
-
   walk candidate-directories
     take candidate-directory
 
@@ -1498,6 +1598,38 @@ task darwin-lld-directory
         probe-tool-version(lld-binary)
 
       back candidate-directory
+
+  firm lld-on-path, which-tool-path('lld')
+
+  case is-present(lld-on-path)
+    flex path-candidates, like list text
+      make list
+
+    path-candidates.push(path-directory(lld-on-path))
+
+    fork
+      mark unsafe
+      firm resolved-lld, resolve-real(lld-on-path)
+
+      case is-present(resolved-lld)
+        path-candidates.push(path-directory(resolved-lld))
+
+    halt take
+      take ignored-problem
+
+      firm skipped-real, ignored-problem
+
+    walk path-candidates
+      take candidate-directory
+
+      firm lld-binary, path-join(candidate-directory, 'ld64.lld')
+
+      case
+        and
+          path-exists(lld-binary)
+          probe-tool-version(lld-binary)
+
+        back candidate-directory
 
   back ''
 
@@ -1576,6 +1708,118 @@ task resolve-fast-linker-choice
 
   back ''
 
+# Process-level memo for host fast-linker probing so repeated builds
+# and direct/Cargo setup paths never spawn duplicate `which` or
+# `ld64.lld --version` subprocesses.
+form host-linker-probe-memo, mark shared
+  link probed, like boolean
+  link override-key, like text
+  link fast-linker, like text
+  link darwin-directory, like text
+
+firm host-linker-probe-state
+  make host-linker-probe-memo
+    bind probed, false
+    bind override-key, ''
+    bind fast-linker, ''
+    bind darwin-directory, ''
+
+task probe-host-linker, mark private
+  like host-linker-probe-memo
+
+  firm override-raw
+    variable-or('TERM_CARGO_LINKER', '').trim().to-lower-case()
+
+  case
+    and
+      host-linker-probe-state.probed
+      is-same(host-linker-probe-state.override-key, override-raw)
+
+    back host-linker-probe-state
+
+  firm platform, read-platform()
+  flex chosen-linker, ''
+  flex chosen-darwin-directory, ''
+
+  case
+    or
+      is-same(override-raw, 'default')
+      is-same(override-raw, 'system')
+      is-same(override-raw, 'none')
+
+    save host-linker-probe-state.probed, true
+    save host-linker-probe-state.override-key, override-raw
+    save host-linker-probe-state.fast-linker, ''
+    save host-linker-probe-state.darwin-directory, ''
+    back host-linker-probe-state
+
+  fork
+    case is-same(platform, 'linux')
+      flex has-clang, false
+      flex has-mold, false
+      flex has-linux-lld, false
+
+      case or(is-absent(override-raw), is-same(override-raw, 'mold'))
+        save has-clang, have('clang')
+
+        case has-clang
+          save has-mold, have('mold')
+
+      case
+        and
+          not(has-mold)
+          or(is-absent(override-raw), is-same(override-raw, 'lld'))
+
+        save has-linux-lld, or(have('lld'), have('ld.lld'))
+
+      save chosen-linker
+        resolve-fast-linker-choice
+          bind platform
+          bind override-raw
+          bind has-clang
+          bind has-mold
+          bind has-linux-lld
+          bind has-darwin-lld-in-path, false
+          bind darwin-lld-directory, ''
+          bind has-apple-ld, false
+
+    case is-same(platform, 'darwin')
+      firm wants-lld
+        or
+          is-absent(override-raw)
+          is-same(override-raw, 'lld')
+          is-same(override-raw, 'ld64.lld')
+
+      flex has-darwin-lld-in-path, false
+
+      case wants-lld
+        save has-darwin-lld-in-path, have('ld64.lld')
+
+        case not(has-darwin-lld-in-path)
+          save chosen-darwin-directory, darwin-lld-directory()
+
+      flex has-apple-ld, false
+
+      case and(not(has-darwin-lld-in-path), is-absent(chosen-darwin-directory))
+        save has-apple-ld, or(path-exists('/usr/bin/ld'), have('ld'))
+
+      save chosen-linker
+        resolve-fast-linker-choice
+          bind platform
+          bind override-raw
+          bind has-clang, false
+          bind has-mold, false
+          bind has-linux-lld, false
+          bind has-darwin-lld-in-path
+          bind darwin-lld-directory, chosen-darwin-directory
+          bind has-apple-ld
+
+  save host-linker-probe-state.probed, true
+  save host-linker-probe-state.override-key, override-raw
+  save host-linker-probe-state.fast-linker, chosen-linker
+  save host-linker-probe-state.darwin-directory, chosen-darwin-directory
+  back host-linker-probe-state
+
 # detect a fast native linker on the current host without
 # failing when absent: `mold` (with clang) or `lld` on Linux,
 # `lld` (`ld64.lld` on PATH or Homebrew LLVM/lld) or Apple `ld`
@@ -1584,49 +1828,7 @@ task resolve-fast-linker-choice
 task detect-fast-linker
   like text
 
-  firm override-raw
-    variable-or('TERM_CARGO_LINKER', '').trim().to-lower-case()
-
-  firm platform, read-platform()
-
-  case is-same(platform, 'linux')
-    back
-      resolve-fast-linker-choice
-        bind platform
-        bind override-raw
-        bind has-clang, have 'clang'
-        bind has-mold, have 'mold'
-        bind has-linux-lld
-          or
-            have('lld')
-            have('ld.lld')
-        bind has-darwin-lld-in-path, false
-        bind darwin-lld-directory, ''
-        bind has-apple-ld, false
-
-  case is-same(platform, 'darwin')
-    firm has-darwin-lld-in-path
-      or
-        have('ld64.lld')
-        probe-tool-version('ld64.lld')
-
-    flex detected-darwin-directory, ''
-
-    case not(has-darwin-lld-in-path)
-      save detected-darwin-directory, darwin-lld-directory()
-
-    back
-      resolve-fast-linker-choice
-        bind platform
-        bind override-raw
-        bind has-clang, false
-        bind has-mold, false
-        bind has-linux-lld, false
-        bind has-darwin-lld-in-path
-        bind darwin-lld-directory, detected-darwin-directory
-        bind has-apple-ld, have 'ld'
-
-  back ''
+  back probe-host-linker().fast-linker
 
 # `.cargo/config.toml` for a generated Cargo project:
 # deterministic path remapping (omitted when `shared-cache-mode`
@@ -1933,21 +2135,14 @@ task pin-cargo-project, mark private
     write-text-if-changed path-join(project, 'rust-toolchain.toml')
       '[toolchain]\nchannel = "{channel-toml}"\n'
 
-  firm fast-linker, detect-fast-linker()
+  firm detected-linker, probe-host-linker()
+  firm fast-linker, detected-linker.fast-linker
   firm sccache-active, is-sccache-wrapper-active()
   firm shared-cache-mode, cargo-shared-cache-mode()
   flex darwin-linker-directory-toml, ''
 
-  case
-    and
-      is-same(fast-linker, 'lld')
-      is-same(read-platform(), 'darwin')
-      not(or(have('ld64.lld'), probe-tool-version('ld64.lld')))
-
-    firm detected-directory, darwin-lld-directory()
-
-    case is-present(detected-directory)
-      save darwin-linker-directory-toml, toml-path(detected-directory)
+  case is-present(detected-linker.darwin-directory)
+    save darwin-linker-directory-toml, toml-path(detected-linker.darwin-directory)
 
   firm config, path-join(project, '.cargo')
 
@@ -5031,23 +5226,14 @@ task resolve-direct-fast-linker-arguments, mark private
 
     back empty-flags
 
-  firm fast-linker, detect-fast-linker()
+  firm detected, probe-host-linker()
   firm platform, read-platform()
-  flex detected-darwin-directory, ''
-
-  case
-    and
-      is-same(fast-linker, 'lld')
-      is-same(platform, 'darwin')
-      not(or(have('ld64.lld'), probe-tool-version('ld64.lld')))
-
-    save detected-darwin-directory, darwin-lld-directory()
 
   back
     fast-linker-rustc-arguments
-      bind fast-linker
+      bind fast-linker, detected.fast-linker
       bind platform
-      bind darwin-linker-directory, detected-darwin-directory
+      bind darwin-linker-directory, detected.darwin-directory
 
 # Direct `rustc` invocation fast path supporting Layer 1
 # `libterm_runtime.rlib` offloading, Layer 2 cached stdlib `.rlib`
@@ -5068,6 +5254,7 @@ task run-direct-rustc-build, mark private
 
   firm is-dev, is-same(profile, 'dev')
   firm is-standard, is-same(profile, 'standard')
+  firm is-distro, is-same(profile, 'distro')
 
   firm can-offload-runtime
     and
@@ -5117,7 +5304,8 @@ task run-direct-rustc-build, mark private
 
   firm incremental-directory, '{stem}-rustc-inc'
 
-  make-folder(incremental-directory)
+  case or(is-dev, is-standard)
+    make-folder(incremental-directory)
 
   firm temporary-binary, '{stem}.tmp.{read-process().id}'
   flex arguments, like list text
@@ -5143,10 +5331,20 @@ task run-direct-rustc-build, mark private
       arguments.push('codegen-units=16')
       arguments.push('-C')
       arguments.push('incremental={incremental-directory}')
-    miss
-      arguments.push('-O')
+    case is-distro
       arguments.push('-C')
-      arguments.push('incremental={incremental-directory}')
+      arguments.push('opt-level=s')
+      arguments.push('-C')
+      arguments.push('codegen-units=1')
+    miss
+      arguments.push('-C')
+      arguments.push('opt-level=3')
+      arguments.push('-C')
+      arguments.push('codegen-units=1')
+
+      case is-absent(triple)
+        arguments.push('-C')
+        arguments.push('target-cpu=native')
 
   arguments.push('-C')
   arguments.push('panic=abort')
@@ -5240,7 +5438,7 @@ task run-direct-rustc-build, mark private
     remove-quietly(temporary-binary)
 
     case or(is-absent(triple), text-holds(triple, '-apple-darwin'))
-      sign-binary-darwin(stem)
+      sign-binary-darwin(stem, true)
 
   flex command, like list text
     make list
@@ -5394,17 +5592,30 @@ task build-native-typed
 
       firm use-external-runtime, and(is-fast-profile, not(emit-only))
 
-      firm cargo-available, have('cargo')
-      firm direct-triple, cargo-target-triple()
-      firm direct-enabled, direct-rustc-enabled()
-
-      firm wants-multi-crate-cargo
+      firm may-escalate-multi-crate
         and
           has-units
           use-workspace-runtime
           should-escalate-multi-crate-cargo(ordered-unit-files, force-multi-crate)
           not(single-crate-mode)
-          or emit-only, cargo-available
+
+      firm needs-cargo-check
+        or
+          is-above(crates.length, 0)
+          and(may-escalate-multi-crate, not(emit-only))
+
+      flex cargo-available, false
+
+      case needs-cargo-check
+        save cargo-available, have('cargo')
+
+      firm direct-triple, cargo-target-triple()
+      firm direct-enabled, direct-rustc-enabled()
+
+      firm wants-multi-crate-cargo
+        and
+          may-escalate-multi-crate
+          or(emit-only, cargo-available)
 
       firm can-try-direct-rustc
         and
@@ -5462,12 +5673,11 @@ task build-native-typed
           emit-only
           wants-multi-crate-cargo
         hold
-          fork test, and(not(emit-only), not(have('cargo')))
-            hold
-              firm names, crate-names(crates)
+          case and(not(emit-only), not(cargo-available))
+            firm names, crate-names(crates)
 
-              back
-                refused-build('cargo is not installed, and the program names {names}')
+            back
+              refused-build('cargo is not installed, and the program names {names}')
 
           firm project, '{stem}-cargo'
           firm binary, binary-of(input.name)
@@ -5901,11 +6111,25 @@ task build-native-typed
 
           # panic = "abort" drops unwinding tables across the
           # binary: jobs and defects propagate cooperatively via
-          # typed `Result` without `catch_unwind`. Release
-          # builds optimize for size; dev and standard builds
-          # optimize for fast incremental compilation.
+          # typed `Result` without `catch_unwind`. Single-binary
+          # release builds use `codegen-units = 1` for full
+          # cross-function inlining while multi-crate workspaces keep
+          # `codegen-units = 16` for parallel LLVM codegen.
+          flex release-codegen-units, 1
+
+          case wants-multi-crate-cargo
+            save release-codegen-units, 16
+
           write-text-if-changed path-join(project, 'Cargo.toml')
-            cargo-manifest-text(binary, listed, 'abort', 'thin', 'bin', profile, workspace-section)
+            cargo-manifest-text
+              bind binary
+              bind listed
+              bind panic-mode, 'abort'
+              bind lto-mode, 'thin'
+              bind crate-kind, 'bin'
+              bind profile
+              bind workspace-section
+              bind release-codegen-units
 
           firm cargo-host-flags
             collect-active-host-link-flags(host-project-root, triple)
@@ -6191,7 +6415,7 @@ task build-native-typed
         hold
           copy-path(tmp-bin, stem)
           remove-quietly(tmp-bin)
-          sign-binary-darwin(stem)
+          sign-binary-darwin(stem, true)
 
       flex command, make list
       command.push stem
@@ -6786,7 +7010,14 @@ task build-through-rust-typed, mark async
       save lto-mode, 'false'
 
     write-text-if-changed path-join(project, 'Cargo.toml')
-      cargo-manifest-text(binary, listed, panic-mode, lto-mode, crate-kind, manifest-profile)
+      cargo-manifest-text
+        bind binary
+        bind listed
+        bind panic-mode
+        bind lto-mode
+        bind crate-kind
+        bind profile, manifest-profile
+        bind release-codegen-units, 1
 
     fork
       case wasm-bare
@@ -7066,7 +7297,7 @@ task build-through-rust-typed, mark async
   case not(rename-path(tmp-bin, stem))
     copy-path(tmp-bin, stem)
     remove-quietly(tmp-bin)
-    sign-binary-darwin(stem)
+    sign-binary-darwin(stem, true)
 
   flex command, make list
   command.push stem

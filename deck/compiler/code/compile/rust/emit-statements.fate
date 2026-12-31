@@ -116,6 +116,7 @@ load ./emit-support
   find shim-call
   find is-native-call
   find names-of-expression
+  find names-of-body
   find resolved-type
   find type-or
   find push-statement-parts
@@ -142,7 +143,9 @@ load ./emit-places
   find cell-assign-target
   find bytes-of
   find str-of
+  find str-slice-of
   find wrap-list
+  find defect-raise
   find needs-target-temp
   find is-caught-prop-expr
   find is-unboxed-stack-record
@@ -516,6 +519,319 @@ task is-simple-non-borrowing-push-item, mark private
 
     miss back false
 
+# a plain literal or variable suitable for a map increment fallback or step
+task is-plain-scalar-operand, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case variable
+      back true
+    miss back false
+
+form map-op-call, mark private
+  link map, like expression
+  link args, like list expression
+
+# extract receiver map and argument list from either a method
+# `m.<op>(...)` or free `hash_<op>(m, ...)` call
+task extract-map-op, mark private
+  take node, like expression
+  take op-name, like text
+  take expected-args, like number
+  like maybe map-op-call
+
+  sift node
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      sift collection-call(call-callee)
+        case some
+          take op
+
+          case
+            and
+              is-equal(op.kind, 'map')
+              is-equal(op.op, op-name)
+              is-equal(call-args.length, expected-args)
+
+            back
+              make some
+                make map-op-call
+                  bind map, op.target
+                  bind args, call-args
+
+        case none
+          firm nothing, 0
+
+      case
+        and
+          is-variable(call-callee)
+          is-equal(variable-name-of(call-callee), 'hash_{op-name}')
+          is-equal(call-args.length, add(expected-args, 1))
+
+        flex rest, make list
+        flex idx, 1
+
+        walk case, is-below(idx, call-args.length)
+          rest.push(get(call-args, idx))
+          save idx, add(idx, 1)
+
+        back
+          make some
+            make map-op-call
+              bind map, get(call-args, 0)
+              bind args, rest
+
+      back make none
+
+    miss back make none
+
+form map-branch-increment, mark private
+  link map, like expression
+  link key, like expression
+  link fallback, like expression
+  link step, like expression
+  link value-kind, like text
+
+# recognize the 3-statement map counter increment pattern:
+#   let mut acc = init;
+#   if m.has(k) { acc = m.get(k); }
+#   m.set(k, acc + step);
+# when `acc` is unused after the third statement, lowering all
+# three statements to a single zero-clone `upsert_ref` / `upsert`
+task map-branch-increment-at, mark private
+  take body, like list statement
+  take at, like number
+  take st, like rust-state
+  take facts, like rust-facts
+  like maybe map-branch-increment
+
+  case not(is-below(add(at, 2), body.length))
+    back make none
+
+  firm first-stmt, get(body, at)
+  firm second-stmt, get(body, add(at, 1))
+  firm third-stmt, get(body, add(at, 2))
+  flex acc-name, ''
+  flex acc-init, make expression.unit
+  flex acc-type, make none
+
+  sift first-stmt
+    case let
+      take name, name let-name
+      take init, name let-init
+      take mutable, name let-mutable
+      take type, name let-type
+
+      case
+        or
+          not(let-mutable)
+          is-absent(let-name)
+          not(is-plain-scalar-operand(let-init))
+
+        back make none
+
+      save acc-name, let-name
+      save acc-init, let-init
+      save acc-type, let-type
+
+    miss back make none
+
+  case st.cell-vars.has(acc-name)
+    back make none
+
+  firm rest-body, slice-statements(body, add(at, 3))
+
+  case has-text(names-of-body(rest-body), acc-name)
+    back make none
+
+  flex map-expr, make expression.unit
+  flex key-expr, make expression.unit
+  flex map-name, ''
+  flex key-name, ''
+
+  sift second-stmt
+    case if
+      take branches, name if-branches
+      take otherwise, name if-otherwise
+
+      case is-unequal(if-branches.length, 1)
+        back make none
+
+      sift if-otherwise
+        case some
+          back make none
+        case none
+          firm nothing, 0
+
+      firm branch, get(if-branches, 0)
+
+      case is-unequal(branch.body.length, 1)
+        back make none
+
+      sift
+        extract-map-op
+          bind node, branch.cond
+          bind op-name, 'has'
+          bind expected-args, 1
+        case some
+          take has-op
+
+          firm cand-map, has-op.map
+          firm cand-key, get(has-op.args, 0)
+
+          case not(and(is-variable(cand-map), is-variable(cand-key)))
+            back make none
+
+          save map-expr, cand-map
+          save key-expr, cand-key
+          save map-name, variable-name-of(cand-map)
+          save key-name, variable-name-of(cand-key)
+
+        case none
+          back make none
+
+      case
+        or
+          is-absent(map-name)
+          is-absent(key-name)
+          is-equal(acc-name, map-name)
+          is-equal(acc-name, key-name)
+
+        back make none
+
+      sift get(branch.body, 0)
+        case assign
+          take target, name assign-target
+          take op, name assign-op
+          take value, name assign-value
+
+          case
+            or
+              is-unequal(assign-op, '=')
+              not(is-variable(assign-target))
+              is-unequal(variable-name-of(assign-target), acc-name)
+
+            back make none
+
+          sift
+            extract-map-op
+              bind node, assign-value
+              bind op-name, 'get'
+              bind expected-args, 1
+            case some
+              take get-op
+
+              case
+                or
+                  not(is-variable(get-op.map))
+                  not(is-variable(get(get-op.args, 0)))
+                  is-unequal(variable-name-of(get-op.map), map-name)
+                  is-unequal(variable-name-of(get(get-op.args, 0)), key-name)
+
+                back make none
+
+            case none
+              back make none
+
+        miss back make none
+
+    miss back make none
+
+  case
+    or
+      st.cell-vars.has(map-name)
+      st.cell-vars.has(key-name)
+      and(facts.module-consts.has(map-name), not(st.local-names.has(map-name)))
+      is-unequal(kind-of-node(map-expr), 'map')
+
+    back make none
+
+  firm value-kind, map-value-kind(expression-type(map-expr))
+  firm acc-kind, kind-of(type-or(acc-type, expression-type(acc-init)))
+
+  case
+    or
+      not(or(is-equal(value-kind, 'number'), is-equal(value-kind, 'float')))
+      is-unequal(acc-kind, value-kind)
+
+    back make none
+
+  sift third-stmt
+    case expression
+      take expr, name third-expr
+
+      sift
+        extract-map-op
+          bind node, third-expr
+          bind op-name, 'set'
+          bind expected-args, 2
+        case some
+          take set-op
+
+          case
+            or
+              not(is-variable(set-op.map))
+              not(is-variable(get(set-op.args, 0)))
+              is-unequal(variable-name-of(set-op.map), map-name)
+              is-unequal(variable-name-of(get(set-op.args, 0)), key-name)
+
+            back make none
+
+          sift get(set-op.args, 1)
+            case binary
+              take op, name bin-op
+              take left, name bin-left
+              take right, name bin-right
+
+              case is-unequal(to-text(bin-op), '+')
+                back make none
+
+              flex step-expr, make expression.unit
+              flex matched-step, false
+
+              fork
+                case is-equal(variable-name-of(bin-left), acc-name)
+                  save step-expr, bin-right
+                  save matched-step, true
+                case is-equal(variable-name-of(bin-right), acc-name)
+                  save step-expr, bin-left
+                  save matched-step, true
+                miss firm nothing, 0
+
+              case
+                or
+                  not(matched-step)
+                  not(is-plain-scalar-operand(step-expr))
+                  is-equal(variable-name-of(step-expr), map-name)
+                  is-equal(variable-name-of(step-expr), acc-name)
+                  is-equal(variable-name-of(acc-init), map-name)
+                  is-equal(variable-name-of(acc-init), acc-name)
+
+                back make none
+
+              back
+                make some
+                  make map-branch-increment
+                    bind map, map-expr
+                    bind key, key-expr
+                    bind fallback, acc-init
+                    bind step, step-expr
+                    bind value-kind
+
+            miss back make none
+
+        case none
+          back make none
+
+    miss back make none
+
 # Format an opt-in `// @fate <file>:<line>:<column>` source
 # marker for `node` when `st.emit-source-markers` is active and
 # `(file, line)` differs from the last emitted marker.
@@ -855,6 +1171,78 @@ task emit-block-with
 
           case none
             flex nothing, 0
+
+        case not(swapped)
+          # collapse the 3-statement map counter pattern
+          # (`let mut c = 0; if m.has(k) { c = m.get(k); } m.set(k, c + d);`)
+          # into one single-probe `upsert_ref` / `upsert`
+          sift
+            map-branch-increment-at
+              bind body
+              bind at
+              bind st
+              bind facts
+            case some
+              take inc
+
+              firm inc-map-name, variable-name-of(inc.map)
+
+              firm inc-step
+                bare
+                  dispatch-emit-expr
+                    bind dispatch
+                    bind node, inc.step
+                    bind st
+                    bind facts
+
+              firm inc-fallback
+                bare
+                  dispatch-emit-expr
+                    bind dispatch
+                    bind node, inc.fallback
+                    bind st
+                    bind facts
+
+              flex inc-write, '*__value += __upsert_step;'
+
+              case is-equal(inc.value-kind, 'number')
+                save inc-write
+                  '*__value = i64::checked_add(*__value, __upsert_step).expect("excess: a number past i64");'
+
+              flex inc-key-init, ''
+              flex inc-upsert, ''
+
+              fork
+                case is-text(expression-type(inc.key))
+                  save inc-upsert
+                    'upsert_ref::<str>({str-slice-of(dispatch, inc.key, st, facts)}'
+                miss
+                  save inc-key-init
+                    'let __upsert_key = {bare(owned(dispatch, inc.key, st, facts))};'
+
+                  save inc-upsert, 'upsert(__upsert_key'
+
+              firm inc-marker
+                statement-source-marker
+                  bind node, start
+                  bind depth
+                  bind fallback-file, block-source-file
+                  bind st
+
+              case is-present(inc-marker)
+                lines.push(inc-marker)
+
+              fork
+                case or(st.owned-maps.has(inc-map-name), st.lent-maps.has(inc-map-name))
+                  lines.push '{pad(depth)}\{ {inc-key-init} let __upsert_fallback = {inc-fallback}; let __upsert_step = {inc-step}; let __value = {vname(inc-map-name)}.{inc-upsert}, __upsert_fallback); {inc-write} \}'
+                miss
+                  lines.push '{pad(depth)}\{ {inc-key-init} let __upsert_fallback = {inc-fallback}; let __upsert_step = {inc-step}; let mut __map = {vname(inc-map-name)}.borrow_mut(); let __value = __map.{inc-upsert}, __upsert_fallback); {inc-write} \}'
+
+              save at, add(at, 3)
+              save swapped, true
+
+            case none
+              flex nothing, 0
 
         case not(swapped)
           # a statement that writes nothing (a slot alias read
@@ -1404,7 +1792,11 @@ task emit-let
             bind st
             bind facts
 
-        back 'let {mut-of(let-name, st)}{vname(let-name)} = {made}.downcast_ref::<{spell(let-type, facts)}\>().unwrap().clone();'
+        firm target-rust-type, spell(let-type, facts)
+        firm on-bad-cast
+          defect-raise('fate_fail("expected {target-rust-type}")', st)
+
+        back 'let {mut-of(let-name, st)}{vname(let-name)} = match ({made}).downcast_ref::<{target-rust-type}\>() \{ std::option::Option::Some(__v) => __v.clone(), std::option::Option::None => {on-bad-cast} \};'
 
       # a local closure handed to a raising record field or
       # raising slot is emitted raising natively so errors
@@ -2242,6 +2634,12 @@ task emit-assign
                   flex slot-at, st.parallel-slots.get(slot-var)
                   back '__slot_{slot-at} = Some({bare(owned(dispatch, assign-value, st, facts))});'
 
+              firm write-list-name, variable-name-of(member-target)
+              firm write-unchecked
+                and
+                  is-present(write-list-name)
+                  has-text(st.unchecked-lists, write-list-name)
+
               # a `Copy` variable or literal written at a
               # variable or literal index borrows nothing
               case
@@ -2266,6 +2664,9 @@ task emit-assign
                       bind st
                       bind facts
 
+                case write-unchecked
+                  back '/* proof-verified: 0 <= idx < len */ \{ let __widx: usize = ({at}); let __wslice = &mut ({seen})[..]; debug_assert!(__widx < __wslice.len()); unsafe \{ *__wslice.get_unchecked_mut(__widx) {op} {dispatch-emit-expr(dispatch, assign-value, st, facts)}; \} \}'
+
                 back '{seen}[{at}] {op} {dispatch-emit-expr(dispatch, assign-value, st, facts)};'
 
               flex value
@@ -2283,6 +2684,9 @@ task emit-assign
                     bind node, slot
                     bind st
                     bind facts
+
+              case write-unchecked
+                back '/* proof-verified: 0 <= idx < len */ \{ let __index_value = {value}; let __index: usize = ({at}); let __wslice = &mut ({view dispatch, member-target, true, st, facts})[..]; debug_assert!(__index < __wslice.len()); unsafe \{ *__wslice.get_unchecked_mut(__index) {op} __index_value; \} \}'
 
               back '\{ let __index_value = {value}; let __index = {at}; {view dispatch, member-target, true, st, facts}[__index] {op} __index_value; \}'
 
@@ -2730,10 +3134,19 @@ task emit-expression-statement
 
             fork
               case is-text(expression-type(update.key))
-                save key-init
-                  'let __upsert_key = {bare(owned(dispatch, update.key, st, facts))};'
+                fork
+                  case
+                    and
+                      is-variable(update.key)
+                      not(st.cell-vars.has(variable-name-of(update.key)))
 
-                save upsert, 'upsert_ref::<str>(__upsert_key.as_str()'
+                    save upsert
+                      'upsert_ref::<str>({str-slice-of(dispatch, update.key, st, facts)}'
+                  miss
+                    save key-init
+                      'let __upsert_key = {bare(owned(dispatch, update.key, st, facts))};'
+
+                    save upsert, 'upsert_ref::<str>(__upsert_key.as_str()'
               miss
                 save key-init
                   'let __upsert_key = {bare(owned(dispatch, update.key, st, facts))};'
@@ -3073,12 +3486,20 @@ task emit-return
             concrete-result
             not(native-return)
 
+          firm result-rust-type, spell(result, facts)
+          firm on-bad-return
+            defect-raise('fate_fail("expected {result-rust-type}")', st)
+
           save casted
-            '({value}).downcast_ref::<{spell(result, facts)}\>().unwrap().clone()'
+            '(match ({value}).downcast_ref::<{result-rust-type}\>() \{ std::option::Option::Some(__v) => __v.clone(), std::option::Option::None => {on-bad-return} \})'
         miss
           case and(has-value, call-value, unknown-value, generic)
+            firm result-rust-type, spell(result, facts)
+            firm on-bad-return
+              defect-raise('fate_fail("expected {result-rust-type}")', st)
+
             save casted
-              '{value}.downcast_ref::<{spell(result, facts)}\>().unwrap().clone()'
+              '(match ({value}).downcast_ref::<{result-rust-type}\>() \{ std::option::Option::Some(__v) => __v.clone(), std::option::Option::None => {on-bad-return} \})'
 
       # a downcast out of the box clones the value at the task's
       # result type

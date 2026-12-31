@@ -1,0 +1,1126 @@
+# Soundness regression and negative-control suite for Rust
+# collection lending (`compile/backend/lending`) and owned
+# collection unboxing (`compile/rust/unbox`).
+#
+# Verifies:
+#
+# 1. `lendable-params` and `lendable-map-params` retain `'write'`
+#    lending on single-collection tasks and `'read'` lending on
+#    multi-collection read-only tasks, while refusing `'write'`
+#    lending on multi-list / multi-map tasks (preventing runtime
+#    `RefCell` `BorrowMutError` panics and snapshot divergence).
+# 2. `analyze-rust-escape-plan-with` disqualifies an unboxed local
+#    passed multiple times to the same lent call when any slot is
+#    `'write'` (preventing rustc E0502 / E0499), while keeping
+#    shared `'read'`+`'read'` calls unboxed.
+# 3. All AST walkers in `unbox.fate` visit `record.base`,
+#    `call.lace-into`, `match` `arm.guard`, and `match`
+#    `exception-arms` (`shared` and `link`).
+# 4. Constant numeric member reads (`xs.0`) and writes
+#    (`save xs.0, false`) keep unshared local lists unboxed.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/parser/diagnostic
+  find severity
+  find span
+  find zero-span
+
+load @fate/compiler/compile/templates
+  find expand-templates
+
+load @fate/compiler/compile/minting
+  find mill, name mill-tree
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/compile/node
+  find assign-op
+  find boolean-type
+  find exception-arm
+  find expression
+  find match-case
+  find number-type
+  find statement
+  find string-type
+  find type
+
+load @fate/compiler/compile/backend/names
+  find gated-tasks
+
+load @fate/compiler/compile/backend/lending
+  find lendable-map-params
+  find lendable-params
+  find list-facts-of
+  find map-facts-of
+
+load @fate/compiler/ir/facts/guards
+  find is-list-free
+  find list-freedom-of
+
+load @fate/compiler/compile/rust/unbox
+  find analyze-rust-escape-plan
+  find analyze-rust-escape-plan-with
+
+# ---- Shared Frontend and AST Helpers ----
+
+form parsed-program-outcome
+  link ok, like boolean
+  link program, like list statement
+
+task empty-lend-table
+  mark private
+  like hash
+    like text
+    like hash
+      like number
+      like text
+
+  back make hash
+
+task empty-mode-table
+  mark private
+  like hash number, text
+
+  back make hash
+
+task empty-text-flags
+  mark private
+  like hash text, boolean
+
+  back make hash
+
+task build-default-switches
+  mark private
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+task parse-and-infer
+  mark private
+  take source-text, like text
+  like parsed-program-outcome
+
+  firm file-name, '/pkg/code/soundness-lending-unbox.fate'
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    back
+      make parsed-program-outcome
+        bind ok, false
+        bind program, make list
+
+  flex empty-templates, make hash
+  flex empty-enums, make hash
+  flex empty-problems, make list
+  firm expanded
+    expand-templates
+      bind tree, parsed.tree
+      bind external-templates, empty-templates
+      bind external-enums, empty-enums
+      bind problems, empty-problems
+  firm no-role, like maybe text
+    make none
+  firm milled
+    mill-tree
+      bind tree, expanded
+      bind file, file-name
+      bind role, no-role
+      bind lean, false
+
+  case not(milled.ok)
+    back
+      make parsed-program-outcome
+        bind ok, false
+        bind program, make list
+
+  flex empty-groups, make hash
+  firm resolved
+    resolve-program
+      bind program, milled.program
+      bind file, file-name
+      bind groups, empty-groups
+      bind given-scope, make none
+      bind only, make none
+
+  flex infer-groups, make hash
+  firm inferred
+    infer-program
+      bind program, milled.program
+      bind file, file-name
+      bind merged, false
+      bind only, make none
+      bind switches, build-default-switches()
+      bind profile, make none
+      bind overload-groups, infer-groups
+
+  flex error-count, 0
+  firm warning-level, make severity.warning
+
+  walk resolved
+    take item
+
+    case is-different(item.severity, warning-level)
+      save error-count, add(error-count, 1)
+
+  walk inferred.diagnostics
+    take item
+
+    case is-different(item.severity, warning-level)
+      save error-count, add(error-count, 1)
+
+  back
+    make parsed-program-outcome
+      bind ok, is-same(error-count, 0)
+      bind program, inferred.program
+
+task find-task-statement
+  mark private
+  take program, like list statement
+  take target-name, like text
+  like maybe statement
+
+  walk program
+    take item
+
+    sift item
+      case function
+        take name, name function-name
+
+        case is-same(function-name, target-name)
+          back make some, item
+
+      miss firm idle, 0
+
+  back make none
+
+task direct-list-lend-modes
+  mark private
+  take program, like list statement
+  take target-name, like text
+  like hash number, text
+
+  flex tasks, empty-text-flags()
+
+  walk program
+    take item
+
+    sift item
+      case function
+        take name, name function-name
+        tasks.set(function-name, true)
+      miss firm idle, 0
+
+  firm freedom, list-freedom-of(program)
+  firm is-free
+    task
+      take given, like maybe type
+      like boolean
+
+      back is-list-free(freedom, given)
+
+  sift find-task-statement(program, target-name)
+    case some
+      take found
+
+      back
+        lendable-params
+          bind fn, found
+          bind tasks
+          bind lend, empty-lend-table()
+          bind pure, empty-text-flags()
+          bind is-free
+
+    case none
+      back empty-mode-table()
+
+task number-list-type
+  mark private
+  like type
+
+  back
+    make type.array
+      bind element, number-type()
+
+task boolean-list-type
+  mark private
+  like type
+
+  back
+    make type.array
+      bind element, boolean-type()
+
+task text-number-map-type
+  mark private
+  like type
+
+  back
+    make type.map
+      bind key, string-type()
+      bind value, number-type()
+
+task integer-node
+  mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value
+      bind span, zero-span()
+      bind type, make some, number-type()
+
+task boolean-node
+  mark private
+  take value, like boolean
+  like expression
+
+  back
+    make expression.boolean
+      bind value
+      bind span, zero-span()
+      bind type, make some, boolean-type()
+
+task variable-node
+  mark private
+  take name, like text
+  take given-type, like type
+  like expression
+
+  back
+    make expression.variable
+      bind name
+      bind span, zero-span()
+      bind type, make some, given-type
+
+task empty-list-let
+  mark private
+  take name, like text
+  take list-type, like type
+  like statement
+
+  firm init-array
+    make expression.array
+      bind items, make list
+      bind span, zero-span()
+      bind type, make some, list-type
+
+  back
+    make statement.let
+      bind name
+      bind init, init-array
+      bind mutable, true
+      bind span, zero-span()
+      bind type, make some, list-type
+
+task empty-map-let
+  mark private
+  take name, like text
+  take map-type, like type
+  like statement
+
+  firm init-map
+    make expression.map
+      bind entries, make list
+      bind span, zero-span()
+      bind type, make some, map-type
+
+  back
+    make statement.let
+      bind name
+      bind init, init-map
+      bind mutable, true
+      bind span, zero-span()
+      bind type, make some, map-type
+
+task wrap-function
+  mark private
+  take function-name, like text
+  take body, like list statement
+  take is-async, like boolean
+  like statement
+
+  back
+    make statement.function
+      bind name, function-name
+      bind params, make list
+      bind generics, make list
+      bind body
+      bind result, make none
+      bind async, is-async
+      bind span, zero-span()
+
+task call-statement
+  mark private
+  take callee-name, like text
+  take arguments, like list expression
+  take writer, like maybe expression
+  like statement
+
+  firm call-expression
+    make expression.call
+      bind callee, variable-node(callee-name, number-type())
+      bind args, arguments
+      bind span, zero-span()
+      bind type, make some, number-type()
+      bind lace-into, writer
+
+  back
+    make statement.expression
+      bind expr, call-expression
+      bind span, zero-span()
+
+# ---- 1. List and Map Lending Alias Soundness ----
+
+test 'lendable-params keeps single-list write lending and refuses multi-list write lending'
+  firm source-code
+    role fate
+      task bump
+        take items, like list number
+        take offset, like number
+
+        save items.\{offset\}, add(items.\{offset\}, 1)
+
+      task write-both
+        take first, like list number
+        take second, like list number
+
+        save first.0, 1
+        save second.0, 2
+
+      task copy-slot
+        take target, like list number
+        take source, like list number
+
+        save target.0, source.0
+
+      task sum-both
+        take first, like list number
+        take second, like list number
+        like number
+
+        back add(first.0, second.0)
+
+      task mutate-and-return
+        take read-only, like list number
+        take written, like list number
+        like list number
+
+        firm head-value, read-only.0
+        bump(written, head-value)
+        back written
+
+  firm outcome, parse-and-infer(source-code)
+  want outcome.ok
+
+  firm program, outcome.program
+
+  # Positive control: single list parameter with scalar sibling keeps write lending.
+  firm bump-modes, direct-list-lend-modes(program, 'bump')
+  want bump-modes.has(0)
+  want is-same(bump-modes.get(0), 'write')
+
+  # Negative control: write + write refuses lending so f(xs, xs) never panics.
+  firm write-both-modes, direct-list-lend-modes(program, 'write-both')
+  want is-same(write-both-modes.keys().length, 0)
+
+  # Negative control: write + read refuses lending so firm ys, xs; f(xs, ys)
+  # and f(rec.xs, rec.xs) never panic or diverge via snapshot clones.
+  firm copy-slot-modes, direct-list-lend-modes(program, 'copy-slot')
+  want is-same(copy-slot-modes.keys().length, 0)
+
+  # Positive control: read + read still lends both lists as shared slices.
+  firm sum-both-modes, direct-list-lend-modes(program, 'sum-both')
+  want sum-both-modes.has(0)
+  want sum-both-modes.has(1)
+  want is-same(sum-both-modes.get(0), 'read')
+  want is-same(sum-both-modes.get(1), 'read')
+
+  # Program-wide fixpoint check: also refuses read-lending when a refused
+  # sibling list is mutated via a callee.
+  firm no-refused, like list text
+    make list
+  firm gated, gated-tasks(program, no-refused)
+  firm facts, list-facts-of(program, gated)
+
+  want facts.lend.has('bump')
+  want is-same(facts.lend.get('bump').get(0), 'write')
+  want facts.lend.has('sum-both')
+  want not(facts.lend.has('write-both'))
+  want not(facts.lend.has('copy-slot'))
+  want not(facts.lend.has('mutate-and-return'))
+
+test 'lendable-map-params keeps single-map write lending and refuses multi-map write lending'
+  firm source-code
+    role fate
+      task put-one
+        take table, like hash text, number
+        take key, like text
+        take value, like number
+
+        save table.\{key\}, value
+
+      task write-two-maps
+        take first, like hash text, number
+        take second, like hash text, number
+
+        save first.\{'a'\}, 1
+        save second.\{'b'\}, 2
+
+      task copy-map-entry
+        take target, like hash text, number
+        take source, like hash text, number
+
+        save target.\{'k'\}, source.\{'k'\}
+
+      task read-two-maps
+        take first, like hash text, number
+        take second, like hash text, number
+        like number
+
+        back add(first.\{'a'\}, second.\{'b'\})
+
+  firm outcome, parse-and-infer(source-code)
+  want outcome.ok
+
+  firm program, outcome.program
+  firm no-refused, like list text
+    make list
+  firm gated, gated-tasks(program, no-refused)
+  firm facts, map-facts-of(program, gated)
+
+  want facts.lend.has('put-one')
+  want is-same(facts.lend.get('put-one').get(0), 'write')
+  want facts.lend.has('read-two-maps')
+  want is-same(facts.lend.get('read-two-maps').get(0), 'read')
+  want is-same(facts.lend.get('read-two-maps').get(1), 'read')
+  want not(facts.lend.has('write-two-maps'))
+  want not(facts.lend.has('copy-map-entry'))
+
+  # Direct call to lendable-map-params confirms local refusal independent of callers.
+  flex tasks, empty-text-flags()
+
+  walk program
+    take item
+
+    sift item
+      case function
+        take name, name function-name
+        tasks.set(function-name, true)
+      miss firm idle, 0
+
+  firm always-free
+    task
+      take given, like maybe type
+      like boolean
+
+      back true
+
+  sift find-task-statement(program, 'copy-map-entry')
+    case some
+      take found
+      firm direct-modes
+        lendable-map-params
+          bind fn, found
+          bind tasks
+          bind lend, empty-lend-table()
+          bind pure, empty-text-flags()
+          bind is-free, always-free
+
+      want is-same(direct-modes.keys().length, 0)
+    case none
+      want false
+
+# ---- 2. Unbox Repeated-Argument Write Disqualification ----
+
+test 'unbox disqualifies local passed twice to a lent call with a write slot'
+  firm list-type, number-list-type()
+  firm map-type, text-number-map-type()
+
+  flex repeated-args, like list expression
+    make list
+  repeated-args.push(variable-node('items', list-type))
+  repeated-args.push(variable-node('items', list-type))
+
+  firm no-writer, like maybe expression
+    make none
+  flex body, like list statement
+    make list
+  body.push(empty-list-let('items', list-type))
+  body.push
+    call-statement
+      bind callee-name, 'mutate-pair'
+      bind arguments, repeated-args
+      bind writer, no-writer
+
+  firm fn-node
+    wrap-function
+      bind function-name, 'caller'
+      bind body
+      bind is-async, false
+
+  # Negative control 1: write + read aliases the same unboxed local -> must disqualify.
+  flex write-read-modes, empty-mode-table()
+  write-read-modes.set(0, 'write')
+  write-read-modes.set(1, 'read')
+
+  flex write-read-lend, empty-lend-table()
+  write-read-lend.set('mutate-pair', write-read-modes)
+
+  firm write-read-plan
+    analyze-rust-escape-plan-with
+      bind node, fn-node
+      bind lend-params, write-read-lend
+      bind lend-map-params, empty-lend-table()
+      bind fresh-maps, empty-text-flags()
+
+  want not(write-read-plan.lists.has('items'))
+
+  # Negative control 2: read + write order also disqualifies.
+  flex read-write-modes, empty-mode-table()
+  read-write-modes.set(0, 'read')
+  read-write-modes.set(1, 'write')
+
+  flex read-write-lend, empty-lend-table()
+  read-write-lend.set('mutate-pair', read-write-modes)
+
+  firm read-write-plan
+    analyze-rust-escape-plan-with
+      bind node, fn-node
+      bind lend-params, read-write-lend
+      bind lend-map-params, empty-lend-table()
+      bind fresh-maps, empty-text-flags()
+
+  want not(read-write-plan.lists.has('items'))
+
+  # Negative control 3: write + write also disqualifies.
+  flex write-write-modes, empty-mode-table()
+  write-write-modes.set(0, 'write')
+  write-write-modes.set(1, 'write')
+
+  flex write-write-lend, empty-lend-table()
+  write-write-lend.set('mutate-pair', write-write-modes)
+
+  firm write-write-plan
+    analyze-rust-escape-plan-with
+      bind node, fn-node
+      bind lend-params, write-write-lend
+      bind lend-map-params, empty-lend-table()
+      bind fresh-maps, empty-text-flags()
+
+  want not(write-write-plan.lists.has('items'))
+
+  # Positive control: read + read on same unboxed local is valid in Rust (&xs, &xs).
+  flex read-read-modes, empty-mode-table()
+  read-read-modes.set(0, 'read')
+  read-read-modes.set(1, 'read')
+
+  flex read-read-lend, empty-lend-table()
+  read-read-lend.set('mutate-pair', read-read-modes)
+
+  firm read-read-plan
+    analyze-rust-escape-plan-with
+      bind node, fn-node
+      bind lend-params, read-read-lend
+      bind lend-map-params, empty-lend-table()
+      bind fresh-maps, empty-text-flags()
+
+  want read-read-plan.lists.has('items')
+  want not(read-read-plan.lists.get('items'))
+
+  # Negative control 4: repeated map local with write + read also disqualifies.
+  flex repeated-map-args, like list expression
+    make list
+  repeated-map-args.push(variable-node('table', map-type))
+  repeated-map-args.push(variable-node('table', map-type))
+
+  flex map-body, like list statement
+    make list
+  map-body.push(empty-map-let('table', map-type))
+  map-body.push
+    call-statement
+      bind callee-name, 'mutate-maps'
+      bind arguments, repeated-map-args
+      bind writer, no-writer
+
+  firm map-fn
+    wrap-function
+      bind function-name, 'map-caller'
+      bind body, map-body
+      bind is-async, false
+
+  flex map-write-read-lend, empty-lend-table()
+  map-write-read-lend.set('mutate-maps', write-read-modes)
+
+  firm map-plan
+    analyze-rust-escape-plan-with
+      bind node, map-fn
+      bind lend-params, empty-lend-table()
+      bind lend-map-params, map-write-read-lend
+      bind fresh-maps, empty-text-flags()
+
+  want not(map-plan.maps.has('table'))
+
+# ---- 3. Unbox AST Walker Completeness ----
+
+test 'unbox disqualifies locals escaping via record.base directly and inside closures'
+  firm list-type, number-list-type()
+
+  firm record-with-base
+    make expression.record
+      bind name, 'holder'
+      bind fields, make list
+      bind positional, make list
+      bind base, make some, variable-node('items', list-type)
+      bind span, zero-span()
+
+  # Direct escape via record.base.
+  flex direct-body, like list statement
+    make list
+  direct-body.push(empty-list-let('items', list-type))
+  direct-body.push
+    make statement.expression
+      bind expr, record-with-base
+      bind span, zero-span()
+
+  firm direct-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'direct-base'
+        bind body, direct-body
+        bind is-async, false
+
+  want not(direct-plan.lists.has('items'))
+
+  # Closure capture via record.base (exercises disqualify-all-variables-in-expression).
+  flex closure-body, like list statement
+    make list
+  closure-body.push
+    make statement.expression
+      bind expr, record-with-base
+      bind span, zero-span()
+
+  firm closure-node
+    make expression.closure
+      bind params, make list
+      bind body, closure-body
+      bind async, false
+      bind span, zero-span()
+
+  flex outer-body, like list statement
+    make list
+  outer-body.push(empty-list-let('items', list-type))
+  outer-body.push
+    make statement.expression
+      bind expr, closure-node
+      bind span, zero-span()
+
+  firm closure-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'closure-base'
+        bind body, outer-body
+        bind is-async, false
+
+  want not(closure-plan.lists.has('items'))
+  want not(closure-plan.single-owner-locals.has('items'))
+
+test 'unbox disqualifies locals escaping via call.lace-into directly, in closures, and across await loops'
+  firm list-type, number-list-type()
+  firm writer-var, make some, variable-node('items', list-type)
+  firm empty-args, like list expression
+    make list
+
+  # Direct escape via call.lace-into.
+  flex direct-body, like list statement
+    make list
+  direct-body.push(empty-list-let('items', list-type))
+  direct-body.push
+    call-statement
+      bind callee-name, 'render-line'
+      bind arguments, empty-args
+      bind writer, writer-var
+
+  firm direct-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'direct-lace'
+        bind body, direct-body
+        bind is-async, false
+
+  want not(direct-plan.lists.has('items'))
+
+  # Closure capture via call.lace-into.
+  flex closure-body, like list statement
+    make list
+  closure-body.push
+    call-statement
+      bind callee-name, 'render-line'
+      bind arguments, empty-args
+      bind writer, writer-var
+
+  firm closure-node
+    make expression.closure
+      bind params, make list
+      bind body, closure-body
+      bind async, false
+      bind span, zero-span()
+
+  flex outer-body, like list statement
+    make list
+  outer-body.push(empty-list-let('items', list-type))
+  outer-body.push
+    make statement.expression
+      bind expr, closure-node
+      bind span, zero-span()
+
+  firm closure-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'closure-lace'
+        bind body, outer-body
+        bind is-async, false
+
+  want not(closure-plan.lists.has('items'))
+  want not(closure-plan.single-owner-locals.has('items'))
+
+  # Async while-loop with lace-into before await (exercises pre-epoch walker).
+  firm length-member
+    make expression.member
+      bind target, variable-node('items', list-type)
+      bind name, 'length'
+      bind index, make none
+      bind span, zero-span()
+      bind type, make some, number-type()
+
+  firm await-expression
+    make expression.await
+      bind expr, integer-node(1)
+      bind span, zero-span()
+      bind type, make some, number-type()
+
+  flex loop-body, like list statement
+    make list
+  loop-body.push
+    call-statement
+      bind callee-name, 'render-line'
+      bind arguments, empty-args
+      bind writer, make some, length-member
+  loop-body.push
+    make statement.expression
+      bind expr, await-expression
+      bind span, zero-span()
+
+  flex async-body, like list statement
+    make list
+  async-body.push(empty-list-let('items', list-type))
+  async-body.push
+    make statement.while
+      bind cond, boolean-node(true)
+      bind body, loop-body
+      bind span, zero-span()
+
+  firm async-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'async-lace-loop'
+        bind body, async-body
+        bind is-async, true
+
+  want not(async-plan.lists.has('items'))
+
+test 'unbox disqualifies locals escaping via match arm.guard and exception-arms'
+  firm list-type, number-list-type()
+
+  # Direct escape via match arm.guard.
+  flex direct-cases, like list match-case
+    make list
+  direct-cases.push
+    make match-case
+      bind label, 'some'
+      bind body, make list
+      bind binds, make list
+      bind guard, make some, variable-node('items', list-type)
+
+  firm guard-match
+    make statement.match
+      bind subject, integer-node(1)
+      bind cases, direct-cases
+      bind otherwise, make none
+      bind span, zero-span()
+
+  flex direct-body, like list statement
+    make list
+  direct-body.push(empty-list-let('items', list-type))
+  direct-body.push(guard-match)
+
+  firm direct-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'direct-guard'
+        bind body, direct-body
+        bind is-async, false
+
+  want not(direct-plan.lists.has('items'))
+
+  # Closure capture via match arm.guard.
+  flex closure-body, like list statement
+    make list
+  closure-body.push(guard-match)
+
+  firm closure-node
+    make expression.closure
+      bind params, make list
+      bind body, closure-body
+      bind async, false
+      bind span, zero-span()
+
+  flex closure-outer, like list statement
+    make list
+  closure-outer.push(empty-list-let('items', list-type))
+  closure-outer.push
+    make statement.expression
+      bind expr, closure-node
+      bind span, zero-span()
+
+  firm closure-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'closure-guard'
+        bind body, closure-outer
+        bind is-async, false
+
+  want not(closure-plan.lists.has('items'))
+  want not(closure-plan.single-owner-locals.has('items'))
+
+  # Async while-loop with match arm.guard reading items.length before await.
+  firm length-member
+    make expression.member
+      bind target, variable-node('items', list-type)
+      bind name, 'length'
+      bind index, make none
+      bind span, zero-span()
+      bind type, make some, number-type()
+
+  flex loop-cases, like list match-case
+    make list
+  loop-cases.push
+    make match-case
+      bind label, 'some'
+      bind body, make list
+      bind binds, make list
+      bind guard, make some, length-member
+
+  firm await-expression
+    make expression.await
+      bind expr, integer-node(1)
+      bind span, zero-span()
+      bind type, make some, number-type()
+
+  flex async-loop-body, like list statement
+    make list
+  async-loop-body.push
+    make statement.match
+      bind subject, integer-node(1)
+      bind cases, loop-cases
+      bind otherwise, make none
+      bind span, zero-span()
+  async-loop-body.push
+    make statement.expression
+      bind expr, await-expression
+      bind span, zero-span()
+
+  flex async-body, like list statement
+    make list
+  async-body.push(empty-list-let('items', list-type))
+  async-body.push
+    make statement.while
+      bind cond, boolean-node(true)
+      bind body, async-loop-body
+      bind span, zero-span()
+
+  firm async-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'async-guard-loop'
+        bind body, async-body
+        bind is-async, true
+
+  want not(async-plan.lists.has('items'))
+
+  # Exception-arms binding shadows local candidate via shared and link fields.
+  flex shared-names, like list text
+    make list
+  shared-names.push('items')
+
+  flex link-names, like list text
+    make list
+  link-names.push('extra')
+
+  flex exception-list, like list exception-arm
+    make list
+  exception-list.push
+    make exception-arm
+      bind label, 'failure'
+      bind shared, shared-names
+      bind link, link-names
+
+  firm exception-match
+    make statement.match
+      bind subject, integer-node(1)
+      bind cases, make list
+      bind otherwise, make none
+      bind exception-arms, exception-list
+      bind span, zero-span()
+
+  flex exception-body, like list statement
+    make list
+  exception-body.push(empty-list-let('items', list-type))
+  exception-body.push(empty-list-let('extra', list-type))
+  exception-body.push(exception-match)
+
+  firm exception-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'exception-arm-shadow'
+        bind body, exception-body
+        bind is-async, false
+
+  want not(exception-plan.lists.has('items'))
+  want not(exception-plan.lists.has('extra'))
+
+# ---- 4. Constant Numeric Member Slots Keep Local Lists Unboxed ----
+
+test 'unbox keeps local list unboxed on constant numeric slot reads and writes'
+  firm flag-list-type, boolean-list-type()
+
+  firm write-slot-zero
+    make statement.assign
+      bind target
+        make expression.member
+          bind target, variable-node('sieve', flag-list-type)
+          bind name, '0'
+          bind index, make none
+          bind span, zero-span()
+          bind type, make some, boolean-type()
+      bind op, make assign-op.set
+      bind value, boolean-node(false)
+      bind span, zero-span()
+
+  firm write-slot-one
+    make statement.assign
+      bind target
+        make expression.member
+          bind target, variable-node('sieve', flag-list-type)
+          bind name, '1'
+          bind index, make none
+          bind span, zero-span()
+          bind type, make some, boolean-type()
+      bind op, make assign-op.set
+      bind value, boolean-node(false)
+      bind span, zero-span()
+
+  firm read-slot-zero
+    make statement.return
+      bind value
+        make some
+          make expression.member
+            bind target, variable-node('sieve', flag-list-type)
+            bind name, '0'
+            bind index, make none
+            bind span, zero-span()
+            bind type, make some, boolean-type()
+      bind span, zero-span()
+
+  flex sieve-body, like list statement
+    make list
+  sieve-body.push(empty-list-let('sieve', flag-list-type))
+  sieve-body.push(write-slot-zero)
+  sieve-body.push(write-slot-one)
+  sieve-body.push(read-slot-zero)
+
+  firm sieve-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'prime-sieve-local'
+        bind body, sieve-body
+        bind is-async, false
+
+  want sieve-plan.lists.has('sieve')
+  want sieve-plan.lists.get('sieve')
+
+  # Positive control: read-only numeric slot access stays unboxed and non-written.
+  flex readonly-body, like list statement
+    make list
+  readonly-body.push(empty-list-let('flags', flag-list-type))
+  readonly-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.member
+            bind target, variable-node('flags', flag-list-type)
+            bind name, '0'
+            bind index, make none
+            bind span, zero-span()
+            bind type, make some, boolean-type()
+      bind span, zero-span()
+
+  firm readonly-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'readonly-slot'
+        bind body, readonly-body
+        bind is-async, false
+
+  want readonly-plan.lists.has('flags')
+  want not(readonly-plan.lists.get('flags'))
+
+  # Negative control: non-digit unknown member name still disqualifies the list.
+  flex bad-member-body, like list statement
+    make list
+  bad-member-body.push(empty-list-let('flags', flag-list-type))
+  bad-member-body.push
+    make statement.expression
+      bind expr
+        make expression.member
+          bind target, variable-node('flags', flag-list-type)
+          bind name, 'custom'
+          bind index, make none
+          bind span, zero-span()
+      bind span, zero-span()
+
+  firm bad-member-plan
+    analyze-rust-escape-plan
+      wrap-function
+        bind function-name, 'unknown-member'
+        bind body, bad-member-body
+        bind is-async, false
+
+  want not(bad-member-plan.lists.has('flags'))

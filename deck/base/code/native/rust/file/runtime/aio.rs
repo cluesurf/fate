@@ -1,8 +1,8 @@
 // Asynchronous filesystem runtime for the rust target: the standard library's blocking `std::fs` calls, each HANDED
 // BACK (the design notes). `crate::__term_hand_back` runs the call
 // on the runtime's pool of 4 worker threads and the waiting task resumes on the program's one thread when the answer
-// comes back, so a read that blocks (a FIFO, a slow disk) stalls no other job. No tokio: a program that reads a file
-// builds with plain `rustc`, and tokio::fs was a blocking pool too, one that never ran under Term's executor.
+// comes back, so a read that blocks (a FIFO, a slow disk) stalls no other job. Uses plain `std::fs` on the runtime's
+// blocking pool with no external async runtime crate, so file programs build directly with `rustc`.
 //
 // TOTAL, LIKE THE REST OF THE NATIVE SURFACE, BUT FOR `file_write` AND `file_read`. std::fs returns `io::Result`, and a
 // failure reads as the empty / false / zero answer here rather than unwinding through emitted code that has no way to
@@ -333,18 +333,16 @@ mod aio {
         (0, 0)
     }
 
-    // std has no chown: this is the libc call, which is what every crate that offers one does. A failure is
-    // swallowed, like every other write here.
+    // std has no chown: declare POSIX chown(2) via extern "C" directly so no external crate is pulled in.
     pub async fn owner_write(path: String, user: i64, group: i64) {
         crate::__term_hand_back(move || owner_change(path, user, group)).await
     }
 
     #[cfg(unix)]
     fn owner_change(path: String, user: i64, group: i64) {
+        extern "C" { fn chown(path: *const std::ffi::c_char, owner: u32, group: u32) -> std::ffi::c_int; }
         if let Ok(path) = std::ffi::CString::new(path) {
-            unsafe {
-                libc::chown(path.as_ptr(), user as libc::uid_t, group as libc::gid_t);
-            }
+            unsafe { chown(path.as_ptr(), user as u32, group as u32); }
         }
     }
 
