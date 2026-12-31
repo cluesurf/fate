@@ -1,0 +1,1680 @@
+# Shared Core IR Canonical Cache, Active Pipeline Context, and
+# Canonical Surface Lowering Projection
+# (`deck/compiler/code/core/canonical.fate`).
+#
+# Provides:
+# 1. Strictly O(N) structural fingerprinting and a bounded 64-entry
+#    Core IR cache (`lower-and-verify-core-cached`) that skips
+#    empty or unchanged cached units in linear time.
+# 2. Active compilation artifact publication so `compile/program/driver`
+#    hands the exact desugared and verified `core-program` to both
+#    `check/elaborating` and downstream backend consumers.
+# 3. `core-to-surface-lowered`: canonical backend view projecting
+#    verified `core-program` nodes back to explicit surface AST nodes
+#    preserving numeric widths (`i64`, `u64`, `f64`, `nat`, `int`),
+#    decision-tree guard ordering, short-circuit logic, contracts,
+#    and `risk`/`halt`/`end` control flow.
+
+load @fate/base/bytes
+  find from-text, name core-bytes-from-text
+  find length, name core-bytes-length
+  find byte-at-or, name core-byte-at-or
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node/base
+  find type
+  find binary-op
+  find unary-op
+  find assign-op
+  find map-entry
+  find field-value
+  find closure-param
+  find value-branch
+  find expression
+  find statement-branch
+  find match-case
+  find catch-clause
+  find function-param
+  find form-field
+  find variant-field
+  find form-variant
+  find generic-param
+  find statement
+  find width-number-type
+  find float-type
+  find boolean-type
+  find string-type
+  find unit-type
+  find unknown-type
+  find error-type
+  find bytes-type
+
+load ./ir
+  find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-compare-operator
+  find core-logic-operator
+  find core-assign-operator
+  find core-type
+  find core-contract-kind
+  find core-decision-tree
+  find core-expression
+  find core-statement
+  find core-program
+
+load ./desugar
+  find desugar-program-to-core
+
+load ./verify
+  find core-violation
+  find core-verification-report
+  find verify-core-program
+
+# ---- 1. Canonical artifact, cache, and active driver context ----
+
+form core-canonical-artifact
+  link program, like core-program
+  link report, like core-verification-report
+  link fingerprint, like text
+  link proofs-verified, like boolean
+
+form core-runtime-holder, mark shared
+  link active, like maybe, like core-canonical-artifact
+  link cache
+    like hash
+      like text
+      like core-canonical-artifact
+  link order, like list, like text
+
+firm core-runtime-state
+  make core-runtime-holder
+    bind active, make none
+    bind cache, make hash
+    bind order, make list
+
+form core-hash-accumulator, mark shared
+  link lane-alpha, like number
+  link lane-beta, like number
+  link node-count, like number
+
+task core-mix-number
+  mark private
+  take state, like core-hash-accumulator
+  take item, like number
+
+  firm masked
+    modulo
+      add(modulo(item, 1000000007), 1000000007)
+      1000000007
+  save state.lane-alpha
+    modulo
+      add(multiply(state.lane-alpha, 131), add(masked, 17))
+      1000000007
+  save state.lane-beta
+    modulo
+      add(multiply(state.lane-beta, 257), add(masked, 31))
+      1000000009
+  save state.node-count, add(state.node-count, 1)
+
+task core-mix-text
+  mark private
+  take state, like core-hash-accumulator
+  take value, like text
+
+  firm raw-bytes, core-bytes-from-text(value)
+  firm total-bytes, core-bytes-length(raw-bytes)
+  core-mix-number(state, total-bytes)
+  flex index, 0
+  walk case, is-below(index, total-bytes)
+    firm octet
+      core-byte-at-or
+        bind value, raw-bytes
+        bind index
+        bind fallback, 0
+    core-mix-number(state, octet)
+    save index, add(index, 1)
+
+task core-mix-boolean
+  mark private
+  take state, like core-hash-accumulator
+  take flag, like boolean
+
+  fork
+    case flag
+      core-mix-number(state, 1)
+    miss
+      core-mix-number(state, 0)
+
+task core-mix-type
+  mark private
+  # roam-reason: bounded by finite structural depth of surface type AST
+  mark roam
+  take state, like core-hash-accumulator
+  take given, like type
+
+  sift given
+    case number
+      take width
+      core-mix-number(state, 11)
+      core-mix-text(state, width)
+    case float
+      core-mix-number(state, 12)
+    case boolean
+      core-mix-number(state, 13)
+    case string
+      core-mix-number(state, 14)
+    case unit
+      core-mix-number(state, 15)
+    case bytes
+      core-mix-number(state, 16)
+    case dynamic
+      core-mix-number(state, 17)
+    case unknown
+      core-mix-number(state, 18)
+    case error
+      core-mix-number(state, 19)
+    case variable
+      take id
+      core-mix-number(state, 20)
+      core-mix-number(state, id)
+    case array
+      take element
+      core-mix-number(state, 21)
+      core-mix-type(state, element)
+    case map
+      take key
+      take value
+      core-mix-number(state, 22)
+      core-mix-type(state, key)
+      core-mix-type(state, value)
+    case named
+      take name
+      take args
+      core-mix-number(state, 23)
+      core-mix-text(state, name)
+      walk args
+        take item
+        core-mix-type(state, item)
+    case function
+      take params
+      take result
+      core-mix-number(state, 24)
+      walk params
+        take item
+        core-mix-type(state, item)
+      core-mix-type(state, result)
+
+task core-mix-maybe-type
+  mark private
+  take state, like core-hash-accumulator
+  take given, like maybe, like type
+
+  sift given
+    case some
+      take inner
+      core-mix-number(state, 29)
+      core-mix-type(state, inner)
+    case none
+      core-mix-number(state, 30)
+
+task core-mix-expression
+  mark private
+  # roam-reason: bounded by finite structural depth of surface expression AST
+  mark roam
+  take state, like core-hash-accumulator
+  take node, like expression
+
+  sift node
+    case integer
+      take value
+      take digits
+      take type, name node-type
+      core-mix-number(state, 41)
+      core-mix-number(state, value)
+      core-mix-text(state, digits)
+      core-mix-maybe-type(state, node-type)
+    case float
+      take value
+      core-mix-number(state, 42)
+      core-mix-text(state, '{value}')
+    case boolean
+      take value
+      core-mix-number(state, 43)
+      core-mix-boolean(state, value)
+    case string
+      take value
+      core-mix-number(state, 44)
+      core-mix-text(state, value)
+    case template
+      take parts
+      core-mix-number(state, 45)
+      walk parts
+        take part
+        sift part
+          case chunk
+            take value
+            core-mix-text(state, value)
+          case value
+            take value, name inner
+            core-mix-expression(state, inner)
+    case unit
+      core-mix-number(state, 46)
+    case null
+      core-mix-number(state, 47)
+    case variable
+      take name
+      take type, name node-type
+      core-mix-number(state, 48)
+      core-mix-text(state, name)
+      core-mix-maybe-type(state, node-type)
+    case binary
+      take op
+      take left
+      take right
+      take type, name node-type
+      core-mix-number(state, 49)
+      core-mix-text(state, '{op}')
+      core-mix-maybe-type(state, node-type)
+      core-mix-expression(state, left)
+      core-mix-expression(state, right)
+    case unary
+      take op
+      take operand
+      take type, name node-type
+      core-mix-number(state, 50)
+      core-mix-text(state, '{op}')
+      core-mix-maybe-type(state, node-type)
+      core-mix-expression(state, operand)
+    case call
+      take callee
+      take args
+      take propagate
+      core-mix-number(state, 51)
+      core-mix-boolean(state, propagate)
+      core-mix-expression(state, callee)
+      walk args
+        take item
+        core-mix-expression(state, item)
+    case array
+      take items
+      core-mix-number(state, 52)
+      walk items
+        take item
+        core-mix-expression(state, item)
+    case map
+      take entries
+      core-mix-number(state, 53)
+      walk entries
+        take entry
+        core-mix-expression(state, entry.key)
+        core-mix-expression(state, entry.value)
+    case record
+      take name
+      take owner
+      take fields
+      take base
+      core-mix-number(state, 54)
+      core-mix-text(state, name)
+      core-mix-text(state, owner)
+      walk fields
+        take entry
+        core-mix-text(state, entry.name)
+        core-mix-expression(state, entry.value)
+      sift base
+        case some
+          take base-expr
+          core-mix-expression(state, base-expr)
+        case none
+          void
+    case member
+      take target
+      take name
+      take index
+      core-mix-number(state, 55)
+      core-mix-text(state, name)
+      core-mix-expression(state, target)
+      sift index
+        case some
+          take index-expr
+          core-mix-expression(state, index-expr)
+        case none
+          void
+    case await
+      take expr
+      core-mix-number(state, 56)
+      core-mix-expression(state, expr)
+    case closure
+      take params
+      take body
+      core-mix-number(state, 57)
+      walk params
+        take param
+        core-mix-text(state, param.name)
+        core-mix-maybe-type(state, param.type)
+      core-mix-statements(state, body)
+    case conditional
+      take branches
+      take otherwise
+      core-mix-number(state, 58)
+      walk branches
+        take branch
+        core-mix-expression(state, branch.cond)
+        core-mix-expression(state, branch.value)
+      sift otherwise
+        case some
+          take fallback
+          core-mix-expression(state, fallback)
+        case none
+          void
+    case hole
+      take name
+      core-mix-number(state, 59)
+      core-mix-text(state, name)
+
+task core-mix-statements
+  mark private
+  # roam-reason: bounded by finite structural depth of surface statement list
+  mark roam
+  take state, like core-hash-accumulator
+  take statements, like list, like statement
+
+  core-mix-number(state, statements.length)
+  walk statements
+    take stmt
+    sift stmt
+      case let
+        take name
+        take mutable
+        take init
+        take type, name node-type
+        core-mix-number(state, 71)
+        core-mix-text(state, name)
+        core-mix-boolean(state, mutable)
+        core-mix-maybe-type(state, node-type)
+        core-mix-expression(state, init)
+      case assign
+        take target
+        take op
+        take value
+        core-mix-number(state, 72)
+        core-mix-text(state, '{op}')
+        core-mix-expression(state, target)
+        core-mix-expression(state, value)
+      case expression
+        take expr
+        core-mix-number(state, 73)
+        core-mix-expression(state, expr)
+      case if
+        take branches
+        take otherwise
+        core-mix-number(state, 74)
+        walk branches
+          take branch
+          core-mix-expression(state, branch.cond)
+          core-mix-statements(state, branch.body)
+        sift otherwise
+          case some
+            take else-body
+            core-mix-statements(state, else-body)
+          case none
+            void
+      case while
+        take cond
+        take must, name loop-invariants
+        take down, name loop-measure
+        take body
+        take label
+        core-mix-number(state, 75)
+        core-mix-text(state, label)
+        core-mix-expression(state, cond)
+        walk loop-invariants
+          take inv
+          core-mix-expression(state, inv)
+        sift loop-measure
+          case some
+            take dec
+            core-mix-expression(state, dec)
+          case none
+            void
+        core-mix-statements(state, body)
+      case match
+        take subject
+        take cases
+        take otherwise
+        take closed
+        core-mix-number(state, 76)
+        core-mix-boolean(state, closed)
+        core-mix-expression(state, subject)
+        walk cases
+          take arm
+          core-mix-text(state, arm.label)
+          sift arm.guard
+            case some
+              take guard-expr
+              core-mix-expression(state, guard-expr)
+            case none
+              void
+          core-mix-statements(state, arm.body)
+        sift otherwise
+          case some
+            take fallback-body
+            core-mix-statements(state, fallback-body)
+          case none
+            void
+      case for-each
+        take item
+        take index
+        take iterable
+        take must, name foreach-invariants
+        take body
+        core-mix-number(state, 77)
+        core-mix-text(state, item)
+        core-mix-text(state, index)
+        core-mix-expression(state, iterable)
+        walk foreach-invariants
+          take inv
+          core-mix-expression(state, inv)
+        core-mix-statements(state, body)
+      case break
+        take label
+        core-mix-number(state, 78)
+        core-mix-text(state, label)
+      case continue
+        take label
+        core-mix-number(state, 79)
+        core-mix-text(state, label)
+      case return
+        take value
+        core-mix-number(state, 80)
+        sift value
+          case some
+            take inner
+            core-mix-expression(state, inner)
+          case none
+            void
+      case guard
+        take body
+        take catches
+        take finally
+        core-mix-number(state, 81)
+        core-mix-statements(state, body)
+        walk catches
+          take clause
+          core-mix-text(state, clause.name)
+          core-mix-statements(state, clause.body)
+        sift finally
+          case some
+            take end-body
+            core-mix-statements(state, end-body)
+          case none
+            void
+      case throw
+        take value
+        take raise
+        core-mix-number(state, 82)
+        core-mix-text(state, raise)
+        core-mix-expression(state, value)
+      case hold
+        take name
+        take expr
+        core-mix-number(state, 83)
+        core-mix-text(state, name)
+        core-mix-expression(state, expr)
+      case function
+        take name
+        take params
+        take result
+        take result-width
+        take have, name task-preconditions
+        take must, name task-postconditions
+        take down, name task-measure
+        take body
+        take claim
+        take theorem
+        take axiom
+        core-mix-number(state, 84)
+        core-mix-text(state, name)
+        core-mix-text(state, result-width)
+        core-mix-boolean(state, claim)
+        core-mix-boolean(state, theorem)
+        core-mix-boolean(state, axiom)
+        core-mix-maybe-type(state, result)
+        walk params
+          take param
+          core-mix-text(state, param.name)
+          core-mix-text(state, param.width)
+          core-mix-maybe-type(state, param.type)
+        walk task-preconditions
+          take pre
+          core-mix-expression(state, pre)
+        walk task-postconditions
+          take post
+          core-mix-expression(state, post)
+        sift task-measure
+          case some
+            take dec
+            core-mix-expression(state, dec)
+          case none
+            void
+        core-mix-statements(state, body)
+      case record-type
+        take name
+        take fields
+        take variants
+        core-mix-number(state, 85)
+        core-mix-text(state, name)
+        walk fields
+          take field
+          core-mix-text(state, field.name)
+          core-mix-text(state, field.width)
+          core-mix-type(state, field.type)
+        walk variants
+          take variant
+          core-mix-text(state, variant.name)
+          walk variant.fields
+            take vf
+            core-mix-text(state, vf.name)
+            core-mix-text(state, vf.width)
+            core-mix-type(state, vf.type)
+      # miss-safe: non-runtime declaration statements contribute tag marker only
+      miss
+        core-mix-number(state, 89)
+
+task core-program-fingerprint
+  take statements, like list, like statement
+  take proofs-verified, like boolean
+  like text
+
+  firm acc
+    make core-hash-accumulator
+      bind lane-alpha, 17
+      bind lane-beta, 31
+      bind node-count, 0
+  core-mix-boolean(acc, proofs-verified)
+  core-mix-statements(acc, statements)
+  flex verified-tag, 'v0'
+  case proofs-verified
+    save verified-tag, 'v1'
+  back '{statements.length}:{acc.node-count}:{acc.lane-alpha}:{acc.lane-beta}:{verified-tag}'
+
+task make-empty-core-artifact
+  mark private
+  take proofs-verified, like boolean
+  like core-canonical-artifact
+
+  flex empty-statements, like list, like core-statement
+    make list
+  flex empty-violations, like list, like core-violation
+    make list
+  firm empty-program
+    make core-program
+      bind statements, empty-statements
+      bind form-variants, make hash
+      bind external-symbols, make hash
+      bind proofs-verified
+  firm empty-report
+    make core-verification-report
+      bind ok, true
+      bind checked-statements, 0
+      bind checked-expressions, 0
+      bind checked-decisions, 0
+      bind violations, empty-violations
+  flex verified-tag, 'v0'
+  case proofs-verified
+    save verified-tag, 'v1'
+  back
+    make core-canonical-artifact
+      bind program, empty-program
+      bind report, empty-report
+      bind fingerprint, '0:0:17:31:{verified-tag}'
+      bind proofs-verified
+
+task lower-and-verify-core-cached
+  take statements, like list, like statement
+  take proofs-verified, like boolean
+    fall true
+  like core-canonical-artifact
+
+  case is-same(statements.length, 0)
+    back make-empty-core-artifact(proofs-verified)
+
+  firm fingerprint, core-program-fingerprint(statements, proofs-verified)
+  case core-runtime-state.cache.has(fingerprint)
+    back core-runtime-state.cache.get(fingerprint)
+
+  firm lowered-program
+    desugar-program-to-core
+      bind program, statements
+      bind proofs-verified
+  firm report, verify-core-program(lowered-program)
+  firm artifact
+    make core-canonical-artifact
+      bind program, lowered-program
+      bind report
+      bind fingerprint
+      bind proofs-verified
+
+  # Bounded 64-entry cache preventing unbounded heap growth in batch runs.
+  case is-minimum(core-runtime-state.order.length, 64)
+    core-runtime-state.cache.clear()
+    save core-runtime-state.order, make list
+
+  core-runtime-state.cache.set(fingerprint, artifact)
+  core-runtime-state.order.push(fingerprint)
+  back artifact
+
+task set-active-core-artifact
+  take artifact, like core-canonical-artifact
+
+  save core-runtime-state.active, make some, artifact
+
+task get-active-core-artifact
+  like maybe, like core-canonical-artifact
+
+  back core-runtime-state.active
+
+task clear-active-core-artifact
+  firm empty-active, like maybe, like core-canonical-artifact
+    make none
+  save core-runtime-state.active, empty-active
+
+task core-is-hard-violation-code
+  take code, like text
+  like boolean
+
+  case starts-with(code, 'core-elision-')
+    back true
+  sift code
+    case 'core-arithmetic-kind-mismatch'
+      back true
+    case 'core-proof-arithmetic-in-runtime'
+      back true
+    case 'core-proof-natural-negation'
+      back true
+    case 'core-poisoned-type'
+      back true
+    case 'core-invalid-range'
+      back true
+    case 'core-logic-arity'
+      back true
+    case 'core-float-arithmetic-mismatch'
+      back true
+    miss back false
+
+task core-report-hard-violations
+  take report, like core-verification-report
+  like list, like core-violation
+
+  flex hard, like list, like core-violation
+    make list
+  walk report.violations
+    take violation
+    case core-is-hard-violation-code(violation.code)
+      hard.push(violation)
+  back hard
+
+# ---- 2. Canonical backend view: `core-to-surface-lowered` ----
+
+task core-arithmetic-width-word
+  take arithmetic, like core-arithmetic-kind
+  like text
+
+  sift arithmetic
+    case int64-checked
+      back 'i64'
+    case uint64-wrap
+      back 'u64'
+    case float64
+      back 'f64'
+    case proof-natural
+      back 'nat'
+    case proof-integer
+      back 'int'
+
+# roam-reason: bounded by finite structural depth of core-type
+task core-type-to-surface
+  mark roam
+  take given, like core-type
+  like type
+
+  sift given
+    case core-number
+      take arithmetic
+      sift arithmetic
+        case float64
+          back float-type()
+        miss back width-number-type(core-arithmetic-width-word(arithmetic))
+    case core-boolean
+      back boolean-type()
+    case core-text
+      back string-type()
+    case core-unit
+      back unit-type()
+    case core-bytes
+      back bytes-type()
+    case core-unknown
+      back unknown-type()
+    case core-error
+      back error-type()
+    case core-list
+      take elements
+      back
+        make type.array
+          bind element, core-type-to-surface(elements.get(0))
+    case core-hash
+      take pair-types
+      back
+        make type.map
+          bind key, core-type-to-surface(pair-types.get(0))
+          bind value, core-type-to-surface(pair-types.get(1))
+    case core-named
+      take name
+      take arguments
+      flex lowered-args, like list, like type
+        make list
+      walk arguments
+        take item
+        lowered-args.push(core-type-to-surface(item))
+      back
+        make type.named
+          bind name
+          bind args, lowered-args
+    case core-function
+      take parameters
+      take results
+      flex lowered-params, like list, like type
+        make list
+      walk parameters
+        take item
+        lowered-params.push(core-type-to-surface(item))
+      flex result-surface, unit-type()
+      case is-above(results.length, 0)
+        save result-surface, core-type-to-surface(results.get(0))
+      back
+        make type.function
+          bind params, lowered-params
+          bind result, result-surface
+
+task core-arithmetic-operator-to-surface
+  mark private
+  take operator, like core-arithmetic-operator
+  like binary-op
+
+  sift operator
+    case add
+      back make binary-op.plus
+    case subtract
+      back make binary-op.minus
+    case multiply
+      back make binary-op.times
+    case divide
+      back make binary-op.divide
+    case remainder
+      back make binary-op.remainder
+    case negate
+      back make binary-op.minus
+
+task core-compare-operator-to-surface
+  mark private
+  take operator, like core-compare-operator
+  like binary-op
+
+  sift operator
+    case equal
+      back make binary-op.equal
+    case unequal
+      back make binary-op.unequal
+    case below
+      back make binary-op.below
+    case at-most
+      back make binary-op.at-most
+    case above
+      back make binary-op.above
+    case at-least
+      back make binary-op.at-least
+
+task core-assign-operator-to-surface
+  mark private
+  take operator, like core-assign-operator
+  like assign-op
+
+  sift operator
+    case assign-set
+      back make assign-op.set
+    case assign-add
+      back make assign-op.add
+    case assign-subtract
+      back make assign-op.subtract
+    case assign-multiply
+      back make assign-op.multiply
+    case assign-divide
+      back make assign-op.divide
+
+# roam-reason: bounded by finite structural depth of core-expression
+task core-expression-to-surface
+  mark roam
+  take node, like core-expression
+  like expression
+
+  sift node
+    case expr-integer
+      take value
+      take digits
+      take value-type
+      take span, name location
+      back
+        make expression.integer
+          bind value
+          bind digits
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-float
+      take value
+      take value-type
+      take span, name location
+      back
+        make expression.float
+          bind value
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-boolean
+      take value
+      take span, name location
+      back
+        make expression.boolean
+          bind value
+          bind span, location
+          bind type, make some, boolean-type()
+    case expr-text
+      take value
+      take span, name location
+      back
+        make expression.string
+          bind value
+          bind span, location
+          bind type, make some, string-type()
+    case expr-unit
+      take span, name location
+      back
+        make expression.unit
+          bind span, location
+          bind type, make some, unit-type()
+    case expr-variable
+      take name
+      take value-type
+      take span, name location
+      back
+        make expression.variable
+          bind name
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-arithmetic-binary
+      take operator
+      take operands
+      take value-type
+      take span, name location
+      back
+        make expression.binary
+          bind op, core-arithmetic-operator-to-surface(operator)
+          bind left, core-expression-to-surface(operands.get(0))
+          bind right, core-expression-to-surface(operands.get(1))
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-arithmetic-unary
+      take operands
+      take value-type
+      take span, name location
+      back
+        make expression.unary
+          bind op, make unary-op.negate
+          bind operand, core-expression-to-surface(operands.get(0))
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-compare
+      take operator
+      take operands
+      take span, name location
+      back
+        make expression.binary
+          bind op, core-compare-operator-to-surface(operator)
+          bind left, core-expression-to-surface(operands.get(0))
+          bind right, core-expression-to-surface(operands.get(1))
+          bind span, location
+          bind type, make some, boolean-type()
+    case expr-logic
+      take operator
+      take operands
+      take span, name location
+      sift operator
+        case logic-not
+          back
+            make expression.unary
+              bind op, make unary-op.not
+              bind operand, core-expression-to-surface(operands.get(0))
+              bind span, location
+              bind type, make some, boolean-type()
+        case logic-and
+          back
+            make expression.binary
+              bind op, make binary-op.both
+              bind left, core-expression-to-surface(operands.get(0))
+              bind right, core-expression-to-surface(operands.get(1))
+              bind span, location
+              bind type, make some, boolean-type()
+        case logic-or
+          back
+            make expression.binary
+              bind op, make binary-op.either
+              bind left, core-expression-to-surface(operands.get(0))
+              bind right, core-expression-to-surface(operands.get(1))
+              bind span, location
+              bind type, make some, boolean-type()
+    case expr-call
+      take callees
+      take arguments
+      take argument-names
+      take value-type
+      take propagate
+      take span, name location
+      flex lowered-args, like list, like expression
+        make list
+      walk arguments
+        take item
+        lowered-args.push(core-expression-to-surface(item))
+      back
+        make expression.call
+          bind callee, core-expression-to-surface(callees.get(0))
+          bind args, lowered-args
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+          bind names, argument-names
+          bind propagate
+    case expr-list
+      take items
+      take value-type
+      take span, name location
+      flex lowered-items, like list, like expression
+        make list
+      walk items
+        take item
+        lowered-items.push(core-expression-to-surface(item))
+      back
+        make expression.array
+          bind items, lowered-items
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-record
+      take form-name
+      take variant-name
+      take fields
+      take base-values
+      take value-type
+      take span, name location
+      flex lowered-fields, like list, like field-value
+        make list
+      walk fields
+        take entry
+        lowered-fields.push
+          make field-value
+            bind name, entry.name
+            bind value, core-expression-to-surface(entry.value)
+      flex surface-name, form-name
+      flex owner-name, ''
+      case is-present(variant-name)
+        save surface-name, variant-name
+        save owner-name, form-name
+      flex maybe-base, like maybe, like expression
+        make none
+      case is-above(base-values.length, 0)
+        save maybe-base, make some, core-expression-to-surface(base-values.get(0))
+      back
+        make expression.record
+          bind name, surface-name
+          bind fields, lowered-fields
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+          bind owner, owner-name
+          bind base, maybe-base
+    case expr-field
+      take targets
+      take field-name
+      take indices
+      take value-type
+      take span, name location
+      flex maybe-index, like maybe, like expression
+        make none
+      case is-above(indices.length, 0)
+        save maybe-index, make some, core-expression-to-surface(indices.get(0))
+      back
+        make expression.member
+          bind target, core-expression-to-surface(targets.get(0))
+          bind name, field-name
+          bind index, maybe-index
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-hash
+      take entries
+      take value-type
+      take span, name location
+      flex lowered-entries, like list, like map-entry
+        make list
+      walk entries
+        take entry
+        lowered-entries.push
+          make map-entry
+            bind key, core-expression-to-surface(entry.key)
+            bind value, core-expression-to-surface(entry.value)
+      back
+        make expression.map
+          bind entries, lowered-entries
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-closure
+      take parameters
+      take body
+      take value-type
+      take is-async
+      take span, name location
+      flex lowered-params, like list, like closure-param
+        make list
+      walk parameters
+        take param
+        lowered-params.push
+          make closure-param
+            bind name, param.name
+            bind type, make some, core-type-to-surface(param.value-type)
+            bind rest, param.is-rest
+      back
+        make expression.closure
+          bind params, lowered-params
+          bind body, core-statements-to-surface(body)
+          bind async, is-async
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-branch-value
+      take branches
+      take fallbacks
+      take value-type
+      take span, name location
+      flex lowered-branches, like list, like value-branch
+        make list
+      walk branches
+        take branch
+        lowered-branches.push
+          make value-branch
+            bind cond, core-expression-to-surface(branch.condition)
+            bind value, core-expression-to-surface(branch.value)
+      flex maybe-fallback, like maybe, like expression
+        make none
+      case is-above(fallbacks.length, 0)
+        save maybe-fallback, make some, core-expression-to-surface(fallbacks.get(0))
+      back
+        make expression.conditional
+          bind branches, lowered-branches
+          bind otherwise, maybe-fallback
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-await
+      take inners
+      take value-type
+      take span, name location
+      back
+        make expression.await
+          bind expr, core-expression-to-surface(inners.get(0))
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+    case expr-lace-emit
+      take template-name
+      take arguments
+      take value-type
+      take span, name location
+      flex lowered-args, like list, like expression
+        make list
+      walk arguments
+        take item
+        lowered-args.push(core-expression-to-surface(item))
+      firm callee-expr
+        make expression.variable
+          bind name, template-name
+          bind span, location
+          bind type, make some, unknown-type()
+      back
+        make expression.call
+          bind callee, callee-expr
+          bind args, lowered-args
+          bind span, location
+          bind type, make some, core-type-to-surface(value-type)
+          bind lace-call, true
+
+task core-decision-to-surface
+  mark private
+  # roam-reason: bounded by finite structural depth of core-decision-tree
+  mark roam
+  take subject-expr, like expression
+  take tree, like core-decision-tree
+  like list, like statement
+
+  sift tree
+    case decision-leaf
+      take body
+      back core-statements-to-surface(body)
+    case decision-fail
+      take reason
+      take span, name location
+      flex fail-body, like list, like statement
+        make list
+      fail-body.push
+        make statement.throw
+          bind value
+            make expression.string
+              bind value, reason
+              bind span, location
+              bind type, make some, string-type()
+          bind span, location
+          bind raise, 'non-exhaustive-match'
+      back fail-body
+    case decision-bind
+      take bindings
+      take next-nodes
+      take span, name location
+      flex out, like list, like statement
+        make list
+      walk bindings
+        take item
+        out.push
+          make statement.let
+            bind name, item.local-name
+            bind init
+              make expression.member
+                bind target, subject-expr
+                bind name, item.field-name
+                bind span, location
+                bind type, make some, unknown-type()
+            bind mutable, false
+            bind span, location
+            bind type, make some, unknown-type()
+      case is-above(next-nodes.length, 0)
+        walk core-decision-to-surface(subject-expr, next-nodes.get(0))
+          take stmt
+          out.push(stmt)
+      back out
+    case decision-range
+      take low-digits
+      take high-digits
+      take arithmetic
+      take on-true
+      take on-false
+      take span, name location
+      firm bound-type, width-number-type(core-arithmetic-width-word(arithmetic))
+      firm low-expr
+        make expression.integer
+          bind value, 0
+          bind digits, low-digits
+          bind span, location
+          bind type, make some, bound-type
+      firm high-expr
+        make expression.integer
+          bind value, 0
+          bind digits, high-digits
+          bind span, location
+          bind type, make some, bound-type
+      firm lower-check
+        make expression.binary
+          bind op, make binary-op.at-least
+          bind left, subject-expr
+          bind right, low-expr
+          bind span, location
+          bind type, make some, boolean-type()
+      firm upper-check
+        make expression.binary
+          bind op, make binary-op.at-most
+          bind left, subject-expr
+          bind right, high-expr
+          bind span, location
+          bind type, make some, boolean-type()
+      firm range-cond
+        make expression.binary
+          bind op, make binary-op.both
+          bind left, lower-check
+          bind right, upper-check
+          bind span, location
+          bind type, make some, boolean-type()
+      flex branches, like list, like statement-branch
+        make list
+      branches.push
+        make statement-branch
+          bind cond, range-cond
+          bind body, core-decision-to-surface(subject-expr, on-true.get(0))
+      flex out, like list, like statement
+        make list
+      out.push
+        make statement.if
+          bind branches
+          bind otherwise, make some, core-decision-to-surface(subject-expr, on-false.get(0))
+          bind span, location
+      back out
+    case decision-guard
+      take condition
+      take on-true
+      take on-false
+      take span, name location
+      flex branches, like list, like statement-branch
+        make list
+      branches.push
+        make statement-branch
+          bind cond, core-expression-to-surface(condition)
+          bind body, core-decision-to-surface(subject-expr, on-true.get(0))
+      flex out, like list, like statement
+        make list
+      out.push
+        make statement.if
+          bind branches
+          bind otherwise, make some, core-decision-to-surface(subject-expr, on-false.get(0))
+          bind span, location
+      back out
+    case decision-switch
+      take branches
+      take defaults
+      take exhaustive
+      take span, name location
+      flex cases, like list, like match-case
+        make list
+      walk branches
+        take br
+        flex binds, like list, like text
+          make list
+        flex bind-fields, like list, like text
+          make list
+        walk br.bindings
+          take item
+          binds.push(item.local-name)
+          bind-fields.push(item.field-name)
+        flex arm-body, like list, like statement
+          make list
+        case is-above(br.next-nodes.length, 0)
+          save arm-body, core-decision-to-surface(subject-expr, br.next-nodes.get(0))
+        cases.push
+          make match-case
+            bind label, br.tag
+            bind body, arm-body
+            bind binds
+            bind bind-fields
+      flex maybe-default, like maybe, like list, like statement
+        make none
+      case is-above(defaults.length, 0)
+        save maybe-default, make some, core-decision-to-surface(subject-expr, defaults.get(0))
+      flex out, like list, like statement
+        make list
+      out.push
+        make statement.match
+          bind subject, subject-expr
+          bind cases
+          bind otherwise, maybe-default
+          bind span, location
+          bind closed, exhaustive
+      back out
+
+# roam-reason: bounded by finite structural depth of core-statement
+task core-statement-to-surface
+  mark roam
+  take stmt, like core-statement
+  like statement
+
+  sift stmt
+    case stmt-bind
+      take name
+      take is-mutable
+      take declared-type
+      take initializer
+      take span, name location
+      back
+        make statement.let
+          bind name
+          bind init, core-expression-to-surface(initializer)
+          bind mutable, is-mutable
+          bind span, location
+          bind type, make some, core-type-to-surface(declared-type)
+    case stmt-assign
+      take target
+      take operator
+      take value
+      take span, name location
+      back
+        make statement.assign
+          bind target, core-expression-to-surface(target)
+          bind op, core-assign-operator-to-surface(operator)
+          bind value, core-expression-to-surface(value)
+          bind span, location
+    case stmt-evaluate
+      take value
+      take span, name location
+      back
+        make statement.expression
+          bind expr, core-expression-to-surface(value)
+          bind span, location
+    case stmt-branch
+      take condition
+      take then-body
+      take else-body
+      take span, name location
+      flex branches, like list, like statement-branch
+        make list
+      branches.push
+        make statement-branch
+          bind cond, core-expression-to-surface(condition)
+          bind body, core-statements-to-surface(then-body)
+      flex maybe-else, like maybe, like list, like statement
+        make none
+      case is-above(else-body.length, 0)
+        save maybe-else, make some, core-statements-to-surface(else-body)
+      back
+        make statement.if
+          bind branches
+          bind otherwise, maybe-else
+          bind span, location
+    case stmt-decision
+      take subject
+      take tree
+      take span, name location
+      firm lowered-subject, core-expression-to-surface(subject)
+      firm lowered-list, core-decision-to-surface(lowered-subject, tree)
+      case is-same(lowered-list.length, 1)
+        back lowered-list.get(0)
+      flex always-branches, like list, like statement-branch
+        make list
+      always-branches.push
+        make statement-branch
+          bind cond
+            make expression.boolean
+              bind value, true
+              bind span, location
+              bind type, make some, boolean-type()
+          bind body, lowered-list
+      back
+        make statement.if
+          bind branches, always-branches
+          bind span, location
+    case stmt-while
+      take condition
+      take invariants
+      take decrease
+      take body
+      take label
+      take span, name location
+      flex lowered-must, like list, like expression
+        make list
+      walk invariants
+        take inv
+        lowered-must.push(core-expression-to-surface(inv.predicate))
+      flex maybe-down, like maybe, like expression
+        make none
+      sift decrease
+        case some
+          take dec
+          save maybe-down, make some, core-expression-to-surface(dec)
+        case none
+          void
+      back
+        make statement.while
+          bind cond, core-expression-to-surface(condition)
+          bind body, core-statements-to-surface(body)
+          bind span, location
+          bind must, lowered-must
+          bind down, maybe-down
+          bind label
+    case stmt-for-each
+      take item-name
+      take index-name
+      take iterable
+      take invariants
+      take body
+      take label
+      take span, name location
+      flex lowered-must, like list, like expression
+        make list
+      walk invariants
+        take inv
+        lowered-must.push(core-expression-to-surface(inv.predicate))
+      back
+        make statement.for-each
+          bind item, item-name
+          bind index, index-name
+          bind iterable, core-expression-to-surface(iterable)
+          bind body, core-statements-to-surface(body)
+          bind span, location
+          bind must, lowered-must
+          bind label
+    case stmt-return
+      take value
+      take span, name location
+      flex maybe-ret, like maybe, like expression
+        make none
+      sift value
+        case some
+          take inner
+          save maybe-ret, make some, core-expression-to-surface(inner)
+        case none
+          void
+      back
+        make statement.return
+          bind value, maybe-ret
+          bind span, location
+    case stmt-break
+      take label
+      take span, name location
+      back
+        make statement.break
+          bind label
+          bind span, location
+    case stmt-continue
+      take label
+      take span, name location
+      back
+        make statement.continue
+          bind label
+          bind span, location
+    case stmt-risk
+      take body
+      take handlers
+      take end-body
+      take span, name location
+      flex catches, like list, like catch-clause
+        make list
+      walk handlers
+        take handler
+        flex catch-type, like maybe, like type
+          make none
+        case is-present(handler.form-name)
+          flex empty-args, like list, like type
+            make list
+          save catch-type
+            make some
+              make type.named
+                bind name, handler.form-name
+                bind args, empty-args
+        catches.push
+          make catch-clause
+            bind name, handler.binding-name
+            bind body, core-statements-to-surface(handler.body)
+            bind span, handler.span
+            bind type, catch-type
+      flex maybe-finally, like maybe, like list, like statement
+        make none
+      case is-above(end-body.length, 0)
+        save maybe-finally, make some, core-statements-to-surface(end-body)
+      back
+        make statement.guard
+          bind body, core-statements-to-surface(body)
+          bind catches
+          bind finally, maybe-finally
+          bind span, location
+    case stmt-halt
+      take value
+      take form-name
+      take span, name location
+      back
+        make statement.throw
+          bind value, core-expression-to-surface(value)
+          bind span, location
+          bind raise, form-name
+    case stmt-hold
+      take contract
+      take span, name location
+      back
+        make statement.hold
+          bind expr, core-expression-to-surface(contract.predicate)
+          bind name, contract.name
+          bind span, location
+    case stmt-task
+      take name
+      take parameters
+      take result-type
+      take contracts
+      take body
+      take is-proof-only
+      take is-async
+      take span, name location
+      flex lowered-params, like list, like function-param
+        make list
+      walk parameters
+        take param
+        flex width-word, ''
+        sift param.value-type
+          case core-number
+            take arithmetic
+            save width-word, core-arithmetic-width-word(arithmetic)
+          miss void
+        lowered-params.push
+          make function-param
+            bind name, param.name
+            bind type, make some, core-type-to-surface(param.value-type)
+            bind width, width-word
+            bind rest, param.is-rest
+      flex lowered-have, like list, like expression
+        make list
+      flex lowered-must, like list, like expression
+        make list
+      flex lowered-down, like maybe, like expression
+        make none
+      walk contracts
+        take contract
+        sift contract.kind
+          case contract-precondition
+            lowered-have.push(core-expression-to-surface(contract.predicate))
+          case contract-postcondition
+            lowered-must.push(core-expression-to-surface(contract.predicate))
+          case contract-decrease
+            save lowered-down, make some, core-expression-to-surface(contract.predicate)
+          case contract-invariant
+            lowered-must.push(core-expression-to-surface(contract.predicate))
+          case contract-assertion
+            lowered-must.push(core-expression-to-surface(contract.predicate))
+      flex res-width, ''
+      sift result-type
+        case core-number
+          take arithmetic
+          save res-width, core-arithmetic-width-word(arithmetic)
+        miss void
+      flex empty-generics, like list, like generic-param
+        make list
+      back
+        make statement.function
+          bind name
+          bind params, lowered-params
+          bind body, core-statements-to-surface(body)
+          bind result, make some, core-type-to-surface(result-type)
+          bind result-width, res-width
+          bind generics, empty-generics
+          bind async, is-async
+          bind theorem, is-proof-only
+          bind have, lowered-have
+          bind must, lowered-must
+          bind down, lowered-down
+          bind span, location
+    case stmt-form
+      take name
+      take fields
+      take variants
+      take span, name location
+      flex lowered-fields, like list, like form-field
+        make list
+      walk fields
+        take field
+        flex f-width, ''
+        sift field.value-type
+          case core-number
+            take arithmetic
+            save f-width, core-arithmetic-width-word(arithmetic)
+          miss void
+        lowered-fields.push
+          make form-field
+            bind name, field.name
+            bind type, core-type-to-surface(field.value-type)
+            bind width, f-width
+            bind mutable, field.is-mutable
+      flex lowered-variants, like list, like form-variant
+        make list
+      walk variants
+        take variant
+        flex v-fields, like list, like variant-field
+          make list
+        walk variant.fields
+          take vf
+          flex vf-width, ''
+          sift vf.value-type
+            case core-number
+              take arithmetic
+              save vf-width, core-arithmetic-width-word(arithmetic)
+            miss void
+          v-fields.push
+            make variant-field
+              bind name, vf.name
+              bind type, core-type-to-surface(vf.value-type)
+              bind width, vf-width
+        lowered-variants.push
+          make form-variant
+            bind name, variant.name
+            bind fields, v-fields
+      flex empty-params, like list, like text
+        make list
+      back
+        make statement.record-type
+          bind name
+          bind params, empty-params
+          bind fields, lowered-fields
+          bind variants, lowered-variants
+          bind span, location
+
+# roam-reason: bounded by finite length of core-statement list
+task core-statements-to-surface
+  mark roam
+  take statements, like list, like core-statement
+  like list, like statement
+
+  flex out, like list, like statement
+    make list
+  walk statements
+    take stmt
+    out.push(core-statement-to-surface(stmt))
+  back out
+
+task core-to-surface-lowered
+  take program, like core-program
+  like list, like statement
+
+  back core-statements-to-surface(program.statements)

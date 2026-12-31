@@ -5,10 +5,14 @@
 mod process_probe {
     #[cfg(unix)]
     pub fn alive(id: i64) -> bool {
+        if id < 1 || id > i32::MAX as i64 {
+            return false;
+        }
         extern "C" {
             fn kill(pid: i32, signum: i32) -> i32;
         }
 
+        // SAFETY: `id` is bounds-checked to `1..=i32::MAX` (never `0` or negative broadcast) and signal `0` performs only a POSIX existence/permission probe.
         if unsafe { kill(id as i32, 0) } == 0 {
             return true;
         }

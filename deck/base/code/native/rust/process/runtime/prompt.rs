@@ -56,7 +56,9 @@ mod prompt {
     // at once, and the read's error ends it
     #[cfg(unix)]
     fn way_of_input() -> Way {
+        // SAFETY: `libc::stat` is a plain C POD struct where all-zero bytes is a valid bit pattern prior to `fstat`.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `0` is stdin and `&mut stat` is a valid aligned writable `libc::stat` pointer alive for the syscall.
         if unsafe { libc::fstat(0, &mut stat) } != 0 {
             return Way::Direct;
         }
@@ -67,7 +69,7 @@ mod prompt {
             }
             return Way::Ready;
         }
-        if kind == libc::S_IFSOCK || (kind == libc::S_IFCHR && unsafe { libc::isatty(0) } != 0) {
+        if kind == libc::S_IFSOCK || (kind == libc::S_IFCHR && std::io::IsTerminal::is_terminal(&std::io::stdin())) {
             return Way::Ready;
         }
         Way::Direct
@@ -121,6 +123,7 @@ mod prompt {
                         revents: 0,
                     };
                     // any answer at all (data, the end, a hang-up, a closed descriptor) means a read does not wait
+                    // SAFETY: `&mut asked` points to one initialized `libc::pollfd` (`nfds = 1`) alive across the non-blocking (`timeout = 0`) `poll` call.
                     let ready = unsafe { libc::poll(&mut asked, 1, 0) };
                     if ready == 0 {
                         // the loop waits on standard input beside every other descriptor, a hand-back and the next
@@ -137,6 +140,7 @@ mod prompt {
                         return std::task::Poll::Ready(Err(error));
                     }
                 }
+                // SAFETY: `this.chunk` is a valid mutable byte slice alive for the call; `libc::read` writes at most `this.chunk.len()` bytes.
                 let count = unsafe {
                     libc::read(0, this.chunk.as_mut_ptr() as *mut libc::c_void, this.chunk.len())
                 };
@@ -149,7 +153,7 @@ mod prompt {
                     return std::task::Poll::Ready(Err(error));
                 }
                 crate::__term_progressed();
-                return std::task::Poll::Ready(Ok(count as usize));
+                return std::task::Poll::Ready(Ok((count as usize).min(this.chunk.len())));
             }
         }
     }
@@ -176,11 +180,12 @@ mod prompt {
                 crate::__term_hand_back(|| {
                     let mut chunk = vec![0u8; 8192];
                     loop {
+                        // SAFETY: `chunk` is a valid mutable 8192-byte buffer alive for the call; `libc::read` writes at most `chunk.len()` bytes.
                         let count = unsafe {
                             libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
                         };
                         if count >= 0 {
-                            chunk.truncate(count as usize);
+                            chunk.truncate((count as usize).min(chunk.len()));
                             return Ok(chunk);
                         }
                         let error = std::io::Error::last_os_error();

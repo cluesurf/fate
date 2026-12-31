@@ -136,6 +136,7 @@ private enum HttpExchangePinGuard {
 
 // one deadline, armed when made: when it passes it marks itself passed and runs every cancel handed to it (each at
 // once when it has already passed). `stop` disarms it once the answer is whole or let go
+// SAFETY-SENDABLE: ms is immutable; passedNow, stopped, cancels, and item are synchronized by lock (NSLock).
 final class HttpDeadline: @unchecked Sendable {
   let ms: Int
   private let lock = NSLock()
@@ -195,8 +196,8 @@ final class HttpDeadline: @unchecked Sendable {
   var partAnswer: [String] { ["timeout-part", "timed out after \(ms) ms"] }
 }
 
-// what a waiting Task answers, carried out of it whole: URLSession's answers are not all Sendable on every SDK
-final class HttpAnswered<Value>: @unchecked Sendable {
+// what a waiting Task answers, carried out of it whole
+final class HttpAnswered<Value: Sendable>: Sendable {
   let value: Value
   init(_ value: Value) { self.value = value }
 }
@@ -204,6 +205,7 @@ final class HttpAnswered<Value>: @unchecked Sendable {
 // per-exchange chunk ring fed by URLSessionDataDelegate: received Data chunks stay strictly ahead of any terminal
 // completion or error so mid-stream drops always answer buffered bytes first. Uses a head index, slice offset,
 // geometric compaction above 64 KiB, and unread-byte high/low watermarks for backpressure.
+// SAFETY-SENDABLE: follow, allowLoopback, and deadline are immutable Sendable properties; _task, _done, _fault, _refusalReason, and all stream/buffer state are synchronized by lock (NSLock).
 final class HttpExchangeHeld: @unchecked Sendable {
   private static let compactThreshold = 65_536
   private static let highWatermark = 262_144
@@ -213,9 +215,8 @@ final class HttpExchangeHeld: @unchecked Sendable {
   let follow: Bool
   let allowLoopback: Bool
   let deadline: HttpDeadline
-  var redirectHops = 0
-  var refusalReason: String? = nil
-  var task: URLSessionDataTask?
+  private var _refusalReason: String? = nil
+  private var _task: URLSessionDataTask?
   private var openWaiter: CheckedContinuation<HTTPURLResponse, Error>?
   private var openResponse: HTTPURLResponse?
   private var openError: Error?
@@ -229,13 +230,58 @@ final class HttpExchangeHeld: @unchecked Sendable {
   private var streamEnded = false
   private var streamError: Error?
   private var dataWaiter: CheckedContinuation<Void, Never>?
-  var done = false
-  var fault = ["", ""]
+  private var _done = false
+  private var _fault = ["", ""]
 
   init(_ follow: Bool, _ allowLoopback: Bool, _ deadline: HttpDeadline) {
     self.follow = follow
     self.allowLoopback = allowLoopback
     self.deadline = deadline
+  }
+
+  var refusalReason: String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _refusalReason
+  }
+
+  var done: Bool {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _done
+    }
+    set {
+      lock.lock()
+      _done = newValue
+      lock.unlock()
+    }
+  }
+
+  var fault: [String] {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return _fault
+    }
+    set {
+      lock.lock()
+      _fault = newValue
+      lock.unlock()
+    }
+  }
+
+  func setTask(_ dataTask: URLSessionDataTask) {
+    lock.lock()
+    _task = dataTask
+    lock.unlock()
+  }
+
+  func cancelTask() {
+    lock.lock()
+    let current = _task
+    lock.unlock()
+    current?.cancel()
   }
 
   private var hasBufferedLocked: Bool {
@@ -291,7 +337,7 @@ final class HttpExchangeHeld: @unchecked Sendable {
     var taskToSuspend: URLSessionDataTask? = nil
     if !suspended && unreadBytes >= Self.highWatermark {
       suspended = true
-      taskToSuspend = task
+      taskToSuspend = _task
     }
     let waiter = dataWaiter
     dataWaiter = nil
@@ -341,7 +387,7 @@ final class HttpExchangeHeld: @unchecked Sendable {
     unreadBytes = 0
     let wasSuspended = suspended
     suspended = false
-    let currentTask = task
+    let currentTask = _task
     let dw = dataWaiter
     dataWaiter = nil
     lock.unlock()
@@ -404,7 +450,7 @@ final class HttpExchangeHeld: @unchecked Sendable {
     var taskToResume: URLSessionDataTask? = nil
     if suspended && !streamEnded && !cancelled && unreadBytes <= Self.lowWatermark {
       suspended = false
-      taskToResume = task
+      taskToResume = _task
     }
     lock.unlock()
     taskToResume?.resume()
@@ -435,6 +481,7 @@ final class HttpExchangeHeld: @unchecked Sendable {
 }
 
 // one shared URLSession routing delegate callbacks by taskIdentifier to each open HttpExchangeHeld
+// SAFETY-SENDABLE: queue is immutable, sessionRef is initialized once in init and never mutated, and byTask is synchronized by lock (NSLock).
 final class HttpExchangeRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   static let shared = HttpExchangeRouter()
   private let lock = NSLock()
@@ -455,8 +502,12 @@ final class HttpExchangeRouter: NSObject, URLSessionDataDelegate, @unchecked Sen
 
   func start(_ request: URLRequest, _ follow: Bool, _ allowLoopback: Bool, _ deadline: HttpDeadline) -> HttpExchangeHeld {
     let one = HttpExchangeHeld(follow, allowLoopback, deadline)
-    let task = sessionRef!.dataTask(with: request)
-    one.task = task
+    guard let session = sessionRef else {
+      one.deliverComplete(URLError(.unknown))
+      return one
+    }
+    let task = session.dataTask(with: request)
+    one.setTask(task)
     lock.lock()
     byTask[task.taskIdentifier] = one
     lock.unlock()
@@ -568,7 +619,7 @@ enum httpExchange {
       let one = HttpExchangeRouter.shared.start(req, false, allowLoopback, deadline)
       do {
         let answer = try await one.awaitResponse()
-        if deadline.passed { deadline.stop(); one.task?.cancel(); return .failure(deadline.answer) }
+        if deadline.passed { deadline.stop(); one.cancelTask(); return .failure(deadline.answer) }
         let st = answer.statusCode
         if follow && (st == 301 || st == 302 || st == 303 || st == 307 || st == 308),
            let loc = answer.value(forHTTPHeaderField: "Location"), !loc.isEmpty {
@@ -592,7 +643,7 @@ enum httpExchange {
         }
         return .success((answer, one))
       } catch {
-        let late = deadline.passed; deadline.stop(); one.task?.cancel()
+        let late = deadline.passed; deadline.stop(); one.cancelTask()
         if let reason = one.refusalReason { return .failure(["refused", reason]) }
         return .failure(late ? deadline.answer : failed(error))
       }
@@ -632,7 +683,7 @@ enum httpExchange {
         }
         return out
       }
-      if one.deadline.passed { one.deadline.stop(); one.task?.cancel(); return one.deadline.answer }
+      if one.deadline.passed { one.deadline.stop(); one.cancelTask(); return one.deadline.answer }
       await one.waitForEvent(nil)
     }
   }
@@ -668,7 +719,7 @@ enum httpExchange {
     if one.deadline.passed {
       one.fault = one.deadline.answer
       one.done = true
-      one.task?.cancel()
+      one.cancelTask()
       return Data()
     }
     var out = Data()
@@ -693,7 +744,7 @@ enum httpExchange {
       if one.deadline.passed {
         one.fault = one.deadline.answer
         one.done = true
-        one.task?.cancel()
+        one.cancelTask()
         return Data()
       }
       await one.waitForEvent(nil)
@@ -728,7 +779,7 @@ enum httpExchange {
     if one.deadline.passed {
       one.fault = one.deadline.answer
       one.done = true
-      one.task?.cancel()
+      one.cancelTask()
       return Data()
     }
     let pieceDeadline: HttpDeadline? = pieceTimeout >= 0 ? HttpDeadline(pieceTimeout) : nil
@@ -738,11 +789,11 @@ enum httpExchange {
         one.fault = pd.partAnswer
         one.done = true
         one.deadline.stop()
-        one.task?.cancel()
+        one.cancelTask()
         return Data()
       }
       pd.onPass {
-        one.task?.cancel()
+        one.cancelTask()
         one.wakeWaiter()
       }
     }
@@ -772,7 +823,7 @@ enum httpExchange {
         pieceDeadline?.stop()
         one.fault = one.deadline.answer
         one.done = true
-        one.task?.cancel()
+        one.cancelTask()
         return Data()
       }
       if let pd = pieceDeadline, pd.passed {
@@ -781,7 +832,7 @@ enum httpExchange {
         one.fault = ans
         one.done = true
         one.deadline.stop()
-        one.task?.cancel()
+        one.cancelTask()
         return Data()
       }
       await one.waitForEvent(pieceDeadline)

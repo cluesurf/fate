@@ -6,7 +6,8 @@
 //
 // Bound via `bind secret-host, name 'global:secret-host'` in `../host.fate`.
 const secretHost = (() => {
-  const builtin = (name: string): any => (process as any).getBuiltinModule(name)
+  const builtin = (name: string): unknown =>
+    (process as unknown as { getBuiltinModule: (id: string) => unknown }).getBuiltinModule(name)
   const MAX_REDIRECTS = 5
 
   const isValidZipEntryName = (entryName: string): boolean => {
@@ -299,27 +300,36 @@ const secretHost = (() => {
         }
 
         const isIpHost = netMod.isIP(target.host) !== 0
+        const requestOptions: import('node:https').RequestOptions & { autoSelectFamily?: boolean } = {
+          protocol: 'https:',
+          hostname: target.host,
+          port: target.port,
+          path: `${target.parsed.pathname}${target.parsed.search}`,
+          method: 'GET',
+          headers: {
+            'user-agent': userAgent,
+            host: target.parsed.host,
+          },
+          servername: isIpHost ? undefined : target.host,
+          autoSelectFamily: false,
+          lookup: (
+            _hostname: string,
+            options: import('node:dns').LookupOptions,
+            callback: (
+              err: NodeJS.ErrnoException | null,
+              address: string | import('node:dns').LookupAddress[],
+              family?: number,
+            ) => void,
+          ) => {
+            if (options && options.all) {
+              callback(null, [{ address: pinned.address, family: pinned.family }])
+            } else {
+              callback(null, pinned.address, pinned.family)
+            }
+          },
+        }
         const req = httpsMod.request(
-          {
-            protocol: 'https:',
-            hostname: target.host,
-            port: target.port,
-            path: `${target.parsed.pathname}${target.parsed.search}`,
-            method: 'GET',
-            headers: {
-              'user-agent': userAgent,
-              host: target.parsed.host,
-            },
-            servername: isIpHost ? undefined : target.host,
-            autoSelectFamily: false,
-            lookup: (_hostname: string, options: any, callback: any) => {
-              if (options && typeof options === 'object' && options.all) {
-                callback(null, [{ address: pinned.address, family: pinned.family }])
-              } else {
-                callback(null, pinned.address, pinned.family)
-              }
-            },
-          } as any,
+          requestOptions,
           res => {
             const status = res.statusCode ?? 0
             if (
@@ -466,7 +476,7 @@ const secretHost = (() => {
       throw new Error(`invalid entry name ${JSON.stringify(entryName)}`)
     }
     const buf = Buffer.from(zip.buffer, zip.byteOffset, zip.byteLength)
-    const zlib = builtin('node:zlib')
+    const zlib = builtin('node:zlib') as typeof import('node:zlib')
 
     let end = -1
     for (let at = buf.length - 22; at >= 0 && at >= buf.length - 65557; at -= 1) {

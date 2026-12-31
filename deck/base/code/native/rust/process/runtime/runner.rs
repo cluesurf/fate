@@ -75,10 +75,16 @@ mod runner {
     // macOS and Linux: SIGKILL 9, SIGTERM 15). Off unix only the kill there is
     #[cfg(unix)]
     fn signal_child(child: &mut std::process::Child, signum: i32, group: bool) {
+        let Ok(pid) = i32::try_from(child.id()) else {
+            return;
+        };
+        if pid <= 0 || (group && pid == 1) || signum <= 0 || signum > 64 {
+            return;
+        }
         extern "C" {
             fn kill(pid: i32, signum: i32) -> i32;
         }
-        let pid = child.id() as i32;
+        // SAFETY: `pid` is checked `> 0` (and `!= 1` for group signaling), preventing `0`/`-1` broadcast kills, and `signum` is in `1..=64`.
         unsafe { kill(if group { -pid } else { pid }, signum) };
     }
 
@@ -257,7 +263,9 @@ mod runner {
         }
 
         extern "C" fn notice(signum: i32) {
-            ARRIVED.fetch_or(1 << signum, Ordering::SeqCst);
+            if (0..32).contains(&signum) {
+                ARRIVED.fetch_or(1u32 << (signum as u32), Ordering::SeqCst);
+            }
         }
 
         // the dispositions before: a signal and the handler it had
@@ -269,9 +277,11 @@ mod runner {
             ARRIVED.store(0, Ordering::SeqCst);
             let mut before = Vec::new();
             for signum in IGNORED {
+                // SAFETY: `signum` is a fixed POSIX signal (`SIGINT`/`SIGQUIT`) and `IGNORE` is `SIG_IGN` (`1`).
                 before.push((signum, unsafe { signal(signum, IGNORE) }));
             }
             for signum in PASSED {
+                // SAFETY: `signum` is a fixed POSIX signal (`SIGHUP`/`SIGTERM`) and `notice` is an `extern "C"` handler performing only a bounds-checked atomic `fetch_or`.
                 before.push((signum, unsafe { signal(signum, notice as *const () as usize) }));
             }
             Held { before }
@@ -279,10 +289,17 @@ mod runner {
 
         // send the child each signal that arrived since the last call
         pub fn pass(child: u32) {
+            let Ok(pid) = i32::try_from(child) else {
+                return;
+            };
+            if pid <= 0 {
+                return;
+            }
             let arrived = ARRIVED.swap(0, Ordering::SeqCst);
             for signum in PASSED {
                 if arrived & (1 << signum) != 0 {
-                    unsafe { kill(child as i32, signum) };
+                    // SAFETY: `pid` is checked strictly positive (`1..=i32::MAX`) and `signum` is from `PASSED` (`SIGHUP`/`SIGTERM`).
+                    unsafe { kill(pid, signum) };
                 }
             }
         }
@@ -294,6 +311,7 @@ mod runner {
                 if handler == FAILED {
                     continue;
                 }
+                // SAFETY: `handler` is the exact prior disposition returned by `signal(signum, ...)` and verified `!= SIG_ERR` (`FAILED`).
                 unsafe {
                     signal(signum, handler);
                     if handler != DEFAULT && handler != IGNORE {

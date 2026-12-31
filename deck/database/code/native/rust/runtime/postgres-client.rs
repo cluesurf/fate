@@ -10,7 +10,7 @@ mod postgres_client {
     use std::sync::{Arc, Mutex};
 
     type PgClientState = (
-        Arc<tokio::runtime::Runtime>,
+        Option<Arc<tokio::runtime::Runtime>>,
         RefCell<String>,
         RefCell<Option<Arc<tokio_postgres::Client>>>,
         &'static tokio::task::LocalKey<Arc<tokio_postgres::Client>>,
@@ -345,13 +345,15 @@ mod postgres_client {
         tokio::task_local! {
             static PG_TX_CLIENT: Arc<tokio_postgres::Client>;
         }
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("tokio runtime for postgres failed"),
-        );
+        let (rt, init_error) = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .or_else(|_| tokio::runtime::Builder::new_current_thread().enable_all().build())
+        {
+            Ok(runtime) => (Some(Arc::new(runtime)), String::new()),
+            Err(err) => (None, format!("tokio runtime for postgres failed: {}", err)),
+        };
         let key: &'static tokio::task::LocalKey<Arc<tokio_postgres::Client>> = &PG_TX_CLIENT;
         let idle_pool: Arc<Mutex<Vec<Arc<tokio_postgres::Client>>>> = Arc::new(Mutex::new(Vec::new()));
         let state: PgClientState = (
@@ -359,24 +361,24 @@ mod postgres_client {
             RefCell::new(String::new()),
             RefCell::new(None),
             key,
-            RefCell::new(String::new()),
+            RefCell::new(init_error),
             idle_pool,
         );
         Rc::new(state) as Rc<dyn Any>
     }
 
     pub fn take_error(state: Rc<dyn Any>) -> String {
-        let st = state
-            .downcast_ref::<PgClientState>()
-            .expect("invalid postgres state");
+        let Some(st) = state.downcast_ref::<PgClientState>() else {
+            return "invalid postgres state".to_string();
+        };
         let mut slot = st.4.borrow_mut();
         std::mem::take(&mut *slot)
     }
 
     pub async fn connect(state: Rc<dyn Any>, url: String) {
-        let st = state
-            .downcast_ref::<PgClientState>()
-            .expect("invalid postgres state");
+        let Some(st) = state.downcast_ref::<PgClientState>() else {
+            return;
+        };
         st.4.borrow_mut().clear();
         if let Ok(mut pool) = st.5.lock() {
             pool.clear();
@@ -391,7 +393,11 @@ mod postgres_client {
             *st.2.borrow_mut() = None;
             *st.4.borrow_mut() = "postgres connect failed: missing connection URL".to_string();
         } else {
-            let rt = st.0.clone();
+            let Some(rt) = st.0.clone() else {
+                *st.2.borrow_mut() = None;
+                *st.4.borrow_mut() = "postgres connect failed: tokio runtime unavailable".to_string();
+                return;
+            };
             let driver_rt = rt.clone();
             let connected = run_on_runtime(
                 &rt,
@@ -414,9 +420,9 @@ mod postgres_client {
         sql: String,
         params: Rc<RefCell<Vec<Rc<dyn Any>>>>,
     ) -> Rc<RefCell<Vec<Rc<dyn Any>>>> {
-        let st = state
-            .downcast_ref::<PgClientState>()
-            .expect("invalid postgres state");
+        let Some(st) = state.downcast_ref::<PgClientState>() else {
+            return Rc::new(RefCell::new(Vec::new()));
+        };
         st.4.borrow_mut().clear();
         let client_opt = st
             .3
@@ -425,8 +431,11 @@ mod postgres_client {
             .or_else(|| st.2.borrow().clone());
         let mut out_rows: Vec<Rc<dyn Any>> = Vec::new();
         if let Some(client) = client_opt {
+            let Some(rt) = st.0.clone() else {
+                *st.4.borrow_mut() = "postgres query failed: tokio runtime unavailable".to_string();
+                return Rc::new(RefCell::new(out_rows));
+            };
             let boxed_params = box_params(&params);
-            let rt = st.0.clone();
             let run_fut = async move {
                 let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
                     .iter()
@@ -519,9 +528,9 @@ mod postgres_client {
     }
 
     pub async fn run(state: Rc<dyn Any>, sql: String, params: Rc<RefCell<Vec<Rc<dyn Any>>>>) {
-        let st = state
-            .downcast_ref::<PgClientState>()
-            .expect("invalid postgres state");
+        let Some(st) = state.downcast_ref::<PgClientState>() else {
+            return;
+        };
         st.4.borrow_mut().clear();
         let client_opt = st
             .3
@@ -529,8 +538,11 @@ mod postgres_client {
             .ok()
             .or_else(|| st.2.borrow().clone());
         if let Some(client) = client_opt {
+            let Some(rt) = st.0.clone() else {
+                *st.4.borrow_mut() = "postgres run failed: tokio runtime unavailable".to_string();
+                return;
+            };
             let boxed_params = box_params(&params);
-            let rt = st.0.clone();
             let exec_fut = async move {
                 let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params
                     .iter()
@@ -552,9 +564,9 @@ mod postgres_client {
     }
 
     pub async fn open_tx_client(state: Rc<dyn Any>) -> Rc<dyn Any> {
-        let st = state
-            .downcast_ref::<PgClientState>()
-            .expect("invalid postgres state");
+        let Some(st) = state.downcast_ref::<PgClientState>() else {
+            return Rc::new(Option::<Arc<tokio_postgres::Client>>::None) as Rc<dyn Any>;
+        };
         st.4.borrow_mut().clear();
         let mut reused: Option<Arc<tokio_postgres::Client>> = None;
         if let Ok(mut pool) = st.5.lock() {
@@ -569,12 +581,11 @@ mod postgres_client {
             Some(client)
         } else {
             let url = st.1.borrow().clone();
-            let rt = st.0.clone();
             if url.is_empty() {
                 *st.4.borrow_mut() =
                     "postgres transaction failed: no connection. Call connect first".to_string();
                 None
-            } else {
+            } else if let Some(rt) = st.0.clone() {
                 let driver_rt = rt.clone();
                 let connected = run_on_runtime(
                     &rt,
@@ -590,6 +601,10 @@ mod postgres_client {
                         None
                     }
                 }
+            } else {
+                *st.4.borrow_mut() =
+                    "postgres transaction failed: tokio runtime unavailable".to_string();
+                None
             }
         };
         Rc::new(opened) as Rc<dyn Any>
@@ -600,14 +615,11 @@ mod postgres_client {
         tx_client: Rc<dyn Any>,
         work: Rc<dyn Fn() -> Pin<Box<dyn Future<Output = R>>>>,
     ) -> R {
-        let st = state
-            .downcast_ref::<PgClientState>()
-            .expect("invalid postgres state");
         let chosen = tx_client
             .downcast_ref::<Option<Arc<tokio_postgres::Client>>>()
             .and_then(|o| o.clone());
         let fut = work();
-        if let Some(client) = chosen {
+        if let (Some(st), Some(client)) = (state.downcast_ref::<PgClientState>(), chosen) {
             let res = st.3.scope(client.clone(), fut).await;
             if !client.is_closed() {
                 if let Ok(mut pool) = st.5.lock() {

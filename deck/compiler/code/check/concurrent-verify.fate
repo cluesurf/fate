@@ -21,6 +21,8 @@ load @fate/base/list
 load ./cert-tcb
   find verification-verdict
 
+firm concurrent-verify-maximum-depth, 256
+
 # ---- 1. Data-race freedom (heap ownership + lock-set intersection) ----
 
 form access-kind
@@ -46,11 +48,14 @@ task share-common-lock, mark private
   take locks-b, like list, like text
   like boolean
 
-  flex set-a, make hash
+  flex set-a, like hash text, boolean
+    make hash
 
   walk locks-a
     take lock-name
-    set-a.set(lock-name, true)
+
+    case and(is-present(lock-name), is-different(lock-name, '*'))
+      set-a.set(lock-name, true)
 
   walk locks-b
     take lock-name
@@ -70,32 +75,95 @@ task is-write-access, mark private
     case access-read
       back false
 
+task check-access-pair, mark private
+  take first, like thread-memory-access
+  take second, like thread-memory-access
+  like boolean
+
+  firm diff-thread, is-different(first.thread-id, second.thread-id)
+  firm at-least-one-write
+    or
+      is-write-access(first.kind)
+      is-write-access(second.kind)
+
+  case not(and(diff-thread, at-least-one-write))
+    back false
+
+  back not(share-common-lock(first.held-locks, second.held-locks))
+
 task verify-data-race-freedom
   take accesses, like list, like thread-memory-access
   like data-race-report
 
-  flex i, 0
+  flex by-location, like hash text, list(thread-memory-access)
+    make hash
+  flex locations, like list text
+    make list
+  flex wildcard-accesses, like list thread-memory-access
+    make list
 
-  walk case, is-below(i, accesses.length)
-    firm first, accesses.get(i)
-    flex j, add(i, 1)
+  walk accesses
+    take item
 
-    walk case, is-below(j, accesses.length)
-      firm second, accesses.get(j)
-      firm diff-thread, is-unequal(first.thread-id, second.thread-id)
-      firm same-loc, is-equal(first.location, second.location)
-      firm at-least-one-write
-        or
-          is-write-access(first.kind)
-          is-write-access(second.kind)
-      firm potential-race
-        and
-          diff-thread
-          same-loc
-          at-least-one-write
+    # Fail closed on empty/unmodeled memory location keys.
+    case is-absent(item.location)
+      back
+        make data-race-report
+          bind verdict, make verification-verdict.refuted
+          bind race-free, false
+          bind conflicting-location, '*'
+          bind first-thread, item.thread-id
+          bind second-thread, item.thread-id
+          bind detail
+            'Unmodeled empty memory location on thread {item.thread-id} (fail-closed)'
 
-      case potential-race
-        case not(share-common-lock(first.held-locks, second.held-locks))
+    fork
+      case is-same(item.location, '*')
+        wildcard-accesses.push(item)
+      miss
+        case not(by-location.has(item.location))
+          flex bucket, like list thread-memory-access
+            make list
+          by-location.set(item.location, bucket)
+          locations.push(item.location)
+
+        by-location.get(item.location).push(item)
+
+  # Conservative wildcard `*` accesses conflict with every other
+  # thread's access (whether concrete or wildcard) unless both
+  # hold a common lock.
+  walk wildcard-accesses
+    take wild-item
+
+    walk accesses
+      take other
+
+      case check-access-pair(wild-item, other)
+        back
+          make data-race-report
+            bind verdict, make verification-verdict.refuted
+            bind race-free, false
+            bind conflicting-location, '*'
+            bind first-thread, wild-item.thread-id
+            bind second-thread, other.thread-id
+            bind detail
+              'Data race on unmodeled wildcard `*` location: {wild-item.thread-id} vs {other.thread-id}'
+
+  # Check per-location buckets so disjoint locations never incur
+  # cross-location quadratic comparisons.
+  walk locations
+    take loc-key
+    firm bucket, by-location.get(loc-key)
+    flex i, 0
+
+    walk case, is-below(i, bucket.length)
+      firm first, bucket.get(i)
+      flex j, add(i, 1)
+
+      walk case, is-below(j, bucket.length)
+        firm second, bucket.get(j)
+
+        case check-access-pair(first, second)
           back
             make data-race-report
               bind verdict, make verification-verdict.refuted
@@ -106,9 +174,9 @@ task verify-data-race-freedom
               bind detail
                 'Data race on {first.location}: {first.thread-id} vs {second.thread-id}'
 
-      save j, add(j, 1)
+        save j, add(j, 1)
 
-    save i, add(i, 1)
+      save i, add(i, 1)
 
   back
     make data-race-report
@@ -133,7 +201,9 @@ form deadlock-report
   link cycle-witness, like text
   link detail, like text
 
-task find-lock-cycle, mark roam
+task find-lock-cycle
+  # roam-reason: DFS cycle detection over finite lock graph bounded by concurrent-verify-maximum-depth
+  mark roam
   take node, like text
   take adjacency
     like hash
@@ -147,7 +217,11 @@ task find-lock-cycle, mark roam
     like hash
       like text
       like boolean
+  take depth, like number
   like text
+
+  case is-above(depth, concurrent-verify-maximum-depth)
+    back '{node} -> <depth-limit-exceeded>'
 
   case visiting.has(node)
     back node
@@ -167,6 +241,7 @@ task find-lock-cycle, mark roam
           bind adjacency, adjacency
           bind visiting, visiting
           bind visited, visited
+          bind depth, add(depth, 1)
 
       case is-present(hit)
         back '{node} -> {hit}'
@@ -188,6 +263,22 @@ task verify-deadlock-freedom
   walk acquisitions
     take edge
 
+    # Fail closed on empty or unmodeled wildcard lock names.
+    case
+      or
+        is-absent(edge.held-lock)
+        is-absent(edge.acquired-lock)
+        is-same(edge.held-lock, '*')
+        is-same(edge.acquired-lock, '*')
+
+      back
+        make deadlock-report
+          bind verdict, make verification-verdict.refuted
+          bind deadlock-free, false
+          bind cycle-witness, '*'
+          bind detail
+            'Deadlock risk: unmodeled or wildcard lock acquisition on thread {edge.thread-id}'
+
     case not(seen-locks.has(edge.held-lock))
       seen-locks.set(edge.held-lock, true)
       all-locks.push(edge.held-lock)
@@ -200,16 +291,24 @@ task verify-deadlock-freedom
     targets.push(edge.acquired-lock)
     adjacency.set(edge.held-lock, targets)
 
+  flex visited, like hash text, boolean
+    make hash
+
   walk all-locks
     take start-lock
-    flex visiting, make hash
-    flex visited, make hash
+
+    case visited.has(start-lock)
+      turn next
+
+    flex visiting, like hash text, boolean
+      make hash
     firm cycle
       find-lock-cycle
         bind node, start-lock
         bind adjacency, adjacency
         bind visiting, visiting
         bind visited, visited
+        bind depth, 0
 
     case is-present(cycle)
       back
@@ -250,11 +349,16 @@ form session-check-report
   link failure-step, like text
   link detail, like text
 
-task check-protocols-dual, mark roam
+task check-protocols-dual
+  # roam-reason: structural recursion over finite session protocol AST bounded by concurrent-verify-maximum-depth
+  mark roam
   take left, like session-protocol
   take right, like session-protocol
   take depth, like number
   like text
+
+  case is-above(depth, concurrent-verify-maximum-depth)
+    back 'step {depth}: session protocol nesting exceeded verification depth limit'
 
   sift left
     case session-end
@@ -420,7 +524,9 @@ form temporal-check-report
   link counterexample-trace, like list, like text
   link detail, like text
 
-task find-non-live-cycle, mark roam
+task find-non-live-cycle
+  # roam-reason: DFS lasso search over finite state graph bounded by concurrent-verify-maximum-depth
+  mark roam
   take node, like text
   take state-map
     like hash
@@ -434,7 +540,15 @@ task find-non-live-cycle, mark roam
     like hash
       like text
       like boolean
+  take depth, like number
   like list, like text
+
+  case is-above(depth, concurrent-verify-maximum-depth)
+    flex limit-trace, like list text
+      make list
+    limit-trace.push(node)
+    limit-trace.push('<depth-limit-exceeded>')
+    back limit-trace
 
   case not(state-map.has(node))
     back make list
@@ -465,6 +579,7 @@ task find-non-live-cycle, mark roam
         bind state-map, state-map
         bind visiting, visiting
         bind visited, visited
+        bind depth, add(depth, 1)
 
     case is-above(sub-trace.length, 0)
       flex full, like list, like text
@@ -493,6 +608,21 @@ task verify-temporal-model
     take st
     state-map.set(st.name, st)
 
+  # Fail closed when the declared initial state is absent from the model.
+  case not(state-map.has(model.initial-state))
+    flex missing-init, like list text
+      make list
+    missing-init.push(model.initial-state)
+
+    back
+      make temporal-check-report
+        bind verdict, make verification-verdict.refuted
+        bind safety-verified, false
+        bind liveness-verified, false
+        bind counterexample-trace, missing-init
+        bind detail
+          'Temporal model initial state "{model.initial-state}" is undeclared (fail-closed)'
+
   # 1. BFS reachability check for safety `always(P)` with shortest trace reconstruction.
   flex queue, like list, like text
     make list
@@ -504,6 +634,7 @@ task verify-temporal-model
 
   flex q-idx, 0
   flex safety-bad-state, ''
+  flex undeclared-target, ''
 
   walk case, is-below(q-idx, queue.length)
     firm cur-name, queue.get(q-idx)
@@ -520,10 +651,34 @@ task verify-temporal-model
       walk st.transitions
         take nxt
 
+        case not(state-map.has(nxt))
+          save undeclared-target, nxt
+          save safety-bad-state, cur-name
+
+          halt
+
         case not(seen.has(nxt))
           seen.set(nxt, true)
           parent-map.set(nxt, cur-name)
           queue.push(nxt)
+
+      case is-present(undeclared-target)
+        halt
+
+  case is-present(undeclared-target)
+    flex bad-edge, like list text
+      make list
+    bad-edge.push(safety-bad-state)
+    bad-edge.push(undeclared-target)
+
+    back
+      make temporal-check-report
+        bind verdict, make verification-verdict.refuted
+        bind safety-verified, false
+        bind liveness-verified, false
+        bind counterexample-trace, bad-edge
+        bind detail
+          'Transition from "{safety-bad-state}" targets undeclared state "{undeclared-target}" (fail-closed)'
 
   case is-present(safety-bad-state)
     # Reconstruct counterexample trace from `initial-state` to
@@ -568,6 +723,7 @@ task verify-temporal-model
       bind state-map, state-map
       bind visiting, visiting
       bind visited, visited
+      bind depth, 0
 
   case is-above(lasso.length, 0)
     back

@@ -684,15 +684,23 @@ mod secret_host {
                 Ok(file) => file,
                 Err(_) => return String::new(),
             };
+            let stty_in = match tty.try_clone() {
+                Ok(file) => file,
+                Err(_) => return String::new(),
+            };
+            let reader_file = match tty.try_clone() {
+                Ok(file) => file,
+                Err(_) => return String::new(),
+            };
             let _ = writer.write_all(prompt.as_bytes());
             let _ = writer.flush();
             let _ = Command::new("stty")
                 .args(["-echo"])
-                .stdin(Stdio::from(tty.try_clone().unwrap()))
+                .stdin(Stdio::from(stty_in))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            let mut reader = io::BufReader::new(tty.try_clone().unwrap());
+            let mut reader = io::BufReader::new(reader_file);
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
             let _ = Command::new("stty")

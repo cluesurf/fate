@@ -13,10 +13,30 @@ import Foundation
 enum prompt {
   // the reader holds nothing on this backend (readLine owns the buffer), but the handle exists so the API is the
   // same one every other target has
+  // SAFETY-SENDABLE: open and ended are synchronized by lock (NSLock).
   final class Tool: @unchecked Sendable {
-    var open = true
+    private let lock = NSLock()
+    private var open = true
     // set once a read met the end
-    var ended = false
+    private var ended = false
+
+    func canRead() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return open && !ended
+    }
+
+    func markEnded() {
+      lock.lock()
+      ended = true
+      lock.unlock()
+    }
+
+    func close() {
+      lock.lock()
+      open = false
+      lock.unlock()
+    }
   }
 
   static func lineOpen() async -> Tool {
@@ -31,11 +51,11 @@ enum prompt {
 
   // the line without its newline, or "" at the end of input and after it
   static func lineRead(_ tool: Tool) async -> String {
-    guard tool.open, !tool.ended else { return "" }
+    guard tool.canRead() else { return "" }
 
     let line = await Task.detached { readLine(strippingNewline: true) }.value
     guard let line = line else {
-      tool.ended = true
+      tool.markEnded()
       return ""
     }
 
@@ -43,6 +63,6 @@ enum prompt {
   }
 
   static func lineClose(_ tool: Tool) async {
-    tool.open = false
+    tool.close()
   }
 }

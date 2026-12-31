@@ -118,9 +118,13 @@ mod child_process {
 
     #[cfg(unix)]
     fn send(pid: i32, group: bool, signum: i32) {
+        if pid <= 0 || (group && pid == 1) || signum <= 0 || signum > 64 {
+            return;
+        }
         extern "C" {
             fn kill(pid: i32, signum: i32) -> i32;
         }
+        // SAFETY: `pid` is checked `> 0` (and `!= 1` for group signaling), so `kill` never targets `0` or broadcasts to `-1`; `signum` is in `1..=64`.
         unsafe { kill(if group { -pid } else { pid }, signum) };
     }
 
@@ -144,6 +148,7 @@ mod child_process {
             extern "C" {
                 fn atexit(hook: extern "C" fn()) -> i32;
             }
+            // SAFETY: `stop_groups` has `extern "C"` ABI, static lifetime, uses only non-blocking `try_lock`, and is registered once via `Once`.
             unsafe { atexit(stop_groups) };
         });
         if let Ok(mut groups) = GROUPS.lock() {
@@ -372,7 +377,7 @@ mod child_process {
             extern "C" {
                 fn setsid() -> i32;
             }
-            // setsid(2) is async-signal-safe, the one thing a hook between fork and exec may call
+            // SAFETY: The `pre_exec` closure runs between `fork` and `exec` and invokes only POSIX async-signal-safe `setsid(2)` plus `errno` read on failure.
             unsafe {
                 shaped.pre_exec(|| {
                     if setsid() < 0 {
@@ -424,8 +429,8 @@ mod child_process {
         };
         match shaped.spawn() {
             Ok(mut child) => {
-                held.pid = child.id() as i32;
-                if group {
+                held.pid = i32::try_from(child.id()).unwrap_or(0);
+                if group && held.pid > 1 {
                     guard(held.pid);
                 }
                 held.stdin = child.stdin.take().map(|s| std::sync::Arc::new(std::sync::Mutex::new(Some(s))));

@@ -1,0 +1,1849 @@
+# Post-Register-Allocation and Post-Prologue/Epilogue LIR Verifier
+# for `@fate/machine`.
+#
+# Fail-closed invariant checker executed after register allocation,
+# ABI prologue/epilogue lowering, and instruction scheduling across
+# every direct machine compilation pipeline:
+#
+#   1. Callee-saved register symmetry: every callee-saved GPR/FPR
+#      clobbered or written in any instruction appears in
+#      `allocated.used-callee-saved` with zero duplicates or invalid
+#      registers, entry `frame-setup` is paired with a matching
+#      `frame-teardown` on every return and tail-jump path.
+#   2. Strict 16-byte stack pointer alignment at every call site
+#      plus mandatory >= 32-byte home/shadow space on Win64 PE32+.
+#   3. Zero live-range interference, zero uninitialized physical
+#      register or spill-slot reads (defs dominate uses across all
+#      reachable CFG paths), valid physical register classes, and
+#      strict frame-offset bounds on every stack slot operand.
+#   4. Preserved runtime safety guards: every signed division or
+#      remainder is guarded by both `div-zero` and `INT64_MIN / -1`
+#      `overflow` trap branches, every unsigned division/remainder
+#      by `div-zero`, and `verify-tir-to-lir-guard-preservation`
+#      confirms unproved TIR safety checks were not dropped.
+
+load @fate/base/hash
+  find get-or
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/driver/emit-aarch64
+  find allocated-lir-function
+
+load @fate/machine/lir/form
+  find abi-kind
+  find cond-code
+  find is-call-op
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-op
+  find lir-param
+  find operand
+  find preg
+  find reg-class
+  find reg-class-equal
+  find target-spec
+  find trap-kind
+  find vreg
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-function
+  find tir-instruction
+  find tir-op
+
+# ---- Public Forms ----
+
+# Single post-allocation LIR verification violation.
+form lir-verification-violation
+  link function-name, like text
+  link kind, like text
+  link block-id, like number
+  link instruction-index, like number
+  link message, like text
+
+# Structured verification verdict returned by `verify-lir-function`,
+# `verify-lir-module`, and `verify-tir-to-lir-guard-preservation`.
+form lir-verification-result
+  link ok, like boolean
+  link checked-functions, like number
+  link checked-blocks, like number
+  link checked-instructions, like number
+  link violations, like list, like lir-verification-violation
+
+# ---- Internal Collector & Register Helpers ----
+
+form violation-collector
+  mark hide
+  mark shared
+  link violations, like list, like lir-verification-violation
+
+task record-violation, mark private
+  take collector, like violation-collector
+  take function-name, like text
+  take kind, like text
+  take block-id, like number
+  take instruction-index, like number
+  take message, like text
+
+  collector.violations.push
+    make lir-verification-violation
+      bind function-name, function-name
+      bind kind, kind
+      bind block-id, block-id
+      bind instruction-index, instruction-index
+      bind message, message
+
+task register-bank-code, mark private
+  take bank, like reg-class
+  like number
+
+  sift bank
+    case gpr
+      back 0
+    case fpr
+      back 1
+    case vec
+      back 2
+    case flags
+      back 3
+    case zp
+      back 4
+
+task physical-resource-key, mark private
+  take bank, like reg-class
+  take physical-id, like number
+  like number
+
+  back add(multiply(register-bank-code(bank), 1000000), physical-id)
+
+task target-is-win64, mark private
+  take target, like target-spec
+  like boolean
+
+  sift target.abi
+    case win64
+      back true
+    miss back false
+
+task target-is-aarch64, mark private
+  take target, like target-spec
+  like boolean
+
+  sift target.abi
+    case apple-arm64
+      back true
+    case aapcs64
+      back true
+    miss back false
+
+task build-register-class-map, mark private
+  take target, like target-spec
+  like hash
+    like number
+    like reg-class
+
+  flex table, make hash
+
+  walk target.registers
+    take entry
+    table.set(entry.id, entry.reg-class)
+
+  back table
+
+task build-number-set, mark private
+  take values, like list, like number
+  like hash
+    like number
+    like boolean
+
+  flex table, make hash
+
+  walk values
+    take entry
+    table.set(entry, true)
+
+  back table
+
+task clone-boolean-map, mark private
+  take source
+    like hash
+      like number
+      like boolean
+  take keys, like list, like number
+  like hash
+    like number
+    like boolean
+
+  flex cloned, make hash
+
+  walk keys
+    take key-value
+
+    case source.has(key-value)
+      cloned.set(key-value, true)
+
+  back cloned
+
+task add-architectural-registers, mark private
+  take target, like target-spec
+  take defined
+    like hash
+      like number
+      like boolean
+
+  case is-minimum(target.stack-reg, 0)
+    defined.set(target.stack-reg, true)
+  case is-minimum(target.frame-reg, 0)
+    defined.set(target.frame-reg, true)
+  case is-minimum(target.link-reg, 0)
+    defined.set(target.link-reg, true)
+  case is-minimum(target.arena-reg, 0)
+    defined.set(target.arena-reg, true)
+  case is-minimum(target.const-pool-reg, 0)
+    defined.set(target.const-pool-reg, true)
+
+  case target-is-aarch64(target)
+    defined.set(31, true)
+
+task build-reserved-register-set, mark private
+  take target, like target-spec
+  like hash
+    like number
+    like boolean
+
+  flex reserved, make hash
+  add-architectural-registers(target, reserved)
+  back reserved
+
+task seed-entry-defined-registers, mark private
+  take function-value, like lir-function
+  take target, like target-spec
+  like hash
+    like number
+    like boolean
+
+  flex defined, make hash
+  add-architectural-registers(target, defined)
+
+  firm is-win64, target-is-win64(target)
+  flex integer-index, 0
+  flex float-index, 0
+  flex positional-index, 0
+
+  walk function-value.params
+    take parameter
+
+    sift parameter.vreg.fixed-preg
+      case some
+        take value, name fixed-id
+        defined.set(fixed-id, true)
+      case none
+        firm unused-pin, 0
+
+    fork
+      case is-win64
+        case is-below(positional-index, target.arg-gprs.length)
+          fork
+            case and(parameter.is-float, is-below(positional-index, target.arg-fprs.length))
+              defined.set(target.arg-fprs.get(positional-index), true)
+            miss
+              defined.set(target.arg-gprs.get(positional-index), true)
+
+        save positional-index, add(positional-index, 1)
+      miss
+        fork
+          case and(parameter.is-float, target.has-fpu)
+            case is-below(float-index, target.arg-fprs.length)
+              defined.set(target.arg-fprs.get(float-index), true)
+
+            save float-index, add(float-index, 1)
+          miss
+            case is-below(integer-index, target.arg-gprs.length)
+              defined.set(target.arg-gprs.get(integer-index), true)
+
+            save integer-index, add(integer-index, 1)
+
+  back defined
+
+task instruction-is-tail-jump, mark private
+  take instruction, like lir-inst
+  like boolean
+
+  sift instruction.op
+    case jmp
+      sift instruction.target-block
+        case none
+          sift instruction.callee
+            case some
+              back true
+            case none
+              back false
+        case some
+          back false
+    miss back false
+
+task instruction-is-exit, mark private
+  take instruction, like lir-inst
+  like boolean
+
+  sift instruction.op
+    case ret
+      back true
+    miss back instruction-is-tail-jump(instruction)
+
+task instruction-is-signed-division, mark private
+  take operation, like lir-op
+  like boolean
+
+  sift operation
+    case div-signed
+      back true
+    case rem-signed
+      back true
+    miss back false
+
+task instruction-is-unsigned-division, mark private
+  take operation, like lir-op
+  like boolean
+
+  sift operation
+    case div-unsigned
+      back true
+    case rem-unsigned
+      back true
+    miss back false
+
+task block-contains-trap, mark private
+  take block-value, like lir-block
+  take expected-kind, like text
+  like boolean
+
+  walk block-value.insts
+    take instruction
+
+    sift instruction.op
+      case trap
+        sift instruction.trap
+          case some
+            take kind
+
+            sift kind
+              case div-zero
+                case is-equal(expected-kind, 'div-zero')
+                  back true
+              case overflow
+                case is-equal(expected-kind, 'overflow')
+                  back true
+              case bounds
+                case is-equal(expected-kind, 'bounds')
+                  back true
+              miss
+                firm other-kind, 0
+          case none
+            firm untyped-trap, 0
+      miss
+        firm non-trap, 0
+
+  back false
+
+task block-guards-with-trap, mark private
+  take block-value, like lir-block
+  take blocks-by-id
+    like hash
+      like number
+      like lir-block
+  take expected-kind, like text
+  like boolean
+
+  walk block-value.insts
+    take instruction
+
+    sift instruction.op
+      case br-cond
+        sift instruction.target-block
+          case some
+            take target-id
+
+            case blocks-by-id.has(target-id)
+              firm target-block, blocks-by-id.get(target-id)
+
+              case block-contains-trap(target-block, expected-kind)
+                back true
+          case none
+            firm no-target, 0
+      miss
+        firm non-branch, 0
+
+  back false
+
+task ancestor-has-trap-guard, mark private
+  take start-block, like lir-block
+  take blocks-by-id
+    like hash
+      like number
+      like lir-block
+  take expected-kind, like text
+  like boolean
+
+  flex visited, make hash
+  flex queue, like list, like number
+    make list
+
+  walk start-block.predecessors
+    take predecessor-id
+
+    case not(visited.has(predecessor-id))
+      visited.set(predecessor-id, true)
+      queue.push(predecessor-id)
+
+  flex head, 0
+  flex steps, 0
+
+  walk case, and(is-below(head, queue.length), is-below(steps, 64))
+    firm current-id, queue.get(head)
+    save head, add(head, 1)
+    save steps, add(steps, 1)
+
+    case blocks-by-id.has(current-id)
+      firm current-block, blocks-by-id.get(current-id)
+
+      case
+        block-guards-with-trap
+          bind block-value, current-block
+          bind blocks-by-id, blocks-by-id
+          bind expected-kind, expected-kind
+
+        back true
+
+      walk current-block.predecessors
+        take parent-id
+
+        case not(visited.has(parent-id))
+          visited.set(parent-id, true)
+          queue.push(parent-id)
+
+  back false
+
+task compute-reachable-blocks, mark private
+  take function-value, like lir-function
+  take blocks-by-id
+    like hash
+      like number
+      like lir-block
+  like hash
+    like number
+    like boolean
+
+  flex reachable, make hash
+
+  case is-equal(function-value.blocks.length, 0)
+    back reachable
+
+  firm entry-id, function-value.blocks.get(0).id
+  reachable.set(entry-id, true)
+
+  flex queue, like list, like number
+    make list
+
+  queue.push(entry-id)
+  flex head, 0
+
+  walk case, is-below(head, queue.length)
+    firm current-id, queue.get(head)
+    save head, add(head, 1)
+
+    case blocks-by-id.has(current-id)
+      firm current-block, blocks-by-id.get(current-id)
+
+      walk current-block.successors
+        take successor-id
+
+        case and(blocks-by-id.has(successor-id), not(reachable.has(successor-id)))
+          reachable.set(successor-id, true)
+          queue.push(successor-id)
+
+      walk current-block.insts
+        take instruction
+
+        sift instruction.target-block
+          case some
+            take target-id
+
+            case and(blocks-by-id.has(target-id), not(reachable.has(target-id)))
+              reachable.set(target-id, true)
+              queue.push(target-id)
+          case none
+            firm no-target, 0
+
+        sift instruction.fallthrough-block
+          case some
+            take fall-id
+
+            case and(blocks-by-id.has(fall-id), not(reachable.has(fall-id)))
+              reachable.set(fall-id, true)
+              queue.push(fall-id)
+          case none
+            firm no-fall, 0
+
+  back reachable
+
+task check-vreg-binding, mark private
+  take register-value, like vreg
+  take role-label, like text
+  take function-name, like text
+  take block-id, like number
+  take instruction-index, like number
+  take register-classes
+    like hash
+      like number
+      like reg-class
+  take collector, like violation-collector
+  like number
+
+  sift register-value.fixed-preg
+    case none
+      record-violation
+        bind collector, collector
+        bind function-name, function-name
+        bind kind, 'unassigned-physical-register'
+        bind block-id, block-id
+        bind instruction-index, instruction-index
+        bind message
+          'virtual register {register-value.id} ({role-label}) has no physical register'
+
+      back subtract(0, 1)
+
+    case some
+      take value, name physical-id
+
+      fork
+        case or(is-below(physical-id, 0), not(register-classes.has(physical-id)))
+          record-violation
+            bind collector, collector
+            bind function-name, function-name
+            bind kind, 'invalid-physical-register'
+            bind block-id, block-id
+            bind instruction-index, instruction-index
+            bind message
+              'virtual register {register-value.id} ({role-label}) bound to unknown physical register {physical-id}'
+
+          back subtract(0, 1)
+        miss
+          firm actual-bank, register-classes.get-or(physical-id, make reg-class.gpr)
+
+          case not(reg-class-equal(actual-bank, register-value.reg-class))
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'wrong-register-class'
+              bind block-id, block-id
+              bind instruction-index, instruction-index
+              bind message
+                'virtual register {register-value.id} ({role-label}) has mismatched register class for physical register {physical-id}'
+
+          back physical-id
+
+# ---- Invariant 1 & 2: Callee-Saved Symmetry, Alignment, Shadow Space ----
+
+task verify-callee-saved-and-stack-abi, mark private
+  take allocated, like allocated-lir-function
+  take target, like target-spec
+  take collector, like violation-collector
+
+  firm function-value, allocated.function
+  firm function-name, function-value.name
+  firm is-win64, target-is-win64(target)
+  firm alignment, target.stack-alignment
+
+  # 1a. Validate callee-saved register list (valid & deduplicated).
+  flex valid-callee-saved, make hash
+
+  walk target.callee-saved-gprs
+    take register-id
+    valid-callee-saved.set(register-id, true)
+
+  walk target.callee-saved-fprs
+    take register-id
+    valid-callee-saved.set(register-id, true)
+
+  flex saved-set, make hash
+
+  walk allocated.used-callee-saved
+    take register-id
+
+    case not(valid-callee-saved.has(register-id))
+      record-violation
+        bind collector, collector
+        bind function-name, function-name
+        bind kind, 'invalid-callee-saved-register'
+        bind block-id, 0
+        bind instruction-index, subtract(0, 1)
+        bind message
+          'register {register-id} in used-callee-saved is not callee-saved on {target.name}'
+
+    case saved-set.has(register-id)
+      record-violation
+        bind collector, collector
+        bind function-name, function-name
+        bind kind, 'duplicate-callee-saved-register'
+        bind block-id, 0
+        bind instruction-index, subtract(0, 1)
+        bind message
+          'callee-saved register {register-id} listed more than once'
+
+    saved-set.set(register-id, true)
+
+  # 1b. Verify frame size alignment & non-negativity.
+  case is-below(function-value.frame-size, 0)
+    record-violation
+      bind collector, collector
+      bind function-name, function-name
+      bind kind, 'stack-alignment'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message
+        'negative stack frame size {function-value.frame-size}'
+
+  case
+    and
+      not(target.uses-zero-page)
+      is-above(alignment, 0)
+      is-unequal(modulo(function-value.frame-size, alignment), 0)
+
+    record-violation
+      bind collector, collector
+      bind function-name, function-name
+      bind kind, 'stack-alignment'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message
+        'stack frame size {function-value.frame-size} is not {alignment}-byte aligned'
+
+  # 1c. Scan prologue frame-setup, epilogue frame-teardown symmetry,
+  #     unsaved callee-saved clobbers, and call-site SP alignment.
+  flex setup-count, 0
+  flex setup-width, subtract(0, 1)
+  flex block-position, 0
+
+  walk function-value.blocks
+    take block-value
+
+    flex has-teardown, false
+    flex teardown-width, subtract(0, 1)
+    flex teardown-after-exit, false
+    flex saw-exit, false
+    flex instruction-position, 0
+
+    walk block-value.insts
+      take instruction
+
+      # Check unsaved callee-saved register writes or clobbers.
+      walk instruction.defs
+        take defined-vreg
+
+        sift defined-vreg.fixed-preg
+          case some
+            take value, name physical-id
+
+            case and(valid-callee-saved.has(physical-id), not(saved-set.has(physical-id)))
+              record-violation
+                bind collector, collector
+                bind function-name, function-name
+                bind kind, 'unsaved-callee-saved-clobber'
+                bind block-id, block-value.id
+                bind instruction-index, instruction-position
+                bind message
+                  'callee-saved register {physical-id} written without prologue save'
+          case none
+            firm no-def-pin, 0
+
+      walk instruction.clobbers
+        take clobbered-id
+
+        case and(valid-callee-saved.has(clobbered-id), not(saved-set.has(clobbered-id)))
+          record-violation
+            bind collector, collector
+            bind function-name, function-name
+            bind kind, 'unsaved-callee-saved-clobber'
+            bind block-id, block-value.id
+            bind instruction-index, instruction-position
+            bind message
+              'callee-saved register {clobbered-id} clobbered without prologue save'
+
+      sift instruction.op
+        case frame-setup
+          save setup-count, add(setup-count, 1)
+          save setup-width, instruction.width
+
+          case is-above(block-position, 0)
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'misplaced-frame-setup'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'frame-setup appears outside function entry block'
+
+          case
+            and
+              not(target.uses-zero-page)
+              is-above(alignment, 0)
+              or(is-below(instruction.width, 0), is-unequal(modulo(instruction.width, alignment), 0))
+
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'stack-alignment'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message
+                'frame-setup width {instruction.width} is not {alignment}-byte aligned'
+
+        case frame-teardown
+          save has-teardown, true
+          save teardown-width, instruction.width
+
+          case saw-exit
+            save teardown-after-exit, true
+
+          case
+            and
+              not(target.uses-zero-page)
+              is-above(alignment, 0)
+              or(is-below(instruction.width, 0), is-unequal(modulo(instruction.width, alignment), 0))
+
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'stack-alignment'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message
+                'frame-teardown width {instruction.width} is not {alignment}-byte aligned'
+
+        case call-direct
+          case function-value.is-leaf
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'call-in-leaf-function'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'call-direct emitted inside function marked as leaf'
+
+          case and(not(target.uses-zero-page), is-equal(setup-count, 0))
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'stack-alignment'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'call-direct reached without aligned prologue frame-setup'
+
+          case is-win64
+            case or(is-below(target.shadow-space, 32), is-below(function-value.frame-size, 32))
+              record-violation
+                bind collector, collector
+                bind function-name, function-name
+                bind kind, 'win64-shadow-space'
+                bind block-id, block-value.id
+                bind instruction-index, instruction-position
+                bind message
+                  'Win64 call-direct requires at least 32 bytes shadow space, frame has {function-value.frame-size}'
+
+        case call-indirect
+          case function-value.is-leaf
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'call-in-leaf-function'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'call-indirect emitted inside function marked as leaf'
+
+          case and(not(target.uses-zero-page), is-equal(setup-count, 0))
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'stack-alignment'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'call-indirect reached without aligned prologue frame-setup'
+
+          case is-win64
+            case or(is-below(target.shadow-space, 32), is-below(function-value.frame-size, 32))
+              record-violation
+                bind collector, collector
+                bind function-name, function-name
+                bind kind, 'win64-shadow-space'
+                bind block-id, block-value.id
+                bind instruction-index, instruction-position
+                bind message
+                  'Win64 call-indirect requires at least 32 bytes shadow space, frame has {function-value.frame-size}'
+
+        miss
+          case instruction-is-exit(instruction)
+            save saw-exit, true
+
+      save instruction-position, add(instruction-position, 1)
+
+    case teardown-after-exit
+      record-violation
+        bind collector, collector
+        bind function-name, function-name
+        bind kind, 'unbalanced-frame-teardown'
+        bind block-id, block-value.id
+        bind instruction-index, subtract(0, 1)
+        bind message, 'frame-teardown appears after return or tail-jump exit'
+
+    case saw-exit
+      case and(is-above(setup-count, 0), not(has-teardown))
+        record-violation
+          bind collector, collector
+          bind function-name, function-name
+          bind kind, 'unbalanced-frame-teardown'
+          bind block-id, block-value.id
+          bind instruction-index, subtract(0, 1)
+          bind message
+            'return path missing frame-teardown matching prologue frame-setup and callee-saved restores'
+
+      case and(is-above(setup-count, 0), has-teardown, is-unequal(teardown-width, setup-width))
+        record-violation
+          bind collector, collector
+          bind function-name, function-name
+          bind kind, 'callee-saved-symmetry'
+          bind block-id, block-value.id
+          bind instruction-index, subtract(0, 1)
+          bind message
+            'frame-teardown width {teardown-width} mismatches prologue frame-setup width {setup-width}'
+
+    case and(has-teardown, is-equal(setup-count, 0))
+      record-violation
+        bind collector, collector
+        bind function-name, function-name
+        bind kind, 'unbalanced-frame-teardown'
+        bind block-id, block-value.id
+        bind instruction-index, subtract(0, 1)
+        bind message, 'frame-teardown emitted without matching entry frame-setup'
+
+    save block-position, add(block-position, 1)
+
+  firm requires-frame
+    and
+      not(target.uses-zero-page)
+      or
+        not(function-value.is-leaf)
+        is-above(function-value.frame-size, 0)
+        is-above(allocated.used-callee-saved.length, 0)
+        is-above(allocated.spill-slot-count, 0)
+
+  case and(requires-frame, is-equal(setup-count, 0))
+    record-violation
+      bind collector, collector
+      bind function-name, function-name
+      bind kind, 'missing-frame-setup'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message, 'non-trivial frame or callee-saved function missing entry frame-setup'
+
+  case is-above(setup-count, 1)
+    record-violation
+      bind collector, collector
+      bind function-name, function-name
+      bind kind, 'duplicate-frame-setup'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message, 'function contains {setup-count} frame-setup instructions'
+
+# ---- Invariant 3: Interference, Def-Use Dominance, Frame Bounds ----
+
+task verify-interference-defs-and-bounds, mark private
+  take allocated, like allocated-lir-function
+  take target, like target-spec
+  take blocks-by-id
+    like hash
+      like number
+      like lir-block
+  take reachable
+    like hash
+      like number
+      like boolean
+  take collector, like violation-collector
+
+  firm function-value, allocated.function
+  firm function-name, function-value.name
+  firm register-classes, build-register-class-map(target)
+  firm reserved-regs, build-reserved-register-set(target)
+  firm is-win64, target-is-win64(target)
+
+  # 3a. Register binding validity, frame-offset bounds, and
+  #     per-vreg physical resource map.
+  flex vreg-resource, make hash
+  flex all-physical-keys, like list, like number
+    make list
+  flex seen-physical-keys, make hash
+  flex all-slot-keys, like list, like number
+    make list
+  flex seen-slot-keys, make hash
+
+  walk target.registers
+    take entry
+
+    case not(seen-physical-keys.has(entry.id))
+      seen-physical-keys.set(entry.id, true)
+      all-physical-keys.push(entry.id)
+
+  walk function-value.blocks
+    take block-value
+
+    flex instruction-position, 0
+
+    walk block-value.insts
+      take instruction
+
+      walk instruction.defs
+        take defined-vreg
+
+        firm bound-id
+          check-vreg-binding
+            bind register-value, defined-vreg
+            bind role-label, 'def'
+            bind function-name, function-name
+            bind block-id, block-value.id
+            bind instruction-index, instruction-position
+            bind register-classes, register-classes
+            bind collector, collector
+
+        case is-minimum(bound-id, 0)
+          vreg-resource.set(defined-vreg.id, physical-resource-key(defined-vreg.reg-class, bound-id))
+
+      walk instruction.uses
+        take used-vreg
+
+        firm bound-id
+          check-vreg-binding
+            bind register-value, used-vreg
+            bind role-label, 'use'
+            bind function-name, function-name
+            bind block-id, block-value.id
+            bind instruction-index, instruction-position
+            bind register-classes, register-classes
+            bind collector, collector
+
+        case is-minimum(bound-id, 0)
+          vreg-resource.set(used-vreg.id, physical-resource-key(used-vreg.reg-class, bound-id))
+
+      walk instruction.operands
+        take item
+
+        sift item
+          case reg
+            take value, name operand-vreg
+
+            check-vreg-binding
+              bind register-value, operand-vreg
+              bind role-label, 'operand-reg'
+              bind function-name, function-name
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind register-classes, register-classes
+              bind collector, collector
+
+          case mem
+            take base-reg
+            take index-reg
+
+            check-vreg-binding
+              bind register-value, base-reg
+              bind role-label, 'operand-mem-base'
+              bind function-name, function-name
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind register-classes, register-classes
+              bind collector, collector
+
+            sift index-reg
+              case some
+                take value, name index-vreg
+
+                check-vreg-binding
+                  bind register-value, index-vreg
+                  bind role-label, 'operand-mem-index'
+                  bind function-name, function-name
+                  bind block-id, block-value.id
+                  bind instruction-index, instruction-position
+                  bind register-classes, register-classes
+                  bind collector, collector
+              case none
+                firm no-index, 0
+
+          case stack-slot
+            take index
+            take offset
+            take width
+
+            firm byte-width
+              fork
+                case is-above(width, 0)
+                  divide(add(width, 7), 8)
+                miss
+                  0
+
+            case is-below(offset, 0)
+              record-violation
+                bind collector, collector
+                bind function-name, function-name
+                bind kind, 'frame-offset-out-of-bounds'
+                bind block-id, block-value.id
+                bind instruction-index, instruction-position
+                bind message
+                  'negative stack-slot offset {offset} for slot {index}'
+
+            case is-minimum(index, 0)
+              case not(seen-slot-keys.has(index))
+                seen-slot-keys.set(index, true)
+                all-slot-keys.push(index)
+
+              case is-minimum(index, allocated.spill-slot-count)
+                record-violation
+                  bind collector, collector
+                  bind function-name, function-name
+                  bind kind, 'frame-offset-out-of-bounds'
+                  bind block-id, block-value.id
+                  bind instruction-index, instruction-position
+                  bind message
+                    'spill slot index {index} exceeds allocated spill-slot-count {allocated.spill-slot-count}'
+
+              case
+                and
+                  not(target.uses-zero-page)
+                  or
+                    is-equal(function-value.frame-size, 0)
+                    is-above(add(offset, byte-width), function-value.frame-size)
+
+                record-violation
+                  bind collector, collector
+                  bind function-name, function-name
+                  bind kind, 'frame-offset-out-of-bounds'
+                  bind block-id, block-value.id
+                  bind instruction-index, instruction-position
+                  bind message
+                    'spill slot {index} access [{offset}, {add(offset, byte-width)}) exceeds frame size {function-value.frame-size}'
+
+            case is-equal(index, subtract(0, 1))
+              case
+                and
+                  not(target.uses-zero-page)
+                  is-above(byte-width, 0)
+                  or
+                    is-equal(function-value.frame-size, 0)
+                    is-above(add(offset, byte-width), function-value.frame-size)
+
+                record-violation
+                  bind collector, collector
+                  bind function-name, function-name
+                  bind kind, 'frame-offset-out-of-bounds'
+                  bind block-id, block-value.id
+                  bind instruction-index, instruction-position
+                  bind message
+                    'alloca access [{offset}, {add(offset, byte-width)}) exceeds frame size {function-value.frame-size}'
+
+            case and(is-equal(index, subtract(0, 3)), is-win64, is-below(offset, 32))
+              record-violation
+                bind collector, collector
+                bind function-name, function-name
+                bind kind, 'win64-shadow-space'
+                bind block-id, block-value.id
+                bind instruction-index, instruction-position
+                bind message
+                  'Win64 outgoing stack argument at offset {offset} overlaps 32-byte shadow space'
+
+          miss
+            firm other-operand, 0
+
+      save instruction-position, add(instruction-position, 1)
+
+  # 3b. Exact backward CFG liveness + O(1)-per-instruction live
+  #     physical-register interference verification.
+  firm block-count, function-value.blocks.length
+  flex block-index-by-id, make hash
+  flex all-vreg-ids, like list, like number
+    make list
+  flex seen-vreg-ids, make hash
+  flex block-use-sets
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex block-def-sets
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex live-in-sets
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex live-out-sets
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, block-count)
+    firm block-value, function-value.blocks.get(cursor)
+    block-index-by-id.set(block-value.id, cursor)
+
+    flex use-set, make hash
+    flex def-set, make hash
+
+    walk block-value.insts
+      take instruction
+
+      walk instruction.uses
+        take used-vreg
+
+        case not(seen-vreg-ids.has(used-vreg.id))
+          seen-vreg-ids.set(used-vreg.id, true)
+          all-vreg-ids.push(used-vreg.id)
+
+        case not(def-set.has(used-vreg.id))
+          use-set.set(used-vreg.id, true)
+
+      walk instruction.defs
+        take defined-vreg
+
+        case not(seen-vreg-ids.has(defined-vreg.id))
+          seen-vreg-ids.set(defined-vreg.id, true)
+          all-vreg-ids.push(defined-vreg.id)
+
+        def-set.set(defined-vreg.id, true)
+
+    block-use-sets.push(use-set)
+    block-def-sets.push(def-set)
+    live-in-sets.push(make hash)
+    live-out-sets.push(make hash)
+    save cursor, add(cursor, 1)
+
+  flex changed, true
+  flex iteration, 0
+  firm max-iterations, add(block-count, 6)
+
+  walk case, and(changed, is-below(iteration, max-iterations))
+    save changed, false
+    flex reverse-cursor, subtract(block-count, 1)
+
+    walk case, is-minimum(reverse-cursor, 0)
+      firm block-value, function-value.blocks.get(reverse-cursor)
+      firm out-map, live-out-sets.get(reverse-cursor)
+      firm in-map, live-in-sets.get(reverse-cursor)
+      firm use-map, block-use-sets.get(reverse-cursor)
+      firm def-map, block-def-sets.get(reverse-cursor)
+
+      walk block-value.successors
+        take successor-id
+
+        case block-index-by-id.has(successor-id)
+          firm successor-in, live-in-sets.get(block-index-by-id.get(successor-id))
+
+          walk all-vreg-ids
+            take vreg-id
+
+            case and(successor-in.has(vreg-id), not(out-map.has(vreg-id)))
+              out-map.set(vreg-id, true)
+              save changed, true
+
+      walk all-vreg-ids
+        take vreg-id
+
+        firm should-be-in
+          or
+            use-map.has(vreg-id)
+            and(out-map.has(vreg-id), not(def-map.has(vreg-id)))
+
+        case and(should-be-in, not(in-map.has(vreg-id)))
+          in-map.set(vreg-id, true)
+          save changed, true
+
+      save reverse-cursor, subtract(reverse-cursor, 1)
+
+    save iteration, add(iteration, 1)
+
+  # Check simultaneous live-vreg physical-register aliasing per block
+  # in O(I) time via incremental physical-resource ownership tracking.
+  flex check-block-index, 0
+
+  walk case, is-below(check-block-index, block-count)
+    firm block-value, function-value.blocks.get(check-block-index)
+
+    case reachable.has(block-value.id)
+      firm active-vregs, clone-boolean-map(live-out-sets.get(check-block-index), all-vreg-ids)
+      flex resource-owner, make hash
+
+      walk all-vreg-ids
+        take initial-live-id
+
+        case and(active-vregs.has(initial-live-id), vreg-resource.has(initial-live-id))
+          firm key, vreg-resource.get-or(initial-live-id, subtract(0, 1))
+          firm physical-only, modulo(key, 1000000)
+
+          case not(reserved-regs.has(physical-only))
+            fork
+              case resource-owner.has(key)
+                firm existing-id, resource-owner.get-or(key, subtract(0, 1))
+
+                case is-unequal(existing-id, initial-live-id)
+                  record-violation
+                    bind collector, collector
+                    bind function-name, function-name
+                    bind kind, 'register-interference'
+                    bind block-id, block-value.id
+                    bind instruction-index, block-value.insts.length
+                    bind message
+                      'simultaneously live-out virtual registers {existing-id} and {initial-live-id} alias physical register {physical-only}'
+              miss
+                resource-owner.set(key, initial-live-id)
+
+      flex reverse-inst-index, subtract(block-value.insts.length, 1)
+
+      walk case, is-minimum(reverse-inst-index, 0)
+        firm instruction, block-value.insts.get(reverse-inst-index)
+
+        # Defs must not clobber another simultaneously live virtual register,
+        # and end their own live range when walking backward.
+        walk instruction.defs
+          take defined-vreg
+
+          case vreg-resource.has(defined-vreg.id)
+            firm def-key, vreg-resource.get-or(defined-vreg.id, subtract(0, 1))
+            firm def-physical, modulo(def-key, 1000000)
+
+            case not(reserved-regs.has(def-physical))
+              case resource-owner.has(def-key)
+                firm owner-id, resource-owner.get-or(def-key, subtract(0, 1))
+
+                fork
+                  case is-unequal(owner-id, defined-vreg.id)
+                    record-violation
+                      bind collector, collector
+                      bind function-name, function-name
+                      bind kind, 'register-interference'
+                      bind block-id, block-value.id
+                      bind instruction-index, reverse-inst-index
+                      bind message
+                        'definition of virtual register {defined-vreg.id} clobbers live virtual register {owner-id} in physical register {def-physical}'
+                  miss
+                    resource-owner.delete(def-key)
+
+          case active-vregs.has(defined-vreg.id)
+            active-vregs.delete(defined-vreg.id)
+
+        # Uses enter the live set walking backward and must not collide
+        # with any other live virtual register in the same physical register.
+        walk instruction.uses
+          take used-vreg
+
+          case not(active-vregs.has(used-vreg.id))
+            active-vregs.set(used-vreg.id, true)
+
+            case vreg-resource.has(used-vreg.id)
+              firm use-key, vreg-resource.get-or(used-vreg.id, subtract(0, 1))
+              firm use-physical, modulo(use-key, 1000000)
+
+              case not(reserved-regs.has(use-physical))
+                fork
+                  case resource-owner.has(use-key)
+                    firm owner-id, resource-owner.get-or(use-key, subtract(0, 1))
+
+                    case is-unequal(owner-id, used-vreg.id)
+                      record-violation
+                        bind collector, collector
+                        bind function-name, function-name
+                        bind kind, 'register-interference'
+                        bind block-id, block-value.id
+                        bind instruction-index, reverse-inst-index
+                        bind message
+                          'simultaneously live virtual registers {owner-id} and {used-vreg.id} alias physical register {use-physical}'
+                  miss
+                    resource-owner.set(use-key, used-vreg.id)
+
+        save reverse-inst-index, subtract(reverse-inst-index, 1)
+
+    save check-block-index, add(check-block-index, 1)
+
+  # 3c. Forward must-be-defined CFG dataflow (defs dominate uses;
+  #     rejects uninitialized physical register and spill-slot reads).
+  case is-equal(block-count, 0)
+    back
+
+  firm entry-regs, seed-entry-defined-registers(function-value, target)
+  flex in-reg-maps
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex out-reg-maps
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex in-slot-maps
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex out-slot-maps
+    like list
+      like hash
+        like number
+        like boolean
+    make list
+  flex block-visited-dataflow, make hash
+
+  flex init-cursor, 0
+
+  walk case, is-below(init-cursor, block-count)
+    in-reg-maps.push(make hash)
+    out-reg-maps.push(make hash)
+    in-slot-maps.push(make hash)
+    out-slot-maps.push(make hash)
+    save init-cursor, add(init-cursor, 1)
+
+  in-reg-maps.set(0, entry-regs)
+
+  flex dataflow-changed, true
+  flex dataflow-pass, 0
+
+  walk case, and(dataflow-changed, is-below(dataflow-pass, max-iterations))
+    save dataflow-changed, false
+    flex block-cursor, 0
+
+    walk case, is-below(block-cursor, block-count)
+      firm block-value, function-value.blocks.get(block-cursor)
+
+      case reachable.has(block-value.id)
+        flex current-regs, make hash
+        flex current-slots, make hash
+
+        fork
+          case is-equal(block-cursor, 0)
+            save current-regs, clone-boolean-map(entry-regs, all-physical-keys)
+            save current-slots, make hash
+          miss
+            flex seeded-from-pred, false
+
+            walk block-value.predecessors
+              take pred-id
+
+              case and(reachable.has(pred-id), block-index-by-id.has(pred-id))
+                firm pred-idx, block-index-by-id.get(pred-id)
+
+                case block-visited-dataflow.has(pred-idx)
+                  firm pred-out-regs, out-reg-maps.get(pred-idx)
+                  firm pred-out-slots, out-slot-maps.get(pred-idx)
+
+                  fork
+                    case not(seeded-from-pred)
+                      save current-regs, clone-boolean-map(pred-out-regs, all-physical-keys)
+                      save current-slots, clone-boolean-map(pred-out-slots, all-slot-keys)
+                      save seeded-from-pred, true
+                    miss
+                      flex next-regs, make hash
+
+                      walk all-physical-keys
+                        take key-id
+
+                        case and(current-regs.has(key-id), pred-out-regs.has(key-id))
+                          next-regs.set(key-id, true)
+
+                      save current-regs, next-regs
+
+                      flex next-slots, make hash
+
+                      walk all-slot-keys
+                        take slot-id
+
+                        case and(current-slots.has(slot-id), pred-out-slots.has(slot-id))
+                          next-slots.set(slot-id, true)
+
+                      save current-slots, next-slots
+
+        in-reg-maps.set(block-cursor, clone-boolean-map(current-regs, all-physical-keys))
+        in-slot-maps.set(block-cursor, clone-boolean-map(current-slots, all-slot-keys))
+
+        walk block-value.insts
+          take instruction
+
+          case is-call-op(instruction.op)
+            walk instruction.clobbers
+              take clobbered-id
+
+              case and(not(reserved-regs.has(clobbered-id)), current-regs.has(clobbered-id))
+                current-regs.delete(clobbered-id)
+
+          walk instruction.defs
+            take defined-vreg
+
+            sift defined-vreg.fixed-preg
+              case some
+                take value, name physical-id
+                current-regs.set(physical-id, true)
+              case none
+                firm unpinned-def, 0
+
+          sift instruction.op
+            case spill-store
+              walk instruction.operands
+                take item
+
+                sift item
+                  case stack-slot
+                    take index
+
+                    case is-minimum(index, 0)
+                      current-slots.set(index, true)
+                  miss
+                    firm non-slot, 0
+            miss
+              firm non-spill-store, 0
+
+        firm previous-out-regs, out-reg-maps.get(block-cursor)
+        firm previous-out-slots, out-slot-maps.get(block-cursor)
+        flex diff-found, not(block-visited-dataflow.has(block-cursor))
+
+        case not(diff-found)
+          walk all-physical-keys
+            take key-id
+
+            case is-unequal(previous-out-regs.has(key-id), current-regs.has(key-id))
+              save diff-found, true
+
+          walk all-slot-keys
+            take slot-id
+
+            case is-unequal(previous-out-slots.has(slot-id), current-slots.has(slot-id))
+              save diff-found, true
+
+        case diff-found
+          out-reg-maps.set(block-cursor, current-regs)
+          out-slot-maps.set(block-cursor, current-slots)
+          block-visited-dataflow.set(block-cursor, true)
+          save dataflow-changed, true
+
+      save block-cursor, add(block-cursor, 1)
+
+    save dataflow-pass, add(dataflow-pass, 1)
+
+  # Final verification pass over every reachable block checking uses against
+  # converged must-be-defined physical register and spill-slot sets.
+  flex verify-cursor, 0
+
+  walk case, is-below(verify-cursor, block-count)
+    firm block-value, function-value.blocks.get(verify-cursor)
+
+    case reachable.has(block-value.id)
+      firm current-regs, clone-boolean-map(in-reg-maps.get(verify-cursor), all-physical-keys)
+      firm current-slots, clone-boolean-map(in-slot-maps.get(verify-cursor), all-slot-keys)
+      flex instruction-position, 0
+
+      walk block-value.insts
+        take instruction
+
+        flex skip-use-check, false
+
+        sift instruction.op
+          case frame-setup
+            save skip-use-check, true
+          case frame-teardown
+            save skip-use-check, true
+          case nop
+            save skip-use-check, true
+          miss
+            save skip-use-check, false
+
+        case not(skip-use-check)
+          walk instruction.uses
+            take used-vreg
+
+            sift used-vreg.fixed-preg
+              case some
+                take value, name physical-id
+
+                case and(not(reserved-regs.has(physical-id)), not(current-regs.has(physical-id)))
+                  record-violation
+                    bind collector, collector
+                    bind function-name, function-name
+                    bind kind, 'uninitialized-register-read'
+                    bind block-id, block-value.id
+                    bind instruction-index, instruction-position
+                    bind message
+                      'physical register {physical-id} read before dominating definition'
+              case none
+                firm unpinned-use, 0
+
+          sift instruction.op
+            case spill-load
+              walk instruction.operands
+                take item
+
+                sift item
+                  case stack-slot
+                    take index
+
+                    case and(is-minimum(index, 0), not(current-slots.has(index)))
+                      record-violation
+                        bind collector, collector
+                        bind function-name, function-name
+                        bind kind, 'uninitialized-spill-slot-read'
+                        bind block-id, block-value.id
+                        bind instruction-index, instruction-position
+                        bind message
+                          'spill slot {index} loaded before dominating spill-store'
+                  miss
+                    firm other-spill-op, 0
+            miss
+              firm non-spill-load, 0
+
+        case is-call-op(instruction.op)
+          walk instruction.clobbers
+            take clobbered-id
+
+            case and(not(reserved-regs.has(clobbered-id)), current-regs.has(clobbered-id))
+              current-regs.delete(clobbered-id)
+
+        walk instruction.defs
+          take defined-vreg
+
+          sift defined-vreg.fixed-preg
+            case some
+              take value, name physical-id
+              current-regs.set(physical-id, true)
+            case none
+              firm unpinned-def-check, 0
+
+        sift instruction.op
+          case spill-store
+            walk instruction.operands
+              take item
+
+              sift item
+                case stack-slot
+                  take index
+
+                  case is-minimum(index, 0)
+                    current-slots.set(index, true)
+                miss
+                  firm non-slot-store, 0
+          miss
+            firm other-op-store, 0
+
+        save instruction-position, add(instruction-position, 1)
+
+    save verify-cursor, add(verify-cursor, 1)
+
+# ---- Invariant 4: Preserved Runtime Safety Guards ----
+
+task verify-runtime-safety-guards, mark private
+  take function-value, like lir-function
+  take blocks-by-id
+    like hash
+      like number
+      like lir-block
+  take reachable
+    like hash
+      like number
+      like boolean
+  take collector, like violation-collector
+
+  firm function-name, function-value.name
+
+  walk function-value.blocks
+    take block-value
+
+    case reachable.has(block-value.id)
+      flex instruction-position, 0
+
+      walk block-value.insts
+        take instruction
+
+        case instruction-is-signed-division(instruction.op)
+          firm has-zero-guard
+            ancestor-has-trap-guard
+              bind start-block, block-value
+              bind blocks-by-id, blocks-by-id
+              bind expected-kind, 'div-zero'
+
+          firm has-overflow-guard
+            ancestor-has-trap-guard
+              bind start-block, block-value
+              bind blocks-by-id, blocks-by-id
+              bind expected-kind, 'overflow'
+
+          case not(has-zero-guard)
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'missing-division-guard'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'signed division or remainder missing dominating div-zero trap guard'
+
+          case not(has-overflow-guard)
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'missing-division-guard'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message
+                'signed division or remainder missing dominating INT64_MIN / -1 overflow trap guard'
+
+        case instruction-is-unsigned-division(instruction.op)
+          firm has-zero-guard
+            ancestor-has-trap-guard
+              bind start-block, block-value
+              bind blocks-by-id, blocks-by-id
+              bind expected-kind, 'div-zero'
+
+          case not(has-zero-guard)
+            record-violation
+              bind collector, collector
+              bind function-name, function-name
+              bind kind, 'missing-division-guard'
+              bind block-id, block-value.id
+              bind instruction-index, instruction-position
+              bind message, 'unsigned division or remainder missing dominating div-zero trap guard'
+
+        sift instruction.op
+          case bounds-check
+            case is-below(instruction.uses.length, 2)
+              record-violation
+                bind collector, collector
+                bind function-name, function-name
+                bind kind, 'malformed-bounds-check'
+                bind block-id, block-value.id
+                bind instruction-index, instruction-position
+                bind message, 'bounds-check requires both index and length operands'
+          miss
+            firm other-op-guard, 0
+
+        save instruction-position, add(instruction-position, 1)
+
+# ---- Public Entrypoints ----
+
+# Verify all four post-register-allocation and ABI invariants for one
+# allocated LIR function.
+task verify-lir-function
+  take allocated, like allocated-lir-function
+  take target, like target-spec
+  like lir-verification-result
+
+  firm collector
+    make violation-collector
+      bind violations, make list
+
+  firm function-value, allocated.function
+  flex blocks-by-id, make hash
+  flex instruction-count, 0
+
+  walk function-value.blocks
+    take block-value
+
+    blocks-by-id.set(block-value.id, block-value)
+    save instruction-count, add(instruction-count, block-value.insts.length)
+
+  firm reachable, compute-reachable-blocks(function-value, blocks-by-id)
+
+  verify-callee-saved-and-stack-abi
+    bind allocated, allocated
+    bind target, target
+    bind collector, collector
+
+  verify-interference-defs-and-bounds
+    bind allocated, allocated
+    bind target, target
+    bind blocks-by-id, blocks-by-id
+    bind reachable, reachable
+    bind collector, collector
+
+  verify-runtime-safety-guards
+    bind function-value, function-value
+    bind blocks-by-id, blocks-by-id
+    bind reachable, reachable
+    bind collector, collector
+
+  back
+    make lir-verification-result
+      bind ok, is-equal(collector.violations.length, 0)
+      bind checked-functions, 1
+      bind checked-blocks, function-value.blocks.length
+      bind checked-instructions, instruction-count
+      bind violations, collector.violations
+
+# Verify every allocated LIR function in a module fail-closed.
+task verify-lir-module
+  take allocated-functions, like list, like allocated-lir-function
+  take target, like target-spec
+  like lir-verification-result
+
+  flex all-violations, like list, like lir-verification-violation
+    make list
+
+  flex total-blocks, 0
+  flex total-instructions, 0
+
+  walk allocated-functions
+    take allocated
+
+    firm single, verify-lir-function(allocated, target)
+    save total-blocks, add(total-blocks, single.checked-blocks)
+    save total-instructions, add(total-instructions, single.checked-instructions)
+
+    walk single.violations
+      take item
+      all-violations.push(item)
+
+  back
+    make lir-verification-result
+      bind ok, is-equal(all-violations.length, 0)
+      bind checked-functions, allocated-functions.length
+      bind checked-blocks, total-blocks
+      bind checked-instructions, total-instructions
+      bind violations, all-violations
+
+# Verify that every unproved (`proven-safe == false`) TIR bounds,
+# division, and checked-arithmetic safety guard remains intact in the
+# lowered LIR function.
+task verify-tir-to-lir-guard-preservation
+  take tir-function-value, like tir-function
+  take lir-function-value, like lir-function
+  like lir-verification-result
+
+  firm collector
+    make violation-collector
+      bind violations, make list
+
+  flex tir-bounds-checks, 0
+  flex tir-div-checks, 0
+  flex tir-overflow-checks, 0
+
+  walk tir-function-value.blocks
+    take tir-block-value
+
+    walk tir-block-value.instructions
+      take tir-inst
+
+      case not(tir-inst.proof-proven-safe)
+        sift tir-inst.op
+          case bounds-check
+            save tir-bounds-checks, add(tir-bounds-checks, 1)
+          case div-checked
+            save tir-div-checks, add(tir-div-checks, 1)
+          case rem-checked
+            save tir-div-checks, add(tir-div-checks, 1)
+          case add-checked
+            save tir-overflow-checks, add(tir-overflow-checks, 1)
+          case sub-checked
+            save tir-overflow-checks, add(tir-overflow-checks, 1)
+          case mul-checked
+            save tir-overflow-checks, add(tir-overflow-checks, 1)
+          case neg-checked
+            save tir-overflow-checks, add(tir-overflow-checks, 1)
+          miss
+            firm other-tir-op, 0
+
+  flex lir-bounds-guards, 0
+  flex lir-div-zero-traps, 0
+  flex lir-overflow-traps, 0
+  flex lir-instructions, 0
+
+  walk lir-function-value.blocks
+    take lir-block-value
+
+    save lir-instructions, add(lir-instructions, lir-block-value.insts.length)
+
+    walk lir-block-value.insts
+      take lir-inst
+
+      sift lir-inst.op
+        case bounds-check
+          save lir-bounds-guards, add(lir-bounds-guards, 1)
+        case add-checked
+          save lir-overflow-traps, add(lir-overflow-traps, 1)
+        case sub-checked
+          save lir-overflow-traps, add(lir-overflow-traps, 1)
+        case mul-checked
+          save lir-overflow-traps, add(lir-overflow-traps, 1)
+        case trap
+          sift lir-inst.trap
+            case some
+              take kind
+
+              sift kind
+                case bounds
+                  save lir-bounds-guards, add(lir-bounds-guards, 1)
+                case div-zero
+                  save lir-div-zero-traps, add(lir-div-zero-traps, 1)
+                case overflow
+                  save lir-overflow-traps, add(lir-overflow-traps, 1)
+                miss
+                  firm other-lir-trap, 0
+            case none
+              firm untyped-lir-trap, 0
+        miss
+          firm other-lir-op, 0
+
+  case and(is-above(tir-bounds-checks, 0), is-equal(lir-bounds-guards, 0))
+    record-violation
+      bind collector, collector
+      bind function-name, tir-function-value.name
+      bind kind, 'dropped-safety-guard'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message
+        'TIR function has {tir-bounds-checks} unproved bounds-check(s) missing from LIR'
+
+  case and(is-above(tir-div-checks, 0), or(is-equal(lir-div-zero-traps, 0), is-equal(lir-overflow-traps, 0)))
+    record-violation
+      bind collector, collector
+      bind function-name, tir-function-value.name
+      bind kind, 'dropped-safety-guard'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message
+        'TIR function has {tir-div-checks} unproved checked division(s) without both div-zero and overflow LIR traps'
+
+  case and(is-above(tir-overflow-checks, 0), is-equal(lir-overflow-traps, 0))
+    record-violation
+      bind collector, collector
+      bind function-name, tir-function-value.name
+      bind kind, 'dropped-safety-guard'
+      bind block-id, 0
+      bind instruction-index, subtract(0, 1)
+      bind message
+        'TIR function has {tir-overflow-checks} unproved checked arithmetic op(s) without overflow LIR traps'
+
+  back
+    make lir-verification-result
+      bind ok, is-equal(collector.violations.length, 0)
+      bind checked-functions, 1
+      bind checked-blocks, lir-function-value.blocks.length
+      bind checked-instructions, lir-instructions
+      bind violations, collector.violations

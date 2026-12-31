@@ -25,6 +25,7 @@ import Foundation
 enum watchFile {
   // the running watch: what it holds open (an FSEvents stream, a kqueue descriptor and its source, or an inotify
   // descriptor and its source), plus a queue of changes posted and nobody has taken yet, and whoever is waiting
+  // SAFETY-SENDABLE: path and queue are immutable; deep, real, descriptor, and refusal are initialized once in watchOpen before return; ready, waiting, closed, source, and stream are synchronized by lock (NSLock); folders is mutated only on the serial queue after init.
   final class Watcher: @unchecked Sendable {
     let lock = NSLock()
     var descriptor: Int32 = -1
@@ -464,7 +465,9 @@ enum watchFile {
   #endif
 
   static func watchRefusal(_ watcher: Watcher) -> [String] {
-    watcher.refusal
+    watcher.lock.lock()
+    defer { watcher.lock.unlock() }
+    return watcher.refusal
   }
 
   // the next change. A closed watcher answers with the empty event rather than waiting forever, so a loop over

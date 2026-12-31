@@ -36,6 +36,7 @@ enum childProcess {
     }
 
     // one child. Its lock guards everything here, the reader threads' streams and the limit's thread included
+    // SAFETY-SENDABLE: all mutable fields and nested Stream buffers (out, err) are synchronized by lock (NSLock).
     final class Held: @unchecked Sendable {
         let lock = Foundation.NSLock()
         var started = false
@@ -53,6 +54,23 @@ enum childProcess {
         var code = -1
         var signal = 0
         var exitedAt: Double? = nil
+
+        func finishAttached(_ pid: pid_t) {
+            lock.lock()
+            self.pid = pid
+            out.ended = true
+            err.ended = true
+            started = true
+            lock.unlock()
+        }
+
+        func finishPiped(_ pid: pid_t, stdinFd: Int32) {
+            lock.lock()
+            self.pid = pid
+            self.stdin = stdinFd
+            started = true
+            lock.unlock()
+        }
     }
 
     private static let tableLock = Foundation.NSLock()
@@ -98,6 +116,9 @@ enum childProcess {
     }
 
     private static func send(_ pid: pid_t, _ group: Bool, _ signum: Int32) {
+        if pid <= 0 || (group && pid == 1) || signum <= 0 || signum > 64 {
+            return
+        }
         sysKill(group ? -pid : pid, signum)
     }
 
@@ -358,21 +379,25 @@ enum childProcess {
         return (answer, pid)
     }
 
-    static func start(_ command: String, _ argumentList: SeedList<String>, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int, _ group: Bool, _ attached: Bool, _ without: SeedList<String>, _ keepInput: Bool) async -> Int {
-        let one = Held()
-        one.group = group
-        one.limit = limit
+    private static func register(_ one: Held) -> Int {
         tableLock.lock()
         next += 1
         let handle = next
         held[handle] = one
         tableLock.unlock()
+        return handle
+    }
+
+    static func start(_ command: String, _ argumentList: SeedList<String>, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int, _ group: Bool, _ attached: Bool, _ without: SeedList<String>, _ keepInput: Bool) async -> Int {
+        let one = Held()
+        one.group = group
+        one.limit = limit
         // a folder that is not there refuses the start as node's does, before anything is made
         if !directory.isEmpty {
             var isDirectory: ObjCBool = false
             if !(FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory) && isDirectory.boolValue) {
                 one.refusal = "Error: spawn \(command) ENOENT"
-                return handle
+                return register(one)
             }
         }
         // the inherited names left out first, so a name `environment` also gives is set
@@ -384,20 +409,22 @@ enum childProcess {
             shaped[name] = value
         }
         let words = [command] + argumentList.data
+        var outReadFd: Int32 = -1
+        var errReadFd: Int32 = -1
+        let spawnedPid: pid_t
         if attached {
             fflush(nil)
             let (answer, pid) = spawn(command, words, directory, shaped, group, nil, false)
             if answer != 0 {
                 one.refusal = "Error: spawn \(command) \(errnoName(answer))"
-                return handle
+                return register(one)
             }
-            one.pid = pid
-            one.out.ended = true
-            one.err.ended = true
+            one.finishAttached(pid)
+            spawnedPid = pid
         } else {
             guard let wired = pipes() else {
                 one.refusal = "Error: spawn \(command) EMFILE"
-                return handle
+                return register(one)
             }
             let (answer, pid) = spawn(command, words, directory, shaped, group, wired, keepInput)
             // the child's ends are its own now
@@ -416,19 +443,25 @@ enum childProcess {
                 sysClose(wired[1][0])
                 sysClose(wired[2][0])
                 one.refusal = "Error: spawn \(command) \(errnoName(answer))"
-                return handle
+                return register(one)
             }
-            one.pid = pid
             if !keepInput {
-                one.stdin = wired[0][1]
-                sysNoSigpipe(one.stdin)
+                sysNoSigpipe(wired[0][1])
             }
-            reading(wired[1][0], one, false)
-            reading(wired[2][0], one, true)
+            one.finishPiped(pid, stdinFd: keepInput ? -1 : wired[0][1])
+            spawnedPid = pid
+            outReadFd = wired[1][0]
+            errReadFd = wired[2][0]
         }
-        one.started = true
-        if group {
-            guardGroup(one.pid)
+        let handle = register(one)
+        if outReadFd >= 0 {
+            reading(outReadFd, one, false)
+        }
+        if errReadFd >= 0 {
+            reading(errReadFd, one, true)
+        }
+        if group && spawnedPid > 1 {
+            guardGroup(spawnedPid)
         }
         if limit > 0 {
             Foundation.Thread.detachNewThread {
@@ -453,6 +486,8 @@ enum childProcess {
         guard let one = find(handle) else {
             return "no such child"
         }
+        one.lock.lock()
+        defer { one.lock.unlock() }
         return one.refusal
     }
 

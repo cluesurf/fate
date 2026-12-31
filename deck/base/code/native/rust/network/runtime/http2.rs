@@ -63,10 +63,17 @@ mod http2 {
         certificate: String,
         key: String,
     ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("http2 runtime");
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("http2 runtime: {}", error);
+
+                return;
+            }
+        };
         let local = tokio::task::LocalSet::new();
 
         local.block_on(&runtime, async move {

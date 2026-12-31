@@ -168,7 +168,14 @@ mod blocking {
             Some(out)
         }
         pub struct DirFd(pub c_int);
-        impl Drop for DirFd { fn drop(&mut self) { if self.0 >= 0 { unsafe { close(self.0); } } } }
+        impl Drop for DirFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    // SAFETY: `self.0` is a uniquely owned, non-negative directory fd returned by `open`/`openat` and closed once on drop.
+                    unsafe { close(self.0); }
+                }
+            }
+        }
         pub fn mode_644() -> c_uint { 0o644u32 as c_uint }
     }
 
@@ -179,11 +186,13 @@ mod blocking {
         let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
         if segs.is_empty() || segs.iter().any(|s| *s == ".." || s.contains('\\')) { return Err(einval()); }
         let root_c = std::ffi::CString::new(root).map_err(|_| einval())?;
+        // SAFETY: `root_c` is a valid NUL-terminated `CString` alive across `open`; no variadic mode argument is read without `O_CREAT`.
         let root_fd = unsafe { sys::open(root_c.as_ptr(), sys::O_RDONLY | sys::O_DIRECTORY | sys::O_CLOEXEC) };
         if root_fd < 0 { return Err(std::io::Error::last_os_error()); }
         let mut dir = sys::DirFd(root_fd);
         for seg in &segs[..segs.len() - 1] {
             let seg_c = std::ffi::CString::new(*seg).map_err(|_| einval())?;
+            // SAFETY: `dir.0` is an open directory fd owned by `dir` and `seg_c` is a valid NUL-terminated `CString` alive across `openat`.
             let next_fd = unsafe { sys::openat(dir.0, seg_c.as_ptr(), sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_DIRECTORY | sys::O_CLOEXEC) };
             if next_fd < 0 { return Err(std::io::Error::last_os_error()); }
             dir = sys::DirFd(next_fd);
@@ -200,9 +209,11 @@ mod blocking {
             use std::io::Read; use std::os::unix::io::FromRawFd;
             let (op, root, rel) = parse_no_follow_frame(&path);
             let (dir, leaf) = match open_dir_chain(root, rel) { Ok(pair) => pair, Err(e) => return refused(&e, "open") };
+            // SAFETY: `dir.0` is an open directory fd owned by `dir` and `leaf` is a valid NUL-terminated `CString` alive across `openat`.
             let fd = unsafe { sys::openat(dir.0, leaf.as_ptr(), sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_CLOEXEC) };
             if fd < 0 { return refused(&std::io::Error::last_os_error(), "open"); }
             let mut bytes = Vec::new();
+            // SAFETY: `fd` was just checked `>= 0` from `openat`, transferring sole ownership to `File` so it closes automatically on drop.
             match unsafe { std::fs::File::from_raw_fd(fd) }.read_to_end(&mut bytes) {
                 Ok(_) => { let mut out = carried(); out.push(if op == "b" { sys::b64_encode(&bytes) } else { String::from_utf8_lossy(&bytes).to_string() }); out }
                 Err(e) => refused(&e, "read"),
@@ -218,14 +229,22 @@ mod blocking {
             use std::io::Write; use std::os::unix::io::FromRawFd;
             let (op, root, rel) = parse_no_follow_frame(&path);
             let (dir, leaf) = match open_dir_chain(root, rel) { Ok(pair) => pair, Err(e) => return refused(&e, "open") };
-            if op == "u" { return if unsafe { sys::unlinkat(dir.0, leaf.as_ptr(), 0) } == 0 { carried() } else { refused(&std::io::Error::last_os_error(), "unlink") }; }
-            if op == "d" { return if unsafe { sys::unlinkat(dir.0, leaf.as_ptr(), sys::AT_REMOVEDIR) } == 0 { carried() } else { refused(&std::io::Error::last_os_error(), "rmdir") }; }
+            if op == "u" {
+                // SAFETY: `dir.0` is an open directory fd owned by `dir` and `leaf` is a valid NUL-terminated `CString` alive across `unlinkat`.
+                return if unsafe { sys::unlinkat(dir.0, leaf.as_ptr(), 0) } == 0 { carried() } else { refused(&std::io::Error::last_os_error(), "unlink") };
+            }
+            if op == "d" {
+                // SAFETY: `dir.0` is an open directory fd owned by `dir` and `leaf` is a valid NUL-terminated `CString` alive across `unlinkat`.
+                return if unsafe { sys::unlinkat(dir.0, leaf.as_ptr(), sys::AT_REMOVEDIR) } == 0 { carried() } else { refused(&std::io::Error::last_os_error(), "rmdir") };
+            }
             let payload = if op == "b" {
                 match sys::b64_decode(body.as_bytes()) { Some(bytes) => bytes, None => return vec!["EINVAL".to_string(), "write".to_string(), "invalid base64 payload".to_string()] }
             } else { body.into_bytes() };
             let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_NOFOLLOW | sys::O_CLOEXEC;
+            // SAFETY: `dir.0` is an open directory fd owned by `dir`, `leaf` is a valid NUL-terminated `CString`, and `O_CREAT` passes a `c_uint` mode.
             let fd = unsafe { sys::openat(dir.0, leaf.as_ptr(), flags, sys::mode_644()) };
             if fd < 0 { return refused(&std::io::Error::last_os_error(), "open"); }
+            // SAFETY: `fd` was just checked `>= 0` from `openat`, transferring sole ownership to `File` so it closes automatically on drop.
             match unsafe { std::fs::File::from_raw_fd(fd) }.write_all(&payload) { Ok(()) => carried(), Err(e) => refused(&e, "write") }
         }
     }

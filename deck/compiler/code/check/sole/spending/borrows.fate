@@ -1,0 +1,1654 @@
+# Scoped-loan queries, AST name-mention and local-loan scans, non-lexical slice liveness, dead-loan release, member-path overlap, and async dock checks.
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+  find starts-with
+  find substring
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+  find expression-type
+  find type
+
+load ./state
+  find sole-slot
+  find sole-var
+  find sole-path
+  find is-loan-type
+  find sole-spending-callee-name
+  find sole-spending-clone-bool-hash
+
+load ./paths
+  find sole-spending-singleton-owner-list
+  find sole-spending-slot-loan-owners
+  find sole-spending-slot-has-active-loan
+  find sole-spending-slot-is-parameter-only-loan
+  find sole-spending-slot-on
+
+# ---- scoped loan borrow helpers ----
+# root variable name of an expression (`x` or `x/field`), '' if
+# none
+task sole-spending-root-var-name
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      take name
+      back name
+    case member
+      take target
+      back sole-spending-root-var-name(target)
+    # miss-safe: narrow lvalue root extractor; non-place expressions have no root variable
+    miss back ''
+
+# whether an active (unreleased) loan currently borrows `owner`
+# on `path` returns the borrowing variable's name, or '' if none
+task sole-spending-active-loan-of
+  take path, like sole-path
+  take owner, like text
+  take mut-only, like boolean
+  like text
+
+  case not(path.has-loan)
+    back ''
+
+  walk path.vars
+    take entry
+    flex slot, entry.slot
+
+    case
+      and
+        not(slot.loan-released)
+        contains(sole-spending-slot-loan-owners(slot), owner)
+
+      case or(not(mut-only), slot.loan-mutable)
+        back entry.name
+
+  back ''
+
+# resolve the owner variable list for a `loan(target)` /
+# `loan-mutable(target)` target:
+#
+# - reborrowing an existing loan inherits that loan's owners
+# - borrowing a temporary expression gets the frame-local sentinel `<temporary>`
+# - borrowing an owned local or parameter gets `[owner-name]`
+task sole-spending-resolve-loan-owners
+  take path, like sole-path
+  take target-expression, like expression
+  like list, like text
+
+  flex owner-name, sole-spending-root-var-name(target-expression)
+
+  case is-absent(owner-name)
+    back sole-spending-singleton-owner-list('<temporary>')
+
+  sift sole-spending-slot-on(path, owner-name)
+    case some
+      take bound-slot
+      flex bound-owners, sole-spending-slot-loan-owners(bound-slot)
+
+      case is-above(bound-owners.length, 0)
+        back bound-owners
+    case none
+      back sole-spending-singleton-owner-list(owner-name)
+
+  back sole-spending-singleton-owner-list(owner-name)
+
+# whether `node` is a direct variable expression currently bound
+# as a scoped loan
+task sole-spending-is-loan-variable-expression
+  take path, like sole-path
+  take node, like expression
+  like boolean
+
+  case not(path.has-loan)
+    back false
+
+  sift node
+    case variable
+      take name, name variable-name
+
+      sift sole-spending-slot-on(path, variable-name)
+        case some
+          take bound-slot
+          back is-above(sole-spending-slot-loan-owners(bound-slot).length, 0)
+        case none
+          back false
+
+    # miss-safe: narrow predicate checking direct variable expressions only; non-variable expressions cannot be a bare loan variable
+    miss back false
+
+# shared wrapper around a variable-name set so in-place inserts
+# remain visible to callers under value semantics on every target
+form sole-spending-name-set, mark shared
+  link items
+    like hash
+      like text
+      like boolean
+
+# direct zero-allocation AST walk collecting every variable name
+# mentioned anywhere inside an expression into `out.items`
+task collect-mentioned-names-in-expression
+  take node, like expression
+  take out, like sole-spending-name-set
+  mark private
+
+  sift node
+    case variable
+      take name, name variable-name
+      out.items.set(variable-name, true)
+
+    case member
+      take target
+      take index
+      collect-mentioned-names-in-expression(target, out)
+
+      sift index
+        case some
+          take key
+          collect-mentioned-names-in-expression(key, out)
+        case none
+          back
+
+    case call
+      take callee
+      take args
+      take lace-into
+      collect-mentioned-names-in-expression(callee, out)
+
+      walk args
+        take argument
+        collect-mentioned-names-in-expression(argument, out)
+
+      sift lace-into
+        case some
+          take writer-expr
+          collect-mentioned-names-in-expression(writer-expr, out)
+        case none
+          back
+
+    case binary
+      take left
+      take right
+      collect-mentioned-names-in-expression(left, out)
+      collect-mentioned-names-in-expression(right, out)
+
+    case unary
+      take operand
+      collect-mentioned-names-in-expression(operand, out)
+
+    case array
+      take items
+
+      walk items
+        take item
+        collect-mentioned-names-in-expression(item, out)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        collect-mentioned-names-in-expression(entry.key, out)
+        collect-mentioned-names-in-expression(entry.value, out)
+
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+        collect-mentioned-names-in-expression(field.value, out)
+
+      walk positional
+        take item
+        collect-mentioned-names-in-expression(item, out)
+
+      sift base
+        case some
+          take base-expr
+          collect-mentioned-names-in-expression(base-expr, out)
+        case none
+          back
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            collect-mentioned-names-in-expression(inner, out)
+          case chunk
+            turn next
+
+    case await
+      take expr, name inner
+      collect-mentioned-names-in-expression(inner, out)
+
+    case closure
+      take body, name closure-body
+      sole-spending-collect-mentioned-names-in-block(closure-body, out)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        collect-mentioned-names-in-expression(branch.cond, out)
+        collect-mentioned-names-in-expression(branch.value, out)
+
+      sift otherwise
+        case some
+          take other
+          collect-mentioned-names-in-expression(other, out)
+        case none
+          back
+
+    case integer
+      back
+    case float
+      back
+    case boolean
+      back
+    case string
+      back
+    case unit
+      back
+    case null
+      back
+    case hole
+      back
+
+task sole-spending-collect-mentioned-names-in-statement
+  take node, like statement
+  take out, like sole-spending-name-set
+
+  sift node
+    case let
+      take init
+      collect-mentioned-names-in-expression(init, out)
+
+    case assign
+      take target
+      take value
+      collect-mentioned-names-in-expression(target, out)
+      collect-mentioned-names-in-expression(value, out)
+
+    case expression
+      take expr
+      collect-mentioned-names-in-expression(expr, out)
+
+    case return
+      take value
+
+      sift value
+        case some
+          take inner
+          collect-mentioned-names-in-expression(inner, out)
+        case none
+          back
+
+    case throw
+      take value
+      collect-mentioned-names-in-expression(value, out)
+
+    case hold
+      take expr
+      collect-mentioned-names-in-expression(expr, out)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        collect-mentioned-names-in-expression(branch.cond, out)
+        sole-spending-collect-mentioned-names-in-block(branch.body, out)
+
+      sift otherwise
+        case some
+          take other
+          sole-spending-collect-mentioned-names-in-block(other, out)
+        case none
+          back
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      collect-mentioned-names-in-expression(subject, out)
+
+      walk cases
+        take arm
+
+        sift arm.guard
+          case some
+            take guard-expr
+            collect-mentioned-names-in-expression(guard-expr, out)
+          case none
+            flex no-guard, 0
+
+        sole-spending-collect-mentioned-names-in-block(arm.body, out)
+
+      sift otherwise
+        case some
+          take other
+          sole-spending-collect-mentioned-names-in-block(other, out)
+        case none
+          back
+
+    case while
+      take cond
+      take body
+      take must, name loop-must
+      take down
+      collect-mentioned-names-in-expression(cond, out)
+      sole-spending-collect-mentioned-names-in-block(body, out)
+
+      walk loop-must
+        take invariant
+        collect-mentioned-names-in-expression(invariant, out)
+
+      sift down
+        case some
+          take measure
+          collect-mentioned-names-in-expression(measure, out)
+        case none
+          back
+
+    case for-each
+      take iterable
+      take body
+      take must, name loop-must
+      collect-mentioned-names-in-expression(iterable, out)
+      sole-spending-collect-mentioned-names-in-block(body, out)
+
+      walk loop-must
+        take invariant
+        collect-mentioned-names-in-expression(invariant, out)
+
+    case guard
+      take body
+      take catches
+      take finally
+      sole-spending-collect-mentioned-names-in-block(body, out)
+
+      walk catches
+        take clause
+        sole-spending-collect-mentioned-names-in-block(clause.body, out)
+
+      sift finally
+        case some
+          take finally-body
+          sole-spending-collect-mentioned-names-in-block(finally-body, out)
+        case none
+          back
+
+    case function
+      take params
+      take body
+      take have, name task-have
+      take must, name task-must
+      take down
+
+      walk params
+        take parameter
+
+        sift parameter.fallback
+          case some
+            take fallback-expression
+            collect-mentioned-names-in-expression(fallback-expression, out)
+          case none
+            turn next
+
+      sole-spending-collect-mentioned-names-in-block(body, out)
+
+      walk task-have
+        take condition
+        collect-mentioned-names-in-expression(condition, out)
+
+      walk task-must
+        take postcondition
+        collect-mentioned-names-in-expression(postcondition, out)
+
+      sift down
+        case some
+          take measure
+          collect-mentioned-names-in-expression(measure, out)
+        case none
+          back
+
+    case break
+      back
+    case continue
+      back
+    case exit
+      back
+    case debug
+      back
+    case probe
+      back
+    case record-type
+      back
+    case mask
+      back
+    case instance
+      back
+    case native
+      back
+    case
+      bind
+      back
+    case view
+      back
+    case dock
+      back
+    case roll
+      back
+    case tell
+      back
+
+task sole-spending-collect-mentioned-names-in-block
+  take statements, like list, like statement
+  take out, like sole-spending-name-set
+
+  walk statements
+    take one
+    sole-spending-collect-mentioned-names-in-statement(one, out)
+
+# short-circuiting zero-allocation check for whether an
+# expression or statement references `target`
+task expression-mentions-name
+  take node, like expression
+  take target, like text
+  like boolean
+  mark private
+
+  sift node
+    case variable
+      take name, name variable-name
+      back is-equal(variable-name, target)
+
+    case member
+      take target, name member-target
+      take index
+
+      case expression-mentions-name(member-target, target)
+        back true
+
+      sift index
+        case some
+          take key
+          back expression-mentions-name(key, target)
+        case none
+          back false
+
+    case call
+      take callee
+      take args
+      take lace-into
+
+      case expression-mentions-name(callee, target)
+        back true
+
+      walk args
+        take argument
+
+        case expression-mentions-name(argument, target)
+          back true
+
+      sift lace-into
+        case some
+          take writer-expr
+          back expression-mentions-name(writer-expr, target)
+        case none
+          back false
+
+    case binary
+      take left
+      take right
+
+      case expression-mentions-name(left, target)
+        back true
+
+      back expression-mentions-name(right, target)
+
+    case unary
+      take operand
+      back expression-mentions-name(operand, target)
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        case expression-mentions-name(item, target)
+          back true
+
+      back false
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        case expression-mentions-name(entry.key, target)
+          back true
+
+        case expression-mentions-name(entry.value, target)
+          back true
+
+      back false
+
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+
+        case expression-mentions-name(field.value, target)
+          back true
+
+      walk positional
+        take item
+
+        case expression-mentions-name(item, target)
+          back true
+
+      sift base
+        case some
+          take base-expr
+          back expression-mentions-name(base-expr, target)
+        case none
+          back false
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            case expression-mentions-name(inner, target)
+              back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      take expr, name inner
+      back expression-mentions-name(inner, target)
+
+    case closure
+      take body, name closure-body
+      back block-mentions-name(closure-body, target)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case expression-mentions-name(branch.cond, target)
+          back true
+
+        case expression-mentions-name(branch.value, target)
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back expression-mentions-name(other, target)
+        case none
+          back false
+
+    case integer
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case null
+      back false
+    case hole
+      back false
+
+task statement-mentions-name
+  take node, like statement
+  take target, like text
+  like boolean
+  mark private
+
+  sift node
+    case let
+      take init
+      back expression-mentions-name(init, target)
+
+    case assign
+      take target, name assign-target
+      take value
+
+      case expression-mentions-name(assign-target, target)
+        back true
+
+      back expression-mentions-name(value, target)
+
+    case expression
+      take expr
+      back expression-mentions-name(expr, target)
+
+    case return
+      take value
+
+      sift value
+        case some
+          take inner
+          back expression-mentions-name(inner, target)
+        case none
+          back false
+
+    case throw
+      take value
+      back expression-mentions-name(value, target)
+
+    case hold
+      take expr
+      back expression-mentions-name(expr, target)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case expression-mentions-name(branch.cond, target)
+          back true
+
+        case block-mentions-name(branch.body, target)
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back block-mentions-name(other, target)
+        case none
+          back false
+
+    case match
+      take subject
+      take cases
+      take otherwise
+
+      case expression-mentions-name(subject, target)
+        back true
+
+      walk cases
+        take arm
+
+        sift arm.guard
+          case some
+            take guard-expr
+
+            case expression-mentions-name(guard-expr, target)
+              back true
+          case none
+            flex no-guard, 0
+
+        case block-mentions-name(arm.body, target)
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back block-mentions-name(other, target)
+        case none
+          back false
+
+    case while
+      take cond
+      take body
+      take must, name loop-must
+      take down
+
+      case expression-mentions-name(cond, target)
+        back true
+
+      case block-mentions-name(body, target)
+        back true
+
+      walk loop-must
+        take invariant
+
+        case expression-mentions-name(invariant, target)
+          back true
+
+      sift down
+        case some
+          take measure
+          back expression-mentions-name(measure, target)
+        case none
+          back false
+
+    case for-each
+      take iterable
+      take body
+      take must, name loop-must
+
+      case expression-mentions-name(iterable, target)
+        back true
+
+      case block-mentions-name(body, target)
+        back true
+
+      walk loop-must
+        take invariant
+
+        case expression-mentions-name(invariant, target)
+          back true
+
+      back false
+
+    case guard
+      take body
+      take catches
+      take finally
+
+      case block-mentions-name(body, target)
+        back true
+
+      walk catches
+        take clause
+
+        case block-mentions-name(clause.body, target)
+          back true
+
+      sift finally
+        case some
+          take finally-body
+          back block-mentions-name(finally-body, target)
+        case none
+          back false
+
+    case function
+      take params
+      take body
+      take have, name task-have
+      take must, name task-must
+      take down
+
+      walk params
+        take parameter
+
+        sift parameter.fallback
+          case some
+            take fallback-expression
+
+            case expression-mentions-name(fallback-expression, target)
+              back true
+          case none
+            turn next
+
+      case block-mentions-name(body, target)
+        back true
+
+      walk task-have
+        take condition
+
+        case expression-mentions-name(condition, target)
+          back true
+
+      walk task-must
+        take postcondition
+
+        case expression-mentions-name(postcondition, target)
+          back true
+
+      sift down
+        case some
+          take measure
+          back expression-mentions-name(measure, target)
+        case none
+          back false
+
+    case break
+      back false
+    case continue
+      back false
+    case exit
+      back false
+    case debug
+      back false
+    case probe
+      back false
+    case record-type
+      back false
+    case mask
+      back false
+    case instance
+      back false
+    case native
+      back false
+    case
+      bind
+      back false
+    case view
+      back false
+    case dock
+      back false
+    case roll
+      back false
+    case tell
+      back false
+
+task block-mentions-name
+  take statements, like list, like statement
+  take target, like text
+  like boolean
+  mark private
+
+  walk statements
+    take one
+
+    case statement-mentions-name(one, target)
+      back true
+
+  back false
+
+# whether a statement reads its `live-after` continuation set
+# inside `spend-statement`
+task sole-spending-statement-uses-live-after
+  take node, like statement
+  like boolean
+
+  sift node
+    case if
+      back true
+    case match
+      back true
+    case while
+      back true
+    case for-each
+      back true
+    case guard
+      back true
+    # miss-safe: narrow predicate matching the exact five compound control-flow statements whose spend-statement arms consult live-after
+    miss back false
+
+# zero-allocation check for whether a body can ever create a
+# local scoped loan (so bodies without local loans skip
+# continuation liveness and dead-loan release completely)
+task expression-may-create-local-loan
+  take node, like expression
+  like boolean
+  mark private
+
+  case is-loan-type(expression-type(node))
+    back true
+
+  sift node
+    case call
+      take callee
+      take args
+      take lace-into
+      flex called, sole-spending-callee-name(callee)
+
+      case
+        or
+          is-equal(called, 'loan')
+          or
+            is-equal(called, 'borrow')
+            or(is-equal(called, 'loan-mutable'), is-equal(called, 'borrow-mut'))
+
+        back true
+
+      case expression-may-create-local-loan(callee)
+        back true
+
+      walk args
+        take argument
+
+        case expression-may-create-local-loan(argument)
+          back true
+
+      sift lace-into
+        case some
+          take writer-expr
+          back expression-may-create-local-loan(writer-expr)
+        case none
+          back false
+
+    case record
+      take name
+      take fields
+      take positional
+      take base
+
+      case or(is-equal(name, 'loan'), is-equal(name, 'loan-mutable'))
+        back true
+
+      walk fields
+        take field
+
+        case expression-may-create-local-loan(field.value)
+          back true
+
+      walk positional
+        take item
+
+        case expression-may-create-local-loan(item)
+          back true
+
+      sift base
+        case some
+          take base-expr
+          back expression-may-create-local-loan(base-expr)
+        case none
+          back false
+
+    case member
+      take target
+      take index
+
+      case expression-may-create-local-loan(target)
+        back true
+
+      sift index
+        case some
+          take key
+          back expression-may-create-local-loan(key)
+        case none
+          back false
+
+    case binary
+      take left
+      take right
+
+      case expression-may-create-local-loan(left)
+        back true
+
+      back expression-may-create-local-loan(right)
+
+    case unary
+      take operand
+      back expression-may-create-local-loan(operand)
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        case expression-may-create-local-loan(item)
+          back true
+
+      back false
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        case expression-may-create-local-loan(entry.key)
+          back true
+
+        case expression-may-create-local-loan(entry.value)
+          back true
+
+      back false
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            case expression-may-create-local-loan(inner)
+              back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      take expr, name inner
+      back expression-may-create-local-loan(inner)
+
+    case closure
+      take body, name closure-body
+      back sole-spending-body-may-create-local-loan(closure-body)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case expression-may-create-local-loan(branch.cond)
+          back true
+
+        case expression-may-create-local-loan(branch.value)
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back expression-may-create-local-loan(other)
+        case none
+          back false
+
+    case integer
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case unit
+      back false
+    case null
+      back false
+    case variable
+      back false
+    case hole
+      back false
+
+task statement-may-create-local-loan
+  take node, like statement
+  like boolean
+  mark private
+
+  sift node
+    case let
+      take init
+      take type
+
+      case is-loan-type(type)
+        back true
+
+      back expression-may-create-local-loan(init)
+
+    case assign
+      take target
+      take value
+
+      case expression-may-create-local-loan(target)
+        back true
+
+      back expression-may-create-local-loan(value)
+
+    case expression
+      take expr
+      back expression-may-create-local-loan(expr)
+
+    case return
+      take value
+
+      sift value
+        case some
+          take inner
+          back expression-may-create-local-loan(inner)
+        case none
+          back false
+
+    case throw
+      take value
+      back expression-may-create-local-loan(value)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case expression-may-create-local-loan(branch.cond)
+          back true
+
+        case sole-spending-body-may-create-local-loan(branch.body)
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back sole-spending-body-may-create-local-loan(other)
+        case none
+          back false
+
+    case match
+      take subject
+      take cases
+      take otherwise
+
+      case expression-may-create-local-loan(subject)
+        back true
+
+      walk cases
+        take arm
+
+        sift arm.guard
+          case some
+            take guard-expr
+
+            case expression-may-create-local-loan(guard-expr)
+              back true
+          case none
+            flex no-guard, 0
+
+        case sole-spending-body-may-create-local-loan(arm.body)
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back sole-spending-body-may-create-local-loan(other)
+        case none
+          back false
+
+    case while
+      take cond
+      take body
+
+      case expression-may-create-local-loan(cond)
+        back true
+
+      back sole-spending-body-may-create-local-loan(body)
+
+    case for-each
+      take iterable
+      take body
+
+      case expression-may-create-local-loan(iterable)
+        back true
+
+      back sole-spending-body-may-create-local-loan(body)
+
+    case guard
+      take body
+      take catches
+      take finally
+
+      case sole-spending-body-may-create-local-loan(body)
+        back true
+
+      walk catches
+        take clause
+
+        case sole-spending-body-may-create-local-loan(clause.body)
+          back true
+
+      sift finally
+        case some
+          take finally-body
+          back sole-spending-body-may-create-local-loan(finally-body)
+        case none
+          back false
+
+    case function
+      take params
+      take body
+
+      walk params
+        take param
+
+        sift param.fallback
+          case some
+            take fallback-expr
+
+            case expression-may-create-local-loan(fallback-expr)
+              back true
+          case none
+            turn next
+
+      back sole-spending-body-may-create-local-loan(body)
+
+    case break
+      back false
+    case continue
+      back false
+    case exit
+      back false
+    case debug
+      back false
+    case probe
+      back false
+    case hold
+      back false
+    case record-type
+      back false
+    case mask
+      back false
+    case instance
+      back false
+    case native
+      back false
+    case
+      bind
+      back false
+    case view
+      back false
+    case dock
+      back false
+    case roll
+      back false
+    case tell
+      back false
+
+task sole-spending-body-may-create-local-loan
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take one
+
+    case statement-may-create-local-loan(one)
+      back true
+
+  back false
+
+# names live across a loop body: enclosing `live-after` union
+# any variable already bound before the loop that is mentioned
+# in the loop condition or body (so loop back-edges never
+# release an outer loan while later iterations still read it)
+task sole-spending-loop-continuation-names
+  take live-after
+    like hash
+      like text
+      like boolean
+  take path, like sole-path
+  take condition, like maybe, like expression
+  take body, like list, like statement
+  take excluded-names, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex mentioned
+    make sole-spending-name-set
+      bind items, make hash
+
+  sift condition
+    case some
+      take condition-expression
+      collect-mentioned-names-in-expression(condition-expression, mentioned)
+    case none
+      flex no-condition, 0
+
+  case is-above(body.length, 0)
+    sole-spending-collect-mentioned-names-in-block(body, mentioned)
+
+  flex bound-set, make hash
+
+  walk path.vars
+    take entry
+    bound-set.set(entry.name, true)
+
+  flex excluded-set, make hash
+
+  walk excluded-names
+    take excluded
+    excluded-set.set(excluded, true)
+
+  flex result-live, sole-spending-clone-bool-hash(live-after)
+
+  walk mentioned.items.keys()
+    take candidate
+
+    case
+      and
+        bound-set.has(candidate)
+        not(excluded-set.has(candidate))
+
+      result-live.set(candidate, true)
+
+  back result-live
+
+# whether `name` is referenced in `statements[from-index .. end]`
+# before any same-block `let` shadows `name`; if a same-block
+# `let` shadows `name` without referencing it in its initializer,
+# returns `false` (and reports whether the shadowing occurred)
+form slice-liveness
+  mark private
+  link used, like boolean
+  link shadowed, like boolean
+
+task name-liveness-in-slice
+  take name, like text
+  take statements, like list, like statement
+  take from-index, like number
+  like slice-liveness
+  mark private
+
+  flex position, from-index
+
+  walk case, is-below(position, statements.length)
+    flex one, statements.get(position)
+
+    sift one
+      case let
+        take name, name let-name
+        take init
+
+        case expression-mentions-name(init, name)
+          back
+            make slice-liveness
+              bind used, true
+              bind shadowed, false
+
+        case is-equal(let-name, name)
+          back
+            make slice-liveness
+              bind used, false
+              bind shadowed, true
+
+      # miss-safe: every non-let statement delegates directly to exhaustive statement-mentions-name
+      miss
+        case statement-mentions-name(one, name)
+          back
+            make slice-liveness
+              bind used, true
+              bind shadowed, false
+
+    save position, add(position, 1)
+
+  back
+    make slice-liveness
+      bind used, false
+      bind shadowed, false
+
+# base variable name for a shadowed synthetic loan entry
+# (`r#loan@2` -> `r`), or `''` if not a shadowed loan entry
+task shadowed-loan-base-name
+  take key, like text
+  like text
+  mark private
+
+  flex marker-at, index-of(key, '#loan@')
+
+  case is-minimum(marker-at, 0)
+    back
+      substring
+        bind value, key
+        bind start-index, 0
+        bind end-index, marker-at
+
+  back ''
+
+# release any local scoped loans whose binding is no longer
+# referenced in `statements[from-index .. end]` AND not in the
+# enclosing `live-after` continuation, respecting shadowing
+task sole-spending-release-dead-loans
+  take path, like sole-path
+  take statements, like list, like statement
+  take from-index, like number
+  take live-after
+    like hash
+      like text
+      like boolean
+  like sole-path
+
+  case not(path.has-loan)
+    back path
+
+  flex has-active-local, false
+
+  walk path.vars
+    take entry
+    flex slot, entry.slot
+
+    case
+      and
+        sole-spending-slot-has-active-loan(slot)
+        not(sole-spending-slot-is-parameter-only-loan(slot))
+
+      save has-active-local, true
+
+      halt
+
+  case not(has-active-local)
+    back path
+
+  flex vars, make list
+  flex released-any, false
+  flex remaining-has-loan, false
+
+  walk path.vars
+    take entry
+    flex slot, entry.slot
+    flex is-active-local
+      and
+        sole-spending-slot-has-active-loan(slot)
+        not(sole-spending-slot-is-parameter-only-loan(slot))
+
+    fork
+      case is-active-local
+        flex shadowed-base, shadowed-loan-base-name(entry.name)
+        flex keep-alive, false
+
+        fork
+          case is-present(shadowed-base)
+            # shadowed outer loan: remains active whenever the
+            # outer continuation after this block still uses its
+            # base name
+            save keep-alive, live-after.has(shadowed-base)
+          miss
+            flex slice-info
+              name-liveness-in-slice
+                bind name, entry.name
+                bind statements, statements
+                bind from-index, from-index
+
+            fork
+              case slice-info.used
+                save keep-alive, true
+              miss
+                case not(slice-info.shadowed)
+                  save keep-alive, live-after.has(entry.name)
+
+        fork
+          case not(keep-alive)
+            save released-any, true
+
+            flex freed
+              make sole-slot
+                bind count, slot.count
+                bind first, slot.first
+                bind depth, slot.depth
+                bind linear, slot.linear
+                bind oneshot, slot.oneshot
+                bind loan-of, slot.loan-of
+                bind loan-owners, slot.loan-owners
+                bind loan-mutable, slot.loan-mutable
+                bind loan-released, true
+                bind loan-span, slot.loan-span
+                bind decl-span, slot.decl-span
+                bind sort, slot.sort
+                bind moved-fields, slot.moved-fields
+                bind field-first, slot.field-first
+
+            vars.push
+              make sole-var
+                bind name, entry.name
+                bind slot, freed
+          miss
+            save remaining-has-loan, true
+            vars.push(entry)
+      miss
+        case sole-spending-slot-has-active-loan(slot)
+          save remaining-has-loan, true
+
+        vars.push(entry)
+
+  case not(released-any)
+    back path
+
+  back
+    make sole-path
+      bind dead, path.dead
+      bind vars, vars
+      bind has-last, path.has-last
+      bind has-loan, remaining-has-loan
+      bind last-oneshot, path.last-oneshot
+      bind last-linear, path.last-linear
+      bind last-loan-of, path.last-loan-of
+      bind last-loan-owners, path.last-loan-owners
+      bind last-loan-mutable, path.last-loan-mutable
+      bind last-loan-span, path.last-loan-span
+      bind last-sort, path.last-sort
+
+# variable name of a bare variable expression, '' for any other
+task direct-variable-name
+  take node, like expression
+  like text
+  mark private
+
+  sift node
+    case variable
+      take name, name variable-name
+      back variable-name
+    # miss-safe: narrow extractor returning bare variable name only; non-variable expressions return empty text
+    miss back ''
+
+# static member access path rooted at a variable (e.g. `a.b.c`
+# -> owner `'a'`, field-path `'b.c'`); returns empty owner if
+# any intermediate step is non-static or dynamically indexed
+form member-chain
+  mark private
+  link owner, like text
+  link path, like text
+
+task sole-spending-static-member-path
+  take node, like expression
+  like member-chain
+
+  sift node
+    case variable
+      take name, name variable-name
+      back
+        make member-chain
+          bind owner, variable-name
+          bind path, ''
+    case member
+      take target
+      take name, name member-name
+      take index
+
+      sift index
+        case some
+          back
+            make member-chain
+              bind owner, ''
+              bind path, ''
+        case none
+          flex base, sole-spending-static-member-path(target)
+
+          case is-absent(base.owner)
+            back base
+
+          case is-absent(base.path)
+            back
+              make member-chain
+                bind owner, base.owner
+                bind path, member-name
+
+          back
+            make member-chain
+              bind owner, base.owner
+              bind path, '{base.path}.{member-name}'
+    # miss-safe: narrow extractor for static variable/member projection chains; non-place expressions have empty owner
+    miss
+      back
+        make member-chain
+          bind owner, ''
+          bind path, ''
+
+# whether two dotted field paths overlap (equal, or one is a
+# strict field prefix of the other, e.g. `a` and `a.b`)
+task field-paths-overlap
+  take left, like text
+  take right, like text
+  like boolean
+  mark private
+
+  case is-equal(left, right)
+    back true
+  case starts-with(left, '{right}.')
+    back true
+
+  back starts-with(right, '{left}.')
+
+# first moved field path in `moved-fields` overlapping `target`,
+# or `''` if none
+task sole-spending-overlapping-moved-field
+  take moved-fields, like list, like text
+  take target, like text
+  like text
+
+  walk moved-fields
+    take moved
+
+    case field-paths-overlap(moved, target)
+      back moved
+
+  back ''
+
+# whether a call targets an async native dock (`alias/fn` or
+# `mark async` dock)
+task sole-spending-is-async-dock-call
+  take callee, like expression
+  take async-docks
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift callee
+    case member
+      take target
+      take name, name member-name
+      flex alias-name, direct-variable-name(target)
+
+      case is-absent(alias-name)
+        back false
+      case async-docks.has(alias-name)
+        back true
+
+      back async-docks.has('{alias-name}/{member-name}')
+
+    # miss-safe: narrow predicate matching native dock member calls only; non-member callees are not dock calls
+    miss back false

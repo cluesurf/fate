@@ -21,13 +21,26 @@ import NIOPosix
 import NIOSSL
 
 enum http2 {
+  // SAFETY-SENDABLE: stopHandler and _port are synchronized by lock (NSLock).
   final class Running: @unchecked Sendable {
     private let lock = NSLock()
     private var stopHandler: (() async -> Void)?
-    var port: Int
+    private var _port: Int
+    var port: Int {
+      get {
+        lock.lock()
+        defer { lock.unlock() }
+        return _port
+      }
+      set {
+        lock.lock()
+        _port = newValue
+        lock.unlock()
+      }
+    }
     init(stop: (() async -> Void)?, port: Int) {
       self.stopHandler = stop
-      self.port = port
+      self._port = port
     }
     func setStop(_ handler: (() async -> Void)?) {
       lock.lock()
@@ -43,11 +56,18 @@ enum http2 {
     }
   }
 
+  // SAFETY-SENDABLE: waiting, done, and _port are synchronized by lock (NSLock).
   private final class Bound: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: CheckedContinuation<Void, Never>?
     private var done = false
-    var port: Int?
+    private var _port: Int?
+
+    var port: Int? {
+      lock.lock()
+      defer { lock.unlock() }
+      return _port
+    }
 
     func wait() async {
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -62,11 +82,14 @@ enum http2 {
       }
     }
 
-    func signal() {
+    func signal(port boundPort: Int? = nil) {
       lock.lock()
       if done {
         lock.unlock()
         return
+      }
+      if let boundPort {
+        _port = boundPort
       }
       done = true
       let continuation = waiting
@@ -78,10 +101,17 @@ enum http2 {
 
   // the handler is boxed because Hummingbird runs requests on a concurrent executor and a Term task value is not
   // Sendable: the same single-thread constraint the rust target has, for the same reason
+  // SAFETY-SENDABLE: call is immutable and all synchronous invocations are serialized by lock (NSLock) so non-Sendable Fate handler state never races across Hummingbird workers.
   private final class Held: @unchecked Sendable {
-    let call: (Request) -> Response
+    private let lock = NSLock()
+    private let call: (Request) -> Response
     init(_ call: @escaping (Request) -> Response) {
       self.call = call
+    }
+    func invoke(_ request: Request) -> Response {
+      lock.lock()
+      defer { lock.unlock() }
+      return call(request)
     }
   }
 
@@ -196,8 +226,7 @@ enum http2 {
         address: .hostname(host, port: port)
       ),
       onServerRunning: { channel in
-        bound?.port = channel.localAddress?.port
-        bound?.signal()
+        bound?.signal(port: channel.localAddress?.port)
       }
     )
 
@@ -259,7 +288,7 @@ enum http2 {
     // Hummingbird does not surface the stream id to a responder, so it is reported as 0 rather than invented
     headers.data["x-term-stream"] = "0"
 
-    let answered = handler.call(
+    let answered = handler.invoke(
       Request(
         method: request.method.rawValue,
         url: target,

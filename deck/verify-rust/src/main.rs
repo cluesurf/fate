@@ -6,8 +6,51 @@
 use fate_verify_min::{from_hex, sha256, to_hex, verify_proof_beam, VerifyPolicy};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::process;
+
+fn run_batch_line(base_policy: &VerifyPolicy, trimmed: &str) -> String {
+    let mut case_policy = base_policy.clone();
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    let hex_payload = if parts.len() == 5 || parts.len() == 6 {
+        if let Ok(limit) = parts[0].trim().parse::<usize>() {
+            case_policy.step_limit = limit;
+        }
+        case_policy.enforce_pure_constructive = parts[1].trim() != "0";
+        case_policy.allowed_axioms.clear();
+        for ax in parts[2].split(',') {
+            let clean = ax.trim();
+            if !clean.is_empty() {
+                case_policy.allowed_axioms.insert(clean.to_string());
+            }
+        }
+        let lock_str = parts[3].trim().to_lowercase();
+        if !lock_str.is_empty() {
+            case_policy.expected_lock_digest = lock_str;
+        }
+        if parts.len() == 6 {
+            case_policy.expected_import_seals.clear();
+            for entry in parts[4].split(',') {
+                let clean = entry.trim();
+                if let Some((mod_path, digest)) = clean.split_once('=') {
+                    let norm = digest.trim().to_lowercase();
+                    if !mod_path.is_empty() {
+                        case_policy.expected_import_seals.insert(mod_path.to_string(), norm);
+                    }
+                }
+            }
+            parts[5].trim()
+        } else {
+            parts[4].trim()
+        }
+    } else {
+        trimmed
+    };
+    match from_hex(hex_payload) {
+        Ok(bytes) => verify_proof_beam(&bytes, &case_policy).to_json(),
+        Err(code) => format!("{{\"ok\":false,\"axioms\":[],\"open_claims\":[],\"oracles\":[],\"import_seals\":[],\"verified_count\":0,\"error_code\":\"{code}\",\"error_message\":\"Invalid hex input\"}}"),
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -16,6 +59,7 @@ fn main() {
     let mut use_stdin = false;
     let mut use_stdin_hex = false;
     let mut use_batch_cases = false;
+    let mut batch_file_path: Option<String> = None;
     let mut input_path: Option<String> = None;
 
     let mut i = 0usize;
@@ -24,6 +68,16 @@ fn main() {
             "--stdin" => use_stdin = true,
             "--stdin-hex" => use_stdin_hex = true,
             "--batch-cases" => use_batch_cases = true,
+            "--batch-file" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => batch_file_path = Some(p.clone()),
+                    None => {
+                        eprintln!("missing value for --batch-file");
+                        process::exit(2);
+                    }
+                }
+            }
             "--allow-all-axioms" => policy.enforce_pure_constructive = false,
             "--expected-lock-hash" => {
                 i += 1;
@@ -122,8 +176,35 @@ fn main() {
         i += 1;
     }
 
+    if let Some(batch_path) = batch_file_path {
+        let content = match fs::read_to_string(&batch_path) {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!("failed to read batch file {batch_path}: {error}");
+                process::exit(2);
+            }
+        };
+        let stdout = io::stdout();
+        let mut handle = io::BufWriter::new(stdout.lock());
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let json = run_batch_line(&policy, trimmed);
+            if let Err(error) = writeln!(handle, "{json}") {
+                eprintln!("failed to write batch output: {error}");
+                process::exit(2);
+            }
+        }
+        let _ = handle.flush();
+        process::exit(0);
+    }
+
     if use_batch_cases {
         let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut handle = io::BufWriter::new(stdout.lock());
         for line_res in stdin.lock().lines() {
             let line = match line_res {
                 Ok(l) => l,
@@ -136,38 +217,13 @@ fn main() {
             if trimmed.is_empty() {
                 continue;
             }
-            let mut case_policy = policy.clone();
-            let parts: Vec<&str> = trimmed.split('|').collect();
-            let hex_payload = if parts.len() == 5 {
-                if let Ok(limit) = parts[0].trim().parse::<usize>() {
-                    case_policy.step_limit = limit;
-                }
-                case_policy.enforce_pure_constructive = parts[1].trim() != "0";
-                case_policy.allowed_axioms.clear();
-                for ax in parts[2].split(',') {
-                    let clean = ax.trim();
-                    if !clean.is_empty() {
-                        case_policy.allowed_axioms.insert(clean.to_string());
-                    }
-                }
-                let lock_str = parts[3].trim().to_lowercase();
-                if !lock_str.is_empty() {
-                    case_policy.expected_lock_digest = lock_str;
-                }
-                parts[4].trim()
-            } else {
-                trimmed
-            };
-            match from_hex(hex_payload) {
-                Ok(bytes) => {
-                    let manifest = verify_proof_beam(&bytes, &case_policy);
-                    println!("{}", manifest.to_json());
-                }
-                Err(code) => {
-                    println!("{{\"ok\":false,\"axioms\":[],\"open_claims\":[],\"oracles\":[],\"import_seals\":[],\"verified_count\":0,\"error_code\":\"{code}\",\"error_message\":\"Invalid hex input\"}}");
-                }
+            let json = run_batch_line(&policy, trimmed);
+            if let Err(error) = writeln!(handle, "{json}") {
+                eprintln!("failed to write batch output: {error}");
+                process::exit(2);
             }
         }
+        let _ = handle.flush();
         process::exit(0);
     }
 

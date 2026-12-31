@@ -34,6 +34,7 @@ mod end_code {
             fn pthread_main_np() -> i32;
         }
 
+        // SAFETY: `pthread_main_np` takes no arguments, reads no caller pointers, and is safe from any thread including atexit handlers.
         unsafe { pthread_main_np() == 1 }
     }
 
@@ -44,6 +45,7 @@ mod end_code {
             fn gettid() -> i32;
         }
 
+        // SAFETY: `getpid` and `gettid` take no arguments, cannot fail, and access no caller memory.
         unsafe { getpid() == gettid() }
     }
 
@@ -60,6 +62,7 @@ mod end_code {
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let _ = std::io::Write::flush(&mut std::io::stderr());
+        // SAFETY: Runs only on the main thread during `atexit` after flushing stdio; `_exit` terminates immediately without re-running `atexit`.
         unsafe { _exit(code) }
     }
 
@@ -72,6 +75,7 @@ mod end_code {
         KEPT.store((code & 255) as i32, std::sync::atomic::Ordering::SeqCst);
         GUARD.with(|_| {});
         if !HOOKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: `apply` has `extern "C"` ABI, static lifetime, and is registered at most once via atomic `HOOKED.swap`.
             unsafe {
                 atexit(apply);
             }

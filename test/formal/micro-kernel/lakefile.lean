@@ -9,3 +9,6 @@ package «micro-kernel» where
 
 @[default_target]
 lean_lib «MicroKernel» where
+
+lean_exe «fate-verify-lean» where
+  root := `Main

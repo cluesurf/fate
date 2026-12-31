@@ -12,6 +12,7 @@ mod signal_sender {
             fn kill(pid: i32, signum: i32) -> i32;
         }
 
+        // SAFETY: `id` is bounds-checked to `1..=i32::MAX` (never `0` or negative broadcast) and `number` is checked to `1..=64`.
         unsafe { kill(id as i32, number as i32) == 0 }
     }
 

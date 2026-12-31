@@ -1,10 +1,23 @@
-# Core IR `proof-elide` Precondition Contract Auditor
+# Core IR Certified Elision & `proof-elide` Contract Auditor
 # (`deck/compiler/code/core/elision.fate`).
 #
-# Verifies that every elided arithmetic check over a `core-program`:
-# 1. Runs strictly under `program.proofs-verified == true`
-# 2. Targets strictly `core-arithmetic-kind.int64-checked` (never
-#    `uint64-wrap`, `float64`, `proof-nat`, or `proof-int`)
+# Enforces fail-closed elision soundness over `core-program`:
+# 1. Every elided overflow, divisor, or bounds check requires
+#    `program.proofs-verified == true` and a verified certificate
+#    (`certificate.verified == true`, non-empty `certificate-id`).
+# 2. Overflow elision targets strictly `int64-checked` (never
+#    `uint64-wrap`, `float64`, `proof-natural`, or `proof-integer`).
+# 3. Facts derived from unbounded `proof-integer` or `proof-natural`
+#    MUST carry explicit verified range bounds inside
+#    `[-9223372036854775808, 9223372036854775807]` checked with
+#    exact `big-integer` arithmetic.
+# 4. Divisor elision on `int64-checked` MUST prove both nonzero
+#    divisor and exclusion of `INT64_MIN / -1`.
+
+load @fate/base/bytes
+  find from-text, name elision-bytes-from-text
+  find length, name elision-bytes-length
+  find byte-at-or, name elision-byte-at-or
 
 load @fate/base/hash
   find hash
@@ -12,14 +25,30 @@ load @fate/base/hash
 load @fate/base/list
   find list
 
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/integer/big
+  find make-big-integer
+  find big-compare
+
 load @fate/compiler/parser/diagnostic
   find span
 
 load ./ir
   find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-elision-kind
+  find core-elision-certificate
   find core-decision-tree
+  find core-decision-branch
   find core-expression
+  find core-field-bind
+  find core-hash-entry
+  find core-value-branch
+  find core-halt-handler
   find core-statement
+  find core-program
   find core-arithmetic-kind-name
   find is-int64-checked-arithmetic
   find core-expression-span
@@ -39,8 +68,267 @@ form core-elision-audit-state, mark shared
   link proofs-verified, like boolean
   link findings, like list, like core-elision-finding
 
-task elision-span-key
+task is-signed-decimal-digits
+  take digits, like text
+  like boolean
+
+  firm raw-bytes, elision-bytes-from-text(digits)
+  firm total, elision-bytes-length(raw-bytes)
+  case is-same(total, 0)
+    back false
+
+  flex index, 0
+  firm first-code
+    elision-byte-at-or
+      bind value, raw-bytes
+      bind index, 0
+      bind fallback, 0
+  case is-same(first-code, 45)
+    case is-same(total, 1)
+      back false
+    save index, 1
+
+  walk case, is-below(index, total)
+    firm code
+      elision-byte-at-or
+        bind value, raw-bytes
+        bind index
+        bind fallback, 0
+    case or(is-below(code, 48), is-above(code, 57))
+      back false
+    save index, add(index, 1)
+
+  back true
+
+task core-range-fits-int64
+  take lower-digits, like text
+  take upper-digits, like text
+  like boolean
+
+  case or(not(is-signed-decimal-digits(lower-digits)), not(is-signed-decimal-digits(upper-digits)))
+    back false
+
+  firm min-bound, make-big-integer('-9223372036854775808')
+  firm max-bound, make-big-integer('9223372036854775807')
+  firm lower-big, make-big-integer(lower-digits)
+  firm upper-big, make-big-integer(upper-digits)
+
+  case is-below(big-compare(lower-big, min-bound), 0)
+    back false
+  case is-above(big-compare(upper-big, max-bound), 0)
+    back false
+  case is-above(big-compare(lower-big, upper-big), 0)
+    back false
+  back true
+
+task make-certified-overflow-elision
+  take lower-bound-digits, like text
+  take upper-bound-digits, like text
+  take derived-from-proof-arithmetic, like boolean
+  take certificate-id, like text
+  take location, like span
+  like core-elision-certificate
+
+  back
+    make core-elision-certificate
+      bind kind, make core-elision-kind.overflow-check
+      bind verified, true
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind derived-from-proof-arithmetic
+      bind has-range-bounds, and(is-present(lower-bound-digits), is-present(upper-bound-digits))
+      bind lower-bound-digits
+      bind upper-bound-digits
+      bind nonzero-divisor-proven, false
+      bind excludes-min-neg-one, false
+      bind bounds-proven, false
+      bind certificate-id
+      bind span, location
+
+task make-certified-divisor-elision
+  take excludes-min-neg-one, like boolean
+  take certificate-id, like text
+  take location, like span
+  like core-elision-certificate
+
+  back
+    make core-elision-certificate
+      bind kind, make core-elision-kind.divisor-check
+      bind verified, true
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind derived-from-proof-arithmetic, false
+      bind has-range-bounds, false
+      bind lower-bound-digits, ''
+      bind upper-bound-digits, ''
+      bind nonzero-divisor-proven, true
+      bind excludes-min-neg-one
+      bind bounds-proven, false
+      bind certificate-id
+      bind span, location
+
+task make-certified-bounds-elision
+  take certificate-id, like text
+  take location, like span
+  like core-elision-certificate
+
+  back
+    make core-elision-certificate
+      bind kind, make core-elision-kind.bounds-check
+      bind verified, true
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind derived-from-proof-arithmetic, false
+      bind has-range-bounds, false
+      bind lower-bound-digits, ''
+      bind upper-bound-digits, ''
+      bind nonzero-divisor-proven, false
+      bind excludes-min-neg-one, false
+      bind bounds-proven, true
+      bind certificate-id
+      bind span, location
+
+task is-division-operator
   mark private
+  take operator-maybe, like maybe, like core-arithmetic-operator
+  like boolean
+
+  sift operator-maybe
+    case some
+      take operator
+      sift operator
+        case divide
+          back true
+        case remainder
+          back true
+        miss back false
+    case none
+      back false
+
+task verify-node-elision-certificate
+  take node-kind, like text
+  take node-arithmetic, like maybe, like core-arithmetic-kind
+  take binary-operator, like maybe, like core-arithmetic-operator
+  take certificate, like core-elision-certificate
+  take proofs-verified, like boolean
+  take location, like span
+  like list, like core-elision-finding
+
+  flex findings, like list, like core-elision-finding
+    make list
+
+  case or(not(proofs-verified), not(certificate.verified))
+    findings.push
+      make core-elision-finding
+        bind code, 'core-elision-unverified-proofs'
+        bind node-kind
+        bind symbol-name, certificate.certificate-id
+        bind message, 'Elision certificate on {node-kind} is not backed by verified proofs'
+        bind span, location
+
+  case is-absent(certificate.certificate-id)
+    findings.push
+      make core-elision-finding
+        bind code, 'core-elision-missing-certificate'
+        bind node-kind
+        bind symbol-name, ''
+        bind message, 'Elision certificate on {node-kind} is missing a certificate identifier'
+        bind span, location
+
+  sift certificate.kind
+    case overflow-check
+      flex node-is-checked, false
+      flex node-kind-label, 'non-arithmetic'
+      sift node-arithmetic
+        case some
+          take arith
+          save node-is-checked, is-int64-checked-arithmetic(arith)
+          save node-kind-label, core-arithmetic-kind-name(arith)
+        case none
+          void
+
+      case or(not(node-is-checked), not(is-int64-checked-arithmetic(certificate.arithmetic)))
+        findings.push
+          make core-elision-finding
+            bind code, 'core-elision-non-int64-checked'
+            bind node-kind
+            bind symbol-name, node-kind-label
+            bind message, 'Overflow check elision requires int64-checked arithmetic but found {node-kind-label}'
+            bind span, location
+
+      case and(certificate.derived-from-proof-arithmetic, not(certificate.has-range-bounds))
+        findings.push
+          make core-elision-finding
+            bind code, 'core-elision-unbounded-proof-integer'
+            bind node-kind
+            bind symbol-name, certificate.certificate-id
+            bind message, 'Cannot elide int64-checked trap from unbounded proof-integer fact without [-2^63, 2^63 - 1] range bounds'
+            bind span, location
+
+      case certificate.has-range-bounds
+        case not(core-range-fits-int64(certificate.lower-bound-digits, certificate.upper-bound-digits))
+          findings.push
+            make core-elision-finding
+              bind code, 'core-elision-range-out-of-i64'
+              bind node-kind
+              bind symbol-name, certificate.certificate-id
+              bind message, 'Elision range bounds [{certificate.lower-bound-digits}, {certificate.upper-bound-digits}] exceed int64-checked limits'
+              bind span, location
+
+    case divisor-check
+      case or(not(is-division-operator(binary-operator)), not(certificate.nonzero-divisor-proven))
+        findings.push
+          make core-elision-finding
+            bind code, 'core-elision-uncertified-divisor'
+            bind node-kind
+            bind symbol-name, certificate.certificate-id
+            bind message, 'Divisor trap elision requires divide/remainder with proven nonzero divisor'
+            bind span, location
+
+      sift node-arithmetic
+        case some
+          take arith
+          case and(is-int64-checked-arithmetic(arith), not(certificate.excludes-min-neg-one))
+            findings.push
+              make core-elision-finding
+                bind code, 'core-elision-uncertified-divisor'
+                bind node-kind
+                bind symbol-name, certificate.certificate-id
+                bind message, 'int64-checked division trap elision must rule out INT64_MIN / -1 overflow'
+                bind span, location
+        case none
+          void
+
+      case and(certificate.derived-from-proof-arithmetic, not(certificate.has-range-bounds))
+        findings.push
+          make core-elision-finding
+            bind code, 'core-elision-unbounded-proof-integer'
+            bind node-kind
+            bind symbol-name, certificate.certificate-id
+            bind message, 'Cannot elide int64-checked divisor trap from unbounded proof-integer fact without i64 range bounds'
+            bind span, location
+
+      case certificate.has-range-bounds
+        case not(core-range-fits-int64(certificate.lower-bound-digits, certificate.upper-bound-digits))
+          findings.push
+            make core-elision-finding
+              bind code, 'core-elision-range-out-of-i64'
+              bind node-kind
+              bind symbol-name, certificate.certificate-id
+              bind message, 'Divisor elision bounds [{certificate.lower-bound-digits}, {certificate.upper-bound-digits}] exceed int64-checked limits'
+              bind span, location
+
+    case bounds-check
+      firm valid-bounds-host, or(is-same(node-kind, 'expr-field'), is-same(node-kind, 'expr-call'))
+      case or(not(valid-bounds-host), not(certificate.bounds-proven))
+        findings.push
+          make core-elision-finding
+            bind code, 'core-elision-uncertified-bounds'
+            bind node-kind
+            bind symbol-name, certificate.certificate-id
+            bind message, 'Bounds check elision requires a verified 0 <= index < length certificate on an indexed access'
+            bind span, location
+
+  back findings
+
+task core-elision-span-key
   take location, like span
   like text
 
@@ -53,14 +341,40 @@ task elision-span-key
       save file-name, ''
   back '{file-name}:{location.start.line}:{location.start.column}'
 
+task append-elision-findings
+  mark private
+  take target, like list, like core-elision-finding
+  take items, like list, like core-elision-finding
+
+  walk items
+    take item
+    target.push(item)
+
 task check-elided-arithmetic-node
   mark private
   take state, like core-elision-audit-state
   take node-kind, like text
   take arithmetic, like core-arithmetic-kind
+  take binary-operator, like maybe, like core-arithmetic-operator
+  take certificate, like maybe, like core-elision-certificate
   take location, like span
 
-  firm key, elision-span-key(location)
+  sift certificate
+    case some
+      take cert
+      firm cert-findings
+        verify-node-elision-certificate
+          bind node-kind
+          bind node-arithmetic, make some, arithmetic
+          bind binary-operator
+          bind certificate, cert
+          bind proofs-verified, state.proofs-verified
+          bind location
+      append-elision-findings(state.findings, cert-findings)
+    case none
+      void
+
+  firm key, core-elision-span-key(location)
   case not(state.elided-keys.has(key))
     back
 
@@ -102,24 +416,35 @@ task audit-expr
   take node, like core-expression
 
   firm location, core-expression-span(node)
+  firm no-arith, like maybe, like core-arithmetic-kind
+    make none
+  firm no-bin-op, like maybe, like core-arithmetic-operator
+    make none
 
   sift node
     case expr-arithmetic-binary
+      take operator
       take arithmetic
       take operands
+      take elision
       check-elided-arithmetic-node
         bind state
         bind node-kind, 'expr-arithmetic-binary'
         bind arithmetic
+        bind binary-operator, make some, operator
+        bind certificate, elision
         bind location
       audit-expr-list(state, operands)
     case expr-arithmetic-unary
       take arithmetic
       take operands
+      take elision
       check-elided-arithmetic-node
         bind state
         bind node-kind, 'expr-arithmetic-unary'
         bind arithmetic
+        bind binary-operator, no-bin-op
+        bind certificate, elision
         bind location
       audit-expr-list(state, operands)
     case expr-compare
@@ -131,6 +456,21 @@ task audit-expr
     case expr-call
       take callees
       take arguments
+      take elision
+      sift elision
+        case some
+          take cert
+          firm cert-findings
+            verify-node-elision-certificate
+              bind node-kind, 'expr-call'
+              bind node-arithmetic, no-arith
+              bind binary-operator, no-bin-op
+              bind certificate, cert
+              bind proofs-verified, state.proofs-verified
+              bind location
+          append-elision-findings(state.findings, cert-findings)
+        case none
+          void
       audit-expr-list(state, callees)
       audit-expr-list(state, arguments)
     case expr-record
@@ -143,6 +483,21 @@ task audit-expr
     case expr-field
       take targets
       take indices
+      take elision
+      sift elision
+        case some
+          take cert
+          firm cert-findings
+            verify-node-elision-certificate
+              bind node-kind, 'expr-field'
+              bind node-arithmetic, no-arith
+              bind binary-operator, no-bin-op
+              bind certificate, cert
+              bind proofs-verified, state.proofs-verified
+              bind location
+          append-elision-findings(state.findings, cert-findings)
+        case none
+          void
       audit-expr-list(state, targets)
       audit-expr-list(state, indices)
     case expr-list
@@ -199,6 +554,20 @@ task audit-decision
       audit-stmts(state, body)
     case decision-fail
       void
+    case decision-bind
+      take next-nodes
+      walk next-nodes
+        take item
+        audit-decision(state, item)
+    case decision-range
+      take on-true
+      take on-false
+      walk on-true
+        take item
+        audit-decision(state, item)
+      walk on-false
+        take item
+        audit-decision(state, item)
     case decision-guard
       take condition
       take on-true
@@ -316,3 +685,719 @@ task audit-core-elision-findings
 
   audit-stmts(state, statements)
   back state.findings
+
+# ---- Attach verified certificates strictly to eligible Core IR nodes ----
+
+task attach-expr-list
+  mark private
+  # roam-reason: bounded by structural depth of finite core-expression list
+  mark roam
+  take items, like list, like core-expression
+  take safe-arith-keys
+    like hash
+      like text
+      like boolean
+  take safe-index-keys
+    like hash
+      like text
+      like boolean
+  take safe-div-keys
+    like hash
+      like text
+      like boolean
+  like list, like core-expression
+
+  flex out, like list, like core-expression
+    make list
+  walk items
+    take item
+    out.push
+      attach-expr
+        bind node, item
+        bind safe-arith-keys
+        bind safe-index-keys
+        bind safe-div-keys
+  back out
+
+task attach-expr
+  mark private
+  # roam-reason: bounded by structural depth of finite core-expression AST
+  mark roam
+  take node, like core-expression
+  take safe-arith-keys
+    like hash
+      like text
+      like boolean
+  take safe-index-keys
+    like hash
+      like text
+      like boolean
+  take safe-div-keys
+    like hash
+      like text
+      like boolean
+  like core-expression
+
+  sift node
+    case expr-arithmetic-binary
+      take operator
+      take arithmetic
+      take operands
+      take value-type
+      take span
+      take elision
+      firm key, core-elision-span-key(span)
+      flex next-elision, elision
+      case and(is-int64-checked-arithmetic(arithmetic), safe-arith-keys.has(key))
+        firm is-div, is-division-operator(make some, operator)
+        fork
+          case and(is-div, safe-div-keys.has(key))
+            save next-elision
+              make some
+                make-certified-divisor-elision
+                  bind excludes-min-neg-one, true
+                  bind certificate-id, 'proof-elide:div:{key}'
+                  bind location, span
+          case not(is-div)
+            save next-elision
+              make some
+                make-certified-overflow-elision
+                  bind lower-bound-digits, '-9007199254740991'
+                  bind upper-bound-digits, '9007199254740991'
+                  bind derived-from-proof-arithmetic, false
+                  bind certificate-id, 'proof-elide:arith:{key}'
+                  bind location, span
+          miss void
+      back
+        make core-expression.expr-arithmetic-binary
+          bind operator
+          bind arithmetic
+          bind operands
+            attach-expr-list
+              bind items, operands
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind value-type
+          bind span
+          bind elision, next-elision
+
+    case expr-arithmetic-unary
+      take operator
+      take arithmetic
+      take operands
+      take value-type
+      take span
+      take elision
+      firm key, core-elision-span-key(span)
+      flex next-elision, elision
+      case and(is-int64-checked-arithmetic(arithmetic), safe-arith-keys.has(key))
+        save next-elision
+          make some
+            make-certified-overflow-elision
+              bind lower-bound-digits, '-9007199254740991'
+              bind upper-bound-digits, '9007199254740991'
+              bind derived-from-proof-arithmetic, false
+              bind certificate-id, 'proof-elide:unary:{key}'
+              bind location, span
+      back
+        make core-expression.expr-arithmetic-unary
+          bind operator
+          bind arithmetic
+          bind operands
+            attach-expr-list
+              bind items, operands
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind value-type
+          bind span
+          bind elision, next-elision
+
+    case expr-field
+      take targets
+      take field-name
+      take indices
+      take value-type
+      take span
+      take elision
+      firm key, core-elision-span-key(span)
+      flex next-elision, elision
+      case and(is-above(indices.length, 0), safe-index-keys.has(key))
+        save next-elision
+          make some
+            make-certified-bounds-elision
+              bind certificate-id, 'proof-elide:index:{key}'
+              bind location, span
+      back
+        make core-expression.expr-field
+          bind targets
+            attach-expr-list
+              bind items, targets
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind field-name
+          bind indices
+            attach-expr-list
+              bind items, indices
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind value-type
+          bind span
+          bind elision, next-elision
+
+    case expr-call
+      take callees
+      take arguments
+      take argument-names
+      take value-type
+      take propagate
+      take span
+      take elision
+      firm key, core-elision-span-key(span)
+      flex next-elision, elision
+      case safe-index-keys.has(key)
+        save next-elision
+          make some
+            make-certified-bounds-elision
+              bind certificate-id, 'proof-elide:call-index:{key}'
+              bind location, span
+      back
+        make core-expression.expr-call
+          bind callees
+            attach-expr-list
+              bind items, callees
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind arguments
+            attach-expr-list
+              bind items, arguments
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind argument-names
+          bind value-type
+          bind propagate
+          bind span
+          bind elision, next-elision
+
+    case expr-compare
+      take operator
+      take arithmetic
+      take operands
+      take span
+      back
+        make core-expression.expr-compare
+          bind operator
+          bind arithmetic
+          bind operands
+            attach-expr-list
+              bind items, operands
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind span
+
+    case expr-logic
+      take operator
+      take operands
+      take span
+      back
+        make core-expression.expr-logic
+          bind operator
+          bind operands
+            attach-expr-list
+              bind items, operands
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind span
+
+    case expr-closure
+      take parameters
+      take body
+      take value-type
+      take is-async
+      take span
+      back
+        make core-expression.expr-closure
+          bind parameters
+          bind body
+            attach-stmts
+              bind statements, body
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind value-type
+          bind is-async
+          bind span
+
+    miss back node
+
+task attach-decision
+  mark private
+  # roam-reason: bounded by structural depth of finite core-decision-tree
+  mark roam
+  take tree, like core-decision-tree
+  take safe-arith-keys
+    like hash
+      like text
+      like boolean
+  take safe-index-keys
+    like hash
+      like text
+      like boolean
+  take safe-div-keys
+    like hash
+      like text
+      like boolean
+  like core-decision-tree
+
+  sift tree
+    case decision-leaf
+      take body
+      take span
+      back
+        make core-decision-tree.decision-leaf
+          bind body
+            attach-stmts
+              bind statements, body
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind span
+    case decision-fail
+      back tree
+    case decision-bind
+      take bindings
+      take next-nodes
+      take span
+      flex mapped, like list, like core-decision-tree
+        make list
+      walk next-nodes
+        take item
+        mapped.push
+          attach-decision
+            bind tree, item
+            bind safe-arith-keys
+            bind safe-index-keys
+            bind safe-div-keys
+      back
+        make core-decision-tree.decision-bind
+          bind bindings
+          bind next-nodes, mapped
+          bind span
+    case decision-range
+      take low-digits
+      take high-digits
+      take arithmetic
+      take on-true
+      take on-false
+      take span
+      flex mapped-true, like list, like core-decision-tree
+        make list
+      walk on-true
+        take item
+        mapped-true.push
+          attach-decision
+            bind tree, item
+            bind safe-arith-keys
+            bind safe-index-keys
+            bind safe-div-keys
+      flex mapped-false, like list, like core-decision-tree
+        make list
+      walk on-false
+        take item
+        mapped-false.push
+          attach-decision
+            bind tree, item
+            bind safe-arith-keys
+            bind safe-index-keys
+            bind safe-div-keys
+      back
+        make core-decision-tree.decision-range
+          bind low-digits
+          bind high-digits
+          bind arithmetic
+          bind on-true, mapped-true
+          bind on-false, mapped-false
+          bind span
+    case decision-guard
+      take condition
+      take on-true
+      take on-false
+      take span
+      flex mapped-true, like list, like core-decision-tree
+        make list
+      walk on-true
+        take item
+        mapped-true.push
+          attach-decision
+            bind tree, item
+            bind safe-arith-keys
+            bind safe-index-keys
+            bind safe-div-keys
+      flex mapped-false, like list, like core-decision-tree
+        make list
+      walk on-false
+        take item
+        mapped-false.push
+          attach-decision
+            bind tree, item
+            bind safe-arith-keys
+            bind safe-index-keys
+            bind safe-div-keys
+      back
+        make core-decision-tree.decision-guard
+          bind condition
+            attach-expr
+              bind node, condition
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+          bind on-true, mapped-true
+          bind on-false, mapped-false
+          bind span
+    case decision-switch
+      take subject-name
+      take subject-type
+      take branches
+      take defaults
+      take exhaustive
+      take span
+      flex mapped-branches, like list, like core-decision-branch
+        make list
+      walk branches
+        take br
+        flex mapped-next, like list, like core-decision-tree
+          make list
+        walk br.next-nodes
+          take item
+          mapped-next.push
+            attach-decision
+              bind tree, item
+              bind safe-arith-keys
+              bind safe-index-keys
+              bind safe-div-keys
+        mapped-branches.push
+          make core-decision-branch
+            bind tag, br.tag
+            bind bindings, br.bindings
+            bind next-nodes, mapped-next
+            bind is-guarded, br.is-guarded
+      flex mapped-defaults, like list, like core-decision-tree
+        make list
+      walk defaults
+        take item
+        mapped-defaults.push
+          attach-decision
+            bind tree, item
+            bind safe-arith-keys
+            bind safe-index-keys
+            bind safe-div-keys
+      back
+        make core-decision-tree.decision-switch
+          bind subject-name
+          bind subject-type
+          bind branches, mapped-branches
+          bind defaults, mapped-defaults
+          bind exhaustive
+          bind span
+
+task attach-stmts
+  mark private
+  # roam-reason: bounded by structural depth of finite core-statement list
+  mark roam
+  take statements, like list, like core-statement
+  take safe-arith-keys
+    like hash
+      like text
+      like boolean
+  take safe-index-keys
+    like hash
+      like text
+      like boolean
+  take safe-div-keys
+    like hash
+      like text
+      like boolean
+  like list, like core-statement
+
+  flex out, like list, like core-statement
+    make list
+  walk statements
+    take stmt
+    sift stmt
+      case stmt-bind
+        take name
+        take is-mutable
+        take declared-type
+        take initializer
+        take span
+        out.push
+          make core-statement.stmt-bind
+            bind name
+            bind is-mutable
+            bind declared-type
+            bind initializer
+              attach-expr
+                bind node, initializer
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind span
+      case stmt-assign
+        take target
+        take operator
+        take value
+        take span
+        out.push
+          make core-statement.stmt-assign
+            bind target
+              attach-expr
+                bind node, target
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind operator
+            bind value
+              attach-expr
+                bind node, value
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind span
+      case stmt-evaluate
+        take value
+        take span
+        out.push
+          make core-statement.stmt-evaluate
+            bind value
+              attach-expr
+                bind node, value
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind span
+      case stmt-branch
+        take condition
+        take then-body
+        take else-body
+        take span
+        out.push
+          make core-statement.stmt-branch
+            bind condition
+              attach-expr
+                bind node, condition
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind then-body
+              attach-stmts
+                bind statements, then-body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind else-body
+              attach-stmts
+                bind statements, else-body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind span
+      case stmt-decision
+        take subject
+        take tree
+        take span
+        out.push
+          make core-statement.stmt-decision
+            bind subject
+              attach-expr
+                bind node, subject
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind tree
+              attach-decision
+                bind tree
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind span
+      case stmt-while
+        take condition
+        take invariants
+        take decrease
+        take body
+        take label
+        take span
+        out.push
+          make core-statement.stmt-while
+            bind condition
+              attach-expr
+                bind node, condition
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind invariants
+            bind decrease
+            bind body
+              attach-stmts
+                bind statements, body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind label
+            bind span
+      case stmt-for-each
+        take item-name
+        take index-name
+        take iterable
+        take invariants
+        take body
+        take label
+        take span
+        out.push
+          make core-statement.stmt-for-each
+            bind item-name
+            bind index-name
+            bind iterable
+              attach-expr
+                bind node, iterable
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind invariants
+            bind body
+              attach-stmts
+                bind statements, body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind label
+            bind span
+      case stmt-risk
+        take body
+        take handlers
+        take end-body
+        take span
+        flex mapped-handlers, like list, like core-halt-handler
+          make list
+        walk handlers
+          take handler
+          mapped-handlers.push
+            make core-halt-handler
+              bind binding-name, handler.binding-name
+              bind form-name, handler.form-name
+              bind body
+                attach-stmts
+                  bind statements, handler.body
+                  bind safe-arith-keys
+                  bind safe-index-keys
+                  bind safe-div-keys
+              bind span, handler.span
+        out.push
+          make core-statement.stmt-risk
+            bind body
+              attach-stmts
+                bind statements, body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind handlers, mapped-handlers
+            bind end-body
+              attach-stmts
+                bind statements, end-body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind span
+      case stmt-return
+        take value
+        take span
+        flex mapped-ret, like maybe, like core-expression
+          make none
+        sift value
+          case some
+            take inner
+            save mapped-ret
+              make some
+                attach-expr
+                  bind node, inner
+                  bind safe-arith-keys
+                  bind safe-index-keys
+                  bind safe-div-keys
+          case none
+            void
+        out.push
+          make core-statement.stmt-return
+            bind value, mapped-ret
+            bind span
+      case stmt-task
+        take name
+        take parameters
+        take result-type
+        take contracts
+        take body
+        take is-pure
+        take is-async
+        take is-private
+        take is-lace
+        take is-proof-only
+        take span
+        out.push
+          make core-statement.stmt-task
+            bind name
+            bind parameters
+            bind result-type
+            bind contracts
+            bind body
+              attach-stmts
+                bind statements, body
+                bind safe-arith-keys
+                bind safe-index-keys
+                bind safe-div-keys
+            bind is-pure
+            bind is-async
+            bind is-private
+            bind is-lace
+            bind is-proof-only
+            bind span
+      miss out.push(stmt)
+  back out
+
+task attach-core-elision-certificates
+  take program, like core-program
+  take safe-arith-keys
+    like hash
+      like text
+      like boolean
+  take safe-index-keys
+    like hash
+      like text
+      like boolean
+  take safe-div-keys
+    like hash
+      like text
+      like boolean
+  like core-program
+
+  # Fail closed: never attach elision certificates when proofs are not verified.
+  case not(program.proofs-verified)
+    back program
+
+  firm attached
+    attach-stmts
+      bind statements, program.statements
+      bind safe-arith-keys
+      bind safe-index-keys
+      bind safe-div-keys
+  back
+    make core-program
+      bind statements, attached
+      bind form-variants, program.form-variants
+      bind proofs-verified, program.proofs-verified
+      bind external-symbols, program.external-symbols

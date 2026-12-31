@@ -37,6 +37,7 @@ enum aio {
 
   // An open file: its descriptor, cursor, append mode, streaming UTF-8 tail, and last OS refusal guarded by NSLock.
   // `descriptor` is cleared to -1 before closing so double-close can never close an unrelated reused OS fd.
+  // SAFETY-SENDABLE: append is immutable; descriptor, at, tail, and refusal are synchronized by lock (NSLock).
   final class Handle: @unchecked Sendable {
     let lock = NSLock()
     var descriptor: Int32
@@ -55,6 +56,7 @@ enum aio {
   // A read stream: the open file, where it is, and how much of the window is left (nil for "to the end").
   // `tail` holds the bytes of a character a chunk boundary split, until the next chunk completes it (decision 067
   // section 3, term-self-host-001-0380)
+  // SAFETY-SENDABLE: descriptor, at, left, and tail are synchronized by lock (NSLock).
   final class Reader: @unchecked Sendable {
     let lock = NSLock()
     var descriptor: Int32
@@ -68,6 +70,7 @@ enum aio {
     }
   }
 
+  // SAFETY-SENDABLE: descriptor and at are synchronized by lock (NSLock).
   final class Writer: @unchecked Sendable {
     let lock = NSLock()
     var descriptor: Int32

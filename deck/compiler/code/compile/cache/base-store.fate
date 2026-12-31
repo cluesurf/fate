@@ -3,21 +3,39 @@
 #
 # Pins a pre-compiled `@fate/base` artifact bundle to the exact
 # triple `(compiler-digest, stdlib-merkle-root, schema-version)`
-# and seals every entry with SHA-256 inside deterministic
-# canonical `.beam` bytes.
+# and seals every entry with SHA-256 inside an immutable
+# `term/rack` (`RACK` B+tree) archive (`base-store.rack`), with
+# clean read fallback for legacy monolithic `.beam` archives.
 #
-# Mounting runs fail-closed integrity checks over the manifest
-# digest, pin triple, entries Merkle root, and every entry
-# payload digest. Any digest mismatch, version mismatch, or
-# corrupted/truncated payload fails closed cleanly
-# (`mounted = false`, `fell-back = true`) so the compiler falls
-# straight through to normal compilation.
+# Mounting a `.rack` archive is O(1) lazy: it validates the
+# 128-byte `RACK` header (`header-xxh64`), verifies the Root
+# Directory checksum (`root-directory-xxh64`), reads ONLY the
+# single `__manifest__` slot, and verifies the pin triple and
+# `manifest-sha256` without decoding or hashing any of the
+# sealed stdlib entries upfront.
+#
+# Entry lookups (`lookup-sealed-base-store-entry` and
+# `sealed-base-store-read`) perform an O(log N) B+tree lookup
+# for ONLY the requested key, verify the leaf and slot XXH64
+# checksums, decode that single entry, verify its
+# `payload-sha256` fail-closed, and memoize the verified entry
+# in `store.entries` for repeat lookups in the same process. Any
+# digest mismatch, version mismatch, or corrupted/truncated
+# payload fails closed cleanly so the compiler falls straight
+# through to normal compilation.
 mark stable
+
+load @fate/base/bit
+  find bitwise-and, name base-store-bitwise-and
+  find unsigned-shift-right, name base-store-unsigned-shift-right
 
 load @fate/base/bytes
   find allocate, name base-store-allocate-bytes
   find bytes
+  find equals, name base-store-bytes-equals
+  find from-text, name base-store-bytes-from-text
   find length, name base-store-bytes-length
+  find slice, name base-store-bytes-slice
 
 load @fate/base/cryptography/digest
   find digest-sha256-text, name base-store-sha256-text
@@ -50,7 +68,37 @@ load @fate/base/format/beam
   find make-beam-table-state
 
 load @fate/base/format/common
+  find compare-bytes-lex
+  find compute-xxh64
+  find encode-be-key-8
+  find has-magic-4
+  find make-word-64
+  find read-u16-le
+  find read-u32-le
+  find read-u64-le
+  find read-u8
+  find word-64
+  find word-64-equal
   find word-64-to-safe-number
+
+load @fate/base/format/rack
+  find compare-key-level
+  find decode-rack-header
+  find encode-rack
+  find make-default-rack-build-options
+  find make-rack-entry-input
+  find make-rack-zstd-raw-entry-input
+  find rack-bloom-descriptor
+  find rack-bloom-section
+  find rack-build-options
+  find rack-document
+  find rack-entry-input
+  find rack-get
+  find rack-header
+  find rack-leaf-entry
+  find rack-leaf-node
+  find rack-maximum-node-bytes
+  find rack-pointer-entry
 
 load @fate/base/hash
   find hash
@@ -68,6 +116,7 @@ load @fate/base/ordering
 
 load @fate/base/path
   find directory, name base-store-path-directory
+  find join, name base-store-path-join
 
 # Current binary schema version for sealed `@fate/base` prefix
 # stores.
@@ -75,6 +124,32 @@ firm sealed-base-store-schema-version, 1
 
 # Magic format header tag sealed into every manifest digest.
 firm sealed-base-store-magic, 'fate-sealed-base-store-v1'
+
+# Schema tag hashed into the `.rack` header `schema-hash` field.
+firm sealed-base-store-rack-schema-tag, 'fate-sealed-base-store-rack-v1'
+
+# Reserved manifest slot key inside `base-store.rack` (level 0).
+firm sealed-base-store-manifest-slot-key, '__manifest__'
+
+# Target leaf fanout for `base-store.rack` B+tree leaves so
+# every lazy lookup touches only a tiny (~1.5 KiB) leaf node.
+firm sealed-base-store-rack-target-leaf-entries, 32
+
+# Minimum per-entry `.beam` payload size (bytes) eligible for
+# per-slot Zstd compression (`payload-kind = 3`).
+firm sealed-base-store-zstd-minimum-bytes, 256
+
+# Slot level bands separating manifest, entry, and module-key
+# slots inside `base-store.rack`.
+firm sealed-base-store-manifest-level, 0
+
+firm sealed-base-store-entry-level-start, 1
+
+firm sealed-base-store-entry-level-limit, 127
+
+firm sealed-base-store-module-level-start, 128
+
+firm sealed-base-store-module-level-limit, 255
 
 # Pin triple binding a sealed prefix store to one exact compiler
 # and `@fate/base` standard library snapshot.
@@ -101,12 +176,15 @@ form sealed-base-store-manifest
   link manifest-sha256, like text
 
 # Mounted read-only in-memory state of a sealed `@fate/base`
-# prefix store.
+# prefix store. For `.rack` archives, `rack-document` holds the
+# lazily mounted B+tree container while `entries` and
+# `module-entries` memoize verified entries on demand.
 form sealed-base-store-state, mark shared
   link mounted, like boolean
   link manifest, like sealed-base-store-manifest
   link entries, like hash text, sealed-base-store-entry
   link module-entries, like hash text, text
+  link rack-document, like maybe rack-document
   link hits, like number
   link misses, like number
   link verification-failures, like number
@@ -119,6 +197,39 @@ form sealed-base-store-mount-result
   link fell-back, like boolean
   link reason, like text
   link store, like sealed-base-store-state
+
+# Internal outcome of opening a `.rack` container lazily (header
+#
+# + Root Directory only).
+form lazy-rack-open-result, mark private
+  link valid, like boolean
+  link document, like maybe rack-document
+  link message, like text
+
+# Internal decoded module-key index record stored in `.rack`
+# module slots.
+form sealed-module-index-record, mark private
+  link module-key, like text
+  link content-key, like text
+
+# Internal sorting pair for assigning collision-free `.rack`
+# levels to entries.
+form keyed-sealed-entry, mark private
+  link slot-key, like bytes
+  link entry, like sealed-base-store-entry
+
+# Internal sorting pair for assigning collision-free `.rack`
+# levels to module-key index slots.
+form keyed-module-record, mark private
+  link slot-key, like bytes
+  link module-key, like text
+  link content-key, like text
+
+# Internal manifest decode result from the `__manifest__` slot.
+form decoded-sealed-manifest, mark private
+  link valid, like boolean
+  link reason, like text
+  link manifest, like sealed-base-store-manifest
 
 # Construct a `sealed-base-store-pin` with the current schema
 # version.
@@ -259,12 +370,16 @@ task make-unmounted-base-store
   flex empty-modules, like hash text, text
     make hash
 
+  firm empty-rack, like maybe rack-document
+    make none
+
   back
     make sealed-base-store-state
       bind mounted, false
       bind manifest, empty-manifest
       bind entries, empty-entries
       bind module-entries, empty-modules
+      bind rack-document, empty-rack
       bind hits, 0
       bind misses, 0
       bind verification-failures, 0
@@ -325,18 +440,105 @@ task build-sealed-base-store
       bind entries-merkle-root, entries-root
       bind manifest-sha256, manifest-digest
 
+  firm empty-rack, like maybe rack-document
+    make none
+
   back
     make sealed-base-store-state
       bind mounted, true
       bind manifest
       bind entries, entry-map
       bind module-entries, module-map
+      bind rack-document, empty-rack
       bind hits, 0
       bind misses, 0
       bind verification-failures, 0
       bind last-error, ''
 
-# ---- Canonical `.beam` serialization & fail-closed decoding ----
+# ---- Canonical `.beam` record codecs & `.rack` key helpers ----
+
+task sealed-rack-schema-hash, mark private
+  like word-64
+
+  firm schema-bytes
+    base-store-bytes-from-text(sealed-base-store-rack-schema-tag)
+
+  back compute-xxh64(schema-bytes)
+
+task sealed-rack-key-from-text, mark private
+  take raw-key, like text
+  like bytes
+
+  firm key-bytes, base-store-bytes-from-text(raw-key)
+  firm digest, compute-xxh64(key-bytes)
+
+  back encode-be-key-8(digest)
+
+task sealed-manifest-rack-key, mark private
+  like bytes
+  back sealed-rack-key-from-text(sealed-base-store-manifest-slot-key)
+
+task sealed-entry-rack-key, mark private
+  take kind, like text
+  take content-key, like text
+  like bytes
+
+  back sealed-rack-key-from-text(sealed-entry-map-key(kind, content-key))
+
+task sealed-module-rack-key, mark private
+  take module-key, like text
+  like bytes
+
+  back sealed-rack-key-from-text(module-key)
+
+task ordering-from-sign, mark private
+  take sign, like number
+  like ordering
+
+  fork
+    case is-below(sign, 0)
+      back make ordering.less
+    case is-above(sign, 0)
+      back make ordering.greater
+    miss back make ordering.equal
+
+task compare-keyed-sealed-entries, mark private
+  take left, like keyed-sealed-entry
+  take right, like keyed-sealed-entry
+  like ordering
+
+  firm key-sign, compare-bytes-lex(left.slot-key, right.slot-key)
+
+  case is-different(key-sign, 0)
+    back ordering-from-sign(key-sign)
+
+  back compare-sealed-entries(left.entry, right.entry)
+
+task compare-keyed-module-records, mark private
+  take left, like keyed-module-record
+  take right, like keyed-module-record
+  like ordering
+
+  firm key-sign, compare-bytes-lex(left.slot-key, right.slot-key)
+
+  case is-different(key-sign, 0)
+    back ordering-from-sign(key-sign)
+
+  back base-store-compare-texts(left.module-key, right.module-key)
+
+task compare-rack-entry-inputs, mark private
+  take left, like rack-entry-input
+  take right, like rack-entry-input
+  like ordering
+
+  firm sign
+    compare-key-level
+      bind left-key, left.key
+      bind left-level, left.level
+      bind right-key, right.key
+      bind right-level, right.level
+
+  back ordering-from-sign(sign)
 
 task make-sealed-beam-field, mark private
   take field-name, like text
@@ -381,9 +583,335 @@ task sealed-beam-as-number, mark private
       back word-64-to-safe-number(unsigned-value)
     miss back -1
 
-# Encode a `sealed-base-store-state` into canonical
-# deterministic `.beam` bytes.
+task encode-sealed-manifest-beam, mark private
+  take manifest, like sealed-base-store-manifest
+  like bytes
+
+  firm pin, manifest.pin
+
+  flex root-fields, like list beam-map-entry
+    make list
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'compiler-digest'
+      bind field-value, beam-text-value(pin.compiler-digest)
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'entries-merkle-root'
+      bind field-value, beam-text-value(manifest.entries-merkle-root)
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'entry-count'
+      bind field-value, beam-signed-value(manifest.entry-count)
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'magic'
+      bind field-value, beam-text-value(sealed-base-store-magic)
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'manifest-sha256'
+      bind field-value, beam-text-value(manifest.manifest-sha256)
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'schema-version'
+      bind field-value, beam-signed-value(pin.schema-version)
+
+  root-fields.push
+    make-sealed-beam-field
+      bind field-name, 'stdlib-merkle-root'
+      bind field-value, beam-text-value(pin.stdlib-merkle-root)
+
+  firm encoded, encode-beam-canonical(beam-map-value(root-fields))
+
+  case not(encoded.valid)
+    back base-store-allocate-bytes(0)
+
+  back encoded.encoded
+
+task encode-sealed-entry-beam, mark private
+  take entry, like sealed-base-store-entry
+  like bytes
+
+  flex item-fields, like list beam-map-entry
+    make list
+
+  item-fields.push
+    make-sealed-beam-field
+      bind field-name, 'content-key'
+      bind field-value, beam-text-value(entry.content-key)
+
+  item-fields.push
+    make-sealed-beam-field
+      bind field-name, 'kind'
+      bind field-value, beam-text-value(entry.kind)
+
+  item-fields.push
+    make-sealed-beam-field
+      bind field-name, 'module-key'
+      bind field-value, beam-text-value(entry.module-key)
+
+  item-fields.push
+    make-sealed-beam-field
+      bind field-name, 'payload-sha256'
+      bind field-value, beam-text-value(entry.payload-sha256)
+
+  item-fields.push
+    make-sealed-beam-field
+      bind field-name, 'payload-text'
+      bind field-value, beam-text-value(entry.payload-text)
+
+  firm encoded, encode-beam-canonical(beam-map-value(item-fields))
+
+  case not(encoded.valid)
+    back base-store-allocate-bytes(0)
+
+  back encoded.encoded
+
+task encode-sealed-module-record-beam, mark private
+  take module-key, like text
+  take content-key, like text
+  like bytes
+
+  flex record-fields, like list beam-map-entry
+    make list
+
+  record-fields.push
+    make-sealed-beam-field
+      bind field-name, 'content-key'
+      bind field-value, beam-text-value(content-key)
+
+  record-fields.push
+    make-sealed-beam-field
+      bind field-name, 'module-key'
+      bind field-value, beam-text-value(module-key)
+
+  firm encoded, encode-beam-canonical(beam-map-value(record-fields))
+
+  case not(encoded.valid)
+    back base-store-allocate-bytes(0)
+
+  back encoded.encoded
+
+task make-sealed-entry-rack-slot, mark private
+  take slot-key, like bytes
+  take level, like number
+  take entry-beam, like bytes
+  like rack-entry-input
+
+  firm raw-length, base-store-bytes-length(entry-beam)
+
+  case is-minimum(raw-length, sealed-base-store-zstd-minimum-bytes)
+    firm compressed-slot
+      make-rack-zstd-raw-entry-input
+        bind key, slot-key
+        bind level
+        bind plain-payload, entry-beam
+
+    firm compressed-length, base-store-bytes-length(compressed-slot.payload)
+
+    case is-below(compressed-length, raw-length)
+      back compressed-slot
+
+  back
+    make-rack-entry-input
+      bind key, slot-key
+      bind level
+      bind payload-kind, 0
+      bind payload, entry-beam
+
+# Encode a `sealed-base-store-state` into the canonical
+# immutable `base-store.rack` (`RACK` v1 B+tree) format.
 task encode-sealed-base-store
+  take store, like sealed-base-store-state
+  like bytes
+
+  sift store.rack-document
+    case some
+      take existing-rack
+
+      firm existing-length, base-store-bytes-length(existing-rack.raw-bytes)
+
+      case
+        and
+          is-above(existing-length, 0)
+          is-below(store.entries.length, store.manifest.entry-count)
+
+        back existing-rack.raw-bytes
+
+    case none
+      firm encode-from-memory, 0
+
+  firm manifest-beam, encode-sealed-manifest-beam(store.manifest)
+
+  case is-same(base-store-bytes-length(manifest-beam), 0)
+    back base-store-allocate-bytes(0)
+
+  flex rack-slots, like list rack-entry-input
+    make list
+
+  rack-slots.push
+    make-rack-entry-input
+      bind key, sealed-manifest-rack-key()
+      bind level, sealed-base-store-manifest-level
+      bind payload-kind, 0
+      bind payload, manifest-beam
+
+  flex keyed-entries, like list keyed-sealed-entry
+    make list
+
+  walk store.entries.values()
+    take entry
+
+    firm entry-key, sealed-entry-rack-key(entry.kind, entry.content-key)
+
+    keyed-entries.push
+      make keyed-sealed-entry
+        bind slot-key, entry-key
+        bind entry
+
+  firm sorted-keyed-entries
+    base-store-sort(keyed-entries, compare-keyed-sealed-entries)
+
+  flex has-previous-entry-key, false
+  flex previous-entry-key, base-store-allocate-bytes(0)
+  flex current-entry-level, sealed-base-store-entry-level-start
+
+  walk sorted-keyed-entries
+    take item
+
+    fork
+      case
+        and
+          has-previous-entry-key
+          base-store-bytes-equals(previous-entry-key, item.slot-key)
+
+        save current-entry-level, add(current-entry-level, 1)
+
+        case is-above(current-entry-level, sealed-base-store-entry-level-limit)
+          back base-store-allocate-bytes(0)
+      miss
+        save current-entry-level, sealed-base-store-entry-level-start
+        save has-previous-entry-key, true
+        save previous-entry-key, item.slot-key
+
+    firm entry-beam, encode-sealed-entry-beam(item.entry)
+
+    case is-same(base-store-bytes-length(entry-beam), 0)
+      back base-store-allocate-bytes(0)
+
+    firm slot-input
+      make-sealed-entry-rack-slot
+        bind slot-key, item.slot-key
+        bind level, current-entry-level
+        bind entry-beam
+
+    rack-slots.push(slot-input)
+
+  flex keyed-modules, like list keyed-module-record
+    make list
+
+  walk store.module-entries.keys()
+    take module-key
+
+    firm mapped-content-key, store.module-entries.get-or(module-key, '')
+
+    case is-present(mapped-content-key)
+      firm module-slot-key, sealed-module-rack-key(module-key)
+
+      keyed-modules.push
+        make keyed-module-record
+          bind slot-key, module-slot-key
+          bind module-key
+          bind content-key, mapped-content-key
+
+  firm sorted-keyed-modules
+    base-store-sort(keyed-modules, compare-keyed-module-records)
+
+  flex has-previous-module-key, false
+  flex previous-module-key, base-store-allocate-bytes(0)
+  flex current-module-level, sealed-base-store-module-level-start
+
+  walk sorted-keyed-modules
+    take item
+
+    fork
+      case
+        and
+          has-previous-module-key
+          base-store-bytes-equals(previous-module-key, item.slot-key)
+
+        save current-module-level, add(current-module-level, 1)
+
+        case
+          is-above(current-module-level, sealed-base-store-module-level-limit)
+          back base-store-allocate-bytes(0)
+      miss
+        save current-module-level, sealed-base-store-module-level-start
+        save has-previous-module-key, true
+        save previous-module-key, item.slot-key
+
+    firm module-beam
+      encode-sealed-module-record-beam(item.module-key, item.content-key)
+
+    case is-same(base-store-bytes-length(module-beam), 0)
+      back base-store-allocate-bytes(0)
+
+    rack-slots.push
+      make-rack-entry-input
+        bind key, item.slot-key
+        bind level, current-module-level
+        bind payload-kind, 0
+        bind payload, module-beam
+
+  firm sorted-slots
+    base-store-sort(rack-slots, compare-rack-entry-inputs)
+
+  firm base-options, make-default-rack-build-options(0, 8)
+  firm schema-digest, sealed-rack-schema-hash()
+  firm zero-word, make-word-64(0, 0)
+  firm empty-domain, base-store-allocate-bytes(16)
+
+  firm options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind alignment-shift, base-options.alignment-shift
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, sealed-base-store-rack-target-leaf-entries
+      bind target-internal-entries, 0
+      bind generator-version, 1
+      bind world-seed, zero-word
+      bind schema-hash, schema-digest
+      bind compacted-through-sequence, zero-word
+      bind zstd-dictionary-identifier, zero-word
+      bind domain-metadata, empty-domain
+      bind lineage-root-xxh64, zero-word
+
+  firm encoded-rack, encode-rack(sorted-slots, options)
+
+  case not(encoded-rack.valid)
+    back base-store-allocate-bytes(0)
+
+  back encoded-rack.data
+
+# Encode a `sealed-base-store-state` into the legacy monolithic
+# `.beam` format (retained for backwards-compatibility fallback
+# verification).
+task encode-sealed-base-store-legacy-beam
   take store, like sealed-base-store-state
   like bytes
 
@@ -400,19 +928,29 @@ task encode-sealed-base-store
       make list
 
     item-fields.push
-      make-sealed-beam-field('content-key', beam-text-value(entry.content-key))
+      make-sealed-beam-field
+        bind field-name, 'content-key'
+        bind field-value, beam-text-value(entry.content-key)
 
     item-fields.push
-      make-sealed-beam-field('kind', beam-text-value(entry.kind))
+      make-sealed-beam-field
+        bind field-name, 'kind'
+        bind field-value, beam-text-value(entry.kind)
 
     item-fields.push
-      make-sealed-beam-field('module-key', beam-text-value(entry.module-key))
+      make-sealed-beam-field
+        bind field-name, 'module-key'
+        bind field-value, beam-text-value(entry.module-key)
 
     item-fields.push
-      make-sealed-beam-field('payload-sha256', beam-text-value(entry.payload-sha256))
+      make-sealed-beam-field
+        bind field-name, 'payload-sha256'
+        bind field-value, beam-text-value(entry.payload-sha256)
 
     item-fields.push
-      make-sealed-beam-field('payload-text', beam-text-value(entry.payload-text))
+      make-sealed-beam-field
+        bind field-name, 'payload-text'
+        bind field-value, beam-text-value(entry.payload-text)
 
     encoded-items.push(beam-map-value(item-fields))
 
@@ -423,28 +961,44 @@ task encode-sealed-base-store
     make list
 
   root-fields.push
-    make-sealed-beam-field('compiler-digest', beam-text-value(pin.compiler-digest))
+    make-sealed-beam-field
+      bind field-name, 'compiler-digest'
+      bind field-value, beam-text-value(pin.compiler-digest)
 
   root-fields.push
-    make-sealed-beam-field('entries', beam-list-value(encoded-items))
+    make-sealed-beam-field
+      bind field-name, 'entries'
+      bind field-value, beam-list-value(encoded-items)
 
   root-fields.push
-    make-sealed-beam-field('entries-merkle-root', beam-text-value(manifest.entries-merkle-root))
+    make-sealed-beam-field
+      bind field-name, 'entries-merkle-root'
+      bind field-value, beam-text-value(manifest.entries-merkle-root)
 
   root-fields.push
-    make-sealed-beam-field('entry-count', beam-signed-value(manifest.entry-count))
+    make-sealed-beam-field
+      bind field-name, 'entry-count'
+      bind field-value, beam-signed-value(manifest.entry-count)
 
   root-fields.push
-    make-sealed-beam-field('magic', beam-text-value(sealed-base-store-magic))
+    make-sealed-beam-field
+      bind field-name, 'magic'
+      bind field-value, beam-text-value(sealed-base-store-magic)
 
   root-fields.push
-    make-sealed-beam-field('manifest-sha256', beam-text-value(manifest.manifest-sha256))
+    make-sealed-beam-field
+      bind field-name, 'manifest-sha256'
+      bind field-value, beam-text-value(manifest.manifest-sha256)
 
   root-fields.push
-    make-sealed-beam-field('schema-version', beam-signed-value(pin.schema-version))
+    make-sealed-beam-field
+      bind field-name, 'schema-version'
+      bind field-value, beam-signed-value(pin.schema-version)
 
   root-fields.push
-    make-sealed-beam-field('stdlib-merkle-root', beam-text-value(pin.stdlib-merkle-root))
+    make-sealed-beam-field
+      bind field-name, 'stdlib-merkle-root'
+      bind field-value, beam-text-value(pin.stdlib-merkle-root)
 
   firm encoded, encode-beam-canonical(beam-map-value(root-fields))
 
@@ -526,19 +1080,578 @@ task decode-sealed-entry-item, mark private
 
     miss back make none
 
-# Mount and verify a sealed `@fate/base` prefix store from
-# canonical `.beam` bytes against `expected-pin`. Any tamper,
-# truncation, or pin mismatch fails closed with
-# `mounted = false` and `fell-back = true`.
-task mount-sealed-base-store-bytes
+task decode-sealed-entry-bytes, mark private
+  take raw-bytes, like bytes
+  like maybe sealed-base-store-entry
+
+  firm total-length, base-store-bytes-length(raw-bytes)
+
+  case is-same(total-length, 0)
+    back make none
+
+  firm decoded
+    decode-beam-value
+      bind data, raw-bytes
+      bind start, 0
+      bind limit, total-length
+      bind tables, make-beam-table-state()
+      bind options, canonical-beam-codec-options()
+
+  case
+    or
+      not(decoded.valid)
+      is-different(decoded.next-offset, total-length)
+
+    back make none
+
+  back decode-sealed-entry-item(decoded.value)
+
+task decode-sealed-module-record-bytes, mark private
+  take raw-bytes, like bytes
+  like maybe sealed-module-index-record
+
+  firm total-length, base-store-bytes-length(raw-bytes)
+
+  case is-same(total-length, 0)
+    back make none
+
+  firm decoded
+    decode-beam-value
+      bind data, raw-bytes
+      bind start, 0
+      bind limit, total-length
+      bind tables, make-beam-table-state()
+      bind options, canonical-beam-codec-options()
+
+  case
+    or
+      not(decoded.valid)
+      is-different(decoded.next-offset, total-length)
+
+    back make none
+
+  sift decoded.value
+    case beam-map
+      take fields
+
+      flex module-key, ''
+      flex content-key, ''
+
+      walk fields
+        take field
+
+        firm field-name, sealed-beam-key-text(field)
+
+        sift field-name
+          case 'module-key'
+            save module-key, sealed-beam-as-text(field.value)
+          case 'content-key'
+            save content-key, sealed-beam-as-text(field.value)
+          miss save module-key, module-key
+
+      case or(is-absent(module-key), is-absent(content-key))
+        back make none
+
+      firm record
+        make sealed-module-index-record
+          bind module-key
+          bind content-key
+
+      back make some, record
+
+    miss back make none
+
+task make-empty-decoded-manifest, mark private
+  take reason, like text
+  like decoded-sealed-manifest
+
+  firm empty-pin
+    make-sealed-base-store-pin
+      bind compiler-digest, ''
+      bind stdlib-merkle-root, ''
+      bind schema-version, sealed-base-store-schema-version
+
+  firm empty-manifest
+    make sealed-base-store-manifest
+      bind pin, empty-pin
+      bind entry-count, 0
+      bind entries-merkle-root, ''
+      bind manifest-sha256, ''
+
+  back
+    make decoded-sealed-manifest
+      bind valid, false
+      bind reason
+      bind manifest, empty-manifest
+
+task decode-and-verify-manifest-bytes, mark private
+  take raw-bytes, like bytes
+  take expected-pin, like sealed-base-store-pin
+  like decoded-sealed-manifest
+
+  firm total-length, base-store-bytes-length(raw-bytes)
+
+  case is-same(total-length, 0)
+    back make-empty-decoded-manifest('corrupt-payload: empty manifest slot')
+
+  firm decoded
+    decode-beam-value
+      bind data, raw-bytes
+      bind start, 0
+      bind limit, total-length
+      bind tables, make-beam-table-state()
+      bind options, canonical-beam-codec-options()
+
+  case
+    or
+      not(decoded.valid)
+      is-different(decoded.next-offset, total-length)
+
+    back
+      make-empty-decoded-manifest 'corrupt-payload: invalid manifest canonical beam encoding'
+
+  sift decoded.value
+    case beam-map
+      take root-fields
+
+      flex magic, ''
+      flex compiler-digest, ''
+      flex stdlib-merkle-root, ''
+      flex schema-version, -1
+      flex entry-count, -1
+      flex entries-merkle-root, ''
+      flex manifest-sha256, ''
+
+      walk root-fields
+        take field
+
+        firm field-name, sealed-beam-key-text(field)
+
+        sift field-name
+          case 'magic'
+            save magic, sealed-beam-as-text(field.value)
+          case 'compiler-digest'
+            save compiler-digest, sealed-beam-as-text(field.value)
+          case 'stdlib-merkle-root'
+            save stdlib-merkle-root, sealed-beam-as-text(field.value)
+          case 'schema-version'
+            save schema-version, sealed-beam-as-number(field.value)
+          case 'entry-count'
+            save entry-count, sealed-beam-as-number(field.value)
+          case 'entries-merkle-root'
+            save entries-merkle-root, sealed-beam-as-text(field.value)
+          case 'manifest-sha256'
+            save manifest-sha256, sealed-beam-as-text(field.value)
+          miss save magic, magic
+
+      case is-different(magic, sealed-base-store-magic)
+        back
+          make-empty-decoded-manifest 'invalid-manifest: unrecognized sealed base store magic'
+      case is-different(schema-version, expected-pin.schema-version)
+        back make-empty-decoded-manifest('schema-version-mismatch')
+      case is-different(compiler-digest, expected-pin.compiler-digest)
+        back make-empty-decoded-manifest('compiler-digest-mismatch')
+      case is-different(stdlib-merkle-root, expected-pin.stdlib-merkle-root)
+        back make-empty-decoded-manifest('stdlib-merkle-root-mismatch')
+      case is-below(entry-count, 0)
+        back
+          make-empty-decoded-manifest('invalid-manifest: negative entry-count')
+
+      firm recomputed-manifest
+        compute-manifest-sha256
+          bind pin, expected-pin
+          bind entry-count
+          bind entries-merkle-root
+
+      case is-different(recomputed-manifest, manifest-sha256)
+        back make-empty-decoded-manifest('manifest-digest-mismatch')
+
+      firm verified-manifest
+        make sealed-base-store-manifest
+          bind pin, expected-pin
+          bind entry-count
+          bind entries-merkle-root
+          bind manifest-sha256
+
+      back
+        make decoded-sealed-manifest
+          bind valid, true
+          bind reason, ''
+          bind manifest, verified-manifest
+
+    miss
+      back
+        make-empty-decoded-manifest 'corrupt-payload: manifest slot must be a beam map'
+
+# ---- O(1) Lazy `.rack` Header + Root Directory Opener ----
+
+task lazy-rack-failure, mark private
+  take message, like text
+  like lazy-rack-open-result
+
+  firm no-document, like maybe rack-document
+    make none
+
+  back
+    make lazy-rack-open-result
+      bind valid, false
+      bind document, no-document
+      bind message
+
+task make-empty-rack-leaf-node, mark private
+  like rack-leaf-node
+
+  flex empty-entries, like list rack-leaf-entry
+    make list
+
+  back
+    make rack-leaf-node
+      bind columnar-soa, false
+      bind present-columns-mask, 0
+      bind zigzag-delta-offsets, false
+      bind entries, empty-entries
+
+task make-empty-rack-bloom-section, mark private
+  like rack-bloom-section
+
+  flex empty-descriptors, like list rack-bloom-descriptor
+    make list
+
+  back
+    make rack-bloom-section
+      bind descriptors, empty-descriptors
+      bind section-xxh64, make-word-64(0, 0)
+
+task is-divisible-by, mark private
+  take total, like number
+  take stride, like number
+  like boolean
+
+  firm quotient, divide(total, stride)
+  firm remainder, subtract(total, multiply(quotient, stride))
+
+  back is-same(remainder, 0)
+
+# Open a `.rack` container in O(1): verifies the 128-byte header
+# (`header-xxh64`), verifies `file-byte-length`, verifies
+# `root-directory-xxh64`, and parses ONLY the Root Directory
+# (never reading, decompressing, or hashing child leaves or
+# entry payloads upfront).
+task open-sealed-rack-lazy, mark private
+  take data, like bytes
+  like lazy-rack-open-result
+
+  firm parsed-header, decode-rack-header(data)
+
+  case not(parsed-header.valid)
+    back lazy-rack-failure(parsed-header.message)
+
+  firm header, parsed-header.header
+  firm total-length, base-store-bytes-length(data)
+  firm declared-length, word-64-to-safe-number(header.file-byte-length)
+
+  case is-different(declared-length, total-length)
+    back
+      lazy-rack-failure('corrupt-payload: rack file-byte-length mismatch')
+
+  firm expected-schema, sealed-rack-schema-hash()
+
+  firm invalid-header-shape
+    or
+      is-different(header.key-kind, 0)
+      is-different(header.key-bytes, 8)
+      not(word-64-equal(header.schema-hash, expected-schema))
+      header.flags.root-directory-zstd
+      header.flags.has-leaf-blooms
+      header.flags.leaf-columnar-soa
+      not(header.flags.has-slot-checksums)
+
+  case invalid-header-shape
+    back
+      lazy-rack-failure 'invalid-manifest: unexpected sealed rack header profile'
+
+  firm safe-slots, word-64-to-safe-number(header.slot-count)
+
+  case is-maximum(safe-slots, 0)
+    back
+      lazy-rack-failure('invalid-manifest: sealed rack contains zero slots')
+
+  firm root-length, header.root-directory-compressed-length
+  firm body-start, add(128, root-length)
+
+  firm root-bytes
+    base-store-bytes-slice
+      bind value, data
+      bind start, 128
+      bind end, body-start
+
+  firm computed-root-checksum, compute-xxh64(root-bytes)
+
+  case
+    not(word-64-equal(computed-root-checksum, header.root-directory-xxh64))
+
+    back
+      lazy-rack-failure('corrupt-payload: rack root-directory-xxh64 mismatch')
+
+  flex root-pointers, like list rack-pointer-entry
+    make list
+
+  flex root-leaf, make-empty-rack-leaf-node()
+
+  fork
+    case is-same(header.directory-levels, 1)
+      firm slot-stride, 48
+
+      case
+        or
+          is-same(root-length, 0)
+          not(is-divisible-by(root-length, slot-stride))
+
+        back lazy-rack-failure('corrupt-payload: invalid root leaf stride')
+
+      firm count, divide(root-length, slot-stride)
+
+      case is-different(count, safe-slots)
+        back lazy-rack-failure('corrupt-payload: root leaf slot count mismatch')
+
+      flex leaf-entries, like list rack-leaf-entry
+        make list
+
+      flex index, 0
+      flex has-previous, false
+      flex previous-key, base-store-allocate-bytes(0)
+      flex previous-level, 0
+
+      walk case, is-below(index, count)
+        firm base, multiply(index, slot-stride)
+
+        firm key
+          base-store-bytes-slice
+            bind value, root-bytes
+            bind start, base
+            bind end, add(base, 8)
+
+        firm secondary-key, read-u64-le(root-bytes, add(base, 8))
+        firm level, read-u8(root-bytes, add(base, 16))
+        firm payload-kind, read-u8(root-bytes, add(base, 17))
+        firm flags-raw, read-u16-le(root-bytes, add(base, 18))
+        firm error-or-metadata, read-u32-le(root-bytes, add(base, 20))
+        firm payload-offset, read-u64-le(root-bytes, add(base, 24))
+        firm payload-length, read-u64-le(root-bytes, add(base, 32))
+        firm payload-xxh64, read-u64-le(root-bytes, add(base, 40))
+        firm safe-offset, word-64-to-safe-number(payload-offset)
+        firm safe-length, word-64-to-safe-number(payload-length)
+
+        firm invalid-slot-bounds
+          or
+            is-below(safe-offset, body-start)
+            is-below(safe-length, 0)
+            is-above(add(safe-offset, safe-length), total-length)
+
+        case invalid-slot-bounds
+          back
+            lazy-rack-failure('corrupt-payload: root leaf slot out of file bounds')
+
+        case has-previous
+          firm order-sign
+            compare-key-level
+              bind left-key, previous-key
+              bind left-level, previous-level
+              bind right-key, key
+              bind right-level, level
+
+          case is-minimum(order-sign, 0)
+            back
+              lazy-rack-failure 'corrupt-payload: root leaf keys not strictly ascending'
+
+        firm tombstone, is-different(base-store-bitwise-and(flags-raw, 1), 0)
+        firm has-checksum, is-different(base-store-bitwise-and(flags-raw, 2), 0)
+        firm is-key-run, is-different(base-store-bitwise-and(flags-raw, 4), 0)
+        firm shifted-flags, base-store-unsigned-shift-right(flags-raw, 3)
+        firm user-flags, base-store-bitwise-and(shifted-flags, 255)
+
+        leaf-entries.push
+          make rack-leaf-entry
+            bind key
+            bind secondary-key
+            bind level
+            bind payload-kind
+            bind flags-raw
+            bind tombstone
+            bind has-checksum
+            bind is-key-run
+            bind user-flags
+            bind error-or-metadata
+            bind payload-offset
+            bind payload-length
+            bind payload-xxh64
+
+        save has-previous, true
+        save previous-key, key
+        save previous-level, level
+        save index, add(index, 1)
+
+      save root-leaf
+        make rack-leaf-node
+          bind columnar-soa, false
+          bind present-columns-mask, 0
+          bind zigzag-delta-offsets, false
+          bind entries, leaf-entries
+    miss
+      firm pointer-stride, 40
+
+      case
+        or
+          is-same(root-length, 0)
+          not(is-divisible-by(root-length, pointer-stride))
+
+        back lazy-rack-failure('corrupt-payload: invalid root pointer stride')
+
+      firm pointer-count, divide(root-length, pointer-stride)
+      firm maximum-node, rack-maximum-node-bytes()
+      flex pointer-index, 0
+      flex has-previous-pointer, false
+      flex previous-minimum, base-store-allocate-bytes(0)
+
+      walk case, is-below(pointer-index, pointer-count)
+        firm base, multiply(pointer-index, pointer-stride)
+
+        firm minimum-key
+          base-store-bytes-slice
+            bind value, root-bytes
+            bind start, base
+            bind end, add(base, 8)
+
+        firm child-offset, read-u64-le(root-bytes, add(base, 8))
+        firm child-compressed-length, read-u32-le(root-bytes, add(base, 16))
+        firm child-uncompressed-length, read-u32-le(root-bytes, add(base, 20))
+        firm child-entry-count, read-u32-le(root-bytes, add(base, 24))
+        firm child-flags, read-u32-le(root-bytes, add(base, 28))
+        firm child-xxh64, read-u64-le(root-bytes, add(base, 32))
+        firm reserved-bits, base-store-unsigned-shift-right(child-flags, 1)
+        firm child-zstd, is-different(base-store-bitwise-and(child-flags, 1), 0)
+        firm safe-child-offset, word-64-to-safe-number(child-offset)
+
+        firm bad-pointer
+          or
+            is-different(reserved-bits, 0)
+            is-below(child-entry-count, 1)
+            is-above(child-compressed-length, maximum-node)
+            is-above(child-uncompressed-length, maximum-node)
+            and
+              not(child-zstd)
+              is-different(child-compressed-length, child-uncompressed-length)
+            is-below(safe-child-offset, body-start)
+            is-above(add(safe-child-offset, child-compressed-length), total-length)
+
+        case bad-pointer
+          back lazy-rack-failure('corrupt-payload: invalid root pointer bounds')
+
+        case has-previous-pointer
+          case is-minimum(compare-bytes-lex(previous-minimum, minimum-key), 0)
+            back
+              lazy-rack-failure 'corrupt-payload: root pointers not strictly ascending'
+
+        root-pointers.push
+          make rack-pointer-entry
+            bind minimum-key
+            bind child-offset
+            bind child-compressed-length
+            bind child-uncompressed-length
+            bind child-entry-count
+            bind child-flags
+            bind child-zstd
+            bind child-xxh64
+
+        save has-previous-pointer, true
+        save previous-minimum, minimum-key
+        save pointer-index, add(pointer-index, 1)
+
+  firm opened-document
+    make rack-document
+      bind header
+      bind raw-bytes, data
+      bind root-pointers
+      bind root-leaf
+      bind has-bloom-section, false
+      bind bloom-section, make-empty-rack-bloom-section()
+
+  back
+    make lazy-rack-open-result
+      bind valid, true
+      bind document, make some, opened-document
+      bind message, ''
+
+# O(1) lazy mount for canonical `base-store.rack` bytes.
+task mount-rack-base-store-bytes, mark private
+  take raw-bytes, like bytes
+  take expected-pin, like sealed-base-store-pin
+  like sealed-base-store-mount-result
+
+  firm opened, open-sealed-rack-lazy(raw-bytes)
+
+  case not(opened.valid)
+    back mount-failure(opened.message)
+
+  sift opened.document
+    case none
+      back mount-failure('corrupt-payload: missing opened rack document')
+
+    case some
+      take document
+
+      firm manifest-key, sealed-manifest-rack-key()
+
+      firm manifest-lookup
+        rack-get
+          bind document
+          bind target-key, manifest-key
+          bind target-level, sealed-base-store-manifest-level
+
+      case not(manifest-lookup.valid)
+        back mount-failure('corrupt-payload: {manifest-lookup.message}')
+      case not(manifest-lookup.found)
+        back
+          mount-failure('invalid-manifest: missing __manifest__ slot in rack')
+
+      firm verified
+        decode-and-verify-manifest-bytes(manifest-lookup.payload, expected-pin)
+
+      case not(verified.valid)
+        back mount-failure(verified.reason)
+
+      flex cached-entries, like hash text, sealed-base-store-entry
+        make hash
+
+      flex cached-modules, like hash text, text
+        make hash
+
+      firm mounted-store
+        make sealed-base-store-state
+          bind mounted, true
+          bind manifest, verified.manifest
+          bind entries, cached-entries
+          bind module-entries, cached-modules
+          bind rack-document, make some, document
+          bind hits, 0
+          bind misses, 0
+          bind verification-failures, 0
+          bind last-error, ''
+
+      back
+        make sealed-base-store-mount-result
+          bind mounted, true
+          bind fell-back, false
+          bind reason, ''
+          bind store, mounted-store
+
+# Legacy fallback decoder for monolithic `.beam` prefix stores.
+task mount-legacy-beam-base-store-bytes, mark private
   take raw-bytes, like bytes
   take expected-pin, like sealed-base-store-pin
   like sealed-base-store-mount-result
 
   firm total-length, base-store-bytes-length(raw-bytes)
-
-  case is-same(total-length, 0)
-    back mount-failure('corrupt-payload: empty sealed base store')
 
   firm decoded
     decode-beam-value
@@ -677,12 +1790,16 @@ task mount-sealed-base-store-bytes
           bind entries-merkle-root, actual-entries-root
           bind manifest-sha256
 
+      firm empty-rack, like maybe rack-document
+        make none
+
       firm mounted-store
         make sealed-base-store-state
           bind mounted, true
           bind manifest, verified-manifest
           bind entries, entry-map
           bind module-entries, module-map
+          bind rack-document, empty-rack
           bind hits, 0
           bind misses, 0
           bind verification-failures, 0
@@ -698,7 +1815,56 @@ task mount-sealed-base-store-bytes
     miss
       back mount-failure('corrupt-payload: root value must be a beam map')
 
-# Persist a sealed `@fate/base` prefix store to `file-path`.
+# Mount and verify a sealed `@fate/base` prefix store from
+# `.rack` (O(1) lazy mount) or legacy `.beam` bytes against
+# `expected-pin`. Any tamper, truncation, or pin mismatch fails
+# closed with `mounted = false` and `fell-back = true`.
+task mount-sealed-base-store-bytes
+  take raw-bytes, like bytes
+  take expected-pin, like sealed-base-store-pin
+  like sealed-base-store-mount-result
+
+  firm total-length, base-store-bytes-length(raw-bytes)
+
+  case is-same(total-length, 0)
+    back mount-failure('corrupt-payload: empty sealed base store')
+
+  firm is-rack-format
+    has-magic-4
+      bind data, raw-bytes
+      bind offset, 0
+      bind byte-0, 82
+      bind byte-1, 65
+      bind byte-2, 67
+      bind byte-3, 75
+
+  case is-rack-format
+    back mount-rack-base-store-bytes(raw-bytes, expected-pin)
+
+  back mount-legacy-beam-base-store-bytes(raw-bytes, expected-pin)
+
+# Resolve `primary-rack-path` (`base-store.rack`), falling back
+# to sibling legacy `base-store.beam` ONLY when the `.rack`
+# archive does not exist on disk.
+task resolve-sealed-base-store-file
+  take primary-rack-path, like text
+  like text
+
+  case base-store-file-exists(primary-rack-path)
+    back primary-rack-path
+
+  firm parent-directory, base-store-path-directory(primary-rack-path)
+
+  firm legacy-beam-path
+    base-store-path-join(parent-directory, 'base-store.beam')
+
+  case base-store-file-exists(legacy-beam-path)
+    back legacy-beam-path
+
+  back primary-rack-path
+
+# Persist a sealed `@fate/base` prefix store to `file-path` as
+# canonical `base-store.rack` bytes.
 task write-sealed-base-store-file, mark async
   take store, like sealed-base-store-state
   take file-path, like text
@@ -716,7 +1882,6 @@ task write-sealed-base-store-file, mark async
     base-store-write-bytes-async
       bind path, file-path
       bind data, encoded
-      wait true
 
     back true
 
@@ -755,7 +1920,8 @@ task sealed-base-store-is-mounted
 
   back store.mounted
 
-# Report how many entries are mounted in `store`.
+# Report how many entries are mounted in `store` in O(1) without
+# hydrating lazy `.rack` entries.
 task sealed-base-store-entry-count
   take store, like sealed-base-store-state
   like number
@@ -763,16 +1929,30 @@ task sealed-base-store-entry-count
   case not(store.mounted)
     back 0
 
-  back store.entries.length
+  back store.manifest.entry-count
 
-# Read one content-addressed payload from a mounted sealed
-# prefix store, re-verifying the entry SHA-256 fail-closed on
-# read.
-task sealed-base-store-read
+task fail-closed-lookup, mark private
+  take store, like sealed-base-store-state
+  take reason, like text
+  like maybe sealed-base-store-entry
+
+  save store.misses, add(store.misses, 1)
+  save store.verification-failures, add(store.verification-failures, 1)
+  save store.last-error, reason
+  save store.mounted, false
+
+  back make none
+
+# Look up one content-addressed entry in O(log N) from a mounted
+# sealed prefix store. Checks the per-process memo first, then
+# fetches and decodes ONLY the requested `.rack` slot, verifies
+# its payload SHA-256 fail-closed, and caches the verified entry
+# in `store.entries`.
+task lookup-sealed-base-store-entry
   take store, like sealed-base-store-state
   take kind, like text
   take content-key, like text
-  like maybe text
+  like maybe sealed-base-store-entry
 
   case not(store.mounted)
     save store.misses, add(store.misses, 1)
@@ -780,25 +1960,100 @@ task sealed-base-store-read
 
   firm map-key, sealed-entry-map-key(kind, content-key)
 
-  case not(store.entries.has(map-key))
-    save store.misses, add(store.misses, 1)
-    back make none
+  case store.entries.has(map-key)
+    firm cached-entry, store.entries.get(map-key)
+    firm cached-digest, base-store-sha256-text(cached-entry.payload-text)
 
-  firm entry, store.entries.get(map-key)
-  firm actual-digest, base-store-sha256-text(entry.payload-text)
+    case is-different(cached-digest, cached-entry.payload-sha256)
+      back fail-closed-lookup(store, 'runtime-entry-integrity-mismatch')
 
-  case is-different(actual-digest, entry.payload-sha256)
-    save store.verification-failures, add(store.verification-failures, 1)
-    save store.last-error, 'runtime-entry-integrity-mismatch'
-    save store.mounted, false
+    save store.hits, add(store.hits, 1)
+    back make some, cached-entry
 
-    back make none
+  sift store.rack-document
+    case none
+      save store.misses, add(store.misses, 1)
+      back make none
 
-  save store.hits, add(store.hits, 1)
-  back make some, entry.payload-text
+    case some
+      take document
+
+      firm slot-key, sealed-entry-rack-key(kind, content-key)
+      flex level, sealed-base-store-entry-level-start
+
+      walk case, is-maximum(level, sealed-base-store-entry-level-limit)
+        firm lookup
+          rack-get
+            bind document
+            bind target-key, slot-key
+            bind target-level, level
+
+        case not(lookup.valid)
+          back
+            fail-closed-lookup(store, 'entry-integrity-mismatch: {lookup.message}')
+
+        case not(lookup.found)
+          save store.misses, add(store.misses, 1)
+          back make none
+
+        sift decode-sealed-entry-bytes(lookup.payload)
+          case none
+            back
+              fail-closed-lookup(store, 'corrupt-payload: malformed entry record')
+
+          case some
+            take entry
+
+            firm matches-requested
+              and
+                is-same(entry.kind, kind)
+                is-same(entry.content-key, content-key)
+
+            case matches-requested
+              firm actual-digest, base-store-sha256-text(entry.payload-text)
+
+              case is-different(actual-digest, entry.payload-sha256)
+                back
+                  fail-closed-lookup store
+                    'entry-integrity-mismatch: payload SHA-256 verification failed'
+
+              store.entries.set(map-key, entry)
+
+              case is-present(entry.module-key)
+                store.module-entries.set(entry.module-key, entry.content-key)
+
+              save store.hits, add(store.hits, 1)
+              back make some, entry
+
+        save level, add(level, 1)
+
+      save store.misses, add(store.misses, 1)
+      back make none
+
+# Read one content-addressed payload text from a mounted sealed
+# prefix store, verifying the entry SHA-256 fail-closed on read.
+task sealed-base-store-read
+  take store, like sealed-base-store-state
+  take kind, like text
+  take content-key, like text
+  like maybe text
+
+  firm looked-up
+    lookup-sealed-base-store-entry
+      bind store
+      bind kind
+      bind content-key
+
+  sift looked-up
+    case none
+      back make none
+    case some
+      take entry
+      back make some, entry.payload-text
 
 # Look up the content key indexed for one `@fate/base` module
-# path.
+# path (in-memory memo first, then O(log N) lazy `.rack`
+# module-index slot).
 task sealed-base-store-module-key
   take store, like sealed-base-store-state
   take module-key, like text
@@ -811,7 +2066,53 @@ task sealed-base-store-module-key
     firm found, store.module-entries.get(module-key)
     back make some, found
 
-  back make none
+  sift store.rack-document
+    case none
+      back make none
+
+    case some
+      take document
+
+      firm slot-key, sealed-module-rack-key(module-key)
+      flex level, sealed-base-store-module-level-start
+
+      walk case, is-maximum(level, sealed-base-store-module-level-limit)
+        firm lookup
+          rack-get
+            bind document
+            bind target-key, slot-key
+            bind target-level, level
+
+        case not(lookup.valid)
+          save store.verification-failures, add(store.verification-failures, 1)
+
+          save store.last-error
+            'module-index-integrity-mismatch: {lookup.message}'
+
+          save store.mounted, false
+          back make none
+
+        case not(lookup.found)
+          back make none
+
+        sift decode-sealed-module-record-bytes(lookup.payload)
+          case none
+            save store.verification-failures, add(store.verification-failures, 1)
+            save store.last-error, 'corrupt-payload: malformed module index record'
+            save store.mounted, false
+
+            back make none
+
+          case some
+            take record
+
+            case is-same(record.module-key, module-key)
+              store.module-entries.set(module-key, record.content-key)
+              back make some, record.content-key
+
+        save level, add(level, 1)
+
+      back make none
 
 # Build a read-only reader closure over a
 # `sealed-base-store-state` suitable for wiring into

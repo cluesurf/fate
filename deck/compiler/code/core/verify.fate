@@ -1,10 +1,13 @@
 # Closed-World Core IR Well-Formedness & Invariant Verifier
 # (`deck/compiler/code/core/verify.fate`).
 #
-# Fail-closed verifier over `core-program` checking scope dominance,
-# exhaustive `sift` decision trees (with guarded-arm soundness),
-# strict arithmetic kind consistency, type/span invariants, and
-# `proof-elide` precondition contracts.
+# Strictly O(N) fail-closed verifier over `core-program` checking:
+# - SSA / lexical binding scope dominance (zero O(N^2) scope copies)
+# - exhaustive `sift` decision trees (guarded-arm & range soundness)
+# - strict numeric kind separation (`int64-checked`, `uint64-wrap`,
+#   `float64`, `proof-natural`, `proof-integer`)
+# - certified trap elision on exact Core IR nodes (rejecting
+#   uncertified elisions and unbounded `proof-integer` elisions)
 
 load @fate/base/hash
   find hash
@@ -12,16 +15,27 @@ load @fate/base/hash
 load @fate/base/list
   find list
 
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/integer/big
+  find make-big-integer
+  find big-compare
+
 load @fate/compiler/parser/diagnostic
   find span
 
 load ./ir
+  find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-contract-kind
   find core-decision-tree
   find core-expression
   find core-statement
   find core-program
   find core-arithmetic-kind-name
   find is-proof-arithmetic
+  find is-float64-arithmetic
   find core-type-arithmetic-kind
   find core-expression-type
   find core-expression-span
@@ -31,21 +45,40 @@ load ./scope
   find core-violation
   find core-verification-report
   find core-verifier-state
-  find make-verifier-state
-  find add-violation
-  find span-valid
-  find copy-scope
-  find is-core-builtin
-  find index-core-globals
-  find check-type-clean
-  find check-operand-kind
-  find check-result-kind
+  find core-make-verifier-state
+  find core-add-violation
+  find core-span-valid
+  find core-scope-bind
+  find core-scope-leave
+  find core-is-builtin
+  find core-index-globals
+  find core-check-type-clean
+  find core-check-operand-kind
+  find core-check-result-kind
 
 bear core-violation
 bear core-verification-report
 
 load ./elision
+  find core-elision-finding
+  find is-signed-decimal-digits
+  find verify-node-elision-certificate
   find audit-core-elision-findings
+
+task record-elision-findings
+  mark private
+  take state, like core-verifier-state
+  take findings, like list, like core-elision-finding
+
+  walk findings
+    take found
+    core-add-violation
+      bind state
+      bind code, found.code
+      bind node-kind, found.node-kind
+      bind symbol-name, found.symbol-name
+      bind message, found.message
+      bind location, found.span
 
 # roam-reason: bounded by structural depth of finite expression list
 task verify-expr-list
@@ -82,9 +115,13 @@ task verify-core-expression
   save state.checked-expressions, add(state.checked-expressions, 1)
   firm location, core-expression-span(node)
   firm node-type, core-expression-type(node)
+  firm no-arith, like maybe, like core-arithmetic-kind
+    make none
+  firm no-bin-op, like maybe, like core-arithmetic-operator
+    make none
 
-  case not(span-valid(location))
-    add-violation
+  case not(core-span-valid(location))
+    core-add-violation
       bind state
       bind code, 'core-invalid-span'
       bind node-kind, 'expression'
@@ -92,7 +129,7 @@ task verify-core-expression
       bind message, 'Core expression carries an invalid source span'
       bind location
 
-  check-type-clean
+  core-check-type-clean
     bind state
     bind given, node-type
     bind node-kind, 'expression'
@@ -103,22 +140,30 @@ task verify-core-expression
     case expr-integer
       take arithmetic
       take value-type
-      check-result-kind
+      core-check-result-kind
         bind state
         bind expected, arithmetic
         bind value-type
         bind node-kind, 'expr-integer'
         bind location
       case and(not(allow-proof), is-proof-arithmetic(arithmetic))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-proof-arithmetic-in-runtime'
           bind node-kind, 'expr-integer'
           bind symbol-name, core-arithmetic-kind-name(arithmetic)
           bind message, 'Unbounded proof arithmetic literal is forbidden in runtime code'
           bind location
+
     case expr-float
-      void
+      take value-type
+      core-check-result-kind
+        bind state
+        bind expected, make core-arithmetic-kind.float64
+        bind value-type
+        bind node-kind, 'expr-float'
+        bind location
+
     case expr-boolean
       void
     case expr-text
@@ -129,7 +174,7 @@ task verify-core-expression
     case expr-variable
       take name
       case is-absent(name)
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-empty-name'
           bind node-kind, 'expr-variable'
@@ -141,9 +186,9 @@ task verify-core-expression
         or
           locals.has(name)
           state.globals.has(name)
-          is-core-builtin(name)
+          core-is-builtin(name)
       case not(bound-here)
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-dangling-variable'
           bind node-kind, 'expr-variable'
@@ -152,11 +197,13 @@ task verify-core-expression
           bind location
 
     case expr-arithmetic-binary
+      take operator
       take arithmetic
       take operands
       take value-type
+      take elision
       case not(is-same(operands.length, 2))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-malformed-arity'
           bind node-kind, 'expr-arithmetic-binary'
@@ -164,19 +211,33 @@ task verify-core-expression
           bind message, 'Binary arithmetic expression must have exactly 2 operands'
           bind location
       case and(not(allow-proof), is-proof-arithmetic(arithmetic))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-proof-arithmetic-in-runtime'
           bind node-kind, 'expr-arithmetic-binary'
           bind symbol-name, core-arithmetic-kind-name(arithmetic)
           bind message, 'Unbounded proof arithmetic operation is forbidden in runtime code'
           bind location
-      check-result-kind
+      core-check-result-kind
         bind state
         bind expected, arithmetic
         bind value-type
         bind node-kind, 'expr-arithmetic-binary'
         bind location
+      sift elision
+        case some
+          take cert
+          firm findings
+            verify-node-elision-certificate
+              bind node-kind, 'expr-arithmetic-binary'
+              bind node-arithmetic, make some, arithmetic
+              bind binary-operator, make some, operator
+              bind certificate, cert
+              bind proofs-verified, state.proofs-verified
+              bind location
+          record-elision-findings(state, findings)
+        case none
+          void
       verify-expr-list
         bind state
         bind items, operands
@@ -184,7 +245,7 @@ task verify-core-expression
         bind allow-proof
       walk operands
         take item
-        check-operand-kind
+        core-check-operand-kind
           bind state
           bind expected, arithmetic
           bind operand, item
@@ -195,8 +256,9 @@ task verify-core-expression
       take arithmetic
       take operands
       take value-type
+      take elision
       case not(is-same(operands.length, 1))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-malformed-arity'
           bind node-kind, 'expr-arithmetic-unary'
@@ -204,7 +266,7 @@ task verify-core-expression
           bind message, 'Unary arithmetic expression must have exactly 1 operand'
           bind location
       case and(not(allow-proof), is-proof-arithmetic(arithmetic))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-proof-arithmetic-in-runtime'
           bind node-kind, 'expr-arithmetic-unary'
@@ -212,24 +274,38 @@ task verify-core-expression
           bind message, 'Unbounded proof arithmetic unary op is forbidden in runtime code'
           bind location
       sift arithmetic
-        case proof-nat
+        case proof-natural
           sift operator
             case negate
-              add-violation
+              core-add-violation
                 bind state
-                bind code, 'core-proof-nat-negation'
+                bind code, 'core-proof-natural-negation'
                 bind node-kind, 'expr-arithmetic-unary'
-                bind symbol-name, 'proof-nat'
-                bind message, 'Unary negation is invalid on non-negative proof-nat'
+                bind symbol-name, 'proof-natural'
+                bind message, 'Unary negation is invalid on non-negative proof-natural'
                 bind location
             miss void
         miss void
-      check-result-kind
+      core-check-result-kind
         bind state
         bind expected, arithmetic
         bind value-type
         bind node-kind, 'expr-arithmetic-unary'
         bind location
+      sift elision
+        case some
+          take cert
+          firm findings
+            verify-node-elision-certificate
+              bind node-kind, 'expr-arithmetic-unary'
+              bind node-arithmetic, make some, arithmetic
+              bind binary-operator, no-bin-op
+              bind certificate, cert
+              bind proofs-verified, state.proofs-verified
+              bind location
+          record-elision-findings(state, findings)
+        case none
+          void
       verify-expr-list
         bind state
         bind items, operands
@@ -237,7 +313,7 @@ task verify-core-expression
         bind allow-proof
       walk operands
         take item
-        check-operand-kind
+        core-check-operand-kind
           bind state
           bind expected, arithmetic
           bind operand, item
@@ -246,7 +322,7 @@ task verify-core-expression
     case expr-compare
       take operands
       case not(is-same(operands.length, 2))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-malformed-arity'
           bind node-kind, 'expr-compare'
@@ -262,7 +338,7 @@ task verify-core-expression
         sift core-type-arithmetic-kind(core-expression-type(operands.get(0)))
           case some
             take lk
-            check-operand-kind
+            core-check-operand-kind
               bind state
               bind expected, lk
               bind operand, operands.get(1)
@@ -271,7 +347,21 @@ task verify-core-expression
             void
 
     case expr-logic
+      take operator
       take operands
+      flex expected-arity, 2
+      sift operator
+        case logic-not
+          save expected-arity, 1
+        miss void
+      case not(is-same(operands.length, expected-arity))
+        core-add-violation
+          bind state
+          bind code, 'core-malformed-arity'
+          bind node-kind, 'expr-logic'
+          bind symbol-name, ''
+          bind message, 'Core logic expression requires exactly {expected-arity} operand(s)'
+          bind location
       verify-expr-list
         bind state
         bind items, operands
@@ -282,8 +372,9 @@ task verify-core-expression
       take callees
       take arguments
       take argument-names
+      take elision
       case not(is-same(callees.length, 1))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-malformed-arity'
           bind node-kind, 'expr-call'
@@ -291,13 +382,27 @@ task verify-core-expression
           bind message, 'Core call must carry exactly 1 callee expression'
           bind location
       case and(is-above(argument-names.length, 0), is-different(argument-names.length, arguments.length))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-malformed-call-names'
           bind node-kind, 'expr-call'
           bind symbol-name, ''
           bind message, 'Core call argument-names length disagrees with arguments length'
           bind location
+      sift elision
+        case some
+          take cert
+          firm findings
+            verify-node-elision-certificate
+              bind node-kind, 'expr-call'
+              bind node-arithmetic, no-arith
+              bind binary-operator, no-bin-op
+              bind certificate, cert
+              bind proofs-verified, state.proofs-verified
+              bind location
+          record-elision-findings(state, findings)
+        case none
+          void
       verify-expr-list
         bind state
         bind items, callees
@@ -314,7 +419,7 @@ task verify-core-expression
       take fields
       take base-values
       case is-absent(form-name)
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-empty-name'
           bind node-kind, 'expr-record'
@@ -337,14 +442,29 @@ task verify-core-expression
     case expr-field
       take targets
       take indices
+      take elision
       case not(is-same(targets.length, 1))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-malformed-arity'
           bind node-kind, 'expr-field'
           bind symbol-name, ''
           bind message, 'Core field access must carry exactly 1 target'
           bind location
+      sift elision
+        case some
+          take cert
+          firm findings
+            verify-node-elision-certificate
+              bind node-kind, 'expr-field'
+              bind node-arithmetic, no-arith
+              bind binary-operator, no-bin-op
+              bind certificate, cert
+              bind proofs-verified, state.proofs-verified
+              bind location
+          record-elision-findings(state, findings)
+        case none
+          void
       verify-expr-list
         bind state
         bind items, targets
@@ -382,15 +502,20 @@ task verify-core-expression
     case expr-closure
       take parameters
       take body
-      firm closure-locals, copy-scope(locals)
+      flex added, like list, like text
+        make list
       walk parameters
         take param
-        closure-locals.set(param.name, true)
+        core-scope-bind
+          bind locals
+          bind added
+          bind name, param.name
       verify-core-block
         bind state
         bind statements, body
-        bind incoming-locals, closure-locals
+        bind locals
         bind allow-proof
+      core-scope-leave(locals, added)
 
     case expr-branch-value
       take branches
@@ -455,19 +580,96 @@ task verify-decision-tree
       verify-core-block
         bind state
         bind statements, body
-        bind incoming-locals, locals
+        bind locals
         bind allow-proof
 
     case decision-fail
       take reason
       take span
-      add-violation
+      core-add-violation
         bind state
         bind code, 'core-non-exhaustive-decision'
         bind node-kind, 'decision-fail'
         bind symbol-name, ''
         bind message, reason
         bind location, span
+
+    case decision-bind
+      take bindings
+      take next-nodes
+      flex added, like list, like text
+        make list
+      walk bindings
+        take item
+        core-scope-bind
+          bind locals
+          bind added
+          bind name, item.local-name
+      walk next-nodes
+        take next-tree
+        verify-decision-tree
+          bind state
+          bind tree, next-tree
+          bind locals
+          bind allow-proof
+      core-scope-leave(locals, added)
+
+    case decision-range
+      take low-digits
+      take high-digits
+      take arithmetic
+      take on-true
+      take on-false
+      take span
+      case and(not(allow-proof), is-proof-arithmetic(arithmetic))
+        core-add-violation
+          bind state
+          bind code, 'core-proof-arithmetic-in-runtime'
+          bind node-kind, 'decision-range'
+          bind symbol-name, core-arithmetic-kind-name(arithmetic)
+          bind message, 'Unbounded proof arithmetic range is forbidden in runtime code'
+          bind location, span
+      case not(is-float64-arithmetic(arithmetic))
+        fork
+          case or(not(is-signed-decimal-digits(low-digits)), not(is-signed-decimal-digits(high-digits)))
+            core-add-violation
+              bind state
+              bind code, 'core-invalid-range'
+              bind node-kind, 'decision-range'
+              bind symbol-name, '{low-digits}..{high-digits}'
+              bind message, 'Decision range carries malformed integer bounds'
+              bind location, span
+          miss
+            case is-above(big-compare(make-big-integer(low-digits), make-big-integer(high-digits)), 0)
+              core-add-violation
+                bind state
+                bind code, 'core-invalid-range'
+                bind node-kind, 'decision-range'
+                bind symbol-name, '{low-digits}..{high-digits}'
+                bind message, 'Decision range lower bound {low-digits} exceeds upper bound {high-digits}'
+                bind location, span
+      case or(is-same(on-true.length, 0), is-same(on-false.length, 0))
+        core-add-violation
+          bind state
+          bind code, 'core-incomplete-guard-tree'
+          bind node-kind, 'decision-range'
+          bind symbol-name, ''
+          bind message, 'Decision range node must have both true and false continuations'
+          bind location, span
+      walk on-true
+        take next-tree
+        verify-decision-tree
+          bind state
+          bind tree, next-tree
+          bind locals
+          bind allow-proof
+      walk on-false
+        take next-tree
+        verify-decision-tree
+          bind state
+          bind tree, next-tree
+          bind locals
+          bind allow-proof
 
     case decision-guard
       take condition
@@ -480,7 +682,7 @@ task verify-decision-tree
         bind locals
         bind allow-proof
       case or(is-same(on-true.length, 0), is-same(on-false.length, 0))
-        add-violation
+        core-add-violation
           bind state
           bind code, 'core-incomplete-guard-tree'
           bind node-kind, 'decision-guard'
@@ -511,7 +713,7 @@ task verify-decision-tree
 
       case is-same(defaults.length, 0)
         case is-same(branches.length, 0)
-          add-violation
+          core-add-violation
             bind state
             bind code, 'core-non-exhaustive-decision'
             bind node-kind, 'decision-switch'
@@ -537,7 +739,7 @@ task verify-decision-tree
               walk state.form-variants.get(form-name)
                 take variant-name
                 case not(covered.has(variant-name))
-                  add-violation
+                  core-add-violation
                     bind state
                     bind code, 'core-non-exhaustive-decision'
                     bind node-kind, 'decision-switch'
@@ -546,7 +748,7 @@ task verify-decision-tree
                     bind location, span
           miss void
         case and(not(checked-form), not(exhaustive))
-          add-violation
+          core-add-violation
             bind state
             bind code, 'core-non-exhaustive-decision'
             bind node-kind, 'decision-switch'
@@ -556,18 +758,22 @@ task verify-decision-tree
 
       walk branches
         take br
-        firm arm-locals, copy-scope(locals)
+        flex arm-added, like list, like text
+          make list
         walk br.bindings
           take item
-          case is-present(item.local-name)
-            arm-locals.set(item.local-name, true)
+          core-scope-bind
+            bind locals
+            bind added, arm-added
+            bind name, item.local-name
         walk br.next-nodes
           take next-tree
           verify-decision-tree
             bind state
             bind tree, next-tree
-            bind locals, arm-locals
+            bind locals
             bind allow-proof
+        core-scope-leave(locals, arm-added)
 
       walk defaults
         take default-tree
@@ -583,21 +789,22 @@ task verify-core-block
   mark roam
   take state, like core-verifier-state
   take statements, like list, like core-statement
-  take incoming-locals
+  take locals
     like hash
       like text
       like boolean
   take allow-proof, like boolean
 
-  firm locals, copy-scope(incoming-locals)
+  flex block-added, like list, like text
+    make list
 
   walk statements
     take stmt
     save state.checked-statements, add(state.checked-statements, 1)
     firm location, core-statement-span(stmt)
 
-    case not(span-valid(location))
-      add-violation
+    case not(core-span-valid(location))
+      core-add-violation
         bind state
         bind code, 'core-invalid-span'
         bind node-kind, 'statement'
@@ -611,14 +818,14 @@ task verify-core-block
         take declared-type
         take initializer
         case is-absent(name)
-          add-violation
+          core-add-violation
             bind state
             bind code, 'core-empty-name'
             bind node-kind, 'stmt-bind'
             bind symbol-name, ''
             bind message, 'Core binding has an empty name'
             bind location
-        check-type-clean
+        core-check-type-clean
           bind state
           bind given, declared-type
           bind node-kind, 'stmt-bind'
@@ -629,8 +836,20 @@ task verify-core-block
           bind node, initializer
           bind locals
           bind allow-proof
-        case is-present(name)
-          locals.set(name, true)
+        sift core-type-arithmetic-kind(declared-type)
+          case some
+            take decl-kind
+            core-check-operand-kind
+              bind state
+              bind expected, decl-kind
+              bind operand, initializer
+              bind location
+          case none
+            void
+        core-scope-bind
+          bind locals
+          bind added, block-added
+          bind name
 
       case stmt-assign
         take target
@@ -666,12 +885,12 @@ task verify-core-block
         verify-core-block
           bind state
           bind statements, then-body
-          bind incoming-locals, locals
+          bind locals
           bind allow-proof
         verify-core-block
           bind state
           bind statements, else-body
-          bind incoming-locals, locals
+          bind locals
           bind allow-proof
 
       case stmt-decision
@@ -718,7 +937,7 @@ task verify-core-block
         verify-core-block
           bind state
           bind statements, body
-          bind incoming-locals, locals
+          bind locals
           bind allow-proof
 
       case stmt-for-each
@@ -732,23 +951,29 @@ task verify-core-block
           bind node, iterable
           bind locals
           bind allow-proof
-        firm loop-locals, copy-scope(locals)
-        case is-present(item-name)
-          loop-locals.set(item-name, true)
-        case is-present(index-name)
-          loop-locals.set(index-name, true)
+        flex loop-added, like list, like text
+          make list
+        core-scope-bind
+          bind locals
+          bind added, loop-added
+          bind name, item-name
+        core-scope-bind
+          bind locals
+          bind added, loop-added
+          bind name, index-name
         walk invariants
           take contract-item
           verify-core-expression
             bind state
             bind node, contract-item.predicate
-            bind locals, loop-locals
+            bind locals
             bind allow-proof, true
         verify-core-block
           bind state
           bind statements, body
-          bind incoming-locals, loop-locals
+          bind locals
           bind allow-proof
+        core-scope-leave(locals, loop-added)
 
       case stmt-risk
         take body
@@ -757,22 +982,26 @@ task verify-core-block
         verify-core-block
           bind state
           bind statements, body
-          bind incoming-locals, locals
+          bind locals
           bind allow-proof
         walk handlers
           take handler
-          firm handler-locals, copy-scope(locals)
-          case is-present(handler.binding-name)
-            handler-locals.set(handler.binding-name, true)
+          flex handler-added, like list, like text
+            make list
+          core-scope-bind
+            bind locals
+            bind added, handler-added
+            bind name, handler.binding-name
           verify-core-block
             bind state
             bind statements, handler.body
-            bind incoming-locals, handler-locals
+            bind locals
             bind allow-proof
+          core-scope-leave(locals, handler-added)
         verify-core-block
           bind state
           bind statements, end-body
-          bind incoming-locals, locals
+          bind locals
           bind allow-proof
 
       case stmt-halt
@@ -817,81 +1046,109 @@ task verify-core-block
         take body
         take is-proof-only
         case is-absent(name)
-          add-violation
+          core-add-violation
             bind state
             bind code, 'core-empty-name'
             bind node-kind, 'stmt-task'
             bind symbol-name, ''
             bind message, 'Core task declaration has an empty name'
             bind location
-        check-type-clean
+        core-check-type-clean
           bind state
           bind given, result-type
           bind node-kind, 'stmt-task'
           bind symbol-name, name
           bind location
-        firm task-locals, copy-scope(locals)
+        flex task-added, like list, like text
+          make list
         walk parameters
           take param
-          check-type-clean
+          core-check-type-clean
             bind state
             bind given, param.value-type
             bind node-kind, 'core-parameter'
             bind symbol-name, param.name
             bind location
-          case is-present(param.name)
-            task-locals.set(param.name, true)
+          core-scope-bind
+            bind locals
+            bind added, task-added
+            bind name, param.name
         walk contracts
           take contract-item
+          flex post-added, like list, like text
+            make list
+          sift contract-item.kind
+            case contract-postcondition
+              core-scope-bind
+                bind locals
+                bind added, post-added
+                bind name, 'back'
+              core-scope-bind
+                bind locals
+                bind added, post-added
+                bind name, 'result'
+            miss void
           verify-core-expression
             bind state
             bind node, contract-item.predicate
-            bind locals, task-locals
+            bind locals
             bind allow-proof, true
+          core-scope-leave(locals, post-added)
         verify-core-block
           bind state
           bind statements, body
-          bind incoming-locals, task-locals
+          bind locals
           bind allow-proof, is-proof-only
+        core-scope-leave(locals, task-added)
 
       case stmt-form
         take name
         take fields
         take invariants
         case is-absent(name)
-          add-violation
+          core-add-violation
             bind state
             bind code, 'core-empty-name'
             bind node-kind, 'stmt-form'
             bind symbol-name, ''
             bind message, 'Core form declaration has an empty name'
             bind location
-        firm inv-locals, copy-scope(locals)
-        inv-locals.set('self', true)
+        flex form-added, like list, like text
+          make list
+        core-scope-bind
+          bind locals
+          bind added, form-added
+          bind name, 'self'
         walk fields
           take field-item
-          check-type-clean
+          core-check-type-clean
             bind state
             bind given, field-item.value-type
             bind node-kind, 'core-field-spec'
             bind symbol-name, field-item.name
             bind location
-          inv-locals.set(field-item.name, true)
+          core-scope-bind
+            bind locals
+            bind added, form-added
+            bind name, field-item.name
         walk invariants
           take inv-expr
           verify-core-expression
             bind state
             bind node, inv-expr
-            bind locals, inv-locals
+            bind locals
             bind allow-proof, true
+        core-scope-leave(locals, form-added)
+
+  core-scope-leave(locals, block-added)
 
 task verify-core-program
   take program, like core-program
   like core-verification-report
 
-  firm state, make-verifier-state(program.form-variants)
-  index-core-globals(state, program.statements)
-  flex empty-locals
+  firm state, core-make-verifier-state(program.form-variants, program.proofs-verified)
+  core-index-globals(state, program)
+  flex locals
     like hash
       like text
       like boolean
@@ -900,7 +1157,7 @@ task verify-core-program
   verify-core-block
     bind state
     bind statements, program.statements
-    bind incoming-locals, empty-locals
+    bind locals
     bind allow-proof, false
 
   back

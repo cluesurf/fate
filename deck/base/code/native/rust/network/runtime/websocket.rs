@@ -16,8 +16,8 @@
 // tokio-tungstenite's connect_async needed a tokio reactor, which Term's own loop does not have, so the first connect
 // of any program built as `term make --build` builds panicked.
 mod websocket {
-    use std::net::TcpStream;
-    use std::sync::{Arc, Mutex};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Error, Message as WsMessage, WebSocket};
 
@@ -31,6 +31,55 @@ mod websocket {
     pub fn message_data(raw: RawMessage) -> String { raw.data }
 
     type Handle = Arc<Mutex<WebSocket<MaybeTlsStream<TcpStream>>>>;
+    type WeakHandle = Weak<Mutex<WebSocket<MaybeTlsStream<TcpStream>>>>;
+
+    fn failed_sockets() -> &'static Mutex<Vec<WeakHandle>> {
+        static FAILED: OnceLock<Mutex<Vec<WeakHandle>>> = OnceLock::new();
+        FAILED.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn mark_failed(handle: &Handle) {
+        let mut list = failed_sockets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|entry| entry.strong_count() > 0);
+        list.push(Arc::downgrade(handle));
+    }
+
+    fn is_failed(handle: &Handle) -> bool {
+        let mut list = failed_sockets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|entry| entry.strong_count() > 0);
+        list.iter()
+            .any(|entry| entry.upgrade().is_some_and(|held| Arc::ptr_eq(&held, handle)))
+    }
+
+    fn clear_failed(handle: &Handle) {
+        let mut list = failed_sockets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|entry| {
+            entry
+                .upgrade()
+                .is_some_and(|held| !Arc::ptr_eq(&held, handle))
+        });
+    }
+
+    fn closed_placeholder() -> std::io::Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .or_else(|_| TcpListener::bind("[::1]:0"))?;
+        let address = listener.local_addr()?;
+        let stream = TcpStream::connect(address)?;
+        let _ = stream.set_nonblocking(true);
+        let _ = stream.shutdown(Shutdown::Both);
+        drop(listener);
+        Ok(WebSocket::from_raw_socket(
+            MaybeTlsStream::Plain(stream),
+            tungstenite::protocol::Role::Client,
+            None,
+        ))
+    }
 
     // the longest a quiet socket waits between two attempts, in microseconds
     #[cfg(not(unix))]
@@ -89,6 +138,9 @@ mod websocket {
     // the descriptor of the plain stream under a socket (connect refuses any other), -1 when it cannot be read
     #[cfg(unix)]
     fn descriptor(handle: &Handle) -> i32 {
+        if is_failed(handle) {
+            return -1;
+        }
         match handle.lock() {
             Ok(socket) => match socket.get_ref() {
                 MaybeTlsStream::Plain(stream) => std::os::unix::io::AsRawFd::as_raw_fd(stream),
@@ -125,9 +177,7 @@ mod websocket {
         }
     }
 
-    // the connect and the opening handshake end on their own, so they block a pool worker until they do. A wss:// url
-    // is refused, as tokio-tungstenite's connect_async with no TLS feature refused it
-    pub async fn connect(url: String) -> Handle {
+    pub async fn try_connect(url: String) -> Result<Handle, String> {
         let socket = crate::__term_hand_back(move || {
             let (socket, _) = tungstenite::connect(url.as_str()).map_err(|error| error.to_string())?;
             match socket.get_ref() {
@@ -138,14 +188,45 @@ mod websocket {
             }
             Ok::<WebSocket<MaybeTlsStream<TcpStream>>, String>(socket)
         })
-        .await
-        .expect("websocket connect");
-        Arc::new(Mutex::new(socket))
+        .await?;
+        Ok(Arc::new(Mutex::new(socket)))
+    }
+
+    pub fn is_open(handle: &Handle) -> bool {
+        !is_failed(handle)
+    }
+
+    // the connect and the opening handshake end on their own, so they block a pool worker until they do. A wss:// url
+    // is refused, as tokio-tungstenite's connect_async with no TLS feature refused it
+    pub async fn connect(url: String) -> Handle {
+        match try_connect(url).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                let fallback = crate::__term_hand_back(closed_placeholder).await;
+                match fallback {
+                    Ok(socket) => {
+                        let handle = Arc::new(Mutex::new(socket));
+                        mark_failed(&handle);
+                        handle
+                    }
+                    Err(fallback_error) => {
+                        eprintln!(
+                            "websocket: connect failed ({}) and closed placeholder failed ({})",
+                            error, fallback_error
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
 
     // queue the text frame, then flush until the socket has taken all of it. An error ends the send quietly, as
     // tokio-tungstenite's send did
     pub async fn send(handle: Handle, data: String) {
+        if is_failed(&handle) {
+            return;
+        }
         let mut message = Some(WsMessage::Text(data));
         attempt(descriptor(&handle), true, move || {
             let mut socket = match handle.lock() {
@@ -174,6 +255,9 @@ mod websocket {
 
     // the next text frame, or the close form for a close, the end, an error or any other frame, as before
     pub async fn receive(handle: Handle) -> RawMessage {
+        if is_failed(&handle) {
+            return closed();
+        }
         attempt(descriptor(&handle), false, move || {
             let mut socket = match handle.lock() {
                 Ok(socket) => socket,
@@ -193,6 +277,10 @@ mod websocket {
 
     // queue the close frame and flush it, without waiting for the peer's own close, as tokio-tungstenite's close did
     pub async fn close(handle: Handle) {
+        if is_failed(&handle) {
+            clear_failed(&handle);
+            return;
+        }
         let mut queued = false;
         attempt(descriptor(&handle), true, move || {
             let mut socket = match handle.lock() {

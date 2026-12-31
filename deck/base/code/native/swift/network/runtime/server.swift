@@ -24,27 +24,84 @@ import NIOSSL
 enum runtime {
   // a running server: how to stop it and wait until it has (item 1206), and the port it bound (the OS's choice when
   // port 0 was asked, item 1326)
+  // SAFETY-SENDABLE: _stop, _port, _owner, and _kept are synchronized by lock (NSLock).
   final class Running: @unchecked Sendable {
-    var stop: (() async -> Void)?
-    var port: Int
+    private let lock = NSLock()
+    private var _stop: (() async -> Void)?
+    private var _port: Int
     // the handler box its requests are answered by, which owns the event streams they opened (item 1048)
-    var owner: AnyObject?
+    private var _owner: AnyObject?
     // whether it holds the program's loop open, from its start to its stop (item 1810)
-    var kept = false
+    private var _kept = false
     init(stop: (() async -> Void)?, port: Int) {
-      self.stop = stop
-      self.port = port
+      self._stop = stop
+      self._port = port
+    }
+    var port: Int {
+      get {
+        lock.lock()
+        defer { lock.unlock() }
+        return _port
+      }
+      set {
+        lock.lock()
+        _port = newValue
+        lock.unlock()
+      }
+    }
+    var owner: AnyObject? {
+      get {
+        lock.lock()
+        defer { lock.unlock() }
+        return _owner
+      }
+      set {
+        lock.lock()
+        _owner = newValue
+        lock.unlock()
+      }
+    }
+    func setStop(_ handler: (() async -> Void)?) {
+      lock.lock()
+      _stop = handler
+      lock.unlock()
+    }
+    func takeStop() -> (() async -> Void)? {
+      lock.lock()
+      let handler = _stop
+      _stop = nil
+      lock.unlock()
+      return handler
+    }
+    func setKept(_ value: Bool) {
+      lock.lock()
+      _kept = value
+      lock.unlock()
+    }
+    func takeKept() -> Bool {
+      lock.lock()
+      let value = _kept
+      _kept = false
+      lock.unlock()
+      return value
     }
   }
 
   // resumed ONCE, by whichever comes first: the listener bound (onServerRunning), or the server's run ended without
   // binding (a refused port, a bad certificate). A second resume of a checked continuation is a crash, hence the flag
+  // SAFETY-SENDABLE: waiting, done, and _port are synchronized by lock (NSLock).
   private final class Bound: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: CheckedContinuation<Void, Never>?
     private var done = false
     // the port the listener is bound to, once it is (item 1326)
-    var port: Int?
+    private var _port: Int?
+
+    var port: Int? {
+      lock.lock()
+      defer { lock.unlock() }
+      return _port
+    }
 
     func wait() async {
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -59,11 +116,14 @@ enum runtime {
       }
     }
 
-    func signal() {
+    func signal(port boundPort: Int? = nil) {
       lock.lock()
       if done {
         lock.unlock()
         return
+      }
+      if let boundPort {
+        _port = boundPort
       }
       done = true
       let continuation = waiting
@@ -84,10 +144,25 @@ enum runtime {
   // The handler a Term program hands in is a plain closure and Hummingbird runs requests on a concurrent
   // executor, so it is boxed here rather than captured directly. It is not Sendable, which is the same
   // single-thread constraint the rust target has for the same reason.
+  // SAFETY-SENDABLE: call is immutable and all synchronous invocations are serialized by lock (NSLock) so non-Sendable Fate handler state never races across Hummingbird workers.
   private final class Held: @unchecked Sendable {
-    let call: Handler
+    private let lock = NSLock()
+    private let call: Handler
     init(_ call: @escaping Handler) {
       self.call = call
+    }
+    func invoke(
+      _ method: String,
+      _ url: String,
+      _ path: String,
+      _ query: String,
+      _ headers: SeedMap<String, String>,
+      _ body: String,
+      _ dock: Any
+    ) -> SeedList<String> {
+      lock.lock()
+      defer { lock.unlock() }
+      return call(method, url, path, query, headers, body, dock)
     }
   }
 
@@ -132,7 +207,7 @@ enum runtime {
     // stop CANCELS the run and WAITS for it to end: the run returns only once Hummingbird has closed its listening
     // channel, so the port is free when `stop` answers (item 1206). A cancel alone answered at once, with the
     // listener still open, and a second start on the port raced its close
-    running.stop = {
+    running.setStop {
       task.cancel()
       await task.value
     }
@@ -145,7 +220,7 @@ enum runtime {
     }
     // listening, it holds the program's loop open until `stop` (item 1810): a wait on what a handler will send is no
     // stall. Its handlers run in tasks the program did not start, which the loop does not count
-    running.kept = fateLoop.open()
+    running.setKept(fateLoop.open())
 
     return running
   }
@@ -166,12 +241,10 @@ enum runtime {
         shut(id)
       }
     }
-    let stop = server.stop
-    server.stop = nil
+    let stop = server.takeStop()
     await stop?()
     // the loop's hold is let go once the port is closed, once
-    let kept = server.kept
-    server.kept = false
+    let kept = server.takeKept()
     fateLoop.close(kept)
   }
 
@@ -179,6 +252,7 @@ enum runtime {
   // chunks: the program's writes yield into it from its own thread, and the answer that names it hands it to
   // Hummingbird as the response's body, written chunk by chunk until the stream finishes. It is over once it is shut,
   // or once a write to its peer threw (the peer left), which finishes it, so a later yield answers `terminated`
+  // SAFETY-SENDABLE: chunks and feed are immutable Sendable AsyncStream endpoints; over, taken, and owner are synchronized by runtime.flows.lock (NSLock).
   private final class Flow: @unchecked Sendable {
     let chunks: AsyncStream<ByteBuffer>
     let feed: AsyncStream<ByteBuffer>.Continuation
@@ -191,6 +265,7 @@ enum runtime {
     }
   }
 
+  // SAFETY-SENDABLE: held and next are synchronized by lock (NSLock).
   private final class Flows: @unchecked Sendable {
     let lock = NSLock()
     var held: [Int: Flow] = [:]
@@ -230,10 +305,9 @@ enum runtime {
   // close the stream: its body ends once what came before is written
   static func shut(_ id: Int) {
     flows.lock.lock()
-    let flow = flows.held[id]
-    flows.held[id] = nil
-    flows.lock.unlock()
+    let flow = flows.held.removeValue(forKey: id)
     flow?.over = true
+    flows.lock.unlock()
     flow?.feed.finish()
   }
 
@@ -359,8 +433,7 @@ enum runtime {
         address: .hostname(host, port: port)
       ),
       onServerRunning: { channel in
-        bound?.port = channel.localAddress?.port
-        bound?.signal()
+        bound?.signal(port: channel.localAddress?.port)
       }
     )
 
@@ -392,7 +465,7 @@ enum runtime {
     }
 
     let target = request.uri.string
-    let said = handler.call(
+    let said = handler.invoke(
       request.method.rawValue,
       target,
       request.uri.path,

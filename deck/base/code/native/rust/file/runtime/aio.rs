@@ -333,17 +333,16 @@ mod aio {
         (0, 0)
     }
 
-    // std has no chown: declare POSIX chown(2) via extern "C" directly so no external crate is pulled in.
+    // Uses std::os::unix::fs::chown so ownership changes require no unsafe FFI or external crate.
     pub async fn owner_write(path: String, user: i64, group: i64) {
         crate::__term_hand_back(move || owner_change(path, user, group)).await
     }
 
     #[cfg(unix)]
     fn owner_change(path: String, user: i64, group: i64) {
-        extern "C" { fn chown(path: *const std::ffi::c_char, owner: u32, group: u32) -> std::ffi::c_int; }
-        if let Ok(path) = std::ffi::CString::new(path) {
-            unsafe { chown(path.as_ptr(), user as u32, group as u32); }
-        }
+        let uid = if user < 0 { None } else { u32::try_from(user).ok() };
+        let gid = if group < 0 { None } else { u32::try_from(group).ok() };
+        let _ = std::os::unix::fs::chown(&path, uid, gid);
     }
 
     // node's `chown` on Windows (libuv) changes nothing and succeeds: there is no numeric owner to set

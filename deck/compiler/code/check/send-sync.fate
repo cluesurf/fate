@@ -1,0 +1,4048 @@
+# Compile-time Send/Sync thread-crossing soundness checker.
+#
+# Enforces that closures, tasks, and payloads crossing thread or
+# worker boundaries (`worker.spawn`, `worker.start`,
+# `worker.send`, `task.spawn`, `group.spawn`, `group-spawn`,
+# `gather`, `race`, `parallel-*`, `tick`, `mark worker`,
+# `walk ... mark parallel`, and synchronized channel sends)
+# never capture or transfer non-thread-safe shared mutable
+# references:
+#
+# - 9301 `concurrency/mutable-flex-capture`: outer or module `flex`
+#   binding captured by reference or mutated across a thread boundary.
+# - 9302 `concurrency/shared-mutable-cross-thread`: `mark shared`
+#   record (direct or transitive), form with `mark flex` fields, or
+#   mutable un-owned `list`/`hash` crossing a thread boundary.
+# - 9303 `concurrency/non-send-capture`: non-Send value (scoped
+#   `loan`/`loan-mutable`, `dock type`, `unknown`/`dynamic`,
+#   unverifiable closure, aliased or post-move `mark sole` value,
+#   unresolved type, or recursion-depth failure) crossing a boundary.
+#
+# Allows safely:
+#
+# - Immutable primitive/value types (`number`, `integer`, `text`,
+#   `boolean`, `float`, `bytes`, `unit`) and deeply immutable `firm`
+#   forms with zero `mark shared` or `mark flex` fields.
+# - Synchronized concurrency primitives (`atomic`, `mutex`,
+#   `locked-value`, `rw-lock`, `channel`, `sender`, `receiver`,
+#   `bounded-channel`, `channel-pair`, `mailbox`, `semaphore`,
+#   `barrier`, `latch`, `stop-token`, `task-group`, `task-scope`,
+#   `lock-tracker`) and `frozen` wrappers.
+# - Linear `mark sole` values (`mark sole`, `once`, `linear`,
+#   `mult-one`) moved once across a thread boundary with zero
+#   aliasing and zero post-move parent use.
+#
+# Runs in O(N) linear time with O(N) fast-exit when no
+# concurrency boundary is present in the target file and fails
+# closed on recursion depth limits and unmodeled types.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name send-sync-text-contains
+  find index-of
+  find last-index-of
+  find starts-with
+  find substring
+
+load @fate/compiler/compile/node
+  find expression
+  find expression-span
+  find expression-type
+  find form-field
+  find form-variant
+  find statement
+  find statement-span
+  find type
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find marker
+  find severity
+  find span
+
+load @fate/compiler/parser/span-files
+  find file-of-span-or
+
+firm send-sync-maximum-depth, 128
+
+# Classification result for a type crossing a thread boundary.
+form send-classification
+  case safe-value
+  case safe-sole
+  case reject-shared-mutable
+    link reason, like text
+  case reject-non-send
+    link reason, like text
+
+# Lexical binding entry tracked in O(1) via scoped undo log.
+form send-binding
+  link scope-id, like number
+  link name, like text
+  link is-mutable, like boolean
+  link is-module-global, like boolean
+  link loop-depth, like number
+  link binding-type, like maybe type
+  link decl-span, like span
+
+# Undo record restoring an overwritten or newly bound lexical
+# entry.
+form binding-restore
+  link name, like text
+  link had-previous, like boolean
+  link previous, like maybe send-binding
+
+# Program-wide indexed type, global, and task metadata.
+form send-sync-index, mark shared
+  link file, like text
+  link shared-forms, like hash text, boolean
+  link sole-forms, like hash text, boolean
+  link mutable-field-forms, like hash text, boolean
+  link record-fields, like hash text, list(form-field)
+  link record-variants, like hash text, list(form-variant)
+  link record-type-params, like hash text, list(text)
+  link type-aliases, like hash text, type
+  link docked-types, like hash text, boolean
+  link known-forms, like hash text, boolean
+  link module-bindings, like hash text, send-binding
+  link top-level-tasks, like hash text, boolean
+  link task-global-hazards, like hash text, text
+  link val-cache, like hash text, send-classification
+  link sole-cache, like hash text, send-classification
+  link told, like hash text, boolean
+  link diagnostics, like list diagnostic
+
+# Per-function linear walk state with O(1) lexical binding
+# restore.
+form send-walk-state, mark shared
+  link index, like send-sync-index
+  link file-name, like text
+  link task-name, like text
+  link next-scope-id, like number
+  link loop-depth, like number
+  link walk-depth, like number
+  link bindings, like hash text, send-binding
+  link local-closures, like hash text, expression
+  link local-closure-lists, like hash text, list(expression)
+  link moved-sole, like hash number, span
+
+# Shared context passed through closure capture scanning.
+form closure-scan-context, mark shared
+  link state, like send-walk-state
+  link shadowed, like hash text, boolean
+  link boundary-label, like text
+  link boundary-sole-moves, like hash number, boolean
+  link depth, like number
+
+# Shared context passed through top-level task module-global
+# scanning.
+form global-hazard-context, mark shared
+  link program-index, like send-sync-index
+  link shadowed, like hash text, boolean
+  link depth, like number
+
+task unshadow-names, mark private
+  take shadowed, like hash text, boolean
+  take names, like list text
+
+  walk names
+    take item-name
+
+    shadowed.delete(item-name)
+
+# ---- Name and diagnostic helpers ----
+
+task strip-split-suffix, mark private
+  take raw-name, like text
+  like text
+
+  firm split-at, index-of(raw-name, '__in')
+
+  case is-above(split-at, 0)
+    back
+      substring
+        bind value, raw-name
+        bind start-index, 0
+        bind end-index, split-at
+
+  firm mangle-at, index-of(raw-name, '__')
+
+  case is-above(mangle-at, 0)
+    back
+      substring
+        bind value, raw-name
+        bind start-index, 0
+        bind end-index, mangle-at
+
+  back raw-name
+
+task send-word-in, mark private
+  take word, like text
+  take table, like text
+  like boolean
+
+  case
+    or
+      is-absent(word)
+      send-sync-text-contains(word, '|')
+
+    back false
+
+  back send-sync-text-contains(table, '|{word}|')
+
+task is-synchronized-primitive-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+
+  back
+    or
+      send-word-in(base, '|atomic|atomic-i64|atomic-integer|atomic-int64|')
+      send-word-in(base, '|mutex|locked-value|rw-lock|semaphore|barrier|latch|')
+      send-word-in(base, '|condition|condvar|lock-tracker|')
+      send-word-in(base, '|channel|sender|receiver|bounded-channel|channel-pair|mailbox|')
+      send-word-in(base, '|stop-token|task-group|task-scope|worker|handle|')
+
+task is-builtin-immutable-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+
+  back
+    or
+      send-word-in(base, '|number|integer|int|float|text|string|boolean|bool|bytes|unit|void|rune|')
+      send-word-in(base, '|u8|u16|u32|u64|i8|i16|i32|i64|f32|f64|size|')
+      send-word-in(base, '|maybe|result|pair|ordering|duration|date|plain-date|uuid|url|')
+
+task is-linear-carrier-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+  back send-word-in(base, '|once|linear|mult-one|')
+
+task is-loan-type-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+  back send-word-in(base, '|loan|loan-mutable|')
+
+task is-channel-receiver-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+
+  back
+    send-word-in(base, '|channel|sender|bounded-channel|mailbox|worker|')
+
+task is-spawner-receiver-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+
+  back
+    send-word-in base
+      '|worker|worker-pool|pool|thread-pool|task|task-group|task-scope|group|scope|executor|scheduler|'
+
+task is-thread-spawn-method, mark private
+  take method-name, like text
+  like boolean
+
+  back send-word-in(method-name, '|spawn|start|submit|run|gather|race|')
+
+task is-thread-send-method, mark private
+  take method-name, like text
+  like boolean
+
+  back send-word-in(method-name, '|send|try-send|send-result|post|')
+
+task is-direct-spawn-callee, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+
+  case starts-with(base, 'parallel-')
+    back true
+
+  back
+    send-word-in base
+      '|spawn|group-spawn|start-worker|spawn-worker|worker-spawn|worker-start|gather|race|'
+
+task is-direct-send-callee, mark private
+  take raw-name, like text
+  like boolean
+
+  firm base, strip-split-suffix(raw-name)
+  back send-word-in(base, '|worker-send|send-to-starter|')
+
+task lowered-owner-of, mark private
+  take callee-name, like text
+  like text
+
+  firm base, strip-split-suffix(callee-name)
+  firm sep, last-index-of(base, '_')
+
+  case is-maximum(sep, 0)
+    back ''
+
+  back
+    substring
+      bind value, base
+      bind start-index, 0
+      bind end-index, sep
+
+task lowered-method-of, mark private
+  take callee-name, like text
+  like text
+
+  firm base, strip-split-suffix(callee-name)
+  firm sep, last-index-of(base, '_')
+
+  case is-maximum(sep, 0)
+    back ''
+
+  back
+    substring
+      bind value, base
+      bind start-index, add(sep, 1)
+
+task is-collection-mutator-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    send-word-in method-name
+      '|push|pop|shift|unshift|splice|sort|reverse|fill|set|delete|remove|clear|'
+
+task is-stdlib-internal-file, mark private
+  take location, like span
+  take target-file, like text
+  like boolean
+
+  sift location.file
+    case none
+      back false
+
+    case some
+      take path
+
+      case is-same(path, target-file)
+        back false
+
+      back
+        or
+          send-sync-text-contains(path, '/deck/base/code/')
+          send-sync-text-contains(path, '\\deck\\base\\code\\')
+          send-sync-text-contains(path, '/@fate/base/')
+
+task is-target-statement, mark private
+  take node, like statement
+  take target-file, like text
+  like boolean
+
+  sift node
+    case function
+      take stub, name is-stub
+
+      case is-same(is-stub, true)
+        back false
+
+    # miss-safe: only stub functions are skipped before checking
+    # file ownership
+    miss firm non-stub-node, 0
+
+  firm location, statement-span(node)
+
+  sift location.file
+    case none
+      back true
+
+    case some
+      take written
+
+      case is-absent(target-file)
+        back true
+
+      back is-same(written, target-file)
+
+task emit-send-diagnostic, mark private
+  take index, like send-sync-index
+  take file-name, like text
+  take diagnostic-code, like number
+  take diagnostic-name, like text
+  take message, like text
+  take location, like span
+  take hint, like text
+  take extra-marker, like maybe marker
+
+  firm resolved-file, file-of-span-or(location, file-name)
+
+  firm key
+    '{resolved-file}:{location.start.line}:{location.start.column}:{diagnostic-name}:{message}'
+
+  case index.told.has(key)
+    back
+
+  index.told.set(key, true)
+
+  flex markers, like list marker
+    make list
+
+  markers.push
+    make marker
+      bind span, location
+
+  sift extra-marker
+    case some
+      take related
+      markers.push(related)
+    case none
+      firm no-related, 0
+
+  index.diagnostics.push
+    make diagnostic
+      bind code, diagnostic-code
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message
+      bind file, resolved-file
+      bind span, location
+      bind markers
+      bind hint
+      bind severity, make severity.error
+      bind fixes, make none
+
+# ---- Literal fallback type & root extraction ----
+
+task expression-root, mark private
+  take node, like expression
+  take depth, like number
+  like text
+
+  case is-above(depth, send-sync-maximum-depth)
+    back ''
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case variable
+      back name
+    case member
+      back expression-root(target, next-depth)
+
+    # miss-safe: only variables and member projections have a
+    # root name
+    miss back ''
+
+task fallback-expression-type, mark private
+  take node, like expression
+  like maybe type
+
+  firm inferred, expression-type(node)
+
+  sift inferred
+    case some
+      back inferred
+
+    case none
+      sift node
+        case integer
+          back make some, make type.number
+        case float
+          back make some, make type.float
+        case boolean
+          back make some, make type.boolean
+        case string
+          back make some, make type.string
+        case template
+          back make some, make type.string
+        case unit
+          back make some, make type.unit
+        case null
+          back make some, make type.unknown
+
+        case array
+          back
+            make some
+              make type.array
+                bind element, make type.unknown
+
+        case map
+          back
+            make some
+              make type.map
+                bind key, make type.unknown
+                bind value, make type.unknown
+
+        case record
+          take name, name record-name
+
+          back
+            make some
+              make type.named
+                bind name, record-name
+
+        case closure
+          back
+            make some
+              make type.function
+                bind params, make list
+                bind result, make type.unit
+
+        # miss-safe: compound non-literal expressions rely on
+        # inferred types
+        miss back make none
+
+task resolve-binding-type, mark private
+  take declared, like maybe type
+  take init-node, like expression
+  like maybe type
+
+  sift declared
+    case some
+      back declared
+    case none
+      back fallback-expression-type(init-node)
+
+task named-of-maybe-type, mark private
+  take given, like maybe type
+  like text
+
+  sift given
+    case none
+      back ''
+
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name named-text
+          back strip-split-suffix(named-text)
+        case array
+          back 'list'
+        case map
+          back 'hash'
+
+        # miss-safe: primitive and non-form types have no named
+        # form identifier
+        miss back ''
+
+# ---- Cycle-safe, fail-closed Send/Sync type classifier ----
+
+task classify-type-inner
+  mark private
+  # roam-reason: walks recursive form definitions bounded by
+  # visited set and send-sync-maximum-depth
+  mark roam
+  take index, like send-sync-index
+  take given, like type
+  take inside-sole, like boolean
+  take visited, like hash text, boolean
+  take substitution, like hash text, type
+  take depth, like number
+  like send-classification
+
+  case is-above(depth, send-sync-maximum-depth)
+    back
+      make send-classification.reject-non-send
+        bind reason, 'type nesting exceeded Send/Sync verification depth limit'
+
+  firm next-depth, add(depth, 1)
+
+  sift given
+    case number
+      back make send-classification.safe-value
+    case float
+      back make send-classification.safe-value
+    case boolean
+      back make send-classification.safe-value
+    case string
+      back make send-classification.safe-value
+    case unit
+      back make send-classification.safe-value
+    case bytes
+      back make send-classification.safe-value
+    case error
+      back make send-classification.safe-value
+
+    case unknown
+      back
+        make send-classification.reject-non-send
+          bind reason, 'gradual `unknown` value is not proven Send/Sync'
+
+    case dynamic
+      back
+        make send-classification.reject-non-send
+          bind reason, '`dynamic` host value is not proven Send/Sync'
+
+    case function
+      back
+        make send-classification.reject-non-send
+          bind reason, 'closure or task value may capture non-Send state'
+
+    case variable
+      back
+        make send-classification.reject-non-send
+          bind reason, 'unconstrained generic type variable is not proven Send'
+
+    case array
+      take element, name element-type
+
+      case not(inside-sole)
+        back
+          make send-classification.reject-shared-mutable
+            bind reason
+              'mutable `list` container is not thread-safe unless moved inside a `mark sole` form or wrapped in a synchronized primitive'
+
+      firm element-check
+        classify-type-inner
+          bind index
+          bind given, element-type
+          bind inside-sole, true
+          bind visited
+          bind substitution
+          bind depth, next-depth
+
+      sift element-check
+        case safe-value
+          back make send-classification.safe-sole
+        case safe-sole
+          back make send-classification.safe-sole
+        case reject-shared-mutable
+          back element-check
+        case reject-non-send
+          back element-check
+
+    case map
+      take key, name key-type
+      take value, name value-type
+
+      case not(inside-sole)
+        back
+          make send-classification.reject-shared-mutable
+            bind reason
+              'mutable `hash` container is not thread-safe unless moved inside a `mark sole` form or wrapped in a synchronized primitive'
+
+      firm key-check
+        classify-type-inner
+          bind index
+          bind given, key-type
+          bind inside-sole, true
+          bind visited
+          bind substitution
+          bind depth, next-depth
+
+      sift key-check
+        case reject-shared-mutable
+          back key-check
+        case reject-non-send
+          back key-check
+        case safe-value
+          firm key-ok, 0
+        case safe-sole
+          firm key-sole-ok, 0
+
+      firm value-check
+        classify-type-inner
+          bind index
+          bind given, value-type
+          bind inside-sole, true
+          bind visited
+          bind substitution
+          bind depth, next-depth
+
+      sift value-check
+        case safe-value
+          back make send-classification.safe-sole
+        case safe-sole
+          back make send-classification.safe-sole
+        case reject-shared-mutable
+          back value-check
+        case reject-non-send
+          back value-check
+
+    case named
+      take name, name named-text
+      take args, name type-args
+
+      case
+        and
+          is-same(type-args.length, 0)
+          substitution.has(named-text)
+
+        flex empty-substitution, like hash text, type
+          make hash
+
+        back
+          classify-type-inner
+            bind index
+            bind given, substitution.get(named-text)
+            bind inside-sole
+            bind visited
+            bind substitution, empty-substitution
+            bind depth, next-depth
+
+      firm base, strip-split-suffix(named-text)
+
+      # Follow transparent type aliases before classification.
+      case index.type-aliases.has(named-text)
+        back
+          classify-type-inner
+            bind index
+            bind given, index.type-aliases.get(named-text)
+            bind inside-sole
+            bind visited
+            bind substitution
+            bind depth, next-depth
+
+      case index.type-aliases.has(base)
+        back
+          classify-type-inner
+            bind index
+            bind given, index.type-aliases.get(base)
+            bind inside-sole
+            bind visited
+            bind substitution
+            bind depth, next-depth
+
+      # Synchronized concurrency primitives are always Send/Sync
+      # handles unless directly wrapping a scoped borrow.
+      case is-synchronized-primitive-name(named-text)
+        walk type-args
+          take arg-type
+
+          firm arg-base, named-of-maybe-type make some, arg-type
+
+          case is-loan-type-name(arg-base)
+            back
+              make send-classification.reject-non-send
+                bind reason
+                  'synchronized primitive "{base}" cannot carry scoped borrow "{arg-base}" across threads'
+
+        back make send-classification.safe-value
+
+      # Explicit `frozen` immutable wrapper allows deeply
+      # immutable inner types without `mark shared` / `loan` /
+      # `dock type`.
+      case is-same(base, 'frozen')
+        walk type-args
+          take frozen-inner
+
+          firm frozen-check
+            classify-type-inner
+              bind index
+              bind given, frozen-inner
+              bind inside-sole, true
+              bind visited
+              bind substitution
+              bind depth, next-depth
+
+          sift frozen-check
+            case reject-shared-mutable
+              back frozen-check
+            case reject-non-send
+              back frozen-check
+            case safe-value
+              firm frozen-val-ok, 0
+            case safe-sole
+              firm frozen-sole-ok, 0
+
+        back make send-classification.safe-value
+
+      # Scoped borrows can never cross thread boundaries.
+      case is-loan-type-name(base)
+        back
+          make send-classification.reject-non-send
+            bind reason
+              'scoped borrow `{base}` cannot outlive its lexical region across a thread boundary'
+
+      # Linear carriers (`once`, `linear`, `mult-one`) cross as
+      # single-move `mark sole` payloads if their payload is
+      # Send.
+      case
+        and
+          is-linear-carrier-name(base)
+          is-above(type-args.length, 0)
+
+        walk type-args
+          take linear-inner
+
+          firm linear-check
+            classify-type-inner
+              bind index
+              bind given, linear-inner
+              bind inside-sole, true
+              bind visited
+              bind substitution
+              bind depth, next-depth
+
+          sift linear-check
+            case reject-shared-mutable
+              back linear-check
+            case reject-non-send
+              back linear-check
+            case safe-value
+              firm linear-val-ok, 0
+            case safe-sole
+              firm linear-sole-ok, 0
+
+        back make send-classification.safe-sole
+
+      # Mutable `list` / `hash` containers are refused unless
+      # uniquely owned inside a single-move `mark sole` wrapper.
+      case or(is-same(base, 'list'), is-same(base, 'hash'))
+        case not(inside-sole)
+          back
+            make send-classification.reject-shared-mutable
+              bind reason
+                'mutable `{base}` container cannot be shared across threads without `mark sole` ownership transfer or a synchronized wrapper'
+
+        walk type-args
+          take container-arg
+
+          firm arg-check
+            classify-type-inner
+              bind index
+              bind given, container-arg
+              bind inside-sole, true
+              bind visited
+              bind substitution
+              bind depth, next-depth
+
+          sift arg-check
+            case reject-shared-mutable
+              back arg-check
+            case reject-non-send
+              back arg-check
+            case safe-value
+              firm container-arg-val, 0
+            case safe-sole
+              firm container-arg-sole, 0
+
+        back make send-classification.safe-sole
+
+      # `mark shared` records and forms with `mark flex` mutable
+      # fields are rejected even inside `mark sole` wrappers.
+      case
+        or
+          index.shared-forms.has(named-text)
+          index.shared-forms.has(base)
+
+        back
+          make send-classification.reject-shared-mutable
+            bind reason
+              '`{base}` is declared `mark shared` and holds unsynchronized shared mutable state'
+
+      case
+        or
+          index.mutable-field-forms.has(named-text)
+          index.mutable-field-forms.has(base)
+
+        back
+          make send-classification.reject-shared-mutable
+            bind reason
+              '`{base}` declares mutable `mark flex` field(s) without thread synchronization'
+
+      case
+        or
+          index.docked-types.has(named-text)
+          index.docked-types.has(base)
+
+        back
+          make send-classification.reject-non-send
+            bind reason
+              '`{base}` is an opaque `dock type` host handle not proven Send/Sync'
+
+      firm is-self-sole
+        or
+          index.sole-forms.has(named-text)
+          index.sole-forms.has(base)
+
+      firm next-sole, or(inside-sole, is-self-sole)
+
+      # Fast-path memoized closed non-parameterized form lookup.
+      case is-same(type-args.length, 0)
+        case
+          and
+            not(next-sole)
+            index.val-cache.has(named-text)
+
+          back index.val-cache.get(named-text)
+
+        case and(next-sole, index.sole-cache.has(named-text))
+          back index.sole-cache.get(named-text)
+
+      flex visit-key, 'val:{named-text}'
+
+      case next-sole
+        save visit-key, 'sole:{named-text}'
+
+      case visited.has(visit-key)
+        fork
+          case next-sole
+            back make send-classification.safe-sole
+          miss back make send-classification.safe-value
+
+      visited.set(visit-key, true)
+
+      flex saw-sole, next-sole
+
+      walk type-args
+        take arg-type
+
+        firm arg-check
+          classify-type-inner
+            bind index
+            bind given, arg-type
+            bind inside-sole, next-sole
+            bind visited
+            bind substitution
+            bind depth, next-depth
+
+        sift arg-check
+          case reject-shared-mutable
+            back arg-check
+          case reject-non-send
+            back arg-check
+          case safe-sole
+            save saw-sole, true
+          case safe-value
+            firm arg-val-ok, 0
+
+      flex form-substitution, like hash text, type
+        make hash
+
+      flex params-key, ''
+
+      case index.record-type-params.has(named-text)
+        save params-key, named-text
+
+      case
+        and
+          is-absent(params-key)
+          index.record-type-params.has(base)
+
+        save params-key, base
+
+      case is-present(params-key)
+        firm declared-params, index.record-type-params.get(params-key)
+        flex param-cursor, 0
+
+        walk case
+          and
+            is-below(param-cursor, declared-params.length)
+            is-below(param-cursor, type-args.length)
+
+          firm param-name, declared-params.get(param-cursor)
+          flex resolved-arg, type-args.get(param-cursor)
+
+          sift resolved-arg
+            case named
+              take name, name arg-named
+              take args, name arg-inner
+
+              case
+                and
+                  is-same(arg-inner.length, 0)
+                  substitution.has(arg-named)
+
+                save resolved-arg, substitution.get(arg-named)
+
+            # miss-safe: non-named type arguments are already
+            # concrete types
+            miss firm concrete-type-arg, 0
+
+          form-substitution.set(param-name, resolved-arg)
+
+          save param-cursor, add(param-cursor, 1)
+
+      flex fields-key, ''
+
+      case index.record-fields.has(named-text)
+        save fields-key, named-text
+
+      case
+        and
+          is-absent(fields-key)
+          index.record-fields.has(base)
+
+        save fields-key, base
+
+      case is-present(fields-key)
+        walk index.record-fields.get(fields-key)
+          take field
+
+          case field.ghost
+            turn next
+
+          firm field-check
+            classify-type-inner
+              bind index
+              bind given, field.type
+              bind inside-sole, next-sole
+              bind visited
+              bind substitution, form-substitution
+              bind depth, next-depth
+
+          sift field-check
+            case reject-shared-mutable
+              take reason, name field-reason
+
+              back
+                make send-classification.reject-shared-mutable
+                  bind reason, 'field `{field.name}` of `{base}` holds {field-reason}'
+
+            case reject-non-send
+              take reason, name field-reason
+
+              back
+                make send-classification.reject-non-send
+                  bind reason, 'field `{field.name}` of `{base}` holds {field-reason}'
+
+            case safe-sole
+              save saw-sole, true
+            case safe-value
+              firm field-val-ok, 0
+
+      flex variants-key, ''
+
+      case index.record-variants.has(named-text)
+        save variants-key, named-text
+
+      case
+        and
+          is-absent(variants-key)
+          index.record-variants.has(base)
+
+        save variants-key, base
+
+      case is-present(variants-key)
+        walk index.record-variants.get(variants-key)
+          take variant
+
+          walk variant.fields
+            take variant-field
+
+            case variant-field.ghost
+              turn next
+
+            firm variant-check
+              classify-type-inner
+                bind index
+                bind given, variant-field.type
+                bind inside-sole, next-sole
+                bind visited
+                bind substitution, form-substitution
+                bind depth, next-depth
+
+            sift variant-check
+              case reject-shared-mutable
+                take reason, name variant-reason
+
+                back
+                  make send-classification.reject-shared-mutable
+                    bind reason
+                      'case `{variant.name}` field `{variant-field.name}` of `{base}` holds {variant-reason}'
+
+              case reject-non-send
+                take reason, name variant-reason
+
+                back
+                  make send-classification.reject-non-send
+                    bind reason
+                      'case `{variant.name}` field `{variant-field.name}` of `{base}` holds {variant-reason}'
+
+              case safe-sole
+                save saw-sole, true
+              case safe-value
+                firm variant-val-ok, 0
+
+      # Fail closed on completely unknown/unregistered named
+      # types.
+      firm is-recognized
+        or
+          is-builtin-immutable-name(named-text)
+          index.known-forms.has(named-text)
+          index.known-forms.has(base)
+
+      case not(is-recognized)
+        back
+          make send-classification.reject-non-send
+            bind reason
+              'unrecognized or unconstrained type `{base}` is not proven Send/Sync'
+
+      flex result-class, make send-classification.safe-value
+
+      case saw-sole
+        save result-class, make send-classification.safe-sole
+
+      case is-same(type-args.length, 0)
+        fork
+          case next-sole
+            index.sole-cache.set(named-text, result-class)
+          miss
+            index.val-cache.set(named-text, result-class)
+
+      back result-class
+
+task classify-maybe-type, mark private
+  take index, like send-sync-index
+  take given, like maybe type
+  like send-classification
+
+  sift given
+    case none
+      back
+        make send-classification.reject-non-send
+          bind reason, 'value has an unsettled type not proven Send/Sync'
+
+    case some
+      take known
+
+      flex visited, like hash text, boolean
+        make hash
+
+      flex empty-substitution, like hash text, type
+        make hash
+
+      back
+        classify-type-inner
+          bind index
+          bind given, known
+          bind inside-sole, false
+          bind visited
+          bind substitution, empty-substitution
+          bind depth, 0
+
+# ---- Scoped O(1) lexical binding helpers ----
+
+task bind-local, mark private
+  take state, like send-walk-state
+  take restores, like list binding-restore
+  take name, like text
+  take is-mutable, like boolean
+  take binding-type, like maybe type
+  take decl-span, like span
+
+  flex had-previous, false
+
+  flex previous, like maybe send-binding
+    make none
+
+  case state.bindings.has(name)
+    save had-previous, true
+    save previous, make some, state.bindings.get(name)
+
+  restores.push
+    make binding-restore
+      bind name
+      bind had-previous
+      bind previous
+
+  firm next-id, state.next-scope-id
+  save state.next-scope-id, add(next-id, 1)
+
+  state.bindings.set name
+    make send-binding
+      bind scope-id, next-id
+      bind name
+      bind is-mutable
+      bind is-module-global, false
+      bind loop-depth, state.loop-depth
+      bind binding-type
+      bind decl-span
+
+task restore-bindings, mark private
+  take state, like send-walk-state
+  take restores, like list binding-restore
+
+  flex cursor, subtract(restores.length, 1)
+
+  walk case, is-minimum(cursor, 0)
+    firm entry, restores.get(cursor)
+
+    fork
+      case entry.had-previous
+        sift entry.previous
+          case some
+            take prior
+            state.bindings.set(entry.name, prior)
+          case none
+            state.bindings.delete(entry.name)
+      miss
+        state.bindings.delete(entry.name)
+
+    save cursor, subtract(cursor, 1)
+
+task clone-moved-sole, mark private
+  take source, like hash number, span
+  like hash number, span
+
+  flex copy, like hash number, span
+    make hash
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get(key))
+
+  back copy
+
+task merge-moved-sole, mark private
+  take target, like hash number, span
+  take incoming, like hash number, span
+
+  walk incoming.keys()
+    take key
+
+    case not(target.has(key))
+      target.set(key, incoming.get(key))
+
+# ---- Checking captures inside a thread/worker closure ----
+
+task check-captured-binding, mark private
+  take state, like send-walk-state
+  take binding, like send-binding
+  take capture-span, like span
+  take boundary-label, like text
+  take boundary-sole-moves, like hash number, boolean
+  take is-mutation, like boolean
+
+  firm classified, classify-maybe-type(state.index, binding.binding-type)
+
+  # Direct or transitive `mark shared`, `mark flex` fields, or
+  # mutable un-owned `list`/`hash` containers are rejected as
+  # shared-mutable cross-thread hazards.
+  sift classified
+    case reject-shared-mutable
+      take reason, name shared-reason
+
+      emit-send-diagnostic
+        bind index, state.index
+        bind file-name, state.file-name
+        bind diagnostic-code, 9302
+        bind diagnostic-name, 'concurrency/shared-mutable-cross-thread'
+        bind message
+          '{boundary-label} cannot capture shared mutable binding "{binding.name}" across a thread boundary ({shared-reason})'
+        bind location, capture-span
+        bind hint
+          'pass immutable `firm` values, synchronize access via `mutex`/`atomic`/`channel`, or move a `mark sole` value once'
+        bind extra-marker
+          make some
+            make marker
+              bind span, binding.decl-span
+              bind label, 'binding "{binding.name}" declared here'
+
+      back
+
+    case reject-non-send
+      take reason, name non-send-reason
+
+      emit-send-diagnostic
+        bind index, state.index
+        bind file-name, state.file-name
+        bind diagnostic-code, 9303
+        bind diagnostic-name, 'concurrency/non-send-capture'
+        bind message
+          '{boundary-label} cannot capture non-Send binding "{binding.name}" across a thread boundary ({non-send-reason})'
+        bind location, capture-span
+        bind hint
+          'capture deeply immutable `firm` data, synchronized primitives (`atomic`, `mutex`, `channel`), or a single-move `mark sole` value'
+        bind extra-marker
+          make some
+            make marker
+              bind span, binding.decl-span
+              bind label, 'binding "{binding.name}" declared here'
+
+      back
+
+    case safe-value
+      case or(binding.is-mutable, is-mutation)
+        emit-send-diagnostic
+          bind index, state.index
+          bind file-name, state.file-name
+          bind diagnostic-code, 9301
+          bind diagnostic-name, 'concurrency/mutable-flex-capture'
+          bind message
+            '{boundary-label} captures mutable `flex` binding "{binding.name}" by reference across a thread boundary'
+          bind location, capture-span
+          bind hint
+            'replace `flex` with an immutable `firm` binding, or synchronize mutations through `atomic`, `mutex`, or `channel`'
+          bind extra-marker
+            make some
+              make marker
+                bind span, binding.decl-span
+                bind label, 'mutable `flex` binding "{binding.name}" declared here'
+
+    case safe-sole
+      case binding.is-mutable
+        emit-send-diagnostic
+          bind index, state.index
+          bind file-name, state.file-name
+          bind diagnostic-code, 9301
+          bind diagnostic-name, 'concurrency/mutable-flex-capture'
+          bind message
+            '{boundary-label} captures mutable `flex` binding "{binding.name}" across a thread boundary'
+          bind location, capture-span
+          bind hint
+            'bind the linear `mark sole` value with `firm` so ownership transfers cleanly once'
+          bind extra-marker
+            make some
+              make marker
+                bind span, binding.decl-span
+                bind label, 'mutable `flex` binding "{binding.name}" declared here'
+
+        back
+
+      # Moving an outer `mark sole` value inside a loop can
+      # alias it across iterations.
+      case is-above(state.loop-depth, binding.loop-depth)
+        emit-send-diagnostic
+          bind index, state.index
+          bind file-name, state.file-name
+          bind diagnostic-code, 9303
+          bind diagnostic-name, 'concurrency/non-send-capture'
+          bind message
+            '{boundary-label} moves outer `mark sole` binding "{binding.name}" inside a loop, which may alias it across iterations'
+          bind location, capture-span
+          bind hint
+            'construct a fresh `mark sole` value inside each loop iteration before spawning'
+          bind extra-marker
+            make some
+              make marker
+                bind span, binding.decl-span
+                bind label
+                  'outer `mark sole` binding "{binding.name}" declared outside loop'
+
+        back
+
+      # Moving a module-level `mark sole` binding into a worker
+      # is unsafe.
+      case binding.is-module-global
+        emit-send-diagnostic
+          bind index, state.index
+          bind file-name, state.file-name
+          bind diagnostic-code, 9303
+          bind diagnostic-name, 'concurrency/non-send-capture'
+          bind message
+            '{boundary-label} cannot move module-level `mark sole` binding "{binding.name}" across a thread boundary'
+          bind location, capture-span
+          bind hint
+            'construct and move a local `firm` `mark sole` value instead of a module global'
+          bind extra-marker
+            make some
+              make marker
+                bind span, binding.decl-span
+                bind label, 'module binding "{binding.name}" declared here'
+
+        back
+
+      # Multiple references inside the SAME worker closure share
+      # one move.
+      case boundary-sole-moves.has(binding.scope-id)
+        back
+
+      # Already moved by a prior thread/worker spawn or send ->
+      # aliased!
+      case state.moved-sole.has(binding.scope-id)
+        firm prior-span, state.moved-sole.get(binding.scope-id)
+
+        emit-send-diagnostic
+          bind index, state.index
+          bind file-name, state.file-name
+          bind diagnostic-code, 9303
+          bind diagnostic-name, 'concurrency/non-send-capture'
+          bind message
+            '{boundary-label} aliases `mark sole` binding "{binding.name}" across multiple thread boundaries'
+          bind location, capture-span
+          bind hint
+            'move each `mark sole` value into at most one worker or thread boundary'
+          bind extra-marker
+            make some
+              make marker
+                bind span, prior-span
+                bind label, 'first moved across a thread boundary here'
+
+        back
+
+      boundary-sole-moves.set(binding.scope-id, true)
+      state.moved-sole.set(binding.scope-id, capture-span)
+
+task scan-closure-expression
+  mark private
+  # roam-reason: walks finite closure expression AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take context, like closure-scan-context
+  take node, like expression
+
+  case is-above(context.depth, send-sync-maximum-depth)
+    emit-send-diagnostic
+      bind index, context.state.index
+      bind file-name, context.state.file-name
+      bind diagnostic-code, 9303
+      bind diagnostic-name, 'concurrency/non-send-capture'
+      bind message
+        '{context.boundary-label} exceeded Send/Sync closure capture depth limit and was rejected fail-closed'
+      bind location, expression-span(node)
+      bind hint
+        'flatten deeply nested expressions inside concurrent closures'
+      bind extra-marker, make none
+
+    back
+
+  save context.depth, add(context.depth, 1)
+
+  sift node
+    case integer
+      firm skip-integer, 0
+    case float
+      firm skip-float, 0
+    case boolean
+      firm skip-boolean, 0
+    case string
+      firm skip-string, 0
+    case unit
+      firm skip-unit, 0
+    case null
+      firm skip-null, 0
+
+    case hole
+      emit-send-diagnostic
+        bind index, context.state.index
+        bind file-name, context.state.file-name
+        bind diagnostic-code, 9303
+        bind diagnostic-name, 'concurrency/non-send-capture'
+        bind message
+          '{context.boundary-label} contains unresolved hole "{name}" that cannot be verified Send/Sync'
+        bind location, span
+        bind hint, 'resolve the hole before crossing a thread boundary'
+        bind extra-marker, make none
+
+    case variable
+      case not(context.shadowed.has(name))
+        fork
+          case context.state.bindings.has(name)
+            check-captured-binding
+              bind state, context.state
+              bind binding, context.state.bindings.get(name)
+              bind capture-span, span
+              bind boundary-label, context.boundary-label
+              bind boundary-sole-moves, context.boundary-sole-moves
+              bind is-mutation, false
+          case context.state.index.module-bindings.has(name)
+            check-captured-binding
+              bind state, context.state
+              bind binding, context.state.index.module-bindings.get(name)
+              bind capture-span, span
+              bind boundary-label, context.boundary-label
+              bind boundary-sole-moves, context.boundary-sole-moves
+              bind is-mutation, false
+          miss
+            firm not-captured-binding, 0
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take part-expression
+            scan-closure-expression(context, part-expression)
+          case chunk
+            firm skip-chunk, 0
+
+    case binary
+      scan-closure-expression(context, left)
+      scan-closure-expression(context, right)
+    case unary
+      scan-closure-expression(context, operand)
+
+    case member
+      scan-closure-expression(context, target)
+
+      sift index
+        case some
+          take index-expression
+          scan-closure-expression(context, index-expression)
+        case none
+          firm skip-member-index, 0
+
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case
+            and
+              not(context.shadowed.has(callee-name))
+              context.state.index.task-global-hazards.has(callee-name)
+
+            firm hazard, context.state.index.task-global-hazards.get(callee-name)
+
+            emit-send-diagnostic
+              bind index, context.state.index
+              bind file-name, context.state.file-name
+              bind diagnostic-code, 9302
+              bind diagnostic-name, 'concurrency/shared-mutable-cross-thread'
+              bind message
+                '{context.boundary-label} calls "{callee-name}", which accesses non-thread-safe module state ({hazard})'
+              bind location, span
+              bind hint
+                'keep mutable state local or protect shared globals with `atomic`, `mutex`, or `channel`'
+              bind extra-marker, make none
+
+        case member
+          take target, name receiver
+          take name, name method-name
+
+          case is-collection-mutator-method(method-name)
+            firm root, expression-root(receiver, 0)
+
+            case
+              and
+                is-present(root)
+                not(context.shadowed.has(root))
+
+              case context.state.bindings.has(root)
+                check-captured-binding
+                  bind state, context.state
+                  bind binding, context.state.bindings.get(root)
+                  bind capture-span, span
+                  bind boundary-label, context.boundary-label
+                  bind boundary-sole-moves, context.boundary-sole-moves
+                  bind is-mutation, true
+
+        # miss-safe: non-variable/non-member callees are walked
+        # recursively below
+        miss firm other-callee-shape, 0
+
+      scan-closure-expression(context, callee)
+
+      walk args
+        take argument-expression
+
+        scan-closure-expression(context, argument-expression)
+
+      sift lace-into
+        case some
+          take writer-expression
+          scan-closure-expression(context, writer-expression)
+        case none
+          firm skip-lace-into, 0
+
+    case array
+      walk items
+        take item-expression
+
+        scan-closure-expression(context, item-expression)
+
+    case map
+      walk entries
+        take entry
+
+        scan-closure-expression(context, entry.key)
+        scan-closure-expression(context, entry.value)
+
+    case record
+      walk fields
+        take field
+
+        scan-closure-expression(context, field.value)
+
+      walk positional
+        take item-expression
+
+        scan-closure-expression(context, item-expression)
+
+      sift base
+        case some
+          take base-expression
+          scan-closure-expression(context, base-expression)
+        case none
+          firm skip-record-base, 0
+
+    case await
+      scan-closure-expression(context, expr)
+
+    case conditional
+      walk branches
+        take branch
+
+        scan-closure-expression(context, branch.cond)
+        scan-closure-expression(context, branch.value)
+
+      sift otherwise
+        case some
+          take fallback-expression
+          scan-closure-expression(context, fallback-expression)
+        case none
+          firm skip-conditional-else, 0
+
+    case closure
+      flex added-shadows, like list text
+        make list
+
+      walk params
+        take parameter
+
+        case not(context.shadowed.has(parameter.name))
+          context.shadowed.set(parameter.name, true)
+          added-shadows.push(parameter.name)
+
+      scan-closure-statements(context, body)
+      unshadow-names(context.shadowed, added-shadows)
+
+  save context.depth, subtract(context.depth, 1)
+
+task scan-closure-statements
+  mark private
+  # roam-reason: walks finite closure statement AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take context, like closure-scan-context
+  take statements, like list statement
+
+  case is-above(context.depth, send-sync-maximum-depth)
+    case is-above(statements.length, 0)
+      emit-send-diagnostic
+        bind index, context.state.index
+        bind file-name, context.state.file-name
+        bind diagnostic-code, 9303
+        bind diagnostic-name, 'concurrency/non-send-capture'
+        bind message
+          '{context.boundary-label} exceeded Send/Sync statement depth limit and was rejected fail-closed'
+        bind location, statement-span(statements.get(0))
+        bind hint, 'flatten deeply nested blocks inside concurrent closures'
+        bind extra-marker, make none
+
+    back
+
+  save context.depth, add(context.depth, 1)
+
+  flex local-shadows, like list text
+    make list
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        scan-closure-expression(context, init)
+
+        case not(context.shadowed.has(name))
+          context.shadowed.set(name, true)
+          local-shadows.push(name)
+
+      case assign
+        firm root, expression-root(target, 0)
+
+        case
+          and
+            is-present(root)
+            not(context.shadowed.has(root))
+
+          fork
+            case context.state.bindings.has(root)
+              check-captured-binding
+                bind state, context.state
+                bind binding, context.state.bindings.get(root)
+                bind capture-span, span
+                bind boundary-label, context.boundary-label
+                bind boundary-sole-moves, context.boundary-sole-moves
+                bind is-mutation, true
+            case context.state.index.module-bindings.has(root)
+              check-captured-binding
+                bind state, context.state
+                bind binding, context.state.index.module-bindings.get(root)
+                bind capture-span, span
+                bind boundary-label, context.boundary-label
+                bind boundary-sole-moves, context.boundary-sole-moves
+                bind is-mutation, true
+            miss
+              firm skip-assign-root, 0
+
+        scan-closure-expression(context, target)
+        scan-closure-expression(context, value)
+
+      case expression
+        scan-closure-expression(context, expr)
+
+      case if
+        walk branches
+          take branch
+
+          scan-closure-expression(context, branch.cond)
+          scan-closure-statements(context, branch.body)
+
+        sift otherwise
+          case some
+            take else-body
+            scan-closure-statements(context, else-body)
+          case none
+            firm skip-if-else, 0
+
+      case while
+        scan-closure-expression(context, cond)
+        scan-closure-statements(context, body)
+
+      case for-each
+        scan-closure-expression(context, iterable)
+
+        flex loop-added, like list text
+          make list
+
+        case not(context.shadowed.has(item))
+          context.shadowed.set(item, true)
+          loop-added.push(item)
+
+        case
+          and
+            is-present(index)
+            not(context.shadowed.has(index))
+
+          context.shadowed.set(index, true)
+          loop-added.push(index)
+
+        scan-closure-statements(context, body)
+        unshadow-names(context.shadowed, loop-added)
+
+      case match
+        scan-closure-expression(context, subject)
+
+        walk cases
+          take arm
+
+          flex arm-added, like list text
+            make list
+
+          walk arm.binds
+            take bound
+
+            case not(context.shadowed.has(bound))
+              context.shadowed.set(bound, true)
+              arm-added.push(bound)
+
+          sift arm.guard
+            case some
+              take guard-expression
+              scan-closure-expression(context, guard-expression)
+            case none
+              firm skip-arm-guard, 0
+
+          scan-closure-statements(context, arm.body)
+          unshadow-names(context.shadowed, arm-added)
+
+        sift otherwise
+          case some
+            take miss-body
+            scan-closure-statements(context, miss-body)
+          case none
+            firm skip-match-else, 0
+
+      case guard
+        scan-closure-statements(context, body)
+
+        walk catches
+          take clause
+
+          flex catch-added, like list text
+            make list
+
+          case
+            and
+              is-present(clause.name)
+              not(context.shadowed.has(clause.name))
+
+            context.shadowed.set(clause.name, true)
+            catch-added.push(clause.name)
+
+          scan-closure-statements(context, clause.body)
+          unshadow-names(context.shadowed, catch-added)
+
+        sift finally
+          case some
+            take finally-body
+            scan-closure-statements(context, finally-body)
+          case none
+            firm skip-guard-finally, 0
+
+      case return
+        sift value
+          case some
+            take return-expression
+            scan-closure-expression(context, return-expression)
+          case none
+            firm skip-return-none, 0
+
+      case throw
+        scan-closure-expression(context, value)
+
+      case function
+        case not(context.shadowed.has(name))
+          context.shadowed.set(name, true)
+          local-shadows.push(name)
+
+        flex nested-added, like list text
+          make list
+
+        walk params
+          take parameter
+
+          case not(context.shadowed.has(parameter.name))
+            context.shadowed.set(parameter.name, true)
+            nested-added.push(parameter.name)
+
+        scan-closure-statements(context, body)
+        unshadow-names(context.shadowed, nested-added)
+
+      case break
+        firm skip-break, 0
+      case continue
+        firm skip-continue, 0
+      case exit
+        firm skip-exit, 0
+      case debug
+        firm skip-debug, 0
+      case probe
+        firm skip-probe, 0
+      case hold
+        firm skip-hold, 0
+      case record-type
+        firm skip-record-type, 0
+      case mask
+        firm skip-mask, 0
+      case instance
+        firm skip-instance, 0
+      case native
+        firm skip-native, 0
+      case
+        bind
+        firm skip-bind, 0
+      case view
+        firm skip-view, 0
+      case dock
+        firm skip-dock, 0
+      case roll
+        firm skip-roll, 0
+      case tell
+        firm skip-tell, 0
+
+  unshadow-names(context.shadowed, local-shadows)
+
+  save context.depth, subtract(context.depth, 1)
+
+# ---- Checking transferred payloads & spawned closures ----
+
+task check-payload-transfer, mark private
+  take state, like send-walk-state
+  take payload, like expression
+  take boundary-label, like text
+  take site-span, like span
+
+  flex resolved-type, fallback-expression-type(payload)
+
+  flex binding-hit, like maybe send-binding
+    make none
+
+  sift payload
+    case variable
+      take name, name var-name
+
+      fork
+        case state.bindings.has(var-name)
+          firm found, state.bindings.get(var-name)
+          save binding-hit, make some, found
+
+          sift resolved-type
+            case none
+              save resolved-type, found.binding-type
+            case some
+              firm kept-var-type, 0
+        case state.index.module-bindings.has(var-name)
+          firm found, state.index.module-bindings.get(var-name)
+          save binding-hit, make some, found
+
+          sift resolved-type
+            case none
+              save resolved-type, found.binding-type
+            case some
+              firm kept-global-type, 0
+        miss
+          firm no-var-binding, 0
+
+    # miss-safe: only bare variable payloads carry lexical
+    # move/mutability metadata
+    miss walk-send-expression(state, payload)
+
+  firm classified, classify-maybe-type(state.index, resolved-type)
+
+  sift classified
+    case reject-shared-mutable
+      take reason, name shared-reason
+
+      emit-send-diagnostic
+        bind index, state.index
+        bind file-name, state.file-name
+        bind diagnostic-code, 9302
+        bind diagnostic-name, 'concurrency/shared-mutable-cross-thread'
+        bind message
+          '{boundary-label} cannot transfer shared mutable value across a thread boundary ({shared-reason})'
+        bind location, site-span
+        bind hint
+          'send immutable `firm` values, synchronized primitives (`atomic`, `mutex`, `channel`), or a single-move `mark sole` payload'
+        bind extra-marker, make none
+
+    case reject-non-send
+      take reason, name non-send-reason
+
+      emit-send-diagnostic
+        bind index, state.index
+        bind file-name, state.file-name
+        bind diagnostic-code, 9303
+        bind diagnostic-name, 'concurrency/non-send-capture'
+        bind message
+          '{boundary-label} cannot transfer non-Send value across a thread boundary ({non-send-reason})'
+        bind location, site-span
+        bind hint
+          'transfer deeply immutable `firm` data, synchronized primitives, or a single-move `mark sole` payload'
+        bind extra-marker, make none
+
+    case safe-value
+      firm payload-ok, 0
+
+    case safe-sole
+      sift binding-hit
+        case some
+          take bound
+
+          case is-above(state.loop-depth, bound.loop-depth)
+            emit-send-diagnostic
+              bind index, state.index
+              bind file-name, state.file-name
+              bind diagnostic-code, 9303
+              bind diagnostic-name, 'concurrency/non-send-capture'
+              bind message
+                '{boundary-label} transfers outer `mark sole` binding "{bound.name}" inside a loop'
+              bind location, site-span
+              bind hint
+                'create a fresh `mark sole` payload on each loop iteration before sending'
+              bind extra-marker
+                make some
+                  make marker
+                    bind span, bound.decl-span
+                    bind label
+                      'outer `mark sole` binding "{bound.name}" declared outside loop'
+
+            back
+
+          case state.moved-sole.has(bound.scope-id)
+            firm prior-span, state.moved-sole.get(bound.scope-id)
+
+            emit-send-diagnostic
+              bind index, state.index
+              bind file-name, state.file-name
+              bind diagnostic-code, 9303
+              bind diagnostic-name, 'concurrency/non-send-capture'
+              bind message
+                '{boundary-label} transfers already-moved `mark sole` binding "{bound.name}" across a thread boundary'
+              bind location, site-span
+              bind hint
+                'each `mark sole` payload may cross a thread boundary at most once'
+              bind extra-marker
+                make some
+                  make marker
+                    bind span, prior-span
+                    bind label, 'first moved across a thread boundary here'
+
+            back
+
+          state.moved-sole.set(bound.scope-id, site-span)
+
+        case none
+          firm fresh-sole-payload, 0
+
+task inspect-spawned-work, mark private
+  take state, like send-walk-state
+  take work, like expression
+  take boundary-label, like text
+  take site-span, like span
+  take depth, like number
+
+  case is-above(depth, send-sync-maximum-depth)
+    emit-send-diagnostic
+      bind index, state.index
+      bind file-name, state.file-name
+      bind diagnostic-code, 9303
+      bind diagnostic-name, 'concurrency/non-send-capture'
+      bind message
+        '{boundary-label} exceeded Send/Sync spawn inspection depth limit'
+      bind location, site-span
+      bind hint, 'simplify nested spawn expressions'
+      bind extra-marker, make none
+
+    back
+
+  flex target, work
+
+  sift work
+    case variable
+      take name, name work-name
+
+      case state.local-closures.has(work-name)
+        save target, state.local-closures.get(work-name)
+
+    # miss-safe: only bare variable names can alias local
+    # closure bindings
+    miss firm not-aliased-closure, 0
+
+  sift target
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+
+      flex shadowed, like hash text, boolean
+        make hash
+
+      walk closure-params
+        take param
+
+        shadowed.set(param.name, true)
+
+      flex boundary-sole-moves, like hash number, boolean
+        make hash
+
+      firm scan-context
+        make closure-scan-context
+          bind state
+          bind shadowed
+          bind boundary-label
+          bind boundary-sole-moves
+          bind depth, add(depth, 1)
+
+      scan-closure-statements(scan-context, closure-body)
+
+      # Also validate any nested thread/worker boundaries
+      # declared inside this spawned closure against its own
+      # local bindings.
+      case stmts-have-concurrency-boundary(closure-body, add(depth, 1))
+        firm nested-state
+          make send-walk-state
+            bind index, state.index
+            bind file-name, state.file-name
+            bind task-name, state.task-name
+            bind next-scope-id, state.next-scope-id
+            bind loop-depth, 0
+            bind walk-depth, add(depth, 1)
+            bind bindings, make hash
+            bind local-closures, make hash
+            bind local-closure-lists, make hash
+            bind moved-sole, make hash
+
+        flex nested-restores, like list binding-restore
+          make list
+
+        walk closure-params
+          take param
+
+          bind-local
+            bind state, nested-state
+            bind restores, nested-restores
+            bind name, param.name
+            bind is-mutable, false
+            bind binding-type, param.type
+            bind decl-span, site-span
+
+        walk-send-statements(nested-state, closure-body)
+
+        save state.next-scope-id, nested-state.next-scope-id
+
+    case array
+      take items, name work-items
+
+      walk work-items
+        take item-expr
+
+        inspect-spawned-work
+          bind state
+          bind work, item-expr
+          bind boundary-label
+          bind site-span, expression-span(item-expr)
+          bind depth, add(depth, 1)
+
+    case variable
+      take name, name target-name
+
+      fork
+        case state.local-closure-lists.has(target-name)
+          walk state.local-closure-lists.get(target-name)
+            take listed-work
+
+            inspect-spawned-work
+              bind state
+              bind work, listed-work
+              bind boundary-label
+              bind site-span
+              bind depth, add(depth, 1)
+        case state.index.top-level-tasks.has(target-name)
+          case state.index.task-global-hazards.has(target-name)
+            firm hazard, state.index.task-global-hazards.get(target-name)
+
+            emit-send-diagnostic
+              bind index, state.index
+              bind file-name, state.file-name
+              bind diagnostic-code, 9302
+              bind diagnostic-name, 'concurrency/shared-mutable-cross-thread'
+              bind message
+                '{boundary-label} spawns top-level task "{target-name}" which accesses non-thread-safe module state ({hazard})'
+              bind location, site-span
+              bind hint
+                'protect shared module state with `atomic`, `mutex`, or `channel`'
+              bind extra-marker, make none
+        miss
+          check-payload-transfer
+            bind state
+            bind payload, target
+            bind boundary-label
+            bind site-span
+
+    # miss-safe: non-closure/non-array/non-variable arguments
+    # are verified as transferred payloads
+    miss
+      check-payload-transfer
+        bind state
+        bind payload, target
+        bind boundary-label
+        bind site-span
+
+task check-parent-post-move-use, mark private
+  take state, like send-walk-state
+  take var-name, like text
+  take use-span, like span
+
+  case not(state.bindings.has(var-name))
+    back
+
+  firm binding, state.bindings.get(var-name)
+
+  case state.moved-sole.has(binding.scope-id)
+    firm moved-at, state.moved-sole.get(binding.scope-id)
+
+    emit-send-diagnostic
+      bind index, state.index
+      bind file-name, state.file-name
+      bind diagnostic-code, 9303
+      bind diagnostic-name, 'concurrency/non-send-capture'
+      bind message
+        'cannot use `mark sole` binding "{var-name}" in parent scope after moving it across a thread boundary'
+      bind location, use-span
+      bind hint
+        'read any needed fields before spawning, or transfer a separate owned value'
+      bind extra-marker
+        make some
+          make marker
+            bind span, moved-at
+            bind label, '"{var-name}" moved across thread boundary here'
+
+# ---- Parent-scope linear AST walk ----
+
+task check-boundary-call, mark private
+  take state, like send-walk-state
+  take callee, like expression
+  take args, like list expression
+  take is-background, like boolean
+  take call-span, like span
+  take depth, like number
+  like boolean
+
+  # Background `tick f(args)` crosses a task boundary for every
+  # arg.
+  case is-background
+    sift callee
+      case variable
+        take name, name tick-name
+
+        case state.index.task-global-hazards.has(tick-name)
+          firm hazard, state.index.task-global-hazards.get(tick-name)
+
+          emit-send-diagnostic
+            bind index, state.index
+            bind file-name, state.file-name
+            bind diagnostic-code, 9302
+            bind diagnostic-name, 'concurrency/shared-mutable-cross-thread'
+            bind message
+              '`tick` invokes "{tick-name}", which accesses non-thread-safe module state ({hazard})'
+            bind location, call-span
+            bind hint, 'protect shared state with `atomic`, `mutex`, or `channel`'
+            bind extra-marker, make none
+
+      # miss-safe: non-variable tick callees still validate
+      # every transferred argument below
+      miss firm other-tick-callee, 0
+
+    walk args
+      take tick-arg
+
+      inspect-spawned-work
+        bind state
+        bind work, tick-arg
+        bind boundary-label, '`tick`'
+        bind site-span, call-span
+        bind depth, add(depth, 1)
+
+    back true
+
+  sift callee
+    case member
+      take target, name receiver
+      take name, name method-name
+
+      firm receiver-root, expression-root(receiver, 0)
+      flex receiver-type, fallback-expression-type(receiver)
+
+      sift receiver-type
+        case none
+          case
+            and
+              is-present(receiver-root)
+              state.bindings.has(receiver-root)
+
+            save receiver-type, state.bindings.get(receiver-root).binding-type
+
+        case some
+          firm kept-recv-type, 0
+
+      firm receiver-form, named-of-maybe-type(receiver-type)
+
+      firm is-spawner
+        or
+          is-spawner-receiver-name(receiver-form)
+          is-spawner-receiver-name(receiver-root)
+
+      firm is-channel-like
+        or
+          is-channel-receiver-name(receiver-form)
+          is-channel-receiver-name(receiver-root)
+
+      case
+        and
+          is-spawner
+          is-thread-spawn-method(method-name)
+
+        walk-send-expression(state, receiver)
+
+        firm label, '`{receiver-root}.{method-name}`'
+
+        walk args
+          take spawn-arg
+
+          inspect-spawned-work
+            bind state
+            bind work, spawn-arg
+            bind boundary-label, label
+            bind site-span, call-span
+            bind depth, add(depth, 1)
+
+        back true
+
+      case
+        and
+          is-channel-like
+          is-thread-send-method(method-name)
+
+        walk-send-expression(state, receiver)
+
+        firm label, '`{receiver-root}.{method-name}`'
+
+        case is-above(args.length, 0)
+          check-payload-transfer
+            bind state
+            bind payload, args.get(0)
+            bind boundary-label, label
+            bind site-span, call-span
+
+        flex rest-index, 1
+
+        walk case, is-below(rest-index, args.length)
+          walk-send-expression(state, args.get(rest-index))
+
+          save rest-index, add(rest-index, 1)
+
+        back true
+
+      # Track `jobs.push(task ...)` for local closure lists
+      # passed to gather/race.
+      case
+        and
+          is-same(method-name, 'push')
+          is-present(receiver-root)
+          is-above(args.length, 0)
+
+        sift args.get(0)
+          case closure
+            flex list-items, like list expression
+              make list
+
+            case state.local-closure-lists.has(receiver-root)
+              save list-items, state.local-closure-lists.get(receiver-root)
+
+            list-items.push(args.get(0))
+            state.local-closure-lists.set(receiver-root, list-items)
+
+          # miss-safe: only closure literals pushed to local
+          # lists are tracked for gather/race
+          miss firm non-closure-push, 0
+
+      back false
+
+    case variable
+      take name, name callee-name
+
+      firm bare-callee, strip-split-suffix(callee-name)
+      firm owner-part, lowered-owner-of(callee-name)
+      firm method-part, lowered-method-of(callee-name)
+
+      case is-direct-spawn-callee(bare-callee)
+        firm label, '`{bare-callee}`'
+
+        fork
+          case is-same(bare-callee, 'group-spawn')
+            case is-above(args.length, 0)
+              walk-send-expression(state, args.get(0))
+
+            case is-above(args.length, 1)
+              inspect-spawned-work
+                bind state
+                bind work, args.get(1)
+                bind boundary-label, label
+                bind site-span, call-span
+                bind depth, add(depth, 1)
+          case starts-with(bare-callee, 'parallel-')
+            walk args
+              take par-arg
+
+              sift par-arg
+                case closure
+                  inspect-spawned-work
+                    bind state
+                    bind work, par-arg
+                    bind boundary-label, label
+                    bind site-span, call-span
+                    bind depth, add(depth, 1)
+
+                case variable
+                  take name, name par-name
+
+                  fork
+                    case state.local-closures.has(par-name)
+                      inspect-spawned-work
+                        bind state
+                        bind work, par-arg
+                        bind boundary-label, label
+                        bind site-span, call-span
+                        bind depth, add(depth, 1)
+                    miss
+                      # Check element sendability when passing a
+                      # collection into `parallel-*`.
+                      flex arg-type, fallback-expression-type(par-arg)
+
+                      sift arg-type
+                        case none
+                          case state.bindings.has(par-name)
+                            save arg-type, state.bindings.get(par-name).binding-type
+                        case some
+                          firm kept-par-type, 0
+
+                      sift arg-type
+                        case some
+                          take known-par
+
+                          flex elem-maybe, like maybe type
+                            make none
+
+                          sift known-par
+                            case array
+                              take element, name elem-type
+                              save elem-maybe, make some, elem-type
+
+                            case named
+                              take name, name par-form-name
+                              take args, name par-form-args
+
+                              case
+                                and
+                                  is-same(strip-split-suffix(par-form-name), 'list')
+                                  is-above(par-form-args.length, 0)
+
+                                save elem-maybe, make some, par-form-args.get(0)
+
+                            # miss-safe: non-list parallel
+                            # arguments fall through to standard
+                            # payload checks
+                            miss firm not-parallel-list, 0
+
+                          sift elem-maybe
+                            case some
+                              take elem-type
+
+                              firm elem-wrapped, like maybe type
+                                make some, elem-type
+
+                              firm elem-class
+                                classify-maybe-type(state.index, elem-wrapped)
+
+                              sift elem-class
+                                case reject-shared-mutable
+                                  take reason, name elem-reason
+
+                                  emit-send-diagnostic
+                                    bind index, state.index
+                                    bind file-name, state.file-name
+                                    bind diagnostic-code, 9302
+                                    bind diagnostic-name
+                                      'concurrency/shared-mutable-cross-thread'
+                                    bind message
+                                      '{label} cannot process shared mutable collection elements across threads ({elem-reason})'
+                                    bind location, call-span
+                                    bind hint
+                                      'use immutable element records or synchronize per-element state'
+                                    bind extra-marker, make none
+
+                                case reject-non-send
+                                  take reason, name elem-reason
+
+                                  emit-send-diagnostic
+                                    bind index, state.index
+                                    bind file-name, state.file-name
+                                    bind diagnostic-code, 9303
+                                    bind diagnostic-name, 'concurrency/non-send-capture'
+                                    bind message
+                                      '{label} cannot process non-Send elements across threads ({elem-reason})'
+                                    bind location, call-span
+                                    bind hint
+                                      'pass a list of deeply immutable or Send-safe elements'
+                                    bind extra-marker, make none
+
+                                case safe-value
+                                  firm par-elem-val, 0
+                                case safe-sole
+                                  firm par-elem-sole, 0
+
+                            case none
+                              check-payload-transfer
+                                bind state
+                                bind payload, par-arg
+                                bind boundary-label, label
+                                bind site-span, call-span
+
+                        case none
+                          check-payload-transfer
+                            bind state
+                            bind payload, par-arg
+                            bind boundary-label, label
+                            bind site-span, call-span
+
+                # miss-safe: other parallel arguments are
+                # verified as transferred payloads
+                miss
+                  check-payload-transfer
+                    bind state
+                    bind payload, par-arg
+                    bind boundary-label, label
+                    bind site-span, call-span
+          miss
+            walk args
+              take spawn-arg
+
+              inspect-spawned-work
+                bind state
+                bind work, spawn-arg
+                bind boundary-label, label
+                bind site-span, call-span
+                bind depth, add(depth, 1)
+
+        back true
+
+      case is-direct-send-callee(bare-callee)
+        firm label, '`{bare-callee}`'
+
+        walk args
+          take send-arg
+
+          check-payload-transfer
+            bind state
+            bind payload, send-arg
+            bind boundary-label, label
+            bind site-span, call-span
+
+        back true
+
+      case
+        and
+          is-spawner-receiver-name(owner-part)
+          is-thread-spawn-method(method-part)
+
+        firm label, '`{owner-part}.{method-part}`'
+        flex arg-index, 0
+
+        walk args
+          take lowered-arg
+
+          fork
+            case is-same(arg-index, 0)
+              walk-send-expression(state, lowered-arg)
+            miss
+              inspect-spawned-work
+                bind state
+                bind work, lowered-arg
+                bind boundary-label, label
+                bind site-span, call-span
+                bind depth, add(depth, 1)
+
+          save arg-index, add(arg-index, 1)
+
+        back true
+
+      case
+        and
+          is-channel-receiver-name(owner-part)
+          is-thread-send-method(method-part)
+
+        firm label, '`{owner-part}.{method-part}`'
+
+        case is-above(args.length, 0)
+          walk-send-expression(state, args.get(0))
+
+        case is-above(args.length, 1)
+          check-payload-transfer
+            bind state
+            bind payload, args.get(1)
+            bind boundary-label, label
+            bind site-span, call-span
+
+        back true
+
+      back false
+
+    # miss-safe: non-member/non-variable callees cannot name a
+    # thread boundary
+    miss back false
+
+task walk-send-expression
+  mark private
+  # roam-reason: walks finite expression AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take state, like send-walk-state
+  take node, like expression
+
+  case is-above(state.walk-depth, send-sync-maximum-depth)
+    emit-send-diagnostic
+      bind index, state.index
+      bind file-name, state.file-name
+      bind diagnostic-code, 9303
+      bind diagnostic-name, 'concurrency/non-send-capture'
+      bind message
+        'expression nesting exceeded Send/Sync verification depth limit'
+      bind location, expression-span(node)
+      bind hint, 'simplify deeply nested expressions'
+      bind extra-marker, make none
+
+    back
+
+  save state.walk-depth, add(state.walk-depth, 1)
+
+  sift node
+    case integer
+      firm skip-int, 0
+    case float
+      firm skip-float, 0
+    case boolean
+      firm skip-bool, 0
+    case string
+      firm skip-str, 0
+    case unit
+      firm skip-unit, 0
+    case null
+      firm skip-null, 0
+    case hole
+      firm skip-hole, 0
+
+    case variable
+      check-parent-post-move-use
+        bind state
+        bind var-name, name
+        bind use-span, span
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take part-expr
+            walk-send-expression(state, part-expr)
+          case chunk
+            firm skip-chunk, 0
+
+    case binary
+      walk-send-expression(state, left)
+      walk-send-expression(state, right)
+    case unary
+      walk-send-expression(state, operand)
+
+    case member
+      walk-send-expression(state, target)
+
+      sift index
+        case some
+          take index-expr
+          walk-send-expression(state, index-expr)
+        case none
+          firm skip-member-index, 0
+
+    case call
+      firm handled
+        check-boundary-call
+          bind state
+          bind callee
+          bind args
+          bind is-background, background
+          bind call-span, span
+          bind depth, state.walk-depth
+
+      case not(handled)
+        walk-send-expression(state, callee)
+
+        walk args
+          take arg-expr
+
+          walk-send-expression(state, arg-expr)
+
+      sift lace-into
+        case some
+          take writer-expr
+          walk-send-expression(state, writer-expr)
+        case none
+          firm skip-lace, 0
+
+    case array
+      walk items
+        take item-expr
+
+        walk-send-expression(state, item-expr)
+
+    case map
+      walk entries
+        take entry
+
+        walk-send-expression(state, entry.key)
+        walk-send-expression(state, entry.value)
+
+    case record
+      walk fields
+        take field
+
+        walk-send-expression(state, field.value)
+
+      walk positional
+        take item-expr
+
+        walk-send-expression(state, item-expr)
+
+      sift base
+        case some
+          take base-expr
+          walk-send-expression(state, base-expr)
+        case none
+          firm skip-record-base, 0
+
+    case await
+      walk-send-expression(state, expr)
+
+    case conditional
+      walk branches
+        take branch
+
+        walk-send-expression(state, branch.cond)
+        walk-send-expression(state, branch.value)
+
+      sift otherwise
+        case some
+          take fallback-expr
+          walk-send-expression(state, fallback-expr)
+        case none
+          firm skip-cond-else, 0
+
+    case closure
+      flex restores, like list binding-restore
+        make list
+
+      walk params
+        take param
+
+        bind-local
+          bind state
+          bind restores
+          bind name, param.name
+          bind is-mutable, false
+          bind binding-type, param.type
+          bind decl-span, span
+
+      walk-send-statements(state, body)
+      restore-bindings(state, restores)
+
+  save state.walk-depth, subtract(state.walk-depth, 1)
+
+task walk-send-statements
+  mark private
+  # roam-reason: walks finite statement AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take state, like send-walk-state
+  take statements, like list statement
+
+  case is-above(state.walk-depth, send-sync-maximum-depth)
+    case is-above(statements.length, 0)
+      emit-send-diagnostic
+        bind index, state.index
+        bind file-name, state.file-name
+        bind diagnostic-code, 9303
+        bind diagnostic-name, 'concurrency/non-send-capture'
+        bind message
+          'statement nesting exceeded Send/Sync verification depth limit'
+        bind location, statement-span(statements.get(0))
+        bind hint, 'flatten deeply nested control flow'
+        bind extra-marker, make none
+
+    back
+
+  save state.walk-depth, add(state.walk-depth, 1)
+
+  flex restores, like list binding-restore
+    make list
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        walk-send-expression(state, init)
+
+        firm binding-type, resolve-binding-type(type, init)
+
+        bind-local
+          bind state
+          bind restores
+          bind name
+          bind is-mutable, mutable
+          bind binding-type
+          bind decl-span, span
+
+        sift init
+          case closure
+            state.local-closures.set(name, init)
+
+          case array
+            take items, name array-items
+
+            flex closures-only, like list expression
+              make list
+
+            walk array-items
+              take elem
+
+              sift elem
+                case closure
+                  closures-only.push(elem)
+
+                # miss-safe: only closure elements are tracked
+                # in local-closure-lists
+                miss firm non-closure-elem, 0
+
+            case is-above(closures-only.length, 0)
+              state.local-closure-lists.set(name, closures-only)
+
+          # miss-safe: non-closure initializers clear any prior
+          # closure alias
+          miss
+            state.local-closures.delete(name)
+            state.local-closure-lists.delete(name)
+
+      case assign
+        walk-send-expression(state, target)
+        walk-send-expression(state, value)
+
+        sift target
+          case variable
+            take name, name assigned-name
+
+            sift value
+              case closure
+                state.local-closures.set(assigned-name, value)
+
+              # miss-safe: reassigning non-closure clears
+              # closure alias
+              miss state.local-closures.delete(assigned-name)
+
+          # miss-safe: member assignments do not rebind local
+          # closure aliases
+          miss firm member-assign, 0
+
+      case expression
+        walk-send-expression(state, expr)
+
+      case if
+        firm base-moved, clone-moved-sole(state.moved-sole)
+        flex joined-moved, clone-moved-sole(base-moved)
+
+        walk branches
+          take branch
+
+          walk-send-expression(state, branch.cond)
+
+          save state.moved-sole, clone-moved-sole(base-moved)
+
+          walk-send-statements(state, branch.body)
+          merge-moved-sole(joined-moved, state.moved-sole)
+
+        sift otherwise
+          case some
+            take else-body
+
+            save state.moved-sole, clone-moved-sole(base-moved)
+
+            walk-send-statements(state, else-body)
+            merge-moved-sole(joined-moved, state.moved-sole)
+
+          case none
+            firm skip-if-else, 0
+
+        save state.moved-sole, joined-moved
+
+      case while
+        walk-send-expression(state, cond)
+
+        save state.loop-depth, add(state.loop-depth, 1)
+
+        walk-send-statements(state, body)
+
+        save state.loop-depth, subtract(state.loop-depth, 1)
+
+      case for-each
+        walk-send-expression(state, iterable)
+
+        fork
+          case parallel
+            flex shadowed, like hash text, boolean
+              make hash
+
+            shadowed.set(item, true)
+
+            case is-present(index)
+              shadowed.set(index, true)
+
+            flex parallel-moves, like hash number, boolean
+              make hash
+
+            firm parallel-context
+              make closure-scan-context
+                bind state
+                bind shadowed
+                bind boundary-label, '`walk ... mark parallel`'
+                bind boundary-sole-moves, parallel-moves
+                bind depth, state.walk-depth
+
+            save state.loop-depth, add(state.loop-depth, 1)
+
+            scan-closure-statements(parallel-context, body)
+
+            save state.loop-depth, subtract(state.loop-depth, 1)
+          miss
+            flex loop-restores, like list binding-restore
+              make list
+
+            firm no-type, like maybe type
+              make none
+
+            bind-local
+              bind state
+              bind restores, loop-restores
+              bind name, item
+              bind is-mutable, false
+              bind binding-type, no-type
+              bind decl-span, span
+
+            case is-present(index)
+              bind-local
+                bind state
+                bind restores, loop-restores
+                bind name, index
+                bind is-mutable, false
+                bind binding-type, make some, make type.number
+                bind decl-span, span
+
+            save state.loop-depth, add(state.loop-depth, 1)
+
+            walk-send-statements(state, body)
+
+            save state.loop-depth, subtract(state.loop-depth, 1)
+
+            restore-bindings(state, loop-restores)
+
+      case match
+        walk-send-expression(state, subject)
+
+        firm base-moved, clone-moved-sole(state.moved-sole)
+        flex joined-moved, clone-moved-sole(base-moved)
+
+        walk cases
+          take arm
+
+          flex arm-restores, like list binding-restore
+            make list
+
+          firm no-type, like maybe type
+            make none
+
+          walk arm.binds
+            take bound
+
+            bind-local
+              bind state
+              bind restores, arm-restores
+              bind name, bound
+              bind is-mutable, false
+              bind binding-type, no-type
+              bind decl-span, span
+
+          sift arm.guard
+            case some
+              take guard-expr
+              walk-send-expression(state, guard-expr)
+            case none
+              firm skip-arm-guard, 0
+
+          save state.moved-sole, clone-moved-sole(base-moved)
+
+          walk-send-statements(state, arm.body)
+          merge-moved-sole(joined-moved, state.moved-sole)
+          restore-bindings(state, arm-restores)
+
+        sift otherwise
+          case some
+            take miss-body
+
+            save state.moved-sole, clone-moved-sole(base-moved)
+
+            walk-send-statements(state, miss-body)
+            merge-moved-sole(joined-moved, state.moved-sole)
+
+          case none
+            firm skip-match-else, 0
+
+        save state.moved-sole, joined-moved
+
+      case guard
+        walk-send-statements(state, body)
+
+        walk catches
+          take clause
+
+          flex catch-restores, like list binding-restore
+            make list
+
+          case is-present(clause.name)
+            bind-local
+              bind state
+              bind restores, catch-restores
+              bind name, clause.name
+              bind is-mutable, false
+              bind binding-type, clause.type
+              bind decl-span, clause.span
+
+          walk-send-statements(state, clause.body)
+          restore-bindings(state, catch-restores)
+
+        sift finally
+          case some
+            take finally-body
+            walk-send-statements(state, finally-body)
+          case none
+            firm skip-guard-finally, 0
+
+      case return
+        sift value
+          case some
+            take ret-expr
+            walk-send-expression(state, ret-expr)
+          case none
+            firm skip-return-none, 0
+
+      case throw
+        walk-send-expression(state, value)
+
+      case function
+        fork
+          case worker
+            flex shadowed, like hash text, boolean
+              make hash
+
+            walk params
+              take param
+
+              shadowed.set(param.name, true)
+
+            flex worker-moves, like hash number, boolean
+              make hash
+
+            firm worker-context
+              make closure-scan-context
+                bind state
+                bind shadowed
+                bind boundary-label, '`mark worker` task "{name}"'
+                bind boundary-sole-moves, worker-moves
+                bind depth, state.walk-depth
+
+            scan-closure-statements(worker-context, body)
+          miss
+            flex fn-restores, like list binding-restore
+              make list
+
+            walk params
+              take param
+
+              bind-local
+                bind state
+                bind restores, fn-restores
+                bind name, param.name
+                bind is-mutable, false
+                bind binding-type, param.type
+                bind decl-span, span
+
+            walk-send-statements(state, body)
+            restore-bindings(state, fn-restores)
+
+      case break
+        firm skip-break, 0
+      case continue
+        firm skip-continue, 0
+      case exit
+        firm skip-exit, 0
+      case debug
+        firm skip-debug, 0
+      case probe
+        firm skip-probe, 0
+      case hold
+        firm skip-hold, 0
+      case record-type
+        firm skip-record-type, 0
+      case mask
+        firm skip-mask, 0
+      case instance
+        firm skip-instance, 0
+      case native
+        firm skip-native, 0
+      case
+        bind
+        firm skip-bind, 0
+      case view
+        firm skip-view, 0
+      case dock
+        firm skip-dock, 0
+      case roll
+        firm skip-roll, 0
+      case tell
+        firm skip-tell, 0
+
+  restore-bindings(state, restores)
+
+  save state.walk-depth, subtract(state.walk-depth, 1)
+
+# ---- Fast O(N) concurrency-surface detector ----
+
+task expr-has-concurrency-boundary
+  mark private
+  # roam-reason: walks finite expression AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take node, like expression
+  take depth, like number
+  like boolean
+
+  case is-above(depth, send-sync-maximum-depth)
+    # fail-closed: depth limit forces full check
+    back true
+
+  firm next-depth, add(depth, 1)
+
+  sift node
+    case call
+      case background
+        back true
+
+      sift callee
+        case member
+          take name, name method-name
+
+          case
+            or
+              is-thread-spawn-method(method-name)
+              is-thread-send-method(method-name)
+
+            back true
+
+        case variable
+          take name, name callee-name
+
+          firm bare, strip-split-suffix(callee-name)
+          firm owner, lowered-owner-of(callee-name)
+          firm method, lowered-method-of(callee-name)
+
+          case
+            or
+              is-direct-spawn-callee(bare)
+              is-direct-send-callee(bare)
+              and
+                is-spawner-receiver-name(owner)
+                is-thread-spawn-method(method)
+              and
+                is-channel-receiver-name(owner)
+                is-thread-send-method(method)
+
+            back true
+
+        # miss-safe: other call targets are scanned recursively
+        # below
+        miss firm other-surface-callee, 0
+
+      case expr-has-concurrency-boundary(callee, next-depth)
+        back true
+
+      walk args
+        take arg-expr
+
+        case expr-has-concurrency-boundary(arg-expr, next-depth)
+          back true
+
+      sift lace-into
+        case some
+          take writer-expr
+          back expr-has-concurrency-boundary(writer-expr, next-depth)
+        case none
+          back false
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take part-expr
+
+            case expr-has-concurrency-boundary(part-expr, next-depth)
+              back true
+
+          case chunk
+            firm skip-chunk, 0
+
+      back false
+
+    case binary
+      back
+        or
+          expr-has-concurrency-boundary(left, next-depth)
+          expr-has-concurrency-boundary(right, next-depth)
+
+    case unary
+      back expr-has-concurrency-boundary(operand, next-depth)
+
+    case member
+      case expr-has-concurrency-boundary(target, next-depth)
+        back true
+
+      sift index
+        case some
+          take index-expr
+          back expr-has-concurrency-boundary(index-expr, next-depth)
+        case none
+          back false
+
+    case array
+      walk items
+        take item-expr
+
+        case expr-has-concurrency-boundary(item-expr, next-depth)
+          back true
+
+      back false
+
+    case map
+      walk entries
+        take entry
+
+        case
+          or
+            expr-has-concurrency-boundary(entry.key, next-depth)
+            expr-has-concurrency-boundary(entry.value, next-depth)
+
+          back true
+
+      back false
+
+    case record
+      walk fields
+        take field
+
+        case expr-has-concurrency-boundary(field.value, next-depth)
+          back true
+
+      walk positional
+        take item-expr
+
+        case expr-has-concurrency-boundary(item-expr, next-depth)
+          back true
+
+      sift base
+        case some
+          take base-expr
+          back expr-has-concurrency-boundary(base-expr, next-depth)
+        case none
+          back false
+
+    case await
+      back expr-has-concurrency-boundary(expr, next-depth)
+    case closure
+      back stmts-have-concurrency-boundary(body, next-depth)
+
+    case conditional
+      walk branches
+        take branch
+
+        case
+          or
+            expr-has-concurrency-boundary(branch.cond, next-depth)
+            expr-has-concurrency-boundary(branch.value, next-depth)
+
+          back true
+
+      sift otherwise
+        case some
+          take fallback-expr
+          back expr-has-concurrency-boundary(fallback-expr, next-depth)
+        case none
+          back false
+
+    # miss-safe: literal and bare variable leaves have no
+    # boundary
+    miss back false
+
+task stmts-have-concurrency-boundary
+  mark private
+  # roam-reason: walks finite statement AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take statements, like list statement
+  take depth, like number
+  like boolean
+
+  case is-above(depth, send-sync-maximum-depth)
+    # fail-closed: depth limit forces full check
+    back true
+
+  firm next-depth, add(depth, 1)
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        case expr-has-concurrency-boundary(init, next-depth)
+          back true
+
+      case assign
+        case
+          or
+            expr-has-concurrency-boundary(target, next-depth)
+            expr-has-concurrency-boundary(value, next-depth)
+
+          back true
+
+      case expression
+        case expr-has-concurrency-boundary(expr, next-depth)
+          back true
+
+      case if
+        walk branches
+          take branch
+
+          case
+            or
+              expr-has-concurrency-boundary(branch.cond, next-depth)
+              stmts-have-concurrency-boundary(branch.body, next-depth)
+
+            back true
+
+        sift otherwise
+          case some
+            take else-body
+
+            case stmts-have-concurrency-boundary(else-body, next-depth)
+              back true
+
+          case none
+            firm skip-if-else, 0
+
+      case while
+        case
+          or
+            expr-has-concurrency-boundary(cond, next-depth)
+            stmts-have-concurrency-boundary(body, next-depth)
+
+          back true
+
+      case for-each
+        case
+          or
+            parallel
+            expr-has-concurrency-boundary(iterable, next-depth)
+            stmts-have-concurrency-boundary(body, next-depth)
+
+          back true
+
+      case match
+        case expr-has-concurrency-boundary(subject, next-depth)
+          back true
+
+        walk cases
+          take arm
+
+          sift arm.guard
+            case some
+              take guard-expr
+
+              case expr-has-concurrency-boundary(guard-expr, next-depth)
+                back true
+
+            case none
+              firm skip-arm-guard, 0
+
+          case stmts-have-concurrency-boundary(arm.body, next-depth)
+            back true
+
+        sift otherwise
+          case some
+            take miss-body
+
+            case stmts-have-concurrency-boundary(miss-body, next-depth)
+              back true
+
+          case none
+            firm skip-match-else, 0
+
+      case guard
+        case stmts-have-concurrency-boundary(body, next-depth)
+          back true
+
+        walk catches
+          take clause
+
+          case stmts-have-concurrency-boundary(clause.body, next-depth)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            case stmts-have-concurrency-boundary(finally-body, next-depth)
+              back true
+
+          case none
+            firm skip-guard-finally, 0
+
+      case return
+        sift value
+          case some
+            take ret-expr
+
+            case expr-has-concurrency-boundary(ret-expr, next-depth)
+              back true
+
+          case none
+            firm skip-return-none, 0
+
+      case throw
+        case expr-has-concurrency-boundary(value, next-depth)
+          back true
+
+      case function
+        case
+          or
+            worker
+            stmts-have-concurrency-boundary(body, next-depth)
+
+          back true
+
+      # miss-safe: leaf statements and declarations hold no
+      # boundary
+      miss firm skip-surface-leaf, 0
+
+  back false
+
+# ---- Top-level task unsafe-global scan (single O(N) pass) ----
+
+task find-global-hazard-expression
+  mark private
+  # roam-reason: walks finite expression AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take context, like global-hazard-context
+  take node, like expression
+  like text
+
+  case is-above(context.depth, send-sync-maximum-depth)
+    back 'expression depth limit exceeded'
+
+  save context.depth, add(context.depth, 1)
+  flex found, ''
+
+  sift node
+    case variable
+      case
+        and
+          not(context.shadowed.has(name))
+          context.program-index.module-bindings.has(name)
+
+        firm global-binding, context.program-index.module-bindings.get(name)
+
+        fork
+          case global-binding.is-mutable
+            save found, 'mutable module binding "{name}"'
+          miss
+            firm classified
+              classify-maybe-type(context.program-index, global-binding.binding-type)
+
+            sift classified
+              case reject-shared-mutable
+                take reason, name shared-reason
+                save found, 'module binding "{name}" ({shared-reason})'
+              case reject-non-send
+                take reason, name non-send-reason
+                save found, 'module binding "{name}" ({non-send-reason})'
+              case safe-value
+                save found, ''
+              case safe-sole
+                save found, 'module `mark sole` binding "{name}"'
+
+    case integer
+      firm skip-integer, 0
+    case float
+      firm skip-float, 0
+    case boolean
+      firm skip-boolean, 0
+    case string
+      firm skip-string, 0
+    case unit
+      firm skip-unit, 0
+    case null
+      firm skip-null, 0
+    case hole
+      firm skip-hole, 0
+
+    case template
+      walk parts
+        take part
+
+        case is-absent(found)
+          sift part
+            case value
+              take part-expression
+              save found, find-global-hazard-expression(context, part-expression)
+            case chunk
+              firm skip-chunk, 0
+
+    case binary
+      save found, find-global-hazard-expression(context, left)
+
+      case is-absent(found)
+        save found, find-global-hazard-expression(context, right)
+
+    case unary
+      save found, find-global-hazard-expression(context, operand)
+
+    case member
+      take target, name member-target
+      take index, name member-index
+
+      save found, find-global-hazard-expression(context, member-target)
+
+      case is-absent(found)
+        sift member-index
+          case some
+            take index-expression
+            save found, find-global-hazard-expression(context, index-expression)
+          case none
+            firm skip-member-index, 0
+
+    case call
+      save found, find-global-hazard-expression(context, callee)
+
+      walk args
+        take argument-expression
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, argument-expression)
+
+    case array
+      walk items
+        take item-expression
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, item-expression)
+
+    case map
+      walk entries
+        take entry
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, entry.key)
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, entry.value)
+
+    case record
+      walk fields
+        take field
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, field.value)
+
+      walk positional
+        take item-expression
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, item-expression)
+
+      case is-absent(found)
+        sift base
+          case some
+            take base-expression
+            save found, find-global-hazard-expression(context, base-expression)
+          case none
+            firm skip-record-base, 0
+
+    case await
+      save found, find-global-hazard-expression(context, expr)
+
+    case closure
+      flex added, like list text
+        make list
+
+      walk params
+        take parameter
+
+        case not(context.shadowed.has(parameter.name))
+          context.shadowed.set(parameter.name, true)
+          added.push(parameter.name)
+
+      save found, find-global-hazard-statements(context, body)
+
+      unshadow-names(context.shadowed, added)
+
+    case conditional
+      walk branches
+        take branch
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, branch.cond)
+
+        case is-absent(found)
+          save found, find-global-hazard-expression(context, branch.value)
+
+      case is-absent(found)
+        sift otherwise
+          case some
+            take fallback-expression
+            save found, find-global-hazard-expression(context, fallback-expression)
+          case none
+            firm skip-conditional-else, 0
+
+  save context.depth, subtract(context.depth, 1)
+  back found
+
+task find-global-hazard-statements
+  mark private
+  # roam-reason: walks finite statement AST bounded by
+  # send-sync-maximum-depth
+  mark roam
+  take context, like global-hazard-context
+  take statements, like list statement
+  like text
+
+  case is-above(context.depth, send-sync-maximum-depth)
+    back 'statement depth limit exceeded'
+
+  save context.depth, add(context.depth, 1)
+
+  flex local-added, like list text
+    make list
+
+  flex found, ''
+
+  walk statements
+    take one
+
+    case is-absent(found)
+      sift one
+        case let
+          save found, find-global-hazard-expression(context, init)
+
+          case
+            and
+              is-absent(found)
+              not(context.shadowed.has(name))
+
+            context.shadowed.set(name, true)
+            local-added.push(name)
+
+        case assign
+          save found, find-global-hazard-expression(context, target)
+
+          case is-absent(found)
+            save found, find-global-hazard-expression(context, value)
+
+        case expression
+          save found, find-global-hazard-expression(context, expr)
+
+        case if
+          walk branches
+            take branch
+
+            case is-absent(found)
+              save found, find-global-hazard-expression(context, branch.cond)
+
+            case is-absent(found)
+              save found, find-global-hazard-statements(context, branch.body)
+
+          case is-absent(found)
+            sift otherwise
+              case some
+                take else-body
+                save found, find-global-hazard-statements(context, else-body)
+              case none
+                firm skip-if-else, 0
+
+        case while
+          save found, find-global-hazard-expression(context, cond)
+
+          case is-absent(found)
+            save found, find-global-hazard-statements(context, body)
+
+        case for-each
+          take iterable, name loop-iterable
+          take item, name loop-item
+          take index, name loop-index
+          take body, name loop-body
+
+          save found, find-global-hazard-expression(context, loop-iterable)
+
+          case is-absent(found)
+            flex loop-added, like list text
+              make list
+
+            case not(context.shadowed.has(loop-item))
+              context.shadowed.set(loop-item, true)
+              loop-added.push(loop-item)
+
+            case
+              and
+                is-present(loop-index)
+                not(context.shadowed.has(loop-index))
+
+              context.shadowed.set(loop-index, true)
+              loop-added.push(loop-index)
+
+            save found, find-global-hazard-statements(context, loop-body)
+
+            unshadow-names(context.shadowed, loop-added)
+
+        case match
+          save found, find-global-hazard-expression(context, subject)
+
+          walk cases
+            take arm
+
+            case is-absent(found)
+              flex arm-added, like list text
+                make list
+
+              walk arm.binds
+                take bound
+
+                case not(context.shadowed.has(bound))
+                  context.shadowed.set(bound, true)
+                  arm-added.push(bound)
+
+              save found, find-global-hazard-statements(context, arm.body)
+
+              unshadow-names(context.shadowed, arm-added)
+
+          case is-absent(found)
+            sift otherwise
+              case some
+                take miss-body
+                save found, find-global-hazard-statements(context, miss-body)
+              case none
+                firm skip-match-else, 0
+
+        case guard
+          save found, find-global-hazard-statements(context, body)
+
+          walk catches
+            take clause
+
+            case is-absent(found)
+              save found, find-global-hazard-statements(context, clause.body)
+
+          case is-absent(found)
+            sift finally
+              case some
+                take finally-body
+                save found, find-global-hazard-statements(context, finally-body)
+              case none
+                firm skip-guard-finally, 0
+
+        case return
+          sift value
+            case some
+              take return-expression
+              save found, find-global-hazard-expression(context, return-expression)
+            case none
+              firm skip-return-none, 0
+
+        case throw
+          save found, find-global-hazard-expression(context, value)
+
+        case function
+          case not(context.shadowed.has(name))
+            context.shadowed.set(name, true)
+            local-added.push(name)
+
+        case break
+          firm skip-break, 0
+        case continue
+          firm skip-continue, 0
+        case exit
+          firm skip-exit, 0
+        case debug
+          firm skip-debug, 0
+        case probe
+          firm skip-probe, 0
+        case hold
+          firm skip-hold, 0
+        case record-type
+          firm skip-record-type, 0
+        case mask
+          firm skip-mask, 0
+        case instance
+          firm skip-instance, 0
+        case native
+          firm skip-native, 0
+        case
+          bind
+          firm skip-bind, 0
+        case view
+          firm skip-view, 0
+        case dock
+          firm skip-dock, 0
+        case roll
+          firm skip-roll, 0
+        case tell
+          firm skip-tell, 0
+
+  unshadow-names(context.shadowed, local-added)
+
+  save context.depth, subtract(context.depth, 1)
+  back found
+
+# ---- Program index construction & public entry point ----
+
+task build-send-sync-index, mark private
+  take program, like list statement
+  take file, like text
+  like send-sync-index
+
+  firm index
+    make send-sync-index
+      bind file
+      bind shared-forms, make hash
+      bind sole-forms, make hash
+      bind mutable-field-forms, make hash
+      bind record-fields, make hash
+      bind record-variants, make hash
+      bind record-type-params, make hash
+      bind type-aliases, make hash
+      bind docked-types, make hash
+      bind known-forms, make hash
+      bind module-bindings, make hash
+      bind top-level-tasks, make hash
+      bind task-global-hazards, make hash
+      bind val-cache, make hash
+      bind sole-cache, make hash
+      bind told, make hash
+      bind diagnostics, make list
+
+  flex next-global-id, 1
+
+  walk program
+    take top
+
+    sift top
+      case record-type
+        firm base, strip-split-suffix(name)
+
+        index.known-forms.set(name, true)
+        index.known-forms.set(base, true)
+
+        case shared
+          index.shared-forms.set(name, true)
+          index.shared-forms.set(base, true)
+
+        case sole
+          index.sole-forms.set(name, true)
+          index.sole-forms.set(base, true)
+
+        case is-above(params.length, 0)
+          index.record-type-params.set(name, params)
+          index.record-type-params.set(base, params)
+
+        case is-above(fields.length, 0)
+          index.record-fields.set(name, fields)
+          index.record-fields.set(base, fields)
+
+          walk fields
+            take field
+
+            case field.mutable
+              index.mutable-field-forms.set(name, true)
+              index.mutable-field-forms.set(base, true)
+
+        case is-above(variants.length, 0)
+          index.record-variants.set(name, variants)
+          index.record-variants.set(base, variants)
+
+        sift alias
+          case some
+            take aliased
+
+            index.type-aliases.set(name, aliased)
+            index.type-aliases.set(base, aliased)
+
+          case none
+            firm no-alias, 0
+
+      case native
+        sift kind
+          case some
+            take native-kind-value
+
+            sift native-kind-value
+              case type
+                firm base-alias, strip-split-suffix(alias)
+
+                index.docked-types.set(alias, true)
+                index.docked-types.set(base-alias, true)
+                index.known-forms.set(alias, true)
+                index.known-forms.set(base-alias, true)
+
+              case module
+                firm skip-native-module, 0
+
+          case none
+            firm skip-native-none, 0
+
+      case let
+        case not(is-stdlib-internal-file(span, file))
+          firm binding-type, resolve-binding-type(type, init)
+
+          index.module-bindings.set name
+            make send-binding
+              bind scope-id, next-global-id
+              bind name
+              bind is-mutable, mutable
+              bind is-module-global, true
+              bind loop-depth, 0
+              bind binding-type
+              bind decl-span, span
+
+          save next-global-id, add(next-global-id, 1)
+
+      case function
+        case not(stub)
+          index.top-level-tasks.set(name, true)
+
+      # miss-safe: only record-type, native, let, and function
+      # are indexed
+      miss firm skip-top-non-decl, 0
+
+  # Single pass to flag top-level tasks touching non-thread-safe
+  # module globals.
+  walk program
+    take top
+
+    sift top
+      case function
+        case
+          and
+            not(stub)
+            not(is-stdlib-internal-file(span, file))
+
+          flex shadowed, like hash text, boolean
+            make hash
+
+          walk params
+            take param
+
+            shadowed.set(param.name, true)
+
+          firm hazard-context
+            make global-hazard-context
+              bind program-index, index
+              bind shadowed
+              bind depth, 0
+
+          firm hazard, find-global-hazard-statements(hazard-context, body)
+
+          case is-present(hazard)
+            index.task-global-hazards.set(name, hazard)
+
+      # miss-safe: only non-stub top-level functions are scanned
+      # for module-global hazards
+      miss firm skip-non-fn-global-scan, 0
+
+  back index
+
+# Compile-time Send/Sync thread-crossing soundness pass over
+# `program`. Returns all thread-crossing violations in `file`
+# (empty list when clean).
+task check-send-sync
+  take program, like list statement
+  take file, like text
+  like list diagnostic
+
+  flex own, like list statement
+    make list
+
+  walk program
+    take top
+
+    case is-target-statement(top, file)
+      own.push(top)
+
+  case not(stmts-have-concurrency-boundary(own, 0))
+    back make list
+
+  firm index, build-send-sync-index(program, file)
+  flex next-id, 10000
+
+  walk own
+    take top
+
+    firm stmt-file, file-of-span-or(statement-span(top), file)
+
+    sift top
+      case function
+        case not(stub)
+          firm state
+            make send-walk-state
+              bind index
+              bind file-name, stmt-file
+              bind task-name, name
+              bind next-scope-id, next-id
+              bind loop-depth, 0
+              bind walk-depth, 0
+              bind bindings, make hash
+              bind local-closures, make hash
+              bind local-closure-lists, make hash
+              bind moved-sole, make hash
+
+          flex param-restores, like list binding-restore
+            make list
+
+          walk params
+            take param
+
+            bind-local
+              bind state
+              bind restores, param-restores
+              bind name, param.name
+              bind is-mutable, false
+              bind binding-type, param.type
+              bind decl-span, span
+
+          fork
+            case worker
+              flex worker-shadowed, like hash text, boolean
+                make hash
+
+              walk params
+                take param
+
+                worker-shadowed.set(param.name, true)
+
+              flex worker-moves, like hash number, boolean
+                make hash
+
+              firm top-worker-context
+                make closure-scan-context
+                  bind state
+                  bind shadowed, worker-shadowed
+                  bind boundary-label, '`mark worker` task "{name}"'
+                  bind boundary-sole-moves, worker-moves
+                  bind depth, 0
+
+              scan-closure-statements(top-worker-context, body)
+            miss
+              walk-send-statements(state, body)
+
+          save next-id, state.next-scope-id
+
+      # miss-safe: top-level non-function statements run through
+      # the statement walker
+      miss
+        firm top-state
+          make send-walk-state
+            bind index
+            bind file-name, stmt-file
+            bind task-name, '<top-level>'
+            bind next-scope-id, next-id
+            bind loop-depth, 0
+            bind walk-depth, 0
+            bind bindings, make hash
+            bind local-closures, make hash
+            bind local-closure-lists, make hash
+            bind moved-sole, make hash
+
+        flex single, like list statement
+          make list
+
+        single.push(top)
+        walk-send-statements(top-state, single)
+
+        save next-id, top-state.next-scope-id
+
+  back index.diagnostics
