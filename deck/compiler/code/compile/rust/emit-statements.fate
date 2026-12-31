@@ -87,6 +87,7 @@ load ./emit-support
   find rust-state
   find pad
   find copy-flags
+  find copy-texts
   find kind-of
   find is-unit-type
   find is-unknown-type
@@ -118,6 +119,13 @@ load ./emit-support
   find names-of-expression
   find names-of-body
   find resolved-type
+  find is-some-expression
+  find is-loan-type
+  find is-loan-mutable-type
+  find is-any-loan-type
+  find is-loan-record
+  find is-loan-mutable-record
+  find is-lowered-loan-expression
   find type-or
   find push-statement-parts
   find plain-member-root
@@ -925,6 +933,7 @@ task emit-block-with
   # the outer one again once the block ends, as the local's
   # scope does
   flex outer-borrowed, st.borrowed-names
+  flex outer-loans, st.loan-names
   flex outer-static-strs, st.static-str-locals
   firm block-source-file, st.last-marker-file
 
@@ -1298,6 +1307,7 @@ task emit-block-with
           save at, add(at, 1)
 
   save st.borrowed-names, outer-borrowed
+  save st.loan-names, outer-loans
   save st.static-str-locals, outer-static-strs
 
   back join-texts(lines, '\n')
@@ -1423,6 +1433,13 @@ task emit-let
 
         save st.borrowed-names, unborrowed
 
+      case st.loan-names.has(let-name)
+        flex unloaned, copy-texts(st.loan-names)
+
+        unloaned.delete(let-name)
+
+        save st.loan-names, unloaned
+
       case st.static-str-locals.has(let-name)
         flex unstatic, copy-flags(st.static-str-locals)
 
@@ -1546,6 +1563,7 @@ task emit-let
           not(let-mutable)
           not(st.assigned-vars.has(let-name))
           not(st.cell-vars.has(let-name))
+          not(st.loan-targets.has(let-name))
           is-equal(kind-of(type-or(let-type, expression-type(let-init))), 'string')
           is-static-str-init
             bind init, let-init
@@ -1604,6 +1622,49 @@ task emit-let
       # literal, or taken as it is from a fresh task (zero
       # `Rc<RefCell>`)
       firm effective-let-type, type-or(let-type, expression-type(let-init))
+
+      firm init-is-mutable-loan
+        or
+          is-loan-mutable-record(let-init)
+          is-loan-mutable-type(effective-let-type)
+      firm init-is-any-loan
+        or
+          init-is-mutable-loan
+          is-loan-record(let-init)
+          is-loan-type(effective-let-type)
+
+      case
+        and
+          init-is-any-loan
+          not(st.cell-vars.has(let-name))
+
+        firm rendered-loan
+          dispatch-emit-expr
+            bind dispatch
+            bind node, let-init
+            bind st
+            bind facts
+
+        flex next-borrowed, copy-flags(st.borrowed-names)
+        next-borrowed.set(let-name, true)
+        save st.borrowed-names, next-borrowed
+
+        flex next-loans, copy-texts(st.loan-names)
+
+        fork
+          case init-is-mutable-loan
+            next-loans.set(let-name, 'mutable')
+          miss
+            next-loans.set(let-name, 'shared')
+
+        save st.loan-names, next-loans
+
+        flex loan-mutable-prefix, ''
+
+        case let-mutable
+          save loan-mutable-prefix, 'mut '
+
+        back 'let {loan-mutable-prefix}{vname(let-name)} = {rendered-loan};'
 
       case
         and
@@ -2945,9 +3006,9 @@ task emit-assign
         invalidate-narrowed-type-prefix(st, plain-path-key(assign-target))
 
         flex target
-          dispatch-emit-expr
+          emit-assign-target
             bind dispatch
-            bind node, assign-target
+            bind assign-target
             bind st
             bind facts
 
@@ -2977,15 +3038,72 @@ task emit-assign
         back '{target} = {value};'
 
       flex target
-        dispatch-emit-expr
+        emit-assign-target
           bind dispatch
-          bind node, assign-target
+          bind assign-target
           bind st
           bind facts
 
       back '{target} {op} {bare(dispatch-emit-expr(dispatch, assign-value, st, facts))};'
 
     miss back ''
+
+task emit-assign-target, mark private
+  take dispatch, like emit-dispatch
+  take assign-target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift assign-target
+    case member
+      take target, name assign-member-target
+      take name, name assign-member-name
+      take index, name assign-member-index
+
+      case not(is-some-expression(assign-member-index))
+        case
+          and
+            is-equal(assign-member-name, 'value')
+            is-lowered-loan-expression(assign-member-target, st)
+
+          flex previous-writing, st.writing-path
+          save st.writing-path, true
+
+          firm inner-target
+            member-path
+              bind dispatch
+              bind node, assign-member-target
+              bind st
+              bind facts
+
+          save st.writing-path, previous-writing
+          back '*{inner-target}'
+
+        firm assign-root, plain-member-root(assign-member-target)
+
+        case and(is-present(assign-root), st.loan-names.has(assign-root))
+          flex previous-writing, st.writing-path
+          save st.writing-path, true
+
+          firm loan-place
+            member-path
+              bind dispatch
+              bind node, assign-target
+              bind st
+              bind facts
+
+          save st.writing-path, previous-writing
+          back loan-place
+
+    miss firm nothing, 0
+
+  back
+    dispatch-emit-expr
+      bind dispatch
+      bind node, assign-target
+      bind st
+      bind facts
 
 task emit-push-item, mark private
   take dispatch, like emit-dispatch
@@ -3294,7 +3412,9 @@ task emit-return
           sift known
             case variable
               take name, name variable-name
-              save off-borrow, st.borrowed-names.has(variable-name)
+
+              case not(and(st.loan-names.has(variable-name), is-any-loan-type(st.current-result)))
+                save off-borrow, st.borrowed-names.has(variable-name)
 
             case member
               take target, name member-target
@@ -3393,6 +3513,21 @@ task emit-return
                   flex rendered, ''
 
                   fork
+                    case
+                      and
+                        is-present(known-name)
+                        st.loan-names.has(known-name)
+                        is-any-loan-type(st.current-result)
+
+                      fork
+                        case
+                          and
+                            is-loan-type(st.current-result)
+                            is-equal(st.loan-names.get(known-name), 'mutable')
+
+                          save rendered, '&*{vname(known-name)}'
+                        miss
+                          save rendered, vname(known-name)
                     case
                       or
                         is-above(st.closure-depth, 0)

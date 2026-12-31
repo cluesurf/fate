@@ -1,0 +1,1040 @@
+# Pure-Fate 3D Multi-Phase GPU Whitewater Particle Simulation & Renderer
+# (`cs_whitewater_sim`, `vs_whitewater_bubble`/`fs_whitewater_bubble`,
+# `vs_whitewater_surface`/`fs_whitewater_surface`) lowered declaratively via `lace`.
+#
+# Models creek whitewater bottom-up from 3D physical micro-constituents
+# (Intertidal + Blender-FLIP-Fluids + procedural-webgpu-vegitation + Zicore/swash):
+#   Phase 0 (SPRAY)  — Ballistic airborne splash droplets & spray arcs under gravity + drag
+#   Phase 1 (FOAM)   — 3D surface frothy micro-bubble clusters with 3D dome normals
+#   Phase 2 (BUBBLE) — Submerged 3D entrained bubble plumes rendered BEFORE water snapshot
+mark stable
+
+lace whitewater-particles-wgsl-template
+  mark braces, 2
+
+  'struct WhitewaterParticle {'
+  line
+  indent 'pos_life: vec4<f32>,'
+    line
+    'vel_bits: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  'struct WhitewaterUniform {'
+  line
+  indent 'view_proj: mat4x4<f32>,'
+    line
+    'cam_pos_time: vec4<f32>,'
+    line
+    'cam_right_dt: vec4<f32>,'
+    line
+    'cam_up_focal: vec4<f32>,'
+    line
+    'sun_dir_day: vec4<f32>,'
+    line
+    'sun_col_int: vec4<f32>,'
+    line
+    'sky_col_pad: vec4<f32>,'
+    line
+    'fire_pos_int: vec4<f32>,'
+    line
+    'fire_col_pad: vec4<f32>,'
+    line
+    'params_u: vec4<u32>,'
+    line
+  '};'
+  line
+  line
+  'const WW_GRID_W: f32 = 256.0;'
+  line
+  'const WW_GRID_H: f32 = 512.0;'
+  line
+  'const WW_PHASE_SPRAY: u32 = 0u;'
+  line
+  'const WW_PHASE_FOAM: u32 = 1u;'
+  line
+  'const WW_PHASE_BUBBLE: u32 = 2u;'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_ww: WhitewaterUniform;'
+  line
+  '@group(0) @binding(1) var<storage, read_write> sim_particles: array<WhitewaterParticle>;'
+  line
+  '@group(0) @binding(2) var t_bed: texture_2d<f32>;'
+  line
+  '@group(0) @binding(3) var t_water: texture_2d<f32>;'
+  line
+  line
+  'fn ww_hash_u32(v_in: u32) -> u32 {'
+  line
+  indent 'var v = v_in * 747796405u + 2891336453u;'
+    line
+    'v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;'
+    line
+    'return (v >> 22u) ^ v;'
+    line
+  '}'
+  line
+  line
+  'fn ww_rand01(seed: u32) -> f32 {'
+  line
+  indent 'return f32(ww_hash_u32(seed) & 0x00ffffffu) / 16777216.0;'
+    line
+  '}'
+  line
+  line
+  'fn ww_creek_center_x(z_pos: f32) -> f32 {'
+  line
+  indent 'let bend = max(-18.0 - z_pos, 0.0);'
+    line
+    'return 4.5 + sin(z_pos * 0.07 + 0.35) * 1.85 + sin(z_pos * 0.15 - 0.5) * 0.72 + bend * bend * 0.018;'
+    line
+  '}'
+  line
+  line
+  'fn ww_world_to_cell(wx: f32, wz: f32) -> vec2<i32> {'
+  line
+  indent 'let cx = ww_creek_center_x(wz);'
+    line
+    'let u = clamp((wx - cx + 3.2) / 6.4, 0.0, 0.9999);'
+    line
+    'let v = clamp((wz + 30.0) / 48.0, 0.0, 0.9999);'
+    line
+    'return vec2<i32>(i32(u * WW_GRID_W), i32(v * WW_GRID_H));'
+    line
+  '}'
+  line
+  line
+  'fn ww_pack_bits(phase: u32, stable_id: u32, max_life_s: f32) -> f32 {'
+  line
+  indent 'let ml_code = u32(clamp(max_life_s * 18.0, 1.0, 63.0));'
+    line
+    'let packed = (phase & 3u) | ((stable_id & 0x00ffffffu) << 2u) | ((ml_code & 63u) << 26u);'
+    line
+    'return bitcast<f32>(packed);'
+    line
+  '}'
+  line
+  line
+  'fn ww_curl_xz(p: vec2<f32>, t: f32) -> vec2<f32> {'
+  line
+  indent 'let a = sin(p.x * 2.9 + t * 1.9) * cos(p.y * 2.5 - t * 1.4);'
+    line
+    'let b = cos(p.x * 4.1 - t * 1.3) * sin(p.y * 3.3 + t * 2.1);'
+    line
+    'let c = sin(p.x * 7.3 - p.y * 6.1 + t * 2.8);'
+    line
+    'let d = cos(p.x * 6.7 + p.y * 7.9 - t * 2.4);'
+    line
+    'return vec2<f32>(a - b + 0.45 * c, a + b + 0.45 * d) * 0.24;'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(64, 1, 1)'
+  line
+  'fn cs_whitewater_sim(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let idx = gid.x;'
+    line
+    'let count = u_ww.params_u.x;'
+    line
+    'if (idx >= count) { return; }'
+    line
+    'let step_num = u_ww.params_u.y;'
+    line
+    'let dt = clamp(u_ww.cam_right_dt.w, 0.004, 0.05);'
+    line
+    'let time_sec = u_ww.cam_pos_time.w;'
+    line
+    'var p = sim_particles[idx];'
+    line
+    'var pos = p.pos_life.xyz;'
+    line
+    'var life = p.pos_life.w;'
+    line
+    'var vel = p.vel_bits.xyz;'
+    line
+    'var bits = bitcast<u32>(p.vel_bits.w);'
+    line
+    'var phase = bits & 3u;'
+    line
+    'var stable_id = (bits >> 2u) & 0x00ffffffu;'
+    line
+    'var max_life = max(f32((bits >> 26u) & 63u) / 18.0, 0.35);'
+    line
+    'if (step_num == 0u || life <= 0.0) {'
+    line
+    indent 'let base_seed = idx * 1973u + step_num * 9277u + 1337u;'
+      line
+      'var best_score = 0.0;'
+      line
+      'var best_cell = vec2<i32>(128, 256);'
+      line
+      'var best_bed = vec4<f32>(0.0);'
+      line
+      'var best_wat = vec4<f32>(0.0);'
+      line
+      'var best_hit = 0.0;'
+      line
+      'let cam_v = clamp((u_ww.cam_pos_time.z + 30.0) / 48.0, 0.06, 0.94);'
+      line
+      'let is_near_slot = idx < ((count * 3u) / 5u);'
+      line
+      'for (var probe: u32 = 0u; probe < 14u; probe = probe + 1u) {'
+      line
+      indent 'let s0 = base_seed + probe * 3571u;'
+        line
+        'let r_u = ww_rand01(s0);'
+        line
+        'let r_v = ww_rand01(s0 + 17u);'
+        line
+        'let r_zone = ww_rand01(s0 + 31u);'
+        line
+        'let v_near = clamp(cam_v + (r_v - 0.5) * 0.24, 0.02, 0.98);'
+        line
+        'let v_far = select(r_v, 0.42 + r_v * 0.48, r_zone < 0.72);'
+        line
+        'let v_bias = select(v_far, v_near, is_near_slot);'
+        line
+        'let cx_i = clamp(i32((0.18 + r_u * 0.64) * WW_GRID_W), 2, 253);'
+        line
+        'let cy_i = clamp(i32(v_bias * WW_GRID_H), 2, 509);'
+        line
+        'let bc = textureLoad(t_bed, vec2<i32>(cx_i, cy_i), 0);'
+        line
+        'let wc = textureLoad(t_water, vec2<i32>(cx_i, cy_i), 0);'
+        line
+        'let col_d = max(bc.z + wc.x - bc.x, 0.0);'
+        line
+        'if (bc.y < 0.5 && col_d > 0.035) {'
+        line
+        indent 'let bu = textureLoad(t_bed, vec2<i32>(cx_i, min(cy_i + 1, 511)), 0);'
+          line
+          'let wl = textureLoad(t_water, vec2<i32>(max(cx_i - 2, 0), cy_i), 0);'
+          line
+          'let wr = textureLoad(t_water, vec2<i32>(min(cx_i + 2, 255), cy_i), 0);'
+          line
+          'let wu = textureLoad(t_water, vec2<i32>(cx_i, min(cy_i + 2, 511)), 0);'
+          line
+          'let wd = textureLoad(t_water, vec2<i32>(cx_i, max(cy_i - 2, 0)), 0);'
+          line
+          'let up_hit = select(0.0, 1.0, bu.y > 0.5);'
+          line
+          'let shear = abs(wr.z - wl.z) + abs(wu.y - wd.y);'
+          line
+          'let spd = length(wc.yz);'
+          line
+          'let score = wc.w * 4.8 + shear * 1.5 + smoothstep(0.52, 1.18, spd) * 0.72 + up_hit * 0.85;'
+          line
+          'if (score > best_score) {'
+          line
+          indent 'best_score = score;'
+            line
+            'best_cell = vec2<i32>(cx_i, cy_i);'
+            line
+            'best_bed = bc;'
+            line
+            'best_wat = wc;'
+            line
+            'best_hit = up_hit + smoothstep(0.45, 0.95, wc.w) * 0.65;'
+            line
+          '}'
+          line
+        '}'
+        line
+      '}'
+      line
+      'if (best_score < 0.34) {'
+      line
+      indent 'sim_particles[idx].pos_life = vec4<f32>(0.0, -999.0, 0.0, 0.0);'
+        line
+        'return;'
+        line
+      '}'
+      line
+      'let e0 = ww_rand01(base_seed + 101u);'
+      line
+      'let e1 = ww_rand01(base_seed + 211u);'
+      line
+      'let e2 = ww_rand01(base_seed + 307u);'
+      line
+      'let e3 = ww_rand01(base_seed + 409u);'
+      line
+      'let e4 = ww_rand01(base_seed + 521u);'
+      line
+      'let wz_raw = -30.0 + ((f32(best_cell.y) + 0.5) / WW_GRID_H) * 48.0 + (e0 - 0.5) * 0.28;'
+      line
+      'let wz = clamp(wz_raw, -29.4, 17.4);'
+      line
+      'let wx = ww_creek_center_x(wz) - 3.2 + ((f32(best_cell.x) + 0.5) / WW_GRID_W) * 6.4 + (e1 - 0.5) * 0.22;'
+      line
+      'let j_cell = ww_world_to_cell(wx, wz);'
+      line
+      'let j_bed = textureLoad(t_bed, j_cell, 0);'
+      line
+      'let j_wat = textureLoad(t_water, j_cell, 0);'
+      line
+      'if (j_bed.y > 0.5 || (j_bed.z + j_wat.x - j_bed.x) < 0.025) {'
+      line
+      indent 'sim_particles[idx].pos_life = vec4<f32>(0.0, -999.0, 0.0, 0.0);'
+        line
+        'return;'
+        line
+      '}'
+      line
+      'let water_y = j_bed.z + j_wat.x * 1.15;'
+      line
+      'let col_depth = max(water_y - j_bed.x, 0.04);'
+      line
+      'let u_v = j_wat.y;'
+      line
+      'let v_v = max(j_wat.z, 0.26);'
+      line
+      'let spd = length(vec2<f32>(u_v, v_v));'
+      line
+      'stable_id = ww_hash_u32(base_seed + 613u) & 0x00ffffffu;'
+      line
+      'let spray_prob = select(0.04, 0.16, best_hit > 0.5);'
+      line
+      'if (e2 < spray_prob && best_score > 1.15) {'
+      line
+      indent 'phase = WW_PHASE_SPRAY;'
+        line
+        'pos = vec3<f32>(wx, water_y + 0.012 + e3 * 0.018, wz);'
+        line
+        'let up_kick = (0.38 + 0.72 * e4) * clamp(spd + best_hit * 0.28, 0.45, 1.35);'
+        line
+        'let jx = (e0 - 0.5) * 0.34;'
+        line
+        'let jz = (e1 - 0.5) * 0.32;'
+        line
+        'vel = vec3<f32>(u_v * 0.48 + jx, up_kick, v_v * 0.56 + jz);'
+        line
+        'max_life = 0.18 + 0.32 * e3;'
+        line
+      '} else if (e2 < spray_prob + 0.34) {'
+      line
+      indent 'phase = WW_PHASE_BUBBLE;'
+        line
+        'let sub_d = min(col_depth * 0.84, 0.016 + 0.14 * e3 * e3);'
+        line
+        'pos = vec3<f32>(wx, water_y - sub_d, wz);'
+        line
+        'vel = vec3<f32>(u_v * 0.90 + (e0 - 0.5) * 0.24, -0.12 * e4, v_v * 0.94 + (e1 - 0.5) * 0.24);'
+        line
+        'max_life = 1.35 + 1.90 * e4;'
+        line
+      '} else {'
+      line
+      indent 'phase = WW_PHASE_FOAM;'
+        line
+        'pos = vec3<f32>(wx, water_y + 0.012, wz);'
+        line
+        'vel = vec3<f32>(u_v + (e0 - 0.5) * 0.28, 0.0, v_v + (e1 - 0.5) * 0.28);'
+        line
+        'max_life = 1.45 + 2.45 * e3;'
+        line
+      '}'
+      line
+      'life = max_life * (0.15 + 0.85 * e4);'
+      line
+      'sim_particles[idx].pos_life = vec4<f32>(pos, life);'
+      line
+      'sim_particles[idx].vel_bits = vec4<f32>(vel, ww_pack_bits(phase, stable_id, max_life));'
+      line
+      'return;'
+      line
+    '}'
+    line
+    'let cell = ww_world_to_cell(pos.x, pos.z);'
+    line
+    'let bed_c = textureLoad(t_bed, cell, 0);'
+    line
+    'let wat_c = textureLoad(t_water, cell, 0);'
+    line
+    'let surf_y = bed_c.z + wat_c.x * 1.15;'
+    line
+    'let dz = pos.y - surf_y;'
+    line
+    'let flow_u = wat_c.y;'
+    line
+    'let flow_v = max(wat_c.z, 0.18);'
+    line
+    'let r_id = ww_rand01(stable_id + 19u);'
+    line
+    'if (phase == WW_PHASE_SPRAY) {'
+    line
+    indent 'let tau = 0.22 + 0.42 * r_id;'
+      line
+      'let drag = exp(-dt / tau);'
+      line
+      'let v_inf = vec3<f32>(0.25, -4.2 * (0.45 + 0.75 * r_id), 0.18);'
+      line
+      'vel = v_inf + (vel - v_inf) * drag;'
+      line
+      'vel.y = vel.y - 9.81 * dt * 0.35;'
+      line
+      'pos = pos + vel * dt;'
+      line
+      'life = life - dt * 1.15;'
+      line
+      'if (pos.y <= surf_y + 0.004 && vel.y < 0.0) {'
+      line
+      indent 'phase = WW_PHASE_FOAM;'
+        line
+        'pos.y = surf_y + 0.004;'
+        line
+        'vel = vec3<f32>(flow_u, 0.0, flow_v);'
+        line
+        'life = min(life, 0.38);'
+        line
+      '}'
+      line
+    '} else if (phase == WW_PHASE_BUBBLE) {'
+    line
+    indent 'let v_rise = 0.08 + 0.26 * r_id * r_id;'
+      line
+      'let wob_x = sin(time_sec * 5.2 + f32(stable_id & 1023u)) * 0.14;'
+      line
+      'let wob_z = cos(time_sec * 4.7 + f32((stable_id >> 4u) & 1023u)) * 0.14;'
+      line
+      'let target_v = vec3<f32>(flow_u * 0.85 + wob_x, v_rise, flow_v * 0.88 + wob_z);'
+      line
+      'vel = mix(vel, target_v, clamp(dt * 8.0, 0.0, 1.0));'
+      line
+      'pos = pos + vel * dt;'
+      line
+      'pos.y = max(pos.y, bed_c.x + 0.012);'
+      line
+      'life = life - dt * 0.28;'
+      line
+      'if (pos.y >= surf_y - 0.014) {'
+      line
+      indent 'phase = WW_PHASE_FOAM;'
+        line
+        'pos.y = surf_y + 0.004;'
+        line
+        'vel = vec3<f32>(flow_u, 0.0, flow_v);'
+        line
+      '}'
+      line
+    '} else {'
+    line
+    indent 'let curl = ww_curl_xz(pos.xz, time_sec);'
+      line
+      'var target_xz = vec2<f32>(flow_u, flow_v) + curl;'
+      line
+      'if (bed_c.y > 0.5) {'
+      line
+      indent 'life = 0.0;'
+        line
+      '} else {'
+      line
+      indent 'let next_pos_xz = pos.xz + target_xz * dt;'
+        line
+        'let next_cell = ww_world_to_cell(next_pos_xz.x, next_pos_xz.y);'
+        line
+        'let next_bed = textureLoad(t_bed, next_cell, 0);'
+        line
+        'if (next_bed.y > 0.5) {'
+        line
+        indent 'let bl = textureLoad(t_bed, vec2<i32>(max(next_cell.x - 2, 0), next_cell.y), 0).y;'
+          line
+          'let br = textureLoad(t_bed, vec2<i32>(min(next_cell.x + 2, 255), next_cell.y), 0).y;'
+          line
+          'if (abs(bl - br) > 0.25) {'
+          line
+          indent 'let side_push = select(0.32, -0.32, bl < br);'
+            line
+            'target_xz = vec2<f32>(side_push + curl.x, max(flow_v * 0.45, 0.12));'
+            line
+          '} else {'
+          line
+          indent 'life = 0.0;'
+            line
+          '}'
+          line
+        '}'
+        line
+      '}'
+      line
+      'let v_surf = clamp(-dz, -0.04, 0.04) * 14.0;'
+      line
+      'vel = mix(vel, vec3<f32>(target_xz.x, v_surf, target_xz.y), clamp(dt * 9.0, 0.0, 1.0));'
+      line
+      'pos = pos + vel * dt;'
+      line
+      'pos.y = mix(pos.y, surf_y + 0.011, 0.72);'
+      line
+      'let decay_rate = mix(1.25, 0.65, clamp(wat_c.w * 1.4, 0.0, 1.0));'
+      line
+      'life = life - dt * decay_rate;'
+      line
+    '}'
+    line
+    'let post_cell = ww_world_to_cell(pos.x, pos.z);'
+    line
+    'let post_bed = textureLoad(t_bed, post_cell, 0);'
+    line
+    'if (phase != WW_PHASE_SPRAY && post_bed.y > 0.5) { life = 0.0; }'
+    line
+    'if (pos.z > 17.6 || pos.z < -29.6 || abs(pos.x - ww_creek_center_x(pos.z)) > 2.95) {'
+    line
+    indent 'life = 0.0;'
+      line
+    '}'
+    line
+    'sim_particles[idx].pos_life = vec4<f32>(pos, max(life, 0.0));'
+    line
+    'sim_particles[idx].vel_bits = vec4<f32>(vel, ww_pack_bits(phase, stable_id, max_life));'
+    line
+  '}'
+  line
+  line
+  # ---- Render Shader Bindings (Read-Only Particles on binding 5 + Scene Depth Soft-Fade) ----
+  '@group(0) @binding(5) var<storage, read> draw_particles: array<WhitewaterParticle>;'
+  line
+  '@group(0) @binding(4) var t_scene_depth: texture_depth_2d;'
+  line
+  line
+  'struct WhitewaterVsOut {'
+  line
+  indent '@builtin(position) clip_pos: vec4<f32>,'
+    line
+    '@location(0) local_uv: vec2<f32>,'
+    line
+    '@location(1) world_pos: vec3<f32>,'
+    line
+    '@location(2) phase_age_seed_sub: vec4<f32>,'
+    line
+    '@location(3) vel_rad: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  'fn ww_quad_corner(vid: u32) -> vec2<f32> {'
+  line
+  indent 'var corners = array<vec2<f32>, 6>('
+    line
+    indent 'vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),'
+      line
+      'vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0)'
+      line
+    ');'
+    line
+    'return corners[vid % 6u];'
+    line
+  '}'
+  line
+  line
+  'fn ww_packed_bubble_domes(p: vec2<f32>, seed: f32) -> vec3<f32> {'
+  line
+  indent 'let g = floor(p);'
+    line
+    'let f = fract(p);'
+    line
+    'var best_h = 0.0;'
+    line
+    'var best_d = vec2<f32>(0.0);'
+    line
+    'for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {'
+    line
+    indent 'for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {'
+      line
+      indent 'let cell = g + vec2<f32>(f32(ox), f32(oy));'
+        line
+        'let h0 = fract(sin(dot(cell + vec2<f32>(seed, seed * 0.37), vec2<f32>(127.1, 311.7))) * 43758.5453);'
+        line
+        'let h1 = fract(sin(dot(cell + vec2<f32>(seed * 0.71, seed), vec2<f32>(269.5, 183.3))) * 43758.5453);'
+        line
+        'let h2 = fract(sin(dot(cell, vec2<f32>(419.2, 371.9))) * 43758.5453);'
+        line
+        'let ctr = vec2<f32>(f32(ox), f32(oy)) + vec2<f32>(0.18 + 0.64 * h0, 0.18 + 0.64 * h1);'
+        line
+        'let delta = f - ctr;'
+        line
+        'let rad = 0.34 + 0.24 * h2;'
+        line
+        'let dome_h = max(rad * rad - dot(delta, delta), 0.0);'
+        line
+        'if (dome_h > best_h) {'
+        line
+        indent 'best_h = dome_h;'
+          line
+          'best_d = delta / max(rad, 0.05);'
+          line
+        '}'
+        line
+      '}'
+      line
+    '}'
+    line
+    'return vec3<f32>(best_d.x, best_d.y, sqrt(best_h));'
+    line
+  '}'
+  line
+  line
+  'fn ww_soft_depth_fade(clip_xy: vec2<f32>, frag_z: f32, fade_meters: f32) -> f32 {'
+  line
+  indent 'let dims = vec2<i32>(i32(u_ww.params_u.z), i32(u_ww.params_u.w));'
+    line
+    'let px = clamp(vec2<i32>(clip_xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));'
+    line
+    'let scene_z = textureLoad(t_scene_depth, px, 0);'
+    line
+    'if (scene_z <= 1e-6) { return 1.0; }'
+    line
+    'let scene_lin = 0.08 / max(scene_z, 1e-5);'
+    line
+    'let frag_lin = 0.08 / max(frag_z, 1e-5);'
+    line
+    'return smoothstep(0.0, fade_meters, scene_lin - frag_lin);'
+    line
+  '}'
+  line
+  line
+  'fn ww_build_vs(vid: u32, iid: u32, want_bubbles: bool) -> WhitewaterVsOut {'
+  line
+  indent 'var o: WhitewaterVsOut;'
+    line
+    'o.clip_pos = vec4<f32>(0.0, 0.0, 0.0, 0.0);'
+    line
+    'o.local_uv = vec2<f32>(0.0);'
+    line
+    'o.world_pos = vec3<f32>(0.0);'
+    line
+    'o.phase_age_seed_sub = vec4<f32>(0.0);'
+    line
+    'o.vel_rad = vec4<f32>(0.0);'
+    line
+    'if (iid >= u_ww.params_u.x) { return o; }'
+    line
+    'let p = draw_particles[iid];'
+    line
+    'let life = p.pos_life.w;'
+    line
+    'if (life <= 0.001) { return o; }'
+    line
+    'let bits = bitcast<u32>(p.vel_bits.w);'
+    line
+    'let phase = bits & 3u;'
+    line
+    'let is_bubble = (phase == WW_PHASE_BUBBLE);'
+    line
+    'if (want_bubbles != is_bubble) { return o; }'
+    line
+    'let cam_pos = u_ww.cam_pos_time.xyz;'
+    line
+    'let to_cam = cam_pos - p.pos_life.xyz;'
+    line
+    'let cam_dist = length(to_cam);'
+    line
+    'if (cam_dist > 54.0 || cam_dist < 0.06) { return o; }'
+    line
+    'let center_clip = u_ww.view_proj * vec4<f32>(p.pos_life.xyz, 1.0);'
+    line
+    'if (center_clip.w <= 0.04 || abs(center_clip.x) > center_clip.w * 1.12 || abs(center_clip.y) > center_clip.w * 1.12 || center_clip.z < 0.0) { return o; }'
+    line
+    'let stable_id = (bits >> 2u) & 0x00ffffffu;'
+    line
+    'let max_life = max(f32((bits >> 26u) & 63u) / 18.0, 0.35);'
+    line
+    'let age_norm = clamp(1.0 - life / max_life, 0.0, 1.0);'
+    line
+    'let r0 = ww_rand01(stable_id);'
+    line
+    'let r1 = ww_rand01(stable_id + 73u);'
+    line
+    'let cam_right = u_ww.cam_right_dt.xyz;'
+    line
+    'let cam_up = u_ww.cam_up_focal.xyz;'
+    line
+    'let corner = ww_quad_corner(vid);'
+    line
+    'var world_offset = vec3<f32>(0.0);'
+    line
+    'var radius = 0.018;'
+    line
+    'var streak_ratio = 1.0;'
+    line
+    'var sub_depth = 0.0;'
+    line
+    'var depth_nudge = 0.0;'
+    line
+    'if (phase == WW_PHASE_SPRAY) {'
+    line
+    indent 'radius = (0.0010 + 0.0019 * r0 * r0) * clamp(cam_dist * 0.32, 0.72, 1.65);'
+      line
+      'let vel = p.vel_bits.xyz;'
+      line
+      'let v_right = dot(vel, cam_right);'
+      line
+      'let v_up = dot(vel, cam_up);'
+      line
+      'let screen_v = vec2<f32>(v_right, v_up);'
+      line
+      'let screen_spd = length(screen_v);'
+      line
+      'let dir2 = select(vec2<f32>(0.0, 1.0), screen_v / screen_spd, screen_spd > 0.05);'
+      line
+      'let perp2 = vec2<f32>(-dir2.y, dir2.x);'
+      line
+      'let streak_len = min(screen_spd * 0.0028, 0.0065);'
+      line
+      'let half_along = radius + streak_len * 0.5;'
+      line
+      'streak_ratio = half_along / max(radius, 0.0005);'
+      line
+      'let axis_along = cam_right * dir2.x + cam_up * dir2.y;'
+      line
+      'let axis_perp = cam_right * perp2.x + cam_up * perp2.y;'
+      line
+      'world_offset = axis_along * (corner.x * half_along) + axis_perp * (corner.y * radius);'
+      line
+    '} else if (phase == WW_PHASE_BUBBLE) {'
+    line
+    indent 'let cell = ww_world_to_cell(p.pos_life.x, p.pos_life.z);'
+      line
+      'let bed_c = textureLoad(t_bed, cell, 0);'
+      line
+      'let wat_c = textureLoad(t_water, cell, 0);'
+      line
+      'let surf_y = bed_c.z + wat_c.x * 1.15;'
+      line
+      'sub_depth = max(surf_y - p.pos_life.y, 0.0);'
+      line
+      'streak_ratio = clamp((p.pos_life.y - bed_c.x) / 0.045, 0.0, 1.0);'
+      line
+      'radius = (0.0055 + 0.0135 * r0 * r0) * (1.0 + sub_depth * 1.2) * (0.85 + 0.25 * age_norm);'
+      line
+      'world_offset = (cam_right * corner.x + cam_up * corner.y) * radius;'
+      line
+    '} else {'
+    line
+    indent 'let flow_xz = p.vel_bits.xz;'
+      line
+      'let fspd = length(flow_xz);'
+      line
+      'let fdir = select(vec2<f32>(0.0, 1.0), flow_xz / fspd, fspd > 0.04);'
+      line
+      'let fperp = vec2<f32>(-fdir.y, fdir.x);'
+      line
+      'let life_scale = smoothstep(0.0, 0.10, age_norm) * (1.0 - 0.55 * smoothstep(0.45, 1.0, age_norm));'
+      line
+      'let macro_knit = mix(1.28, 1.0, smoothstep(0.6, 2.4, cam_dist));'
+      line
+      'radius = (0.0052 + 0.0138 * r0 * r0) * max(life_scale, 0.24) * macro_knit * clamp(0.85 + cam_dist * 0.032, 0.85, 1.65);'
+      line
+      'let stretch = 1.0 + 0.24 * smoothstep(0.15, 0.95, fspd);'
+      line
+      'let flat_off = vec3<f32>(fdir.x, 0.0, fdir.y) * (corner.x * radius * stretch) + vec3<f32>(fperp.x, 0.0, fperp.y) * (corner.y * radius);'
+      line
+      'let bill_off = (cam_right * corner.x + cam_up * corner.y) * (radius * 0.84);'
+      line
+      'let puff_tilt = mix(0.55, 0.82, r1);'
+      line
+      'world_offset = mix(flat_off, bill_off, puff_tilt) + vec3<f32>(0.0, radius * 0.36, 0.0);'
+      line
+      'depth_nudge = 0.00028;'
+      line
+    '}'
+    line
+    'let wp = p.pos_life.xyz + world_offset;'
+    line
+    'var cp = u_ww.view_proj * vec4<f32>(wp, 1.0);'
+    line
+    'cp.z = cp.z + depth_nudge * cp.w;'
+    line
+    'o.clip_pos = cp;'
+    line
+    'o.local_uv = corner;'
+    line
+    'o.world_pos = wp;'
+    line
+    'o.phase_age_seed_sub = vec4<f32>(f32(phase), age_norm, f32(stable_id & 4095u), sub_depth);'
+    line
+    'o.vel_rad = vec4<f32>(radius, streak_ratio, cam_dist, r1);'
+    line
+    'return o;'
+    line
+  '}'
+  line
+  line
+  '@vertex'
+  line
+  'fn vs_whitewater_bubble(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> WhitewaterVsOut {'
+  line
+  indent 'return ww_build_vs(vid, iid, true);'
+    line
+  '}'
+  line
+  line
+  '@vertex'
+  line
+  'fn vs_whitewater_surface(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> WhitewaterVsOut {'
+  line
+  indent 'return ww_build_vs(vid, iid, false);'
+    line
+  '}'
+  line
+  line
+  # ---- Pass A: Submerged 3D Entrained Bubble Plumes (Beer-Lambert Aquamarine -> Milky White) ----
+  '@fragment'
+  line
+  'fn fs_whitewater_bubble(in: WhitewaterVsOut) -> @location(0) vec4<f32> {'
+  line
+  indent 'let r2 = dot(in.local_uv, in.local_uv);'
+    line
+    'if (r2 >= 1.0) { discard; }'
+    line
+    'let age = in.phase_age_seed_sub.y;'
+    line
+    'let seed = in.phase_age_seed_sub.z * 0.137;'
+    line
+    'let sub_depth = in.phase_age_seed_sub.w;'
+    line
+    'let radial = (1.0 - r2) * (1.0 - r2);'
+    line
+    'let micro_scale = mix(3.8, 5.8, in.vel_rad.w);'
+    line
+    'let dome = ww_packed_bubble_domes(in.local_uv * micro_scale + vec2<f32>(seed, seed * 0.6), seed);'
+    line
+    'let bubble_core = smoothstep(0.10, 0.34, dome.z);'
+    line
+    'let bubble_rim = smoothstep(0.02, 0.14, dome.z) * (1.0 - smoothstep(0.18, 0.34, dome.z));'
+    line
+    'let bubble_grain = 0.22 + 0.92 * bubble_core + 0.48 * bubble_rim;'
+    line
+    'let life_env = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.76, 1.0, age));'
+    line
+    'let soft = smoothstep(0.0, 1.0, in.vel_rad.y);'
+    line
+    'let dist_fade = 1.0 - smoothstep(26.0, 52.0, in.vel_rad.z);'
+    line
+    'let alpha = clamp(radial * bubble_grain * life_env * soft * dist_fade * 0.20, 0.0, 0.38);'
+    line
+    'if (alpha < 0.004) { discard; }'
+    line
+    'let sun_dir = normalize(u_ww.sun_dir_day.xyz);'
+    line
+    'let day_f = u_ww.sun_dir_day.w;'
+    line
+    'let sun_rad = u_ww.sun_col_int.rgb * u_ww.sun_col_int.w;'
+    line
+    'let sky_rad = u_ww.sky_col_pad.rgb;'
+    line
+    'let sigma_a = vec3<f32>(0.42, 0.14, 0.08);'
+    line
+    'let beer = exp(-sigma_a * (sub_depth * 3.4 + 0.06));'
+    line
+    'let dome_n = normalize(vec3<f32>(dome.x * 0.65, 0.78, dome.y * 0.65));'
+    line
+    'let nl = max(dot(dome_n, sun_dir), 0.0);'
+    line
+    'let shallow_white = mix(vec3<f32>(0.58, 0.76, 0.79), vec3<f32>(0.84, 0.90, 0.91), exp(-sub_depth * 12.0));'
+    line
+    'let lit_day = shallow_white * beer * (sun_rad * (0.11 + 0.18 * nl) + sky_rad * 0.44);'
+    line
+    'let lit_night = vec3<f32>(0.025, 0.055, 0.068) * beer;'
+    line
+    'var col = mix(lit_night, lit_day, day_f);'
+    line
+    'let to_fire = u_ww.fire_pos_int.xyz - in.world_pos;'
+    line
+    'let fd2 = dot(to_fire, to_fire);'
+    line
+    'let fire_day_scale = mix(1.0, 0.02, day_f);'
+    line
+    'if (u_ww.fire_pos_int.w > 0.01 && fd2 < 100.0 && fire_day_scale > 0.005) {'
+    line
+    indent 'let fatt = (u_ww.fire_pos_int.w * fire_day_scale) / (0.65 + fd2 * 0.65);'
+      line
+      'col = col + u_ww.fire_col_pad.rgb * beer * fatt * 0.14;'
+      line
+    '}'
+    line
+    'return vec4<f32>(col * alpha, alpha);'
+    line
+  '}'
+  line
+  line
+  # ---- Pass C: 3D Surface Froth Clusters (Packed 3D Bubble Domes) & Ballistic Splash Droplets ----
+  '@fragment'
+  line
+  'fn fs_whitewater_surface(in: WhitewaterVsOut) -> @location(0) vec4<f32> {'
+  line
+  indent 'let phase = u32(in.phase_age_seed_sub.x + 0.5);'
+    line
+    'let age = in.phase_age_seed_sub.y;'
+    line
+    'let seed = in.phase_age_seed_sub.z * 0.173;'
+    line
+    'let cam_dist = in.vel_rad.z;'
+    line
+    'let sun_dir = normalize(u_ww.sun_dir_day.xyz);'
+    line
+    'let day_f = u_ww.sun_dir_day.w;'
+    line
+    'let sun_rad = u_ww.sun_col_int.rgb * u_ww.sun_col_int.w;'
+    line
+    'let sky_rad = u_ww.sky_col_pad.rgb;'
+    line
+    'let view_dir = normalize(u_ww.cam_pos_time.xyz - in.world_pos);'
+    line
+    'let dist_fade = 1.0 - smoothstep(26.0, 54.0, cam_dist);'
+    line
+    'if (phase == WW_PHASE_SPRAY) {'
+    line
+    indent 'let streak_ratio = max(in.vel_rad.y, 1.0);'
+      line
+      'let half_seg = max(1.0 - 1.0 / streak_ratio, 0.0);'
+      line
+      'let px_c = in.local_uv.x - clamp(in.local_uv.x, -half_seg, half_seg);'
+      line
+      'let cap_uv = vec2<f32>(px_c * streak_ratio, in.local_uv.y);'
+      line
+      'let r2 = dot(cap_uv, cap_uv);'
+      line
+      'if (r2 >= 1.0) { discard; }'
+      line
+      'let facing = sqrt(max(1.0 - r2, 0.0));'
+      line
+      'let cam_r = u_ww.cam_right_dt.xyz;'
+      line
+      'let cam_u = u_ww.cam_up_focal.xyz;'
+      line
+      'let n_drop = normalize(cam_r * cap_uv.x + cam_u * cap_uv.y + view_dir * facing);'
+      line
+      'let half_v = normalize(view_dir + sun_dir);'
+      line
+      'let nh = max(dot(n_drop, half_v), 0.0);'
+      line
+      'let glint = pow(nh, 48.0) * 1.85;'
+      line
+      'let cos_th = dot(-view_dir, sun_dir);'
+      line
+      'let hg_fwd = (1.0 - 0.49) / (4.0 * 3.14159 * pow(max(1.49 - 1.40 * cos_th, 0.08), 1.5));'
+      line
+      'let fres = 0.03 + 0.97 * pow(1.0 - facing, 4.0);'
+      line
+      'let life_env = smoothstep(0.0, 0.10, age) * (1.0 - smoothstep(0.72, 1.0, age));'
+      line
+      'let blur_atten = 1.0 / sqrt(streak_ratio);'
+      line
+      'let soft = ww_soft_depth_fade(in.clip_pos.xy, in.clip_pos.z, 0.018);'
+      line
+      'let rim_alpha = (0.34 + 0.56 * fres) * (1.0 - r2) * life_env * blur_atten * soft * dist_fade;'
+      line
+      'let alpha = clamp(rim_alpha * 0.72, 0.0, 0.85);'
+      line
+      'if (alpha < 0.008) { discard; }'
+      line
+      'let drop_day = sky_rad * (0.55 + 0.65 * fres) + sun_rad * (0.14 * hg_fwd + 0.24 * glint);'
+      line
+      'let drop_night = vec3<f32>(0.05, 0.08, 0.12) * (0.5 + fres);'
+      line
+      'var col = mix(drop_night, drop_day, day_f);'
+      line
+      'let to_fire = u_ww.fire_pos_int.xyz - in.world_pos;'
+      line
+      'let fd2 = dot(to_fire, to_fire);'
+      line
+      'let fire_day_scale = mix(1.0, 0.02, day_f);'
+      line
+      'if (u_ww.fire_pos_int.w > 0.01 && fd2 < 100.0 && fire_day_scale > 0.005) {'
+      line
+      indent 'let fatt = (u_ww.fire_pos_int.w * fire_day_scale) / (0.55 + fd2 * 0.6);'
+        line
+        'col = col + u_ww.fire_col_pad.rgb * fatt * (0.28 + 0.45 * fres);'
+        line
+      '}'
+      line
+      'return vec4<f32>(col * alpha, alpha);'
+      line
+    '}'
+    line
+    'let r2 = dot(in.local_uv, in.local_uv);'
+    line
+    'if (r2 >= 1.0) { discard; }'
+    line
+    'let z_sph = sqrt(max(1.0 - r2, 0.0));'
+    line
+    'let f_rad = 1.0 - r2;'
+    line
+    'let coarse_scale = mix(2.0, 3.0, in.vel_rad.w);'
+    line
+    'let dome_coarse = ww_packed_bubble_domes(in.local_uv * coarse_scale + vec2<f32>(seed, seed * 0.71), seed);'
+    line
+    'let dome_fine = ww_packed_bubble_domes(in.local_uv * (coarse_scale * 2.35) + vec2<f32>(seed * 1.7, seed * 0.43), seed + 19.3);'
+    line
+    'let fine_w = 1.0 - smoothstep(1.8, 7.5, cam_dist);'
+    line
+    'let dome = mix(dome_coarse, vec3<f32>(dome_coarse.xy * 0.55 + dome_fine.xy * 0.65, max(dome_coarse.z * 0.82, dome_fine.z)), fine_w);'
+    line
+    'let dome_mask = smoothstep(0.11, 0.34, dome.z);'
+    line
+    'let fine_meniscus = smoothstep(0.03, 0.14, dome_fine.z) * (1.0 - smoothstep(0.18, 0.32, dome_fine.z)) * fine_w;'
+    line
+    'let life_env = smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.45, 1.0, age));'
+    line
+    'let soft = ww_soft_depth_fade(in.clip_pos.xy, in.clip_pos.z, 0.028);'
+    line
+    'let cov = f_rad * (0.05 + 1.05 * dome_mask + 0.45 * fine_meniscus) * life_env * soft * dist_fade;'
+    line
+    'let alpha = clamp(cov * 0.32, 0.0, 0.68);'
+    line
+    'if (alpha < 0.012) { discard; }'
+    line
+    'let cam_r = u_ww.cam_right_dt.xyz;'
+    line
+    'let cam_u = u_ww.cam_up_focal.xyz;'
+    line
+    'let n_macro = normalize(vec3<f32>(0.0, 1.0, 0.0) * z_sph + cam_r * (in.local_uv.x * 0.65) + cam_u * (in.local_uv.y * 0.55));'
+    line
+    'let n_bub = normalize(n_macro + cam_r * (dome.x * 0.72) + cam_u * (dome.y * 0.72));'
+    line
+    'let nl = dot(n_bub, sun_dir);'
+    line
+    'let direct_wrap = 0.5 * (vec3<f32>(nl) + sqrt(vec3<f32>(nl * nl) + vec3<f32>(0.024, 0.018, 0.013)));'
+    line
+    'let half_v = normalize(view_dir + sun_dir);'
+    line
+    'let bubble_spec = pow(max(dot(n_bub, half_v), 0.0), 64.0) * (dome_mask + fine_meniscus * 0.8) * 0.78;'
+    line
+    'let foam_albedo = mix(vec3<f32>(0.48, 0.56, 0.60), vec3<f32>(0.88, 0.90, 0.92), smoothstep(0.08, 0.48, cov));'
+    line
+    'let sky_hemi = 0.5 + 0.5 * n_bub.y;'
+    line
+    'let lit_day = foam_albedo * (sun_rad * direct_wrap * 0.25 + sky_rad * (0.38 + 0.42 * sky_hemi)) + sun_rad * bubble_spec * 0.18;'
+    line
+    'let lit_night = vec3<f32>(0.036, 0.052, 0.072) * (0.65 + 0.35 * sky_hemi);'
+    line
+    'var col = mix(lit_night, lit_day, day_f);'
+    line
+    'let to_fire = u_ww.fire_pos_int.xyz - in.world_pos;'
+    line
+    'let fd2 = dot(to_fire, to_fire);'
+    line
+    'let fire_day_scale = mix(1.0, 0.02, day_f);'
+    line
+    'if (u_ww.fire_pos_int.w > 0.01 && fd2 < 120.0 && fire_day_scale > 0.005) {'
+    line
+    indent 'let fatt = (u_ww.fire_pos_int.w * fire_day_scale) / (0.60 + fd2 * 0.55);'
+      line
+      'col = col + u_ww.fire_col_pad.rgb * foam_albedo * fatt * 0.26;'
+      line
+    '}'
+    line
+    'return vec4<f32>(col * alpha, alpha);'
+    line
+  '}'
+  line
+
+# Emit the Naga-valid WGSL 3D multi-phase whitewater particle simulator and renderer.
+task render-whitewater-particles-wgsl
+  like text
+
+  back
+    lace whitewater-particles-wgsl-template()
