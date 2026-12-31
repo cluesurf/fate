@@ -1,0 +1,824 @@
+# Clean-room pure-Fate natural character motion, inertialization, motion
+# matching, analytical 2-bone foot-lock IK, and kinematic optimization module:
+# 1) Exact closed-form half-life critically damped spring-damper and decay
+#    spring (`Motion-Matching` MIT code math only, zero LAFAN1 binary data);
+# 2) Zero-latency position and scaled-axis-angle inertialization transitions
+#    (`Motion-Matching`, MIT);
+# 3) 2-level coarse/fine (`64 / 16`) AABB branch-and-bound nearest-pose search
+#    with exact lower-bound pruning (`Motion-Matching`, MIT);
+# 4) Analytical 2-bone foot-lock leg inverse kinematics with Law-of-Cosines
+#    hinge solving and soft hyperextension guard (`Motion-Matching`, MIT);
+# 5) Linear sparse `ParameterTransform` pose-to-joint evaluator, single-walk
+#    triple-product kinematic chain gradient, and regularized Gauss-Newton
+#    Armijo backtracking step acceptance (`momentum`, MIT).
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-cosine
+  find cosine
+  find exponent
+  find is-finite
+  find sine
+  find square-root
+
+load @fate/base/list
+  find list
+
+# Position and velocity state of an exact critically damped spring-damper.
+form spring-damper-state
+  link value, like float
+  link velocity, like float
+
+# Inertialization offset and offset-velocity state for zero-latency blending.
+form inertialize-offset-state
+  link offset-value, like float
+  link offset-velocity, like float
+
+# Updated output value and decayed inertialization offset after one frame step.
+form inertialize-update-result
+  link output-value, like float
+  link output-velocity, like float
+  link offset-value, like float
+  link offset-velocity, like float
+
+# Result of 2-level coarse/fine (64 / 16) AABB branch-and-bound pose search.
+form motion-matching-search-result
+  link best-pose-index, like number
+  link best-squared-distance, like float
+  link coarse-boxes-visited, like number
+  link fine-boxes-visited, like number
+  link poses-evaluated, like number
+  link pruned-poses, like number
+
+# Solved 3D knee and ankle coordinates and joint hinge angles for 2-bone leg IK.
+form two-bone-foot-ik-result
+  link knee-x, like float
+  link knee-y, like float
+  link knee-z, like float
+  link ankle-x, like float
+  link ankle-y, like float
+  link ankle-z, like float
+  link hip-angle-radians, like float
+  link knee-angle-radians, like float
+  link target-clamped, like boolean
+
+# Single-walk triple-product kinematic chain gradient over ancestor joints.
+form chain-triple-product-gradient
+  link joint-gradients, like list float
+  link gradient-norm-squared, like float
+  link joints-visited, like number
+
+# Regularized Gauss-Newton Armijo backtracking acceptance and damping update.
+form armijo-backtracking-result
+  link accepted, like boolean
+  link next-step-alpha, like float
+  link expected-decrease, like float
+  link actual-decrease, like float
+  link next-regularization-lambda, like float
+
+firm epsilon-motion, 0.000000001
+firm two-times-ln2, 1.3862943611198906
+firm motion-coarse-stride, 64
+firm motion-fine-stride, 16
+firm motion-fine-per-coarse, 4
+
+task clamp-motion-float, mark private
+  take value, like float
+  take lower-bound, like float
+  take upper-bound, like float
+  like float
+
+  case not(is-finite(value))
+    back lower-bound
+
+  case is-below(value, lower-bound)
+    back lower-bound
+
+  case is-above(value, upper-bound)
+    back upper-bound
+
+  back value
+
+task maximum-motion-float, mark private
+  take first-value, like float
+  take second-value, like float
+  like float
+
+  case is-above(first-value, second-value)
+    back first-value
+
+  back second-value
+
+task sanitize-motion-float, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  back value
+
+# Exact closed-form half-life critically damped spring-damper tracking
+# `(goal-position, goal-velocity)` with zero overshoot and unconditional
+# stability at any `delta-time-seconds`.
+task step-spring-damper-exact
+  take position, like float
+  take velocity, like float
+  take goal-position, like float
+  take goal-velocity, like float
+  take halflife-seconds, like float
+  take delta-time-seconds, like float
+  like spring-damper-state
+
+  firm safe-pos, sanitize-motion-float(position)
+  firm safe-vel, sanitize-motion-float(velocity)
+  firm safe-goal-pos, sanitize-motion-float(goal-position)
+  firm safe-goal-vel, sanitize-motion-float(goal-velocity)
+  firm safe-dt, maximum-motion-float(sanitize-motion-float(delta-time-seconds), 0.0)
+  firm safe-halflife, sanitize-motion-float(halflife-seconds)
+
+  case is-maximum(safe-halflife, 0.00001)
+    back
+      make spring-damper-state
+        bind value, safe-goal-pos
+        bind velocity, safe-goal-vel
+
+  firm y, divide(two-times-ln2, safe-halflife)
+  firm j0, subtract(safe-pos, safe-goal-pos)
+  firm rel-vel, subtract(safe-vel, safe-goal-vel)
+  firm j1, add(rel-vel, multiply(j0, y))
+  firm decay, exponent(subtract(0.0, multiply(y, safe-dt)))
+
+  firm next-value, add(multiply(decay, add(j0, multiply(j1, safe-dt))), safe-goal-pos)
+  firm next-velocity
+    add(multiply(decay, subtract(rel-vel, multiply(multiply(j1, y), safe-dt))), safe-goal-vel)
+
+  back
+    make spring-damper-state
+      bind value, next-value
+      bind velocity, next-velocity
+
+# Exact closed-form critically damped decay spring toward zero offset and zero
+# velocity parameterized by half-life in seconds.
+task step-decay-spring-exact
+  take offset, like float
+  take velocity, like float
+  take halflife-seconds, like float
+  take delta-time-seconds, like float
+  like spring-damper-state
+
+  back
+    step-spring-damper-exact
+      bind position, offset
+      bind velocity, velocity
+      bind goal-position, 0.0
+      bind goal-velocity, 0.0
+      bind halflife-seconds, halflife-seconds
+      bind delta-time-seconds, delta-time-seconds
+
+# Compute zero-latency inertialization transition offsets when cutting cleanly
+# from `(source-value, source-velocity)` to `(destination-value, destination-velocity)`.
+# Applies directly to scalar channels, position coordinates, or scaled-axis-angle
+# rotation deltas.
+task inertialize-transition-offset
+  take current-offset, like float
+  take current-offset-velocity, like float
+  take source-value, like float
+  take source-velocity, like float
+  take destination-value, like float
+  take destination-velocity, like float
+  like inertialize-offset-state
+
+  firm next-offset
+    subtract
+      add(sanitize-motion-float(source-value), sanitize-motion-float(current-offset))
+      sanitize-motion-float(destination-value)
+
+  firm next-offset-velocity
+    subtract
+      add(sanitize-motion-float(source-velocity), sanitize-motion-float(current-offset-velocity))
+      sanitize-motion-float(destination-velocity)
+
+  back
+    make inertialize-offset-state
+      bind offset-value, next-offset
+      bind offset-velocity, next-offset-velocity
+
+# Advance an inertialized animation channel by decaying its residual offset
+# through an exact half-life critically damped spring and adding it to the live
+# target clip value and velocity.
+task inertialize-update-value
+  take input-value, like float
+  take input-velocity, like float
+  take offset-value, like float
+  take offset-velocity, like float
+  take halflife-seconds, like float
+  take delta-time-seconds, like float
+  like inertialize-update-result
+
+  firm decayed
+    step-decay-spring-exact
+      bind offset, offset-value
+      bind velocity, offset-velocity
+      bind halflife-seconds, halflife-seconds
+      bind delta-time-seconds, delta-time-seconds
+
+  back
+    make inertialize-update-result
+      bind output-value, add(sanitize-motion-float(input-value), decayed.value)
+      bind output-velocity, add(sanitize-motion-float(input-velocity), decayed.velocity)
+      bind offset-value, decayed.value
+      bind offset-velocity, decayed.velocity
+
+task compute-aabb-lower-bound-squared, mark private
+  take query-features, like list float
+  take bounds-minimum, like list float
+  take bounds-maximum, like list float
+  take box-index, like number
+  take feature-dimension, like number
+  like float
+
+  firm base-offset, multiply(box-index, feature-dimension)
+
+  case or(is-above(add(base-offset, feature-dimension), bounds-minimum.length), is-above(add(base-offset, feature-dimension), bounds-maximum.length))
+    back 0.0
+
+  flex distance-squared, 0.0
+  flex dim, 0
+
+  walk test
+    hook test, is-below(dim, feature-dimension)
+    hook hold
+      firm q, query-features.get(dim)
+      firm low, bounds-minimum.get(add(base-offset, dim))
+      firm high, bounds-maximum.get(add(base-offset, dim))
+      firm clamped
+        clamp-motion-float
+          bind value, q
+          bind lower-bound, low
+          bind upper-bound, high
+
+      firm delta, subtract(q, clamped)
+      save distance-squared, add(distance-squared, multiply(delta, delta))
+      save dim, add(dim, 1)
+
+  back distance-squared
+
+task compute-pose-distance-squared, mark private
+  take query-features, like list float
+  take pose-features, like list float
+  take pose-index, like number
+  take feature-dimension, like number
+  like float
+
+  firm base-offset, multiply(pose-index, feature-dimension)
+
+  case is-above(add(base-offset, feature-dimension), pose-features.length)
+    back 1000000000000.0
+
+  flex distance-squared, 0.0
+  flex dim, 0
+
+  walk test
+    hook test, is-below(dim, feature-dimension)
+    hook hold
+      firm delta, subtract(query-features.get(dim), pose-features.get(add(base-offset, dim)))
+      save distance-squared, add(distance-squared, multiply(delta, delta))
+      save dim, add(dim, 1)
+
+  back distance-squared
+
+form fine-block-search-state
+  link best-pose-index, like number
+  link best-squared-distance, like float
+  link evaluated-count, like number
+
+task search-fine-pose-block, mark private
+  take query-features, like list float
+  take pose-features, like list float
+  take start-pose, like number
+  take end-pose, like number
+  take feature-dimension, like number
+  take current-best-index, like number
+  take current-best-distance, like float
+  like fine-block-search-state
+
+  flex best-index, current-best-index
+  flex best-distance, current-best-distance
+  flex evaluated, 0
+  flex pose-index, start-pose
+
+  walk test
+    hook test, is-below(pose-index, end-pose)
+    hook hold
+      firm candidate-distance
+        compute-pose-distance-squared
+          bind query-features, query-features
+          bind pose-features, pose-features
+          bind pose-index, pose-index
+          bind feature-dimension, feature-dimension
+
+      save evaluated, add(evaluated, 1)
+
+      case is-below(candidate-distance, best-distance)
+        save best-distance, candidate-distance
+        save best-index, pose-index
+
+      save pose-index, add(pose-index, 1)
+
+  back
+    make fine-block-search-state
+      bind best-pose-index, best-index
+      bind best-squared-distance, best-distance
+      bind evaluated-count, evaluated
+
+form coarse-block-search-state
+  link best-pose-index, like number
+  link best-squared-distance, like float
+  link fine-boxes-visited, like number
+  link poses-evaluated, like number
+  link poses-pruned, like number
+
+task search-coarse-pose-block, mark private
+  take query-features, like list float
+  take pose-features, like list float
+  take pose-count, like number
+  take feature-dimension, like number
+  take fine-bounds-minimum, like list float
+  take fine-bounds-maximum, like list float
+  take coarse-index, like number
+  take current-best-index, like number
+  take current-best-distance, like float
+  like coarse-block-search-state
+
+  flex best-index, current-best-index
+  flex best-distance, current-best-distance
+  flex fine-visited, 0
+  flex evaluated, 0
+  flex pruned, 0
+  flex local-fine, 0
+
+  walk test
+    hook test, is-below(local-fine, 4)
+    hook hold
+      firm fine-index, add(multiply(coarse-index, 4), local-fine)
+      firm start-pose, multiply(fine-index, motion-fine-stride)
+
+      case is-below(start-pose, pose-count)
+        flex end-pose, add(start-pose, motion-fine-stride)
+
+        case is-above(end-pose, pose-count)
+          save end-pose, pose-count
+
+        firm fine-lower-bound
+          compute-aabb-lower-bound-squared
+            bind query-features, query-features
+            bind bounds-minimum, fine-bounds-minimum
+            bind bounds-maximum, fine-bounds-maximum
+            bind box-index, fine-index
+            bind feature-dimension, feature-dimension
+
+        save fine-visited, add(fine-visited, 1)
+
+        fork
+          case is-minimum(fine-lower-bound, best-distance)
+            save pruned, add(pruned, subtract(end-pose, start-pose))
+          miss
+            firm fine-result
+              search-fine-pose-block
+                bind query-features, query-features
+                bind pose-features, pose-features
+                bind start-pose, start-pose
+                bind end-pose, end-pose
+                bind feature-dimension, feature-dimension
+                bind current-best-index, best-index
+                bind current-best-distance, best-distance
+
+            save best-index, fine-result.best-pose-index
+            save best-distance, fine-result.best-squared-distance
+            save evaluated, add(evaluated, fine-result.evaluated-count)
+
+      save local-fine, add(local-fine, 1)
+
+  back
+    make coarse-block-search-state
+      bind best-pose-index, best-index
+      bind best-squared-distance, best-distance
+      bind fine-boxes-visited, fine-visited
+      bind poses-evaluated, evaluated
+      bind poses-pruned, pruned
+
+# Exact 2-level coarse/fine (`64 / 16`) AABB branch-and-bound motion-matching
+# pose search guaranteeing the exact Euclidean nearest neighbor while pruning
+# provably dominated coarse and fine pose chunks.
+task search-motion-matching-aabb-bounds
+  take query-features, like list float
+  take pose-features, like list float
+  take pose-count, like number
+  take feature-dimension, like number
+  take coarse-bounds-minimum, like list float
+  take coarse-bounds-maximum, like list float
+  take fine-bounds-minimum, like list float
+  take fine-bounds-maximum, like list float
+  like motion-matching-search-result
+
+  case or(is-maximum(pose-count, 0), is-maximum(feature-dimension, 0))
+    back
+      make motion-matching-search-result
+        bind best-pose-index, 0
+        bind best-squared-distance, 0.0
+        bind coarse-boxes-visited, 0
+        bind fine-boxes-visited, 0
+        bind poses-evaluated, 0
+        bind pruned-poses, 0
+
+  firm coarse-count, divide(add(pose-count, subtract(motion-coarse-stride, 1)), motion-coarse-stride)
+
+  flex best-index, 0
+  flex best-distance, 1000000000000.0
+  flex coarse-visited, 0
+  flex fine-visited, 0
+  flex evaluated, 0
+  flex pruned, 0
+  flex coarse-index, 0
+
+  walk test
+    hook test, is-below(coarse-index, coarse-count)
+    hook hold
+      firm start-pose, multiply(coarse-index, motion-coarse-stride)
+      flex end-pose, add(start-pose, motion-coarse-stride)
+
+      case is-above(end-pose, pose-count)
+        save end-pose, pose-count
+
+      firm coarse-lower-bound
+        compute-aabb-lower-bound-squared
+          bind query-features, query-features
+          bind bounds-minimum, coarse-bounds-minimum
+          bind bounds-maximum, coarse-bounds-maximum
+          bind box-index, coarse-index
+          bind feature-dimension, feature-dimension
+
+      save coarse-visited, add(coarse-visited, 1)
+
+      fork
+        case is-minimum(coarse-lower-bound, best-distance)
+          save pruned, add(pruned, subtract(end-pose, start-pose))
+        miss
+          firm coarse-result
+            search-coarse-pose-block
+              bind query-features, query-features
+              bind pose-features, pose-features
+              bind pose-count, pose-count
+              bind feature-dimension, feature-dimension
+              bind fine-bounds-minimum, fine-bounds-minimum
+              bind fine-bounds-maximum, fine-bounds-maximum
+              bind coarse-index, coarse-index
+              bind current-best-index, best-index
+              bind current-best-distance, best-distance
+
+          save best-index, coarse-result.best-pose-index
+          save best-distance, coarse-result.best-squared-distance
+          save fine-visited, add(fine-visited, coarse-result.fine-boxes-visited)
+          save evaluated, add(evaluated, coarse-result.poses-evaluated)
+          save pruned, add(pruned, coarse-result.poses-pruned)
+
+      save coarse-index, add(coarse-index, 1)
+
+  back
+    make motion-matching-search-result
+      bind best-pose-index, best-index
+      bind best-squared-distance, best-distance
+      bind coarse-boxes-visited, coarse-visited
+      bind fine-boxes-visited, fine-visited
+      bind poses-evaluated, evaluated
+      bind pruned-poses, pruned
+
+# Analytical 2-bone foot-lock leg inverse kinematics solver preserving exact
+# femur and tibia lengths via Law of Cosines with pole-vector plane alignment
+# and anti-hyperextension reach clamping.
+task solve-two-bone-foot-ik
+  take hip-x, like float
+  take hip-y, like float
+  take hip-z, like float
+  take knee-x, like float
+  take knee-y, like float
+  take knee-z, like float
+  take ankle-x, like float
+  take ankle-y, like float
+  take ankle-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take pole-x, like float
+  take pole-y, like float
+  take pole-z, like float
+  take maximum-extension-ratio, like float
+  like two-bone-foot-ik-result
+
+  firm upper-dx, subtract(knee-x, hip-x)
+  firm upper-dy, subtract(knee-y, hip-y)
+  firm upper-dz, subtract(knee-z, hip-z)
+  firm upper-length
+    maximum-motion-float
+      square-root(add(add(multiply(upper-dx, upper-dx), multiply(upper-dy, upper-dy)), multiply(upper-dz, upper-dz)))
+      0.0001
+
+  firm lower-dx, subtract(ankle-x, knee-x)
+  firm lower-dy, subtract(ankle-y, knee-y)
+  firm lower-dz, subtract(ankle-z, knee-z)
+  firm lower-length
+    maximum-motion-float
+      square-root(add(add(multiply(lower-dx, lower-dx), multiply(lower-dy, lower-dy)), multiply(lower-dz, lower-dz)))
+      0.0001
+
+  firm to-target-x, subtract(target-x, hip-x)
+  firm to-target-y, subtract(target-y, hip-y)
+  firm to-target-z, subtract(target-z, hip-z)
+  firm raw-distance
+    square-root(add(add(multiply(to-target-x, to-target-x), multiply(to-target-y, to-target-y)), multiply(to-target-z, to-target-z)))
+
+  firm safe-ratio
+    clamp-motion-float
+      bind value, maximum-extension-ratio
+      bind lower-bound, 0.5
+      bind upper-bound, 0.9999
+
+  firm minimum-reach, add(absolute(subtract(upper-length, lower-length)), 0.0001)
+  firm maximum-reach, multiply(add(upper-length, lower-length), safe-ratio)
+  firm clamped-distance
+    clamp-motion-float
+      bind value, raw-distance
+      bind lower-bound, minimum-reach
+      bind upper-bound, maximum-reach
+
+  firm was-clamped, or(is-below(raw-distance, minimum-reach), is-above(raw-distance, maximum-reach))
+
+  firm safe-dist, maximum-motion-float(raw-distance, epsilon-motion)
+  flex dir-x, divide(to-target-x, safe-dist)
+  flex dir-y, divide(to-target-y, safe-dist)
+  flex dir-z, divide(to-target-z, safe-dist)
+
+  case is-maximum(raw-distance, epsilon-motion)
+    save dir-x, 0.0
+    save dir-y, -1.0
+    save dir-z, 0.0
+
+  firm upper-sq, multiply(upper-length, upper-length)
+  firm lower-sq, multiply(lower-length, lower-length)
+  firm dist-sq, multiply(clamped-distance, clamped-distance)
+
+  firm cos-hip
+    clamp-motion-float
+      bind value, divide(subtract(add(upper-sq, dist-sq), lower-sq), multiply(2.0, multiply(upper-length, clamped-distance)))
+      bind lower-bound, -1.0
+      bind upper-bound, 1.0
+
+  firm cos-knee
+    clamp-motion-float
+      bind value, divide(subtract(add(upper-sq, lower-sq), dist-sq), multiply(2.0, multiply(upper-length, lower-length)))
+      bind lower-bound, -1.0
+      bind upper-bound, 1.0
+
+  firm hip-angle, arc-cosine(cos-hip)
+  firm knee-angle, arc-cosine(cos-knee)
+
+  # Orthogonalize pole vector against hip-to-target axis to define knee hinge plane.
+  firm pole-dot, add(add(multiply(pole-x, dir-x), multiply(pole-y, dir-y)), multiply(pole-z, dir-z))
+  flex bend-x, subtract(pole-x, multiply(pole-dot, dir-x))
+  flex bend-y, subtract(pole-y, multiply(pole-dot, dir-y))
+  flex bend-z, subtract(pole-z, multiply(pole-dot, dir-z))
+  flex bend-len, square-root(add(add(multiply(bend-x, bend-x), multiply(bend-y, bend-y)), multiply(bend-z, bend-z)))
+
+  case is-maximum(bend-len, epsilon-motion)
+    save bend-x, 0.0
+    save bend-y, 0.0
+    save bend-z, 1.0
+    save bend-len, 1.0
+
+  firm unit-bend-x, divide(bend-x, bend-len)
+  firm unit-bend-y, divide(bend-y, bend-len)
+  firm unit-bend-z, divide(bend-z, bend-len)
+
+  firm along-target, multiply(upper-length, cosine(hip-angle))
+  firm along-bend, multiply(upper-length, sine(hip-angle))
+
+  firm solved-knee-x, add(add(hip-x, multiply(dir-x, along-target)), multiply(unit-bend-x, along-bend))
+  firm solved-knee-y, add(add(hip-y, multiply(dir-y, along-target)), multiply(unit-bend-y, along-bend))
+  firm solved-knee-z, add(add(hip-z, multiply(dir-z, along-target)), multiply(unit-bend-z, along-bend))
+
+  firm solved-ankle-x, add(hip-x, multiply(dir-x, clamped-distance))
+  firm solved-ankle-y, add(hip-y, multiply(dir-y, clamped-distance))
+  firm solved-ankle-z, add(hip-z, multiply(dir-z, clamped-distance))
+
+  back
+    make two-bone-foot-ik-result
+      bind knee-x, solved-knee-x
+      bind knee-y, solved-knee-y
+      bind knee-z, solved-knee-z
+      bind ankle-x, solved-ankle-x
+      bind ankle-y, solved-ankle-y
+      bind ankle-z, solved-ankle-z
+      bind hip-angle-radians, hip-angle
+      bind knee-angle-radians, knee-angle
+      bind target-clamped, was-clamped
+
+task accumulate-sparse-transform-row, mark private
+  take start-slot, like number
+  take end-slot, like number
+  take column-indices, like list number
+  take weights, like list float
+  take model-parameters, like list float
+  take base-offset, like float
+  like float
+
+  flex sum, base-offset
+  flex slot, start-slot
+
+  walk test
+    hook test, and(is-below(slot, end-slot), and(is-below(slot, column-indices.length), is-below(slot, weights.length)))
+    hook hold
+      firm column, column-indices.get(slot)
+
+      case and(is-minimum(column, 0), is-below(column, model-parameters.length))
+        save sum, add(sum, multiply(weights.get(slot), model-parameters.get(column)))
+
+      save slot, add(slot, 1)
+
+  back sum
+
+# Evaluate the sparse linear `momentum` ParameterTransform mapping low-dimensional
+# model pose parameters to full joint DOF vectors (`joint = offset + M * model`).
+task evaluate-parameter-transform
+  take joint-offsets, like list float
+  take row-offsets, like list number
+  take column-indices, like list number
+  take weights, like list float
+  take model-parameters, like list float
+  like list float
+
+  flex joint-parameters, like list float
+    make list
+
+  firm joint-count, joint-offsets.length
+  flex row-index, 0
+
+  walk test
+    hook test, is-below(row-index, joint-count)
+    hook hold
+      flex value, sanitize-motion-float(joint-offsets.get(row-index))
+
+      case is-below(add(row-index, 1), row-offsets.length)
+        save value
+          accumulate-sparse-transform-row
+            bind start-slot, row-offsets.get(row-index)
+            bind end-slot, row-offsets.get(add(row-index, 1))
+            bind column-indices, column-indices
+            bind weights, weights
+            bind model-parameters, model-parameters
+            bind base-offset, value
+
+      joint-parameters.push(value)
+      save row-index, add(row-index, 1)
+
+  back joint-parameters
+
+# Single-walk triple-product kinematic chain gradient (`momentum`, MIT):
+# computes `g_j = dot(axis_j, (p_effector - p_j) x residual)` across every
+# ancestor revolute joint in one O(chain-length) traversal.
+task accumulate-chain-triple-product-gradient
+  take effector-x, like float
+  take effector-y, like float
+  take effector-z, like float
+  take residual-x, like float
+  take residual-y, like float
+  take residual-z, like float
+  take joint-positions-x, like list float
+  take joint-positions-y, like list float
+  take joint-positions-z, like list float
+  take joint-axes-x, like list float
+  take joint-axes-y, like list float
+  take joint-axes-z, like list float
+  like chain-triple-product-gradient
+
+  flex gradients, like list float
+    make list
+
+  flex chain-length, joint-positions-x.length
+
+  case is-below(joint-positions-y.length, chain-length)
+    save chain-length, joint-positions-y.length
+
+  case is-below(joint-positions-z.length, chain-length)
+    save chain-length, joint-positions-z.length
+
+  case is-below(joint-axes-x.length, chain-length)
+    save chain-length, joint-axes-x.length
+
+  case is-below(joint-axes-y.length, chain-length)
+    save chain-length, joint-axes-y.length
+
+  case is-below(joint-axes-z.length, chain-length)
+    save chain-length, joint-axes-z.length
+
+  flex norm-squared, 0.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, chain-length)
+    hook hold
+      firm arm-x, subtract(effector-x, joint-positions-x.get(index))
+      firm arm-y, subtract(effector-y, joint-positions-y.get(index))
+      firm arm-z, subtract(effector-z, joint-positions-z.get(index))
+
+      # Cross product: moment = (p_effector - p_j) x residual.
+      firm moment-x, subtract(multiply(arm-y, residual-z), multiply(arm-z, residual-y))
+      firm moment-y, subtract(multiply(arm-z, residual-x), multiply(arm-x, residual-z))
+      firm moment-z, subtract(multiply(arm-x, residual-y), multiply(arm-y, residual-x))
+
+      firm axis-x, joint-axes-x.get(index)
+      firm axis-y, joint-axes-y.get(index)
+      firm axis-z, joint-axes-z.get(index)
+
+      # Scalar triple product: g_j = dot(axis_j, moment).
+      firm joint-gradient
+        add
+          add(multiply(axis-x, moment-x), multiply(axis-y, moment-y))
+          multiply(axis-z, moment-z)
+
+      gradients.push(joint-gradient)
+      save norm-squared, add(norm-squared, multiply(joint-gradient, joint-gradient))
+      save index, add(index, 1)
+
+  back
+    make chain-triple-product-gradient
+      bind joint-gradients, gradients
+      bind gradient-norm-squared, norm-squared
+      bind joints-visited, chain-length
+
+# Evaluate Armijo sufficient-decrease backtracking acceptance for a regularized
+# Gauss-Newton kinematic optimization step `(J^T J + lambda I) dx = -g`.
+task evaluate-armijo-backtracking-accept
+  take current-objective, like float
+  take candidate-objective, like float
+  take directional-derivative, like float
+  take step-alpha, like float
+  take armijo-c1, like float
+  take regularization-lambda, like float
+  like armijo-backtracking-result
+
+  firm safe-current, sanitize-motion-float(current-objective)
+  firm safe-candidate, sanitize-motion-float(candidate-objective)
+  firm safe-slope, sanitize-motion-float(directional-derivative)
+  firm safe-alpha
+    clamp-motion-float
+      bind value, step-alpha
+      bind lower-bound, 0.000001
+      bind upper-bound, 1.0
+
+  firm safe-c1
+    clamp-motion-float
+      bind value, armijo-c1
+      bind lower-bound, 0.000001
+      bind upper-bound, 0.5
+
+  firm safe-lambda
+    clamp-motion-float
+      bind value, regularization-lambda
+      bind lower-bound, 0.000000001
+      bind upper-bound, 1000000.0
+
+  firm actual-decrease, subtract(safe-current, safe-candidate)
+  firm expected-decrease, multiply(subtract(0.0, safe-c1), multiply(safe-alpha, safe-slope))
+  firm is-descent, is-below(safe-slope, 0.0)
+  firm accepted, and(is-descent, is-minimum(actual-decrease, expected-decrease))
+
+  case accepted
+    firm relaxed-lambda
+      clamp-motion-float
+        bind value, multiply(0.5, safe-lambda)
+        bind lower-bound, 0.000000001
+        bind upper-bound, 1000000.0
+
+    back
+      make armijo-backtracking-result
+        bind accepted, true
+        bind next-step-alpha, safe-alpha
+        bind expected-decrease, expected-decrease
+        bind actual-decrease, actual-decrease
+        bind next-regularization-lambda, relaxed-lambda
+
+  firm tightened-lambda
+    clamp-motion-float
+      bind value, multiply(4.0, safe-lambda)
+      bind lower-bound, 0.000000001
+      bind upper-bound, 1000000.0
+
+  back
+    make armijo-backtracking-result
+      bind accepted, false
+      bind next-step-alpha, multiply(0.5, safe-alpha)
+      bind expected-decrease, expected-decrease
+      bind actual-decrease, actual-decrease
+      bind next-regularization-lambda, tightened-lambda

@@ -1,0 +1,713 @@
+# Pure-Fate Image-Based Lighting (IBL) HDRI loader and GPU compute
+# prefilter baker over `asset-leaf.fate`, `gpu-leaf.fate`, and
+# `ibl-prefilter.fate`. Replaces `deck/graphics/code/native/rust/src/ibl.rs`.
+mark stable
+
+load @fate/base/float
+  find is-finite
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/render/asset-leaf
+  find asset-open-hdr-rgb-f32
+
+load @fate/graphics/render/gpu-leaf
+  find gpu-begin-encoder
+  find gpu-create-bgl
+  find gpu-create-bind-group
+  find gpu-create-buffer
+  find gpu-create-compute-pipeline
+  find gpu-create-sampler
+  find gpu-create-shader
+  find gpu-create-texture
+  find gpu-create-view
+  find gpu-destroy-handle
+  find gpu-embedded-wgsl
+  find gpu-run-compute-pass
+  find gpu-submit-encoder
+  find gpu-write-buffer-mixed
+  find gpu-write-texture-u16
+  find push-bg-buffer
+  find push-bg-sampler
+  find push-bg-view
+  find push-bgl-sampler
+  find push-bgl-storage-texture
+  find push-bgl-texture
+  find push-bgl-uniform
+  find push-compute-bind-group
+  find push-compute-dispatch
+  find push-compute-pipeline
+  find stage-compute
+
+load @fate/graphics/render/ibl-prefilter
+  find extract-dominant-sky-direction
+  find pack-hdri-float-pixels
+  find separate-daylight-rgbe-sun-sky
+
+# GPU texture and view handles plus extracted directional sun and
+# atmospheric horizon fog parameters produced by baking an HDRI sky.
+form ibl-gpu-handles
+  link sky-texture, like number
+  link sky-view, like number
+  link irradiance-texture, like number
+  link irradiance-view, like number
+  link prefilter-texture, like number
+  link prefilter-view, like number
+  link brdf-lut-texture, like number
+  link brdf-lut-view, like number
+  link sun-direction-x, like float
+  link sun-direction-y, like float
+  link sun-direction-z, like float
+  link sun-color-r, like float
+  link sun-color-g, like float
+  link sun-color-b, like float
+  link fog-color-r, like float
+  link fog-color-g, like float
+  link fog-color-b, like float
+  link error-message, like text
+
+# Decoded and half-float packed equirectangular HDRI sky map together
+# with extracted sun direction, normalized sun color, and fog tint.
+form loaded-hdri-equirect
+  link width, like number
+  link height, like number
+  link half-rgba, like list number
+  link sun-direction-x, like float
+  link sun-direction-y, like float
+  link sun-direction-z, like float
+  link sun-color-r, like float
+  link sun-color-g, like float
+  link sun-color-b, like float
+  link fog-color-r, like float
+  link fog-color-g, like float
+  link fog-color-b, like float
+  link error-message, like text
+
+task maximum-host-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-host-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task ceil-divide-eight, mark private
+  take value, like number
+  like number
+
+  firm padded, add(value, 7)
+
+  back divide(subtract(padded, modulo(padded, 8)), 8)
+
+task halve-minimum-one, mark private
+  take value, like number
+  like number
+
+  firm half, divide(subtract(value, modulo(value, 2)), 2)
+
+  back maximum-host-number(half, 1)
+
+task make-empty-loaded-hdri-error, mark private
+  take error-message, like text
+  like loaded-hdri-equirect
+
+  flex empty-half, like list number
+    make list
+
+  back
+    make loaded-hdri-equirect
+      bind width, 0
+      bind height, 0
+      bind half-rgba, empty-half
+      bind sun-direction-x, 0.45399
+      bind sun-direction-y, 0.72638
+      bind sun-direction-z, 0.52461
+      bind sun-color-r, 1.0
+      bind sun-color-g, 0.94
+      bind sun-color-b, 0.84
+      bind fog-color-r, 0.28
+      bind fog-color-g, 0.34
+      bind fog-color-b, 0.35
+      bind error-message
+
+task make-empty-ibl-handles-error, mark private
+  take error-message, like text
+  like ibl-gpu-handles
+
+  back
+    make ibl-gpu-handles
+      bind sky-texture, -1
+      bind sky-view, -1
+      bind irradiance-texture, -1
+      bind irradiance-view, -1
+      bind prefilter-texture, -1
+      bind prefilter-view, -1
+      bind brdf-lut-texture, -1
+      bind brdf-lut-view, -1
+      bind sun-direction-x, 0.45399
+      bind sun-direction-y, 0.72638
+      bind sun-direction-z, 0.52461
+      bind sun-color-r, 1.0
+      bind sun-color-g, 0.94
+      bind sun-color-b, 0.84
+      bind fog-color-r, 0.28
+      bind fog-color-g, 0.34
+      bind fog-color-b, 0.35
+      bind error-message
+
+task run-ibl-bake-dispatch, mark private
+  take device, like number
+  take bind-group-layout, like number
+  take pipeline, like number
+  take sky-view, like number
+  take linear-sampler, like number
+  take output-view, like number
+  take bake-width, like number
+  take bake-height, like number
+  take roughness, like float
+  take sample-count, like number
+
+  # BufferUsages::UNIFORM (4) | COPY_DST (64) = 68; 16 bytes for IblBakeParams.
+  firm parameter-buffer
+    gpu-create-buffer
+      bind device
+      bind label, 'ibl.params'
+      bind byte-size, 16
+      bind usage-bits, 68
+
+  # Struct layout: { width: u32, height: u32, roughness: f32, sample_count: u32 }
+  # kinds: 0 = f32, 1 = u32
+  flex kinds, like list number
+    make list
+
+  kinds.push(1)
+  kinds.push(1)
+  kinds.push(0)
+  kinds.push(1)
+
+  flex floats, like list float
+    make list
+
+  floats.push(roughness)
+
+  flex ints, like list number
+    make list
+
+  ints.push(bake-width)
+  ints.push(bake-height)
+  ints.push(sample-count)
+
+  gpu-write-buffer-mixed
+    bind device
+    bind buffer, parameter-buffer
+    bind byte-offset, 0
+    bind kinds
+    bind floats
+    bind ints
+
+  flex bind-group-entries, like list number
+    make list
+
+  push-bg-buffer
+    bind entries, bind-group-entries
+    bind binding, 0
+    bind buffer-handle, parameter-buffer
+
+  push-bg-view
+    bind entries, bind-group-entries
+    bind binding, 1
+    bind view-handle, sky-view
+
+  push-bg-sampler
+    bind entries, bind-group-entries
+    bind binding, 2
+    bind sampler-handle, linear-sampler
+
+  push-bg-view
+    bind entries, bind-group-entries
+    bind binding, 3
+    bind view-handle, output-view
+
+  firm bind-group
+    gpu-create-bind-group
+      bind device
+      bind label, 'ibl.bake_bg'
+      bind layout, bind-group-layout
+      bind entries, bind-group-entries
+
+  flex commands, like list number
+    make list
+
+  push-compute-pipeline(commands, pipeline)
+
+  push-compute-bind-group
+    bind ops, commands
+    bind slot, 0
+    bind bind-group-handle, bind-group
+
+  push-compute-dispatch
+    bind ops, commands
+    bind workgroups-x, ceil-divide-eight(bake-width)
+    bind workgroups-y, ceil-divide-eight(bake-height)
+    bind workgroups-z, 1
+
+  firm encoder, gpu-begin-encoder(device, 'ibl.bake_encoder')
+
+  gpu-run-compute-pass
+    bind encoder
+    bind label, 'ibl.bake_pass'
+    bind ops, commands
+
+  gpu-submit-encoder
+    bind device
+    bind encoder
+    bind wait-idle, false
+
+  gpu-destroy-handle(3, bind-group)
+  gpu-destroy-handle(0, parameter-buffer)
+
+# Decode a Radiance `.hdr` equirectangular environment map via
+# `asset-leaf`, separate clipped solar spikes when radiance exceeds
+# 60,000, pack IEEE 754 binary16 RGBA words, and extract sun/fog cues.
+task load-hdr-equirect-host
+  take hdri-path, like text
+  like loaded-hdri-equirect
+
+  firm raw, asset-open-hdr-rgb-f32(hdri-path)
+
+  case is-below(raw.length, 2)
+    back
+      make-empty-loaded-hdri-error
+        bind error-message, 'Failed to open or decode Radiance HDR {hdri-path}'
+
+  firm width, to-number(round-down(raw.get(0)))
+  firm height, to-number(round-down(raw.get(1)))
+
+  case or(is-maximum(width, 0), is-maximum(height, 0))
+    back
+      make-empty-loaded-hdri-error
+        bind error-message, 'Invalid Radiance HDR dimensions for {hdri-path}'
+
+  firm expected-rgb-count, multiply(multiply(width, height), 3)
+  firm expected-total, add(expected-rgb-count, 2)
+
+  case is-below(raw.length, expected-total)
+    back
+      make-empty-loaded-hdri-error
+        bind error-message, 'Truncated Radiance HDR pixel payload for {hdri-path}'
+
+  flex rgb-floats, like list float
+    make list
+
+  flex maximum-radiance, 0.0
+  flex raw-index, 0
+
+  walk list, raw
+    take channel-value
+
+    case and(is-minimum(raw-index, 2), is-below(raw-index, expected-total))
+      rgb-floats.push(channel-value)
+
+      case and(is-finite(channel-value), is-above(channel-value, maximum-radiance))
+        save maximum-radiance, channel-value
+
+    save raw-index, add(raw-index, 1)
+
+  case is-above(maximum-radiance, 60000.0)
+    firm split
+      separate-daylight-rgbe-sun-sky
+        bind hdr-rgb, rgb-floats
+        bind width
+        bind height
+        bind clip-luminance-threshold, 50000.0
+
+    firm packed
+      pack-hdri-float-pixels
+        bind rgb-floats, split.cleaned-sky-rgb
+        bind width
+        bind height
+
+    firm summary
+      extract-dominant-sky-direction
+        bind hdr-rgb, packed.downsampled-rgb
+        bind width, packed.sample-width
+        bind height, packed.sample-height
+
+    firm direction-length-squared
+      add
+        add
+          multiply(split.sun-direction-x, split.sun-direction-x)
+          multiply(split.sun-direction-y, split.sun-direction-y)
+        multiply(split.sun-direction-z, split.sun-direction-z)
+
+    flex peak-direction-x, summary.sun-direction-x
+    flex peak-direction-y, summary.sun-direction-y
+    flex peak-direction-z, summary.sun-direction-z
+
+    case is-above(direction-length-squared, 0.000001)
+      firm inverse-length, divide(1.0, square-root(direction-length-squared))
+      save peak-direction-x, multiply(split.sun-direction-x, inverse-length)
+      save peak-direction-y, multiply(split.sun-direction-y, inverse-length)
+      save peak-direction-z, multiply(split.sun-direction-z, inverse-length)
+
+    firm beam-maximum
+      maximum-host-float
+        maximum-host-float(split.sun-beam-red, split.sun-beam-green)
+        split.sun-beam-blue
+
+    flex peak-color-red, summary.sun-color-red
+    flex peak-color-green, summary.sun-color-green
+    flex peak-color-blue, summary.sun-color-blue
+
+    case is-above(beam-maximum, 0.000001)
+      save peak-color-red, divide(split.sun-beam-red, beam-maximum)
+      save peak-color-green, divide(split.sun-beam-green, beam-maximum)
+      save peak-color-blue, divide(split.sun-beam-blue, beam-maximum)
+
+    back
+      make loaded-hdri-equirect
+        bind width
+        bind height
+        bind half-rgba, packed.half-rgba-u16
+        bind sun-direction-x, peak-direction-x
+        bind sun-direction-y, peak-direction-y
+        bind sun-direction-z, peak-direction-z
+        bind sun-color-r, peak-color-red
+        bind sun-color-g, peak-color-green
+        bind sun-color-b, peak-color-blue
+        bind fog-color-r, summary.fog-color-red
+        bind fog-color-g, summary.fog-color-green
+        bind fog-color-b, summary.fog-color-blue
+        bind error-message, ''
+
+  firm packed
+    pack-hdri-float-pixels
+      bind rgb-floats
+      bind width
+      bind height
+
+  firm summary
+    extract-dominant-sky-direction
+      bind hdr-rgb, packed.downsampled-rgb
+      bind width, packed.sample-width
+      bind height, packed.sample-height
+
+  back
+    make loaded-hdri-equirect
+      bind width
+      bind height
+      bind half-rgba, packed.half-rgba-u16
+      bind sun-direction-x, summary.sun-direction-x
+      bind sun-direction-y, summary.sun-direction-y
+      bind sun-direction-z, summary.sun-direction-z
+      bind sun-color-r, summary.sun-color-red
+      bind sun-color-g, summary.sun-color-green
+      bind sun-color-b, summary.sun-color-blue
+      bind fog-color-r, summary.fog-color-red
+      bind fog-color-g, summary.fog-color-green
+      bind fog-color-b, summary.fog-color-blue
+      bind error-message, ''
+
+# Upload an equirectangular HDRI sky onto `device` and run all 8 IBL
+# compute bakes (BRDF LUT, diffuse irradiance, and 6 GGX prefilter mips).
+task build-ibl-from-hdri-host
+  take device, like number
+  take hdri-path, like text
+  like ibl-gpu-handles
+
+  firm loaded, load-hdr-equirect-host(hdri-path)
+
+  case is-above(loaded.error-message.length, 0)
+    back make-empty-ibl-handles-error(loaded.error-message)
+
+  firm wgsl, gpu-embedded-wgsl('ibl_bake')
+
+  case is-same(wgsl.length, 0)
+    back
+      make-empty-ibl-handles-error
+        bind error-message, 'Embedded WGSL shader ibl_bake is empty'
+
+  # Format code 3 = Rgba16Float; dim 0 = 2D.
+  # Sky usage: TEXTURE_BINDING (4) | COPY_DST (2) = 6.
+  firm sky-texture
+    gpu-create-texture
+      bind device
+      bind label, 'ibl.sky_hdri'
+      bind width, loaded.width
+      bind height, loaded.height
+      bind depth-or-layers, 1
+      bind mip-levels, 1
+      bind dimension-code, 0
+      bind format-code, 3
+      bind usage-bits, 6
+
+  gpu-write-texture-u16
+    bind device
+    bind texture, sky-texture
+    bind width, loaded.width
+    bind height, loaded.height
+    bind bytes-per-pixel, 8
+    bind mip-level, 0
+    bind array-layer, 0
+    bind data, loaded.half-rgba
+
+  firm sky-view
+    gpu-create-view
+      bind texture, sky-texture
+      bind dimension-code, -1
+      bind aspect-code, 0
+      bind base-mip, 0
+      bind mip-count, 0
+      bind base-layer, 0
+      bind layer-count, 0
+
+  # Storage + sampled usage: STORAGE_BINDING (8) | TEXTURE_BINDING (4) = 12.
+  firm prefilter-mip-count, 6
+
+  firm irradiance-texture
+    gpu-create-texture
+      bind device
+      bind label, 'ibl.irradiance'
+      bind width, 128
+      bind height, 64
+      bind depth-or-layers, 1
+      bind mip-levels, 1
+      bind dimension-code, 0
+      bind format-code, 3
+      bind usage-bits, 12
+
+  firm irradiance-view
+    gpu-create-view
+      bind texture, irradiance-texture
+      bind dimension-code, -1
+      bind aspect-code, 0
+      bind base-mip, 0
+      bind mip-count, 0
+      bind base-layer, 0
+      bind layer-count, 0
+
+  firm prefilter-texture
+    gpu-create-texture
+      bind device
+      bind label, 'ibl.prefilter'
+      bind width, 512
+      bind height, 256
+      bind depth-or-layers, 1
+      bind mip-levels, prefilter-mip-count
+      bind dimension-code, 0
+      bind format-code, 3
+      bind usage-bits, 12
+
+  firm prefilter-view
+    gpu-create-view
+      bind texture, prefilter-texture
+      bind dimension-code, -1
+      bind aspect-code, 0
+      bind base-mip, 0
+      bind mip-count, 0
+      bind base-layer, 0
+      bind layer-count, 0
+
+  firm brdf-lut-texture
+    gpu-create-texture
+      bind device
+      bind label, 'ibl.brdf_lut'
+      bind width, 256
+      bind height, 256
+      bind depth-or-layers, 1
+      bind mip-levels, 1
+      bind dimension-code, 0
+      bind format-code, 3
+      bind usage-bits, 12
+
+  firm brdf-lut-view
+    gpu-create-view
+      bind texture, brdf-lut-texture
+      bind dimension-code, -1
+      bind aspect-code, 0
+      bind base-mip, 0
+      bind mip-count, 0
+      bind base-layer, 0
+      bind layer-count, 0
+
+  # Linear filtering (1), Repeat U (1), ClampToEdge V (0), no compare (0), aniso 1.
+  firm linear-sampler
+    gpu-create-sampler
+      bind device
+      bind label, 'ibl.bake_sampler'
+      bind filter-code, 1
+      bind address-u, 1
+      bind address-v, 0
+      bind compare-code, 0
+      bind anisotropy, 1
+
+  firm shader
+    gpu-create-shader
+      bind device
+      bind label, 'slang.ibl_bake'
+      bind wgsl-source, wgsl
+
+  firm visibility, stage-compute()
+
+  flex layout-entries, like list number
+    make list
+
+  push-bgl-uniform
+    bind entries, layout-entries
+    bind binding, 0
+    bind visibility
+
+  push-bgl-texture
+    bind entries, layout-entries
+    bind binding, 1
+    bind visibility
+    bind sample-type, 0
+    bind dimension, 0
+
+  push-bgl-sampler
+    bind entries, layout-entries
+    bind binding, 2
+    bind visibility
+    bind sampler-kind, 0
+
+  push-bgl-storage-texture
+    bind entries, layout-entries
+    bind binding, 3
+    bind visibility
+    bind format-code, 3
+    bind dimension, 0
+
+  firm bind-group-layout
+    gpu-create-bgl
+      bind device
+      bind label, 'ibl.bake_bgl'
+      bind entries, layout-entries
+
+  flex layouts, like list number
+    make list
+
+  layouts.push(bind-group-layout)
+
+  firm brdf-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'csBrdfLut'
+      bind layouts
+      bind shader
+      bind entry-point, 'csBrdfLut'
+
+  firm irradiance-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'csIrradiance'
+      bind layouts
+      bind shader
+      bind entry-point, 'csIrradiance'
+
+  firm prefilter-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'csPrefilter'
+      bind layouts
+      bind shader
+      bind entry-point, 'csPrefilter'
+
+  # 1. Split-sum GGX BRDF lookup table (256x256, 128 samples).
+  run-ibl-bake-dispatch
+    bind device
+    bind bind-group-layout
+    bind pipeline, brdf-pipeline
+    bind sky-view
+    bind linear-sampler
+    bind output-view, brdf-lut-view
+    bind bake-width, 256
+    bind bake-height, 256
+    bind roughness, 0.0
+    bind sample-count, 128
+
+  # 2. Diffuse hemisphere irradiance convolution (128x64, 256 samples).
+  run-ibl-bake-dispatch
+    bind device
+    bind bind-group-layout
+    bind pipeline, irradiance-pipeline
+    bind sky-view
+    bind linear-sampler
+    bind output-view, irradiance-view
+    bind bake-width, 128
+    bind bake-height, 64
+    bind roughness, 1.0
+    bind sample-count, 256
+
+  # 3..8. Specular GGX prefilter mip chain (512x256 down to 16x8, 6 mips).
+  flex mip, 0
+  flex mip-width, 512
+  flex mip-height, 256
+  firm roughness-denominator, to-decimal(subtract(prefilter-mip-count, 1))
+
+  walk case, is-below(mip, prefilter-mip-count)
+    firm mip-view
+      gpu-create-view
+        bind texture, prefilter-texture
+        bind dimension-code, -1
+        bind aspect-code, 0
+        bind base-mip, mip
+        bind mip-count, 1
+        bind base-layer, 0
+        bind layer-count, 0
+
+    firm roughness, divide(to-decimal(mip), roughness-denominator)
+
+    run-ibl-bake-dispatch
+      bind device
+      bind bind-group-layout
+      bind pipeline, prefilter-pipeline
+      bind sky-view
+      bind linear-sampler
+      bind output-view, mip-view
+      bind bake-width, mip-width
+      bind bake-height, mip-height
+      bind roughness
+      bind sample-count, 128
+
+    gpu-destroy-handle(2, mip-view)
+    save mip-width, halve-minimum-one(mip-width)
+    save mip-height, halve-minimum-one(mip-height)
+    save mip, add(mip, 1)
+
+  back
+    make ibl-gpu-handles
+      bind sky-texture
+      bind sky-view
+      bind irradiance-texture
+      bind irradiance-view
+      bind prefilter-texture
+      bind prefilter-view
+      bind brdf-lut-texture
+      bind brdf-lut-view
+      bind sun-direction-x, loaded.sun-direction-x
+      bind sun-direction-y, loaded.sun-direction-y
+      bind sun-direction-z, loaded.sun-direction-z
+      bind sun-color-r, loaded.sun-color-r
+      bind sun-color-g, loaded.sun-color-g
+      bind sun-color-b, loaded.sun-color-b
+      bind fog-color-r, loaded.fog-color-r
+      bind fog-color-g, loaded.fog-color-g
+      bind fog-color-b, loaded.fog-color-b
+      bind error-message, ''

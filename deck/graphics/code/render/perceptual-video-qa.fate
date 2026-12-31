@@ -1,0 +1,282 @@
+# Clean-room pure-Fate spatiotemporal perceptual video quality
+# assurance module combining MIT `ColorVideoVDP` concepts:
+# 1) D65-balanced Derrington-Krauskopf-Lennie (`DKLd65`) luminance
+#    and red-green / yellow-violet opponent color transform;
+# 2) Causal `O(T)` 5 Hz temporal transient bandpass detector catching
+#    foliage shimmer and LOD popping across frame sequences;
+# 3) Piecewise smooth Just-Objectionable-Difference (`JOD`) score in
+#    `[0, 10]` wrapping existing `flip-perceptual-metric.fate`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find is-finite
+  find pi
+  find power
+  find sine
+  find to-decimal
+
+load @fate/graphics/math
+  find clamp-float
+
+load @fate/graphics/render/flip-perceptual-metric
+  find compute-flip-perceptual-metric
+  find flip-perceptual-report
+
+# D65-balanced Derrington-Krauskopf-Lennie opponent color triplet.
+# Neutral gray `(v, v, v)` maps to `(v, 0.0, 0.0)`.
+form dkl-opponent-color
+  link luminance, like float
+  link red-green, like float
+  link yellow-violet, like float
+
+# Spatiotemporal 5 Hz transient flicker bandpass summary across a
+# luminance frame sequence.
+form transient-flicker-report
+  link frame-count, like number
+  link frames-per-second, like float
+  link peak-five-hertz-energy, like float
+  link mean-five-hertz-energy, like float
+  link peak-frame-index, like number
+  link shimmer-detected, like boolean
+
+# Combined spatial FLIP + temporal 5 Hz transient video JOD report.
+form video-perceptual-quality-report
+  link jod-score, like float
+  link flip-mean-error, like float
+  link flip-percentile-95, like float
+  link transient-flicker-energy, like float
+  link combined-distortion, like float
+  link passed-quality-gate, like boolean
+
+# D65-normalized Rec.709 linear RGB -> Stockman-Sharpe/HPE LMS cone matrix.
+firm rgb-to-lms-l0, 0.313990
+firm rgb-to-lms-l1, 0.639513
+firm rgb-to-lms-l2, 0.046497
+firm rgb-to-lms-m0, 0.155372
+firm rgb-to-lms-m1, 0.757926
+firm rgb-to-lms-m2, 0.086702
+firm rgb-to-lms-s0, 0.017756
+firm rgb-to-lms-s1, 0.109468
+firm rgb-to-lms-s2, 0.872776
+
+firm dkl-l-weight, 0.689903
+firm dkl-m-weight, 0.310097
+
+firm transient-center-frequency-hertz, 5.0
+firm transient-bandpass-q, 1.2
+firm jod-maximum-score, 10.0
+firm jod-distortion-scale, 8.4
+firm jod-distortion-exponent, 0.85
+
+task sanitize-non-negative-qa, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+# Transform linear Rec.709 D65 RGB into D65-balanced Derrington-
+# Krauskopf-Lennie (`DKLd65`) opponent coordinates: achromatic
+# luminance (`L + M`), red-green (`L - M`), and yellow-violet
+# (`S - luminance`).
+task linear-rgb-to-dkl-d65
+  take red, like float
+  take green, like float
+  take blue, like float
+  like dkl-opponent-color
+
+  firm safe-red, sanitize-non-negative-qa(red)
+  firm safe-green, sanitize-non-negative-qa(green)
+  firm safe-blue, sanitize-non-negative-qa(blue)
+
+  firm cone-l
+    add
+      add(multiply(rgb-to-lms-l0, safe-red), multiply(rgb-to-lms-l1, safe-green))
+      multiply(rgb-to-lms-l2, safe-blue)
+
+  firm cone-m
+    add
+      add(multiply(rgb-to-lms-m0, safe-red), multiply(rgb-to-lms-m1, safe-green))
+      multiply(rgb-to-lms-m2, safe-blue)
+
+  firm cone-s
+    add
+      add(multiply(rgb-to-lms-s0, safe-red), multiply(rgb-to-lms-s1, safe-green))
+      multiply(rgb-to-lms-s2, safe-blue)
+
+  firm luminance, add(multiply(dkl-l-weight, cone-l), multiply(dkl-m-weight, cone-m))
+  firm red-green, subtract(cone-l, cone-m)
+  firm yellow-violet, subtract(cone-s, luminance)
+
+  back
+    make dkl-opponent-color
+      bind luminance
+      bind red-green
+      bind yellow-violet
+
+# Evaluate a causal 2nd-order digital bandpass filter centered at 5 Hz
+# (`Q = 1.2`) over `luminance-series` sampled at `frames-per-second`
+# in strict `O(T)` time. Initializing filter delay taps to the first
+# sample guarantees exact `0.0` response on constant static scenes
+# while strongly detecting foliage shimmer and LOD popping near 5 Hz.
+task evaluate-transient-flicker-5hz
+  take luminance-series, like list float
+  take frames-per-second, like float
+  take alert-threshold, like float
+  like transient-flicker-report
+
+  firm count, luminance-series.length
+
+  flex safe-fps, frames-per-second
+
+  case or(not(is-finite(safe-fps)), is-below(safe-fps, 12.0))
+    save safe-fps, 60.0
+
+  flex safe-threshold, alert-threshold
+
+  case or(not(is-finite(safe-threshold)), is-below(safe-threshold, 0.0))
+    save safe-threshold, 0.03
+
+  case is-below(count, 3)
+    back
+      make transient-flicker-report
+        bind frame-count, count
+        bind frames-per-second, safe-fps
+        bind peak-five-hertz-energy, 0.0
+        bind mean-five-hertz-energy, 0.0
+        bind peak-frame-index, 0
+        bind shimmer-detected, false
+
+  firm nyquist-clamped-frequency
+    clamp-float
+      bind value, transient-center-frequency-hertz
+      bind minimum-value, 0.5
+      bind maximum-value, multiply(safe-fps, 0.45)
+
+  firm omega, divide(multiply(multiply(2.0, pi()), nyquist-clamped-frequency), safe-fps)
+  firm cos-omega, cosine(omega)
+  firm sin-omega, sine(omega)
+  firm alpha, divide(sin-omega, multiply(2.0, transient-bandpass-q))
+  firm a0, add(1.0, alpha)
+
+  firm b0, divide(alpha, a0)
+  firm b2, divide(subtract(0.0, alpha), a0)
+  firm a1, divide(multiply(-2.0, cos-omega), a0)
+  firm a2, divide(subtract(1.0, alpha), a0)
+
+  firm initial-sample, sanitize-non-negative-qa(luminance-series.get(0))
+
+  flex x1, initial-sample
+  flex x2, initial-sample
+  flex y1, 0.0
+  flex y2, 0.0
+  flex peak-energy, 0.0
+  flex sum-energy, 0.0
+  flex peak-frame-index, 0
+  flex frame-index, 0
+
+  walk case, is-below(frame-index, count)
+    firm x0, sanitize-non-negative-qa(luminance-series.get(frame-index))
+
+    firm y0
+      subtract
+        add(multiply(b0, x0), multiply(b2, x2))
+        add(multiply(a1, y1), multiply(a2, y2))
+
+    firm magnitude, absolute(y0)
+    save sum-energy, add(sum-energy, magnitude)
+
+    case is-above(magnitude, peak-energy)
+      save peak-energy, magnitude
+      save peak-frame-index, frame-index
+
+    save x2, x1
+    save x1, x0
+    save y2, y1
+    save y1, y0
+    save frame-index, add(frame-index, 1)
+
+  firm mean-energy, divide(sum-energy, to-decimal(count))
+  firm shimmer-detected, is-above(peak-energy, safe-threshold)
+
+  back
+    make transient-flicker-report
+      bind frame-count, count
+      bind frames-per-second, safe-fps
+      bind peak-five-hertz-energy, peak-energy
+      bind mean-five-hertz-energy, mean-energy
+      bind peak-frame-index
+      bind shimmer-detected
+
+# Compute a piecewise smooth Just-Objectionable-Difference (`JOD`)
+# perceptual video quality score in `[0, 10]` combining spatial
+# `compute-flip-perceptual-metric` error with 5 Hz temporal transient
+# flicker energy (`10 - a * Q^exponent`).
+task compute-video-jod-score
+  take reference-rgb, like list float
+  take candidate-rgb, like list float
+  take width, like number
+  take height, like number
+  take candidate-luminance-series, like list float
+  take frames-per-second, like float
+  take minimum-jod-threshold, like float
+  like video-perceptual-quality-report
+
+  firm flip-report
+    compute-flip-perceptual-metric
+      bind reference-rgb
+      bind candidate-rgb
+      bind width
+      bind height
+
+  firm flicker-report
+    evaluate-transient-flicker-5hz
+      bind luminance-series, candidate-luminance-series
+      bind frames-per-second
+      bind alert-threshold, 0.035
+
+  firm spatial-distortion
+    add
+      multiply(0.65, flip-report.mean-error)
+      multiply(0.35, flip-report.percentile-95)
+
+  firm temporal-distortion
+    add
+      multiply(1.85, flicker-report.mean-five-hertz-energy)
+      multiply(0.90, flicker-report.peak-five-hertz-energy)
+
+  firm combined-distortion, add(spatial-distortion, temporal-distortion)
+
+  flex jod-score, jod-maximum-score
+
+  case is-above(combined-distortion, 0.0)
+    firm penalty, multiply(jod-distortion-scale, power(combined-distortion, jod-distortion-exponent))
+
+    save jod-score
+      clamp-float
+        bind value, subtract(jod-maximum-score, penalty)
+        bind minimum-value, 0.0
+        bind maximum-value, jod-maximum-score
+
+  flex safe-gate, minimum-jod-threshold
+
+  case not(is-finite(safe-gate))
+    save safe-gate, 8.0
+
+  firm passed-quality-gate
+    and
+      is-minimum(jod-score, safe-gate)
+      not(flicker-report.shimmer-detected)
+
+  back
+    make video-perceptual-quality-report
+      bind jod-score
+      bind flip-mean-error, flip-report.mean-error
+      bind flip-percentile-95, flip-report.percentile-95
+      bind transient-flicker-energy, flicker-report.peak-five-hertz-energy
+      bind combined-distortion
+      bind passed-quality-gate

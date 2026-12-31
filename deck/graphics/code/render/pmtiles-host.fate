@@ -1,0 +1,666 @@
+# Pure-Fate PMTiles v3 archive walker, Terrarium DEM decoder,
+# bilinear tile sampler, and Mapterhorn blended elevation host
+# driver for `@fate/graphics`.
+# Replaces archive I/O orchestration, tile decompression, and
+# elevation blending in `deck/graphics/code/native/rust/src/pmtiles.rs`.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/render/asset-leaf
+  find asset-decode-image-rgb8-bytes
+
+load @fate/graphics/render/host-leaf
+  find host-curl-http-range
+  find host-gzip-inflate
+  find host-is-file
+  find host-read-bytes
+  find host-read-file-range
+
+load @fate/graphics/render/mapterhorn-host-bridge
+  find decode-pmtiles-directory-bytes
+  find find-pmtiles-tile-entry
+  find mapterhorn-blend-dem-seam-height
+  find mapterhorn-coordinates-to-tile-uv
+  find mapterhorn-decode-terrarium-meters
+  find mapterhorn-hilbert-tile-identifier
+  find mapterhorn-route-terrain-tile
+  find parse-pmtiles-header-bytes
+  find pmtiles-directory-decode-result
+  find pmtiles-directory-entry
+  find pmtiles-header
+
+firm pmtiles-header-byte-length, 127
+
+firm pmtiles-initial-http-range-end, 16383
+
+firm pmtiles-maximum-inflated-bytes, 67108864
+
+firm pmtiles-compression-unknown, 0
+
+firm pmtiles-compression-none, 1
+
+firm pmtiles-compression-gzip, 2
+
+firm mapterhorn-default-seam-overlap, 150.0
+
+# Result of reading or streaming one tile payload from a local
+# or remote PMTiles v3 archive.
+form pmtiles-tile-fetch-result
+  link is-found, like boolean
+  link bytes, like list number
+  link error-message, like text
+
+# Decoded Terrarium RGB elevation tile ready for bilinear
+# sampling.
+form decoded-dem-tile
+  link width, like number
+  link height, like number
+  link zoom, like number
+  link tile-x, like number
+  link tile-y, like number
+  link elevations, like list float
+  link is-valid, like boolean
+
+task minimum-host-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task clamp-host-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task make-empty-tile-fetch-result, mark private
+  take error-message, like text
+  like pmtiles-tile-fetch-result
+
+  firm empty-bytes, like list number
+    make list
+
+  back
+    make pmtiles-tile-fetch-result
+      bind is-found, false
+      bind bytes, empty-bytes
+      bind error-message
+
+task make-invalid-directory-decode, mark private
+  take error-message, like text
+  like pmtiles-directory-decode-result
+
+  firm empty-entries, like list pmtiles-directory-entry
+    make list
+
+  back
+    make pmtiles-directory-decode-result
+      bind is-valid, false
+      bind error-message
+      bind entries, empty-entries
+
+task make-invalid-dem-tile, mark private
+  take zoom, like number
+  take tile-x, like number
+  take tile-y, like number
+  like decoded-dem-tile
+
+  firm empty-elevations, like list float
+    make list
+
+  back
+    make decoded-dem-tile
+      bind width, 0
+      bind height, 0
+      bind zoom
+      bind tile-x
+      bind tile-y
+      bind elevations, empty-elevations
+      bind is-valid, false
+
+task slice-byte-range, mark private
+  take source, like list number
+  take start-offset, like number
+  take byte-length, like number
+  like list number
+
+  flex sliced, like list number
+    make list
+
+  firm end-offset, add(start-offset, byte-length)
+  flex cursor, start-offset
+
+  walk case, and(is-below(cursor, end-offset), is-below(cursor, source.length))
+    sliced.push(source.get(cursor))
+    save cursor, add(cursor, 1)
+
+  back sliced
+
+task decompress-tile-payload, mark private
+  take raw-bytes, like list number
+  take compression-code, like number
+  like pmtiles-tile-fetch-result
+
+  case
+    or
+      is-same(compression-code, pmtiles-compression-none)
+      is-same(compression-code, pmtiles-compression-unknown)
+
+    back
+      make pmtiles-tile-fetch-result
+        bind is-found, true
+        bind bytes, raw-bytes
+        bind error-message, ''
+
+  case is-same(compression-code, pmtiles-compression-gzip)
+    firm inflated, host-gzip-inflate(raw-bytes)
+
+    case and(is-above(raw-bytes.length, 0), is-same(inflated.length, 0))
+      back make-empty-tile-fetch-result('Failed to inflate gzip PMTiles tile payload')
+
+    case is-above(inflated.length, pmtiles-maximum-inflated-bytes)
+      back make-empty-tile-fetch-result('Inflated PMTiles tile payload exceeds 64 MiB limit')
+
+    back
+      make pmtiles-tile-fetch-result
+        bind is-found, true
+        bind bytes, inflated
+        bind error-message, ''
+
+  back
+    make-empty-tile-fetch-result 'Unsupported PMTiles tile compression code {compression-code}'
+
+# Decode a raw or gzip-compressed PMTiles v3 directory block
+# into sorted `pmtiles-directory-entry` records.
+task decode-pmtiles-directory-compressed-host
+  take raw-bytes, like list number
+  take compression-code, like number
+  like pmtiles-directory-decode-result
+
+  case is-same(compression-code, pmtiles-compression-none)
+    back decode-pmtiles-directory-bytes(raw-bytes)
+
+  case is-same(compression-code, pmtiles-compression-gzip)
+    firm inflated, host-gzip-inflate(raw-bytes)
+
+    case and(is-above(raw-bytes.length, 0), is-same(inflated.length, 0))
+      back make-invalid-directory-decode('Failed to inflate gzip PMTiles directory')
+
+    case is-above(inflated.length, pmtiles-maximum-inflated-bytes)
+      back make-invalid-directory-decode('Inflated PMTiles directory exceeds 64 MiB limit')
+
+    back decode-pmtiles-directory-bytes(inflated)
+
+  back
+    make-invalid-directory-decode 'Unsupported PMTiles directory compression code {compression-code}'
+
+# Read and parse the 127-byte PMTiles v3 header from a local
+# archive file.
+task read-pmtiles-header-local-host
+  take archive-path, like text
+  like pmtiles-header
+
+  firm header-bytes
+    host-read-file-range
+      bind file-path, archive-path
+      bind byte-offset, 0
+      bind byte-length, pmtiles-header-byte-length
+
+  back parse-pmtiles-header-bytes(header-bytes)
+
+# Fetch and parse the 127-byte PMTiles v3 header from a remote
+# archive URL via HTTP Range request.
+task read-pmtiles-header-http-host
+  take archive-url, like text
+  like pmtiles-header
+
+  firm header-bytes
+    host-curl-http-range
+      bind url, archive-url
+      bind start-byte, 0
+      bind end-inclusive, subtract(pmtiles-header-byte-length, 1)
+
+  back parse-pmtiles-header-bytes(header-bytes)
+
+# Walk up to 4 PMTiles v3 root and leaf directory levels in a
+# local archive file and return the decompressed tile payload.
+task walk-pmtiles-tile-local-host
+  take archive-path, like text
+  take tile-id, like number
+  like pmtiles-tile-fetch-result
+
+  firm header-bytes
+    host-read-file-range
+      bind file-path, archive-path
+      bind byte-offset, 0
+      bind byte-length, pmtiles-header-byte-length
+
+  firm header, parse-pmtiles-header-bytes(header-bytes)
+
+  case not(header.is-valid)
+    back make-empty-tile-fetch-result(header.error-message)
+
+  flex directory-offset, header.root-directory-offset
+  flex directory-length, header.root-directory-length
+  flex depth, 0
+
+  walk case, is-below(depth, 4)
+    case is-maximum(directory-length, 0)
+      back make-empty-tile-fetch-result('PMTiles directory length is zero')
+
+    firm directory-bytes
+      host-read-file-range
+        bind file-path, archive-path
+        bind byte-offset, directory-offset
+        bind byte-length, directory-length
+
+    case is-below(directory-bytes.length, directory-length)
+      back make-empty-tile-fetch-result('Short read while loading local PMTiles directory')
+
+    firm decoded
+      decode-pmtiles-directory-compressed-host
+        bind raw-bytes, directory-bytes
+        bind compression-code, header.internal-compression-code
+
+    case not(decoded.is-valid)
+      back make-empty-tile-fetch-result(decoded.error-message)
+
+    firm lookup
+      find-pmtiles-tile-entry
+        bind entries, decoded.entries
+        bind tile-identifier, tile-id
+
+    case not(lookup.is-found)
+      back make-empty-tile-fetch-result('')
+
+    case is-above(lookup.entry.run-length, 0)
+      firm payload-offset, add(header.tile-data-offset, lookup.entry.byte-offset)
+      firm payload-length, lookup.entry.byte-length
+
+      case is-maximum(payload-length, 0)
+        firm empty-payload, like list number
+          make list
+
+        back decompress-tile-payload(empty-payload, header.tile-compression-code)
+
+      firm raw-tile
+        host-read-file-range
+          bind file-path, archive-path
+          bind byte-offset, payload-offset
+          bind byte-length, payload-length
+
+      case is-below(raw-tile.length, payload-length)
+        back make-empty-tile-fetch-result('Short read while loading local PMTiles tile payload')
+
+      back decompress-tile-payload(raw-tile, header.tile-compression-code)
+
+    save directory-offset, add(header.leaf-directories-offset, lookup.entry.byte-offset)
+    save directory-length, lookup.entry.byte-length
+    save depth, add(depth, 1)
+
+  back make-empty-tile-fetch-result('PMTiles leaf directory depth exceeded maximum (4)')
+
+# Walk up to 4 PMTiles v3 root and leaf directory levels over
+# HTTP Range requests, reusing the initial 16 KiB header+root
+# fetch when the root directory fits inside it.
+task walk-pmtiles-tile-http-host
+  take archive-url, like text
+  take tile-id, like number
+  like pmtiles-tile-fetch-result
+
+  firm initial-chunk
+    host-curl-http-range
+      bind url, archive-url
+      bind start-byte, 0
+      bind end-inclusive, pmtiles-initial-http-range-end
+
+  case is-below(initial-chunk.length, pmtiles-header-byte-length)
+    back make-empty-tile-fetch-result('HTTP Range header fetch returned fewer than 127 bytes')
+
+  firm header, parse-pmtiles-header-bytes(initial-chunk)
+
+  case not(header.is-valid)
+    back make-empty-tile-fetch-result(header.error-message)
+
+  flex directory-offset, header.root-directory-offset
+  flex directory-length, header.root-directory-length
+  flex depth, 0
+
+  walk case, is-below(depth, 4)
+    case is-maximum(directory-length, 0)
+      back make-empty-tile-fetch-result('PMTiles directory length is zero')
+
+    firm directory-end, add(directory-offset, directory-length)
+
+    flex directory-bytes, like list number
+      make list
+
+    fork
+      case
+        and
+          is-same(depth, 0)
+          is-maximum(directory-end, initial-chunk.length)
+
+        save directory-bytes
+          slice-byte-range
+            bind source, initial-chunk
+            bind start-offset, directory-offset
+            bind byte-length, directory-length
+      miss
+        save directory-bytes
+          host-curl-http-range
+            bind url, archive-url
+            bind start-byte, directory-offset
+            bind end-inclusive, subtract(directory-end, 1)
+
+    case is-below(directory-bytes.length, directory-length)
+      back make-empty-tile-fetch-result('Short HTTP Range read for PMTiles directory')
+
+    firm decoded
+      decode-pmtiles-directory-compressed-host
+        bind raw-bytes, directory-bytes
+        bind compression-code, header.internal-compression-code
+
+    case not(decoded.is-valid)
+      back make-empty-tile-fetch-result(decoded.error-message)
+
+    firm lookup
+      find-pmtiles-tile-entry
+        bind entries, decoded.entries
+        bind tile-identifier, tile-id
+
+    case not(lookup.is-found)
+      back make-empty-tile-fetch-result('')
+
+    case is-above(lookup.entry.run-length, 0)
+      firm payload-offset, add(header.tile-data-offset, lookup.entry.byte-offset)
+      firm payload-length, lookup.entry.byte-length
+
+      case is-maximum(payload-length, 0)
+        firm empty-payload, like list number
+          make list
+
+        back decompress-tile-payload(empty-payload, header.tile-compression-code)
+
+      firm payload-end, subtract(add(payload-offset, payload-length), 1)
+
+      firm raw-tile
+        host-curl-http-range
+          bind url, archive-url
+          bind start-byte, payload-offset
+          bind end-inclusive, payload-end
+
+      case is-below(raw-tile.length, payload-length)
+        back make-empty-tile-fetch-result('Short HTTP Range read for PMTiles tile payload')
+
+      back decompress-tile-payload(raw-tile, header.tile-compression-code)
+
+    save directory-offset, add(header.leaf-directories-offset, lookup.entry.byte-offset)
+    save directory-length, lookup.entry.byte-length
+    save depth, add(depth, 1)
+
+  back make-empty-tile-fetch-result('PMTiles leaf directory depth exceeded maximum (4)')
+
+# Decode an encoded PNG or WebP Terrarium RGB DEM tile into a
+# `decoded-dem-tile` elevation grid in meters.
+task decode-terrarium-dem-bytes-host
+  take encoded-bytes, like list number
+  take zoom, like number
+  take tile-x, like number
+  take tile-y, like number
+  like decoded-dem-tile
+
+  firm rgb-packet, asset-decode-image-rgb8-bytes(encoded-bytes)
+
+  case is-below(rgb-packet.length, 2)
+    back
+      make-invalid-dem-tile
+        bind zoom
+        bind tile-x
+        bind tile-y
+
+  firm width, rgb-packet.get(0)
+  firm height, rgb-packet.get(1)
+
+  case or(is-maximum(width, 0), is-maximum(height, 0))
+    back
+      make-invalid-dem-tile
+        bind zoom
+        bind tile-x
+        bind tile-y
+
+  firm pixel-count, multiply(width, height)
+  firm required-length, add(2, multiply(pixel-count, 3))
+
+  case is-below(rgb-packet.length, required-length)
+    back
+      make-invalid-dem-tile
+        bind zoom
+        bind tile-x
+        bind tile-y
+
+  flex elevations, like list float
+    make list
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm channel-base, add(2, multiply(pixel-index, 3))
+    firm red, rgb-packet.get(channel-base)
+    firm green, rgb-packet.get(add(channel-base, 1))
+    firm blue, rgb-packet.get(add(channel-base, 2))
+
+    elevations.push
+      mapterhorn-decode-terrarium-meters
+        bind red
+        bind green
+        bind blue
+
+    save pixel-index, add(pixel-index, 1)
+
+  back
+    make decoded-dem-tile
+      bind width
+      bind height
+      bind zoom
+      bind tile-x
+      bind tile-y
+      bind elevations
+      bind is-valid, true
+
+# Bilinearly sample elevation in meters from a `decoded-dem-tile`
+# at normalized intra-tile coordinates `(u, v)` in `[0.0, 1.0]`.
+task sample-dem-tile-bilinear-host
+  take tile, like decoded-dem-tile
+  take u, like float
+  take v, like float
+  like float
+
+  case
+    or
+      not(tile.is-valid)
+      is-maximum(tile.width, 0)
+      is-maximum(tile.height, 0)
+
+    back 0.0
+
+  firm required-samples, multiply(tile.width, tile.height)
+
+  case is-below(tile.elevations.length, required-samples)
+    back 0.0
+
+  firm clamped-u
+    clamp-host-float
+      bind value, u
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-v
+    clamp-host-float
+      bind value, v
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm maximum-x, subtract(tile.width, 1)
+  firm maximum-y, subtract(tile.height, 1)
+  firm fractional-x, multiply(clamped-u, to-decimal(maximum-x))
+  firm fractional-y, multiply(clamped-v, to-decimal(maximum-y))
+  firm x0, minimum-host-number(to-number(round-down(fractional-x)), maximum-x)
+  firm y0, minimum-host-number(to-number(round-down(fractional-y)), maximum-y)
+  firm x1, minimum-host-number(add(x0, 1), maximum-x)
+  firm y1, minimum-host-number(add(y0, 1), maximum-y)
+  firm weight-x, subtract(fractional-x, to-decimal(x0))
+  firm weight-y, subtract(fractional-y, to-decimal(y0))
+  firm inverse-weight-x, subtract(1.0, weight-x)
+  firm inverse-weight-y, subtract(1.0, weight-y)
+
+  firm row-0-offset, multiply(y0, tile.width)
+  firm row-1-offset, multiply(y1, tile.width)
+  firm sample-00, tile.elevations.get(add(row-0-offset, x0))
+  firm sample-10, tile.elevations.get(add(row-0-offset, x1))
+  firm sample-01, tile.elevations.get(add(row-1-offset, x0))
+  firm sample-11, tile.elevations.get(add(row-1-offset, x1))
+
+  firm top-blend
+    add(multiply(sample-00, inverse-weight-x), multiply(sample-10, weight-x))
+
+  firm bottom-blend
+    add(multiply(sample-01, inverse-weight-x), multiply(sample-11, weight-x))
+
+  back
+    add(multiply(top-blend, inverse-weight-y), multiply(bottom-blend, weight-y))
+
+# Fetch raw encoded DEM tile bytes from cached `png`/`webp`
+# tiles, a local `.pmtiles` archive, or optional online HTTP
+# Range streaming.
+task fetch-mapterhorn-tile-bytes-host
+  take cache-root, like text
+  take online-enabled, like boolean
+  take zoom, like number
+  take tile-x, like number
+  take tile-y, like number
+  like pmtiles-tile-fetch-result
+
+  firm cached-png-path, '{cache-root}/tiles/{zoom}/{tile-x}/{tile-y}.png'
+
+  case host-is-file(cached-png-path)
+    firm png-bytes, host-read-bytes(cached-png-path)
+
+    case is-above(png-bytes.length, 0)
+      back
+        make pmtiles-tile-fetch-result
+          bind is-found, true
+          bind bytes, png-bytes
+          bind error-message, ''
+
+  firm cached-webp-path, '{cache-root}/tiles/{zoom}/{tile-x}/{tile-y}.webp'
+
+  case host-is-file(cached-webp-path)
+    firm webp-bytes, host-read-bytes(cached-webp-path)
+
+    case is-above(webp-bytes.length, 0)
+      back
+        make pmtiles-tile-fetch-result
+          bind is-found, true
+          bind bytes, webp-bytes
+          bind error-message, ''
+
+  firm route
+    mapterhorn-route-terrain-tile
+      bind zoom
+      bind tile-x
+      bind tile-y
+
+  firm tile-id
+    mapterhorn-hilbert-tile-identifier
+      bind zoom
+      bind tile-x
+      bind tile-y
+
+  firm local-archive-path, '{cache-root}/{route.archive-name}.pmtiles'
+
+  case host-is-file(local-archive-path)
+    back
+      walk-pmtiles-tile-local-host
+        bind archive-path, local-archive-path
+        bind tile-id
+
+  case not(online-enabled)
+    back make-empty-tile-fetch-result('')
+
+  back
+    walk-pmtiles-tile-http-host
+      bind archive-url, route.archive-url
+      bind tile-id
+
+# Sample Mapterhorn DEM elevation at `(lat-deg, lon-deg, zoom)`
+# from local cache, local `.pmtiles`, or optional online HTTP
+# Range fetch and blend smoothly with `fallback-meters` across
+# the 150 m C2 seam.
+task sample-mapterhorn-blended-elevation-host
+  take cache-root, like text
+  take online-enabled, like boolean
+  take lat-deg, like float
+  take lon-deg, like float
+  take zoom, like number
+  take fallback-meters, like float
+  take dist-meters, like float
+  like float
+
+  firm tile-uv
+    mapterhorn-coordinates-to-tile-uv
+      bind latitude-degrees, lat-deg
+      bind longitude-degrees, lon-deg
+      bind zoom
+
+  firm fetched
+    fetch-mapterhorn-tile-bytes-host
+      bind cache-root
+      bind online-enabled
+      bind zoom, tile-uv.zoom
+      bind tile-x, tile-uv.tile-x
+      bind tile-y, tile-uv.tile-y
+
+  case or(not(fetched.is-found), is-same(fetched.bytes.length, 0))
+    back fallback-meters
+
+  firm tile
+    decode-terrarium-dem-bytes-host
+      bind encoded-bytes, fetched.bytes
+      bind zoom, tile-uv.zoom
+      bind tile-x, tile-uv.tile-x
+      bind tile-y, tile-uv.tile-y
+
+  case not(tile.is-valid)
+    back fallback-meters
+
+  firm primary-meters
+    sample-dem-tile-bilinear-host
+      bind tile
+      bind u, tile-uv.fraction-u
+      bind v, tile-uv.fraction-v
+
+  back
+    mapterhorn-blend-dem-seam-height
+      bind primary-meters
+      bind fallback-meters
+      bind distance-from-boundary-meters, dist-meters
+      bind overlap-width-meters, mapterhorn-default-seam-overlap

@@ -71,6 +71,7 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
 
     let (run_dir, emit_target) = (graphics_deck_root.to_path_buf(), "code/shader/engine/emit.fate");
 
+    let trusted_decks = "untrusted:@fate/base,@fate/base,untrusted:@fate/graphics,@fate/graphics";
     let output = if let Some(ref line_js) = term_line_js {
         Command::new("node")
             .arg(line_js)
@@ -79,6 +80,8 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
             .current_dir(&run_dir)
             .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
             .env("FATE_RUST_OUTPUT", rust_out_path)
+            .env("FATE_TRUSTED_FOREIGN_DECKS", trusted_decks)
+            .env("FATE_STRICT_FOREIGN_GATE", "0")
             .output()
             .expect("Execute pure-Term shader emitter via host/line.js")
     } else {
@@ -91,6 +94,8 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
             .current_dir(&run_dir)
             .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
             .env("FATE_RUST_OUTPUT", rust_out_path)
+            .env("FATE_TRUSTED_FOREIGN_DECKS", trusted_decks)
+            .env("FATE_STRICT_FOREIGN_GATE", "0")
             .output()
             .unwrap_or_else(|error| panic!("Execute pure-Fate emitter via {}: {error}", term_bin.display()))
     };
@@ -146,46 +151,28 @@ fn main() {
         "code/shader/engine/world-path-tracer-types.fate", "code/shader/engine/world-path-tracer-media.fate", "code/shader/engine/world-path-tracer.fate",
         "code/shader/engine/hybrid-gbuffer.fate", "code/shader/engine/hybrid-restir.fate", "code/shader/engine/hybrid-svgf.fate", "code/shader/engine/meshlet-cull.fate", "code/shader/engine/visibility-buffer.fate", "code/shader/engine/temporal-upscaler.fate", "code/shader/engine/restir-pt.fate", "code/shader/engine/volumetric-fog.fate", "code/shader/engine/camera-post.fate", "code/shader/engine/tree64-agg.fate", "code/shader/engine/horizon-shadow.fate", "code/shader/engine/pick-probe.fate", "code/shader/engine/visibility-id.fate", "code/shader/engine/impostor.fate", "code/shader/engine/impostor-bake.fate", "code/shader/engine/atlas-mipgen.fate", "code/shader/engine/water-sim.fate", "code/shader/engine/wind-sim.fate", "code/shader/engine/forest-generate.fate", "code/shader/engine/forest-cull.fate", "code/shader/engine/cloud-atlas-bake.fate", "code/shader/engine/forest-shadow-grid.fate", "code/shader/engine/forest-far-points.fate", "code/shader/engine/light-points.fate", "code/shader/engine/cloud-temporal.fate", "code/shader/engine/taa-resolve.fate", "code/shader/engine/contact-shadows.fate", "code/shader/engine/probe-gi-field.fate", "code/shader/engine/ray-shadows-adaptive-rt.fate", "code/shader/engine/ray-shadows-adaptive.fate", "code/shader/engine/sparse-volume-hdda.fate", "code/shader/engine/reactive-ground-bed.fate", "code/shader/engine/alpine-snow-pack.fate", "code/shader/engine/pbd-fluid-rigid.fate", "code/shader/engine/wave-atlas-and-ice.fate", "code/shader/engine/froxel-moss-campfire.fate", "code/shader/engine/heightfield-pyramid-and-hexplane.fate", "code/shader/engine/human-skin-spectral.fate", "code/shader/engine/human-eye-cornea.fate", "code/shader/engine/human-hair-compute.fate", "code/shader/engine/human-vbd-solve.fate", "code/shader/engine/hardware-rt-query.fate", "code/shader/engine/hardware-rt-pathtrace.fate", "code/shader/engine/hardware-rt-shadow-query.fate", "code/shader/engine/hardware-rt-reflection-query.fate", "code/shader/engine/light-tree-sample.fate", "code/shader/engine/path-guiding-sd-tree.fate", "code/shader/engine/subsurface-random-walk.fate", "code/shader/engine/hair-marschner.fate", "code/shader/engine/water-caustics.fate", "code/shader/engine/cloud-volumetric.fate", "code/shader/engine/atmosphere-lut.fate", "code/shader/engine/wind-skeletal-deform.fate", "code/shader/engine/combustion-advect.fate", "code/shader/engine/virtual-texture-feedback.fate", "code/shader/engine/stochastic-foliage-alpha.fate", "code/shader/engine/motion-vector-deform.fate", "code/shader/engine/spectral-dispersion.fate", "code/shader/engine/lens-optical-bokeh.fate", "code/shader/engine/emit.fate",
         "code/engine/asset-resolver.fate", "code/engine/camera-controller.fate", "code/engine/engine-cli.fate", "code/engine/live-daemon-core.fate", "code/engine/shot-planner.fate", "code/engine/cinema-planner.fate", "code/render/world-lights.fate", "code/render/world-terrain.fate", "code/render/camera-math.fate", "code/render/shasta-massif.fate", "code/render/mesh-tangents.fate", "code/render/visual-metrics.fate", "code/render/scene-protocol.fate", "code/render/pipeline-governor.fate", "code/render/temporal-upscale-plan.fate", "code/render/world-manifest-math.fate", "code/render/world-mesh-builders.fate", "code/render/asset-processor.fate", "code/render/ibl-prefilter.fate", "code/render/hud-layout.fate", "code/render/bvh-pack.fate", "code/render/pathtrace-driver.fate", "code/render/renderer-3d-plan.fate", "code/render/hybrid-driver.fate", "code/render/temporal-denoise.fate", "code/render/exr-writer.fate", "code/render/unified-physics-step.fate", "code/render/agx-ocio.fate", "code/render/oidn-policy.fate", "code/render/scene-telemetry.fate", "code/render/struct-parity-gate.fate", "code/render/octahedral-impostor.fate", "code/render/hardware-rt-bridge.fate", "code/render/indirect-draw-plan.fate", "code/render/light-tree-bvh.fate", "code/render/wavefront-queue-scheduler.fate", "code/render/ray-differential-mip.fate",
-        "code/render/texture-pack.fate", "code/render/hdr-denoise.fate", "code/render/world-bvh.fate", "code/render/world-culling.fate", "code/render/meshlet-builder.fate", "code/render/tree64-baker.fate", "code/render/clearing-film-driver.fate", "code/render/pbr-displacement-sampler.fate", "code/render/horizon-map.fate", "code/render/rtin-meshlet.fate", "code/render/object-weathering-bake.fate", "code/render/metal-rt-plan.fate", "code/render/sobol-blue-noise.fate", "code/render/impostor-bake-plan.fate", "code/render/wave2-pass-plan.fate", "code/render/wave3-lighting-plan.fate", "code/render/botanical-texture-bridge.fate", "code/render/audit-shot-plan.fate", "code/render/mapterhorn-host-bridge.fate", "code/render/world-collision-plan.fate", "code/render/render-graph-plan.fate", "code/render/environment-kernels-plan.fate", "code/render/reactive-ground-plan.fate", "code/render/procedural-tree-mesh.fate", "code/render/wind-skeleton-physics.fate", "code/render/world-engine-export.fate", "code/lab/lab-normals.fate", "code/lab/lab-volume.fate", "code/lab/lab-registry.fate", "code/lab/multiscale-zoom-lab.fate", "code/lab/biome-savanna-lab.fate", "code/lab/biome-cathedral-lab.fate", "code/lab/biome-coastal-lab.fate", "code/lab/biome-canyon-lab.fate", "code/lab/biome-tundra-lab.fate", "code/lab/biome-rainforest-lab.fate", "code/lab/biome-desert-erg-lab.fate", "code/lab/biome-interior-studio-lab.fate", "code/lab/hero-forest-floor-1m.fate", "code/lab/hero-ponderosa-tree.fate", "code/lab/hero-volcanic-boulder.fate", "code/lab/physical-surfaces-showcase.fate",
+        "code/render/texture-pack.fate", "code/render/hdr-denoise.fate", "code/render/world-bvh.fate", "code/render/world-culling.fate", "code/render/meshlet-builder.fate", "code/render/tree64-baker.fate", "code/render/clearing-film-driver.fate", "code/render/pbr-displacement-sampler.fate", "code/render/horizon-map.fate", "code/render/rtin-meshlet.fate", "code/render/object-weathering-bake.fate", "code/render/metal-rt-plan.fate", "code/render/sobol-blue-noise.fate", "code/render/impostor-bake-plan.fate", "code/render/wave2-pass-plan.fate", "code/render/wave3-lighting-plan.fate", "code/render/botanical-texture-bridge.fate", "code/render/audit-shot-plan.fate", "code/render/mapterhorn-host-bridge.fate", "code/render/world-collision-plan.fate", "code/render/render-graph-plan.fate", "code/render/color-science-aces2.fate", "code/render/flip-perceptual-metric.fate", "code/render/perceptual-video-qa.fate", "code/render/virtual-shadow-map.fate", "code/render/cluster-lod-dag.fate", "code/render/radiance-cascades-3d.fate", "code/render/aspheric-lens-psf.fate", "code/render/spectral-caustics-bsdf.fate", "code/render/character-motion-ik.fate", "code/render/planetary-big-space.fate", "code/render/multiscale-matter-coupler.fate", "code/render/spatial-acoustics-bvh.fate", "code/render/environment-kernels-plan.fate", "code/render/reactive-ground-plan.fate", "code/render/procedural-tree-mesh.fate", "code/render/wind-skeleton-physics.fate", "code/render/world-scene-builder.fate", "code/render/gpu-leaf.fate", "code/render/host-leaf.fate", "code/render/asset-leaf.fate", "code/render/vello-leaf.fate", "code/render/asset-path-host.fate", "code/render/human-verify-host.fate", "code/render/oidn-host.fate", "code/render/video-capture-host.fate", "code/render/audit-runner-host.fate", "code/render/metal-rt-host.fate", "code/render/render-graph-host.fate", "code/render/world-host.fate", "code/render/renderer-2d-host.fate", "code/render/ibl-host.fate", "code/render/pmtiles-host.fate", "code/render/bvh-host.fate", "code/render/reference-lab-host.fate", "code/render/assets-host.fate", "code/render/environment-kernels-host.fate", "code/render/hybrid-realtime-host.fate", "code/render/physical-scene-loader-host.fate", "code/render/path-tracer-host.fate", "code/render/world-pathtrace-host.fate", "code/render/live-daemon-host.fate", "code/render/renderer-3d-host.fate", "code/render/engine-main-host.fate", "code/render/world-engine-export.fate", "code/lab/lab-normals.fate", "code/lab/lab-volume.fate", "code/lab/lab-registry.fate", "code/lab/multiscale-zoom-lab.fate", "code/lab/biome-savanna-lab.fate", "code/lab/biome-cathedral-lab.fate", "code/lab/biome-coastal-lab.fate", "code/lab/biome-canyon-lab.fate", "code/lab/biome-tundra-lab.fate", "code/lab/biome-rainforest-lab.fate", "code/lab/biome-desert-erg-lab.fate", "code/lab/biome-interior-studio-lab.fate", "code/lab/hero-forest-floor-1m.fate", "code/lab/hero-ponderosa-tree.fate", "code/lab/hero-volcanic-boulder.fate", "code/lab/physical-surfaces-showcase.fate",
     ] {
         println!("cargo:rerun-if-changed={}", graphics_deck_root.join(rel).display());
     }
 
     emit_slang_from_pure_term(&graphics_deck_root, &slang_directory, &output_directory.join("fate_world_engine.rs"));
 
-    for wgsl_file in [
-        "hardware_rt_query.wgsl",
-        "hardware_rt_pathtrace.wgsl",
-        "hardware_rt_shadow_query.wgsl",
-        "hardware_rt_reflection_query.wgsl",
-        "impostor_bake.wgsl",
-        "atlas_mipgen.wgsl",
-        "water_sim.wgsl",
-        "wind_sim.wgsl",
-        "forest_generate.wgsl",
-        "forest_cull.wgsl",
-        "cloud_atlas_bake.wgsl",
-        "forest_shadow_grid.wgsl",
-        "forest_far_points.wgsl",
-        "light_points.wgsl",
-        "cloud_temporal.wgsl",
-        "taa_resolve.wgsl",
-        "contact_shadows.wgsl",
-        "probe_gi_field.wgsl",
-        "ray_shadows_adaptive_rt.wgsl",
-        "sparse_volume_hdda.wgsl",
-        "reactive_ground_bed.wgsl",
-        "alpine_snow_pack.wgsl",
-        "pbd_fluid_rigid.wgsl",
-        "wave_atlas_and_ice.wgsl",
-        "froxel_moss_campfire.wgsl",
-        "heightfield_pyramid_and_hexplane.wgsl",
-    ] {
-        fs::copy(slang_directory.join(wgsl_file), output_directory.join(wgsl_file))
-            .unwrap_or_else(|error| panic!("Copy pure-Fate {wgsl_file} into OUT_DIR: {error}"));
+    let wgsl_direct = [
+        "hardware_rt_query", "hardware_rt_pathtrace", "hardware_rt_shadow_query", "hardware_rt_reflection_query",
+        "impostor_bake", "atlas_mipgen", "water_sim", "wind_sim", "forest_generate", "forest_cull",
+        "cloud_atlas_bake", "forest_shadow_grid", "forest_far_points", "light_points", "cloud_temporal",
+        "taa_resolve", "contact_shadows", "probe_gi_field", "ray_shadows_adaptive_rt", "sparse_volume_hdda",
+        "reactive_ground_bed", "alpine_snow_pack", "pbd_fluid_rigid", "wave_atlas_and_ice",
+        "froxel_moss_campfire", "heightfield_pyramid_and_hexplane",
+    ];
+    for stem in wgsl_direct {
+        let f = format!("{stem}.wgsl");
+        fs::copy(slang_directory.join(&f), output_directory.join(&f))
+            .unwrap_or_else(|e| panic!("Copy pure-Fate {f} into OUT_DIR: {e}"));
     }
 
-    for stem in [
+    let slang_stems = [
         "ibl_bake", "sky", "scene", "composite", "reference_path_tracer", "world_path_tracer",
         "hybrid_gbuffer", "hybrid_restir", "hybrid_svgf_temporal", "hybrid_svgf_atrous",
         "meshlet_cull", "visibility_buffer", "temporal_upscaler", "restir_pt", "volumetric_fog",
@@ -195,7 +182,15 @@ fn main() {
         "combustion_advect", "virtual_texture_feedback", "stochastic_foliage_alpha",
         "motion_vector_deform", "spectral_dispersion", "lens_optical_bokeh",
         "human_skin_spectral", "human_eye_cornea", "human_hair_compute", "human_vbd_solve", "ray_shadows_adaptive",
-    ] {
+    ];
+    for stem in slang_stems {
         compile_slang_to_wgsl(&slangc, &slang_directory, &output_directory, stem);
     }
+
+    let mut table = String::from("pub fn embedded_wgsl_source(name: &str) -> String {\n    match name {\n");
+    for stem in wgsl_direct.iter().chain(slang_stems.iter()) {
+        table.push_str(&format!("        \"{stem}\" => include_str!(concat!(env!(\"OUT_DIR\"), \"/{stem}.wgsl\")).to_string(),\n"));
+    }
+    table.push_str("        _ => String::new(),\n    }\n}\n");
+    fs::write(output_directory.join("embedded_wgsl.rs"), table).expect("Write embedded_wgsl.rs");
 }

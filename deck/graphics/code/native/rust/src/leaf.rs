@@ -1,0 +1,889 @@
+//! Single consolidated bottom-leaf FFI bridge for the pure-`.fate` unified
+//! graphics engine (`gpu_leaf`, `host_leaf`, `asset_leaf`, `vello_leaf`,
+//! `oidn_leaf`). Zero engine, scene, shader, or rendering logic lives here.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub trait AsI64 { fn to_i64_vec(&self) -> Vec<i64>; }
+impl AsI64 for Vec<i64> { fn to_i64_vec(&self) -> Vec<i64> { self.clone() } }
+impl AsI64 for [i64] { fn to_i64_vec(&self) -> Vec<i64> { self.to_vec() } }
+impl AsI64 for Rc<RefCell<Vec<i64>>> { fn to_i64_vec(&self) -> Vec<i64> { self.borrow().clone() } }
+impl<T: AsI64 + ?Sized> AsI64 for &T { fn to_i64_vec(&self) -> Vec<i64> { (*self).to_i64_vec() } }
+
+pub trait AsF64 { fn to_f64_vec(&self) -> Vec<f64>; }
+impl AsF64 for Vec<f64> { fn to_f64_vec(&self) -> Vec<f64> { self.clone() } }
+impl AsF64 for [f64] { fn to_f64_vec(&self) -> Vec<f64> { self.to_vec() } }
+impl AsF64 for Rc<RefCell<Vec<f64>>> { fn to_f64_vec(&self) -> Vec<f64> { self.borrow().clone() } }
+impl<T: AsF64 + ?Sized> AsF64 for &T { fn to_f64_vec(&self) -> Vec<f64> { (*self).to_f64_vec() } }
+
+pub trait AsStrVec { fn to_str_vec(&self) -> Vec<String>; }
+impl AsStrVec for Vec<String> { fn to_str_vec(&self) -> Vec<String> { self.clone() } }
+impl AsStrVec for Rc<RefCell<Vec<String>>> { fn to_str_vec(&self) -> Vec<String> { self.borrow().clone() } }
+impl<T: AsStrVec + ?Sized> AsStrVec for &T { fn to_str_vec(&self) -> Vec<String> { (*self).to_str_vec() } }
+
+pub struct SlotTable<T> { slots: Vec<Option<T>>, free: Vec<usize> }
+impl<T> Default for SlotTable<T> { fn default() -> Self { Self { slots: Vec::new(), free: Vec::new() } } }
+impl<T> SlotTable<T> {
+    pub fn push(&mut self, val: T) -> i64 {
+        if let Some(i) = self.free.pop() { self.slots[i] = Some(val); i as i64 }
+        else { let i = self.slots.len(); self.slots.push(Some(val)); i as i64 }
+    }
+    pub fn get(&self, id: i64) -> Option<&T> { usize::try_from(id).ok().and_then(|i| self.slots.get(i))?.as_ref() }
+    pub fn get_mut(&mut self, id: i64) -> Option<&mut T> { usize::try_from(id).ok().and_then(|i| self.slots.get_mut(i))?.as_mut() }
+    pub fn take(&mut self, id: i64) -> Option<T> {
+        let i = usize::try_from(id).ok()?;
+        let val = self.slots.get_mut(i)?.take()?;
+        self.free.push(i);
+        Some(val)
+    }
+    pub fn take_in_place(&mut self, id: i64) -> Option<T> { usize::try_from(id).ok().and_then(|i| self.slots.get_mut(i))?.take() }
+    pub fn set(&mut self, id: i64, val: T) { if let Ok(i) = usize::try_from(id) { if let Some(slot) = self.slots.get_mut(i) { *slot = Some(val); } } }
+}
+
+pub mod gpu_leaf {
+    use super::{AsF64, AsI64, SlotTable};
+    use std::cell::RefCell;
+    use std::sync::{Mutex, OnceLock};
+
+    struct DevSlot { device: wgpu::Device, queue: Option<wgpu::Queue> }
+    thread_local! { static SCOPES: RefCell<Vec<wgpu::ErrorScopeGuard>> = const { RefCell::new(Vec::new()) }; }
+
+    #[derive(Default)]
+    struct Store {
+        devices: SlotTable<DevSlot>,
+        buffers: SlotTable<wgpu::Buffer>,
+        textures: SlotTable<wgpu::Texture>,
+        views: SlotTable<wgpu::TextureView>,
+        samplers: SlotTable<wgpu::Sampler>,
+        shaders: SlotTable<wgpu::ShaderModule>,
+        bgls: SlotTable<wgpu::BindGroupLayout>,
+        bgs: SlotTable<wgpu::BindGroup>,
+        cpipes: SlotTable<wgpu::ComputePipeline>,
+        rpipes: SlotTable<wgpu::RenderPipeline>,
+        encoders: SlotTable<wgpu::CommandEncoder>,
+        blases: SlotTable<wgpu::Blas>,
+        tlases: SlotTable<wgpu::Tlas>,
+    }
+    fn store() -> &'static Mutex<Store> { static S: OnceLock<Mutex<Store>> = OnceLock::new(); S.get_or_init(|| Mutex::new(Store::default())) }
+
+    fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: 48, step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 40, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+            ],
+        }
+    }
+    fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: 80, step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 4, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 5, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 6, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 7, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 64, shader_location: 8, format: wgpu::VertexFormat::Float32x4 },
+            ],
+        }
+    }
+    fn fmt_from(c: i64) -> wgpu::TextureFormat {
+        match c {
+            0 => wgpu::TextureFormat::Rgba8UnormSrgb, 1 => wgpu::TextureFormat::Rgba8Unorm,
+            2 => wgpu::TextureFormat::Bgra8Unorm, 3 => wgpu::TextureFormat::Rgba16Float,
+            4 => wgpu::TextureFormat::Rgba32Float, 5 => wgpu::TextureFormat::R32Float,
+            6 => wgpu::TextureFormat::Rg32Float, 7 => wgpu::TextureFormat::Rg32Uint,
+            _ => wgpu::TextureFormat::Depth32Float,
+        }
+    }
+    pub fn format_code(f: wgpu::TextureFormat) -> i64 {
+        match f {
+            wgpu::TextureFormat::Rgba8UnormSrgb => 0, wgpu::TextureFormat::Rgba8Unorm => 1,
+            wgpu::TextureFormat::Bgra8Unorm => 2, wgpu::TextureFormat::Rgba16Float => 3,
+            wgpu::TextureFormat::Rgba32Float => 4, wgpu::TextureFormat::R32Float => 5,
+            wgpu::TextureFormat::Rg32Float => 6, wgpu::TextureFormat::Rg32Uint => 7,
+            _ => 1,
+        }
+    }
+    fn dim_from(c: i64) -> wgpu::TextureDimension { if c == 2 { wgpu::TextureDimension::D3 } else { wgpu::TextureDimension::D2 } }
+    fn vdim_from(c: i64) -> wgpu::TextureViewDimension { match c { 1 => wgpu::TextureViewDimension::D2Array, 2 => wgpu::TextureViewDimension::D3, _ => wgpu::TextureViewDimension::D2 } }
+    fn vis_from(b: i64) -> wgpu::ShaderStages {
+        let mut s = wgpu::ShaderStages::empty();
+        if (b & 1) != 0 { s |= wgpu::ShaderStages::VERTEX; }
+        if (b & 2) != 0 { s |= wgpu::ShaderStages::FRAGMENT; }
+        if (b & 4) != 0 { s |= wgpu::ShaderStages::COMPUTE; }
+        s
+    }
+
+    pub fn request_device_for_adapter(adapter: &wgpu::Adapter, label: &str) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
+        let lim = adapter.limits();
+        let has_rt = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let mut req_lim = wgpu::Limits {
+            max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size, max_buffer_size: lim.max_buffer_size,
+            max_texture_dimension_2d: lim.max_texture_dimension_2d, max_texture_array_layers: lim.max_texture_array_layers,
+            ..wgpu::Limits::default()
+        };
+        if has_rt { req_lim = req_lim.using_acceleration_structure_values(lim); }
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some(label), required_features: if has_rt { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
+            required_limits: req_lim, experimental_features: if has_rt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
+            memory_hints: wgpu::MemoryHints::Performance, trace: wgpu::Trace::Off,
+        })).map_err(|e| anyhow::anyhow!("Creating wgpu device: {e}"))
+    }
+
+    pub fn register_device_queue(device: wgpu::Device, queue: wgpu::Queue) -> i64 { store().lock().unwrap().devices.push(DevSlot { device, queue: Some(queue) }) }
+    pub fn register_texture_view(view: wgpu::TextureView) -> i64 { store().lock().unwrap().views.push(view) }
+    pub fn clone_device_queue_view(dev: i64, view: i64) -> Option<(wgpu::Device, wgpu::Queue, wgpu::TextureView)> {
+        let s = store().lock().unwrap();
+        let ds = s.devices.get(dev)?;
+        Some((ds.device.clone(), ds.queue.as_ref()?.clone(), s.views.get(view)?.clone()))
+    }
+    pub fn with_device<R>(dev: i64, f: impl FnOnce(&wgpu::Device) -> R) -> Option<R> {
+        let s = store().lock().unwrap();
+        Some(f(&s.devices.get(dev)?.device))
+    }
+
+    pub fn create_headless_device() -> i64 {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false, apply_limit_buckets: false,
+        })).expect("GPU adapter");
+        let (d, q) = request_device_for_adapter(&adapter, "fate.gpu_leaf").expect("wgpu device");
+        register_device_queue(d, q)
+    }
+    pub fn device_has_ray_query(dev: i64) -> bool { store().lock().unwrap().devices.get(dev).map(|s| s.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)).unwrap_or(false) }
+    pub fn wgsl(name: String) -> String { crate::embedded_wgsl_source(&name) }
+    pub fn push_error_scope(dev: i64) { if let Some(d) = store().lock().unwrap().devices.get(dev) { SCOPES.with(|sc| sc.borrow_mut().push(d.device.push_error_scope(wgpu::ErrorFilter::Validation))); } }
+    pub fn pop_error_scope(_dev: i64) -> String { SCOPES.with(|sc| sc.borrow_mut().pop()).and_then(|g| pollster::block_on(g.pop())).map(|e| format!("{e}")).unwrap_or_default() }
+
+    pub fn create_buffer(dev: i64, label: String, byte_size: i64, bits: i64) -> i64 {
+        let mut u = wgpu::BufferUsages::empty();
+        for (bit, f) in [(1, wgpu::BufferUsages::VERTEX), (2, wgpu::BufferUsages::INDEX), (4, wgpu::BufferUsages::UNIFORM), (8, wgpu::BufferUsages::STORAGE), (16, wgpu::BufferUsages::INDIRECT), (32, wgpu::BufferUsages::COPY_SRC), (64, wgpu::BufferUsages::COPY_DST), (128, wgpu::BufferUsages::MAP_READ), (256, wgpu::BufferUsages::BLAS_INPUT)] { if (bits & bit) != 0 { u |= f; } }
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return -1; };
+        let b = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some(&label), size: byte_size.max(4) as u64, usage: u, mapped_at_creation: false });
+        s.buffers.push(b)
+    }
+    pub fn write_buffer_f32<S: AsF64>(dev: i64, buf: i64, off: i64, vals: S) {
+        let raw: Vec<f32> = vals.to_f64_vec().into_iter().map(|v| v as f32).collect();
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytemuck::cast_slice(&raw)); }
+    }
+    pub fn write_buffer_u32<S: AsI64>(dev: i64, buf: i64, off: i64, vals: S) {
+        let raw: Vec<u32> = vals.to_i64_vec().into_iter().map(|v| v as u32).collect();
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytemuck::cast_slice(&raw)); }
+    }
+    pub fn write_buffer_mixed<K: AsI64, F: AsF64, U: AsI64>(dev: i64, buf: i64, off: i64, kinds: K, fvals: F, uvals: U) {
+        let (ks, fs, us) = (kinds.to_i64_vec(), fvals.to_f64_vec(), uvals.to_i64_vec());
+        let (mut fi, mut ui, mut bytes) = (0usize, 0usize, Vec::with_capacity(ks.len() * 4));
+        for k in ks { if k == 0 { bytes.extend_from_slice(&(fs.get(fi).copied().unwrap_or(0.0) as f32).to_le_bytes()); fi += 1; } else { bytes.extend_from_slice(&(us.get(ui).copied().unwrap_or(0) as u32).to_le_bytes()); ui += 1; } }
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, &bytes); }
+    }
+    pub fn create_texture(dev: i64, label: String, w: i64, h: i64, layers: i64, mips: i64, dim: i64, fmt: i64, bits: i64) -> i64 {
+        let mut u = wgpu::TextureUsages::empty();
+        for (bit, f) in [(1, wgpu::TextureUsages::COPY_SRC), (2, wgpu::TextureUsages::COPY_DST), (4, wgpu::TextureUsages::TEXTURE_BINDING), (8, wgpu::TextureUsages::STORAGE_BINDING), (16, wgpu::TextureUsages::RENDER_ATTACHMENT)] { if (bits & bit) != 0 { u |= f; } }
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return -1; };
+        let t = ds.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(&label), size: wgpu::Extent3d { width: w.max(1) as u32, height: h.max(1) as u32, depth_or_array_layers: layers.max(1) as u32 },
+            mip_level_count: mips.max(1) as u32, sample_count: 1, dimension: dim_from(dim), format: fmt_from(fmt), usage: u, view_formats: &[],
+        });
+        s.textures.push(t)
+    }
+    pub fn create_view(tex: i64, dim: i64, aspect: i64, base_mip: i64, mip_cnt: i64, base_layer: i64, layer_cnt: i64) -> i64 {
+        let mut s = store().lock().unwrap();
+        let Some(t) = s.textures.get(tex) else { return -1; };
+        let v = t.create_view(&wgpu::TextureViewDescriptor {
+            dimension: if dim < 0 { None } else { Some(vdim_from(dim)) },
+            aspect: if aspect == 1 { wgpu::TextureAspect::DepthOnly } else { wgpu::TextureAspect::All },
+            base_mip_level: base_mip.max(0) as u32, mip_level_count: (mip_cnt > 0).then_some(mip_cnt as u32),
+            base_array_layer: base_layer.max(0) as u32, array_layer_count: (layer_cnt > 0).then_some(layer_cnt as u32), ..Default::default()
+        });
+        s.views.push(v)
+    }
+    pub fn write_texture_u8<S: AsI64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
+        let raw: Vec<u8> = data.to_i64_vec().into_iter().map(|v| v.clamp(0, 255) as u8).collect();
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
+            q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, &raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
+        }
+    }
+    pub fn write_texture_u16<S: AsI64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
+        let raw: Vec<u16> = data.to_i64_vec().into_iter().map(|v| v as u16).collect();
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
+            q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, bytemuck::cast_slice(&raw), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
+        }
+    }
+    pub fn write_texture_f32<S: AsF64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
+        let raw: Vec<f32> = data.to_f64_vec().into_iter().map(|v| v as f32).collect();
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
+            q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, bytemuck::cast_slice(&raw), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
+        }
+    }
+    pub fn create_sampler(dev: i64, label: String, filt: i64, au: i64, av: i64, cmp: i64, aniso: i64) -> i64 {
+        let (f, mf) = if filt == 0 { (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest) } else { (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear) };
+        let am = |c: i64| if c == 1 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return -1; };
+        let sm = ds.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(&label), address_mode_u: am(au), address_mode_v: am(av), address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: f, min_filter: f, mipmap_filter: mf, compare: (cmp == 1).then_some(wgpu::CompareFunction::LessEqual),
+            anisotropy_clamp: aniso.clamp(1, 16) as u16, ..Default::default()
+        });
+        s.samplers.push(sm)
+    }
+    pub fn create_shader(dev: i64, label: String, wgsl_src: String) -> i64 {
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return -1; };
+        let m = ds.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(&label), source: wgpu::ShaderSource::Wgsl(wgsl_src.into()) });
+        s.shaders.push(m)
+    }
+    pub fn create_bgl<S: AsI64>(dev: i64, label: String, packed: S) -> i64 {
+        let raw = packed.to_i64_vec();
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = raw.chunks_exact(6).map(|c| {
+            let ty = match c[2] {
+                0 => wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                1 => wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: c[3] != 0 }, has_dynamic_offset: false, min_binding_size: None },
+                2 => wgpu::BindingType::Texture { sample_type: match c[3] { 1 => wgpu::TextureSampleType::Float { filterable: false }, 2 => wgpu::TextureSampleType::Depth, 3 => wgpu::TextureSampleType::Uint, _ => wgpu::TextureSampleType::Float { filterable: true } }, view_dimension: vdim_from(c[4]), multisampled: false },
+                3 => wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: fmt_from(c[3]), view_dimension: vdim_from(c[4]) },
+                4 => wgpu::BindingType::Sampler(match c[3] { 1 => wgpu::SamplerBindingType::Comparison, 2 => wgpu::SamplerBindingType::NonFiltering, _ => wgpu::SamplerBindingType::Filtering }),
+                _ => wgpu::BindingType::AccelerationStructure { vertex_return: false },
+            };
+            wgpu::BindGroupLayoutEntry { binding: c[0] as u32, visibility: vis_from(c[1]), ty, count: None }
+        }).collect();
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return -1; };
+        let bgl = ds.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(&label), entries: &entries });
+        s.bgls.push(bgl)
+    }
+    pub fn create_bind_group<S: AsI64>(dev: i64, label: String, bgl: i64, packed: S) -> i64 {
+        let raw = packed.to_i64_vec();
+        let mut s = store().lock().unwrap();
+        let bg = {
+            let Some(ds) = s.devices.get(dev) else { return -1; };
+            let Some(layout) = s.bgls.get(bgl) else { return -1; };
+            let mut entries = Vec::with_capacity(raw.len() / 5);
+            for c in raw.chunks_exact(5) {
+                let res = match c[1] {
+                    0 => {
+                        let Some(b) = s.buffers.get(c[2]) else { return -1; };
+                        if c[4] > 0 { wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: b, offset: c[3].max(0) as u64, size: std::num::NonZeroU64::new(c[4] as u64) }) } else { b.as_entire_binding() }
+                    }
+                    1 => { let Some(v) = s.views.get(c[2]) else { return -1; }; wgpu::BindingResource::TextureView(v) }
+                    2 => { let Some(sm) = s.samplers.get(c[2]) else { return -1; }; wgpu::BindingResource::Sampler(sm) }
+                    _ => { let Some(tl) = s.tlases.get(c[2]) else { return -1; }; tl.as_binding() }
+                };
+                entries.push(wgpu::BindGroupEntry { binding: c[0] as u32, resource: res });
+            }
+            ds.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(&label), layout, entries: &entries })
+        };
+        s.bgs.push(bg)
+    }
+    pub fn create_compute_pipeline<S: AsI64>(dev: i64, label: String, bgls: S, shader: i64, entry: String) -> i64 {
+        let ids = bgls.to_i64_vec();
+        let mut s = store().lock().unwrap();
+        let p = {
+            let Some(ds) = s.devices.get(dev) else { return -1; };
+            let Some(sh) = s.shaders.get(shader) else { return -1; };
+            let refs: Vec<Option<&wgpu::BindGroupLayout>> = ids.iter().map(|&id| s.bgls.get(id)).collect();
+            let pl = ds.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(&label), bind_group_layouts: &refs, immediate_size: 0 });
+            ds.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(&label), layout: Some(&pl), module: sh, entry_point: Some(&entry), compilation_options: Default::default(), cache: None })
+        };
+        s.cpipes.push(p)
+    }
+    pub fn create_render_pipeline<L: AsI64, C: AsI64>(dev: i64, label: String, bgls: L, shader: i64, vs: String, fs: String, cfg: C) -> i64 {
+        let (ids, c) = (bgls.to_i64_vec(), cfg.to_i64_vec());
+        let (vlayout, cull, depth_mode, color_fmt, blend_mode) = (c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0), c.get(3).copied().unwrap_or(-1), c.get(4).copied().unwrap_or(0));
+        let mut s = store().lock().unwrap();
+        let rp = {
+            let Some(ds) = s.devices.get(dev) else { return -1; };
+            let Some(sh) = s.shaders.get(shader) else { return -1; };
+            let refs: Vec<Option<&wgpu::BindGroupLayout>> = ids.iter().map(|&id| s.bgls.get(id)).collect();
+            let pl = ds.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(&label), bind_group_layouts: &refs, immediate_size: 0 });
+            let imp_attrs = &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 1, format: wgpu::VertexFormat::Float32x4 },
+            ];
+            let imp_vbl_32 = wgpu::VertexBufferLayout { array_stride: 32, step_mode: wgpu::VertexStepMode::Instance, attributes: imp_attrs };
+            let imp_vbl_80 = wgpu::VertexBufferLayout { array_stride: 80, step_mode: wgpu::VertexStepMode::Instance, attributes: imp_attrs };
+            let vbufs: Vec<Option<wgpu::VertexBufferLayout<'static>>> = match vlayout {
+                1 => vec![Some(vertex_layout()), Some(instance_layout())],
+                2 => vec![Some(imp_vbl_32)],
+                3 => vec![Some(vertex_layout())],
+                4 => vec![Some(imp_vbl_80)],
+                _ => vec![],
+            };
+            let make_target = |fmt: i64| Some(wgpu::ColorTargetState { format: fmt_from(fmt), blend: match blend_mode { 1 => Some(wgpu::BlendState::ALPHA_BLENDING), 2 => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), _ => None }, write_mask: wgpu::ColorWrites::ALL });
+            let targets: Vec<Option<wgpu::ColorTargetState>> = if color_fmt >= 100 { vec![make_target(color_fmt - 100), make_target(color_fmt - 100)] } else if color_fmt >= 0 { vec![make_target(color_fmt)] } else { vec![] };
+            ds.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&label), layout: Some(&pl),
+                vertex: wgpu::VertexState { module: sh, entry_point: Some(&vs), buffers: &vbufs, compilation_options: Default::default() },
+                fragment: (!fs.is_empty()).then(|| wgpu::FragmentState { module: sh, entry_point: Some(&fs), targets: &targets, compilation_options: Default::default() }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: match cull { 1 => Some(wgpu::Face::Back), 2 => Some(wgpu::Face::Front), _ => None }, ..Default::default() },
+                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3), depth_compare: Some(if depth_mode == 2 || depth_mode == 3 { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
+                multisample: Default::default(), multiview_mask: None, cache: None,
+            })
+        };
+        s.rpipes.push(rp)
+    }
+    pub fn begin_encoder(dev: i64, label: String) -> i64 {
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return -1; };
+        let e = ds.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(&label) });
+        s.encoders.push(e)
+    }
+    pub fn run_compute_pass<S: AsI64>(enc: i64, label: String, ops_in: S) {
+        let ops = ops_in.to_i64_vec();
+        let mut s = store().lock().unwrap();
+        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        {
+            let mut cp = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: None });
+            let mut i = 0;
+            while i < ops.len() {
+                match ops[i] {
+                    1 if i + 1 < ops.len() => { if let Some(p) = s.cpipes.get(ops[i + 1]) { cp.set_pipeline(p); } i += 2; }
+                    2 if i + 2 < ops.len() => { if let Some(bg) = s.bgs.get(ops[i + 2]) { cp.set_bind_group(ops[i + 1] as u32, bg, &[]); } i += 3; }
+                    3 if i + 3 < ops.len() => { cp.dispatch_workgroups(ops[i + 1] as u32, ops[i + 2] as u32, ops[i + 3] as u32); i += 4; }
+                    _ => break,
+                }
+            }
+        }
+        s.encoders.set(enc, e);
+    }
+    pub fn run_render_pass<C: AsI64, D: AsI64, F: AsF64, O: AsI64>(enc: i64, label: String, color_in: C, depth_in: D, clear_in: F, ops_in: O) {
+        let (cs, ds, clr, ops) = (color_in.to_i64_vec(), depth_in.to_i64_vec(), clear_in.to_f64_vec(), ops_in.to_i64_vec());
+        let mut s = store().lock().unwrap();
+        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        {
+            let color_atts: Vec<Option<wgpu::RenderPassColorAttachment>> = cs.chunks_exact(2).enumerate().map(|(idx, c)| {
+                let b = if clr.len() >= (idx + 1) * 4 { idx * 4 } else { 0 };
+                s.views.get(c[0]).map(|view| wgpu::RenderPassColorAttachment {
+                    view, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: if c[1] == 1 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color { r: clr.get(b).copied().unwrap_or(0.0), g: clr.get(b + 1).copied().unwrap_or(0.0), b: clr.get(b + 2).copied().unwrap_or(0.0), a: clr.get(b + 3).copied().unwrap_or(1.0) }) }, store: wgpu::StoreOp::Store },
+                })
+            }).collect();
+            let depth_att = if ds.len() >= 3 && ds[0] >= 0 {
+                s.views.get(ds[0]).map(|view| wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations { load: if ds[1] == 1 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: if ds[2] == 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } }), stencil_ops: None,
+                })
+            } else { None };
+            let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some(&label), color_attachments: &color_atts, depth_stencil_attachment: depth_att, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None });
+            let mut i = 0;
+            while i < ops.len() {
+                match ops[i] {
+                    1 if i + 1 < ops.len() => { if let Some(p) = s.rpipes.get(ops[i + 1]) { rp.set_pipeline(p); } i += 2; }
+                    2 if i + 2 < ops.len() => { if let Some(bg) = s.bgs.get(ops[i + 2]) { rp.set_bind_group(ops[i + 1] as u32, bg, &[]); } i += 3; }
+                    3 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 2]) { rp.set_vertex_buffer(ops[i + 1] as u32, b.slice(..)); } i += 3; }
+                    4 if i + 4 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 2]) { rp.set_vertex_buffer(ops[i + 1] as u32, b.slice(ops[i + 3].max(0) as u64..ops[i + 4].max(0) as u64)); } i += 5; }
+                    5 if i + 1 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.set_index_buffer(b.slice(..), wgpu::IndexFormat::Uint32); } i += 2; }
+                    6 if i + 4 < ops.len() => { rp.draw(ops[i + 1] as u32..ops[i + 2] as u32, ops[i + 3] as u32..ops[i + 4] as u32); i += 5; }
+                    7 if i + 5 < ops.len() => { rp.draw_indexed(ops[i + 1] as u32..ops[i + 2] as u32, ops[i + 3] as i32, ops[i + 4] as u32..ops[i + 5] as u32); i += 6; }
+                    8 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.draw_indirect(b, ops[i + 2].max(0) as u64); } i += 3; }
+                    9 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.draw_indexed_indirect(b, ops[i + 2].max(0) as u64); } i += 3; }
+                    10 if i + 4 < ops.len() => { rp.set_viewport(ops[i + 1] as f32, ops[i + 2] as f32, ops[i + 3] as f32, ops[i + 4] as f32, 0.0, 1.0); rp.set_scissor_rect(ops[i + 1] as u32, ops[i + 2] as u32, ops[i + 3] as u32, ops[i + 4] as u32); i += 5; }
+                    _ => break,
+                }
+            }
+        }
+        s.encoders.set(enc, e);
+    }
+    pub fn copy_texture(enc: i64, src: i64, dst: i64, w: i64, h: i64) {
+        let mut s = store().lock().unwrap();
+        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        if let (Some(st), Some(dt)) = (s.textures.get(src), s.textures.get(dst)) {
+            e.copy_texture_to_texture(st.as_image_copy(), dt.as_image_copy(), wgpu::Extent3d { width: w.max(0) as u32, height: h.max(0) as u32, depth_or_array_layers: 1 });
+        }
+        s.encoders.set(enc, e);
+    }
+    pub fn copy_buffer(enc: i64, src: i64, soff: i64, dst: i64, doff: i64, size: i64) {
+        let mut s = store().lock().unwrap();
+        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        if let (Some(sb), Some(db)) = (s.buffers.get(src), s.buffers.get(dst)) {
+            e.copy_buffer_to_buffer(sb, soff.max(0) as u64, db, doff.max(0) as u64, size.max(0) as u64);
+        }
+        s.encoders.set(enc, e);
+    }
+    pub fn clear_buffer(enc: i64, buf: i64, off: i64, size: i64) {
+        let mut s = store().lock().unwrap();
+        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        if let Some(b) = s.buffers.get(buf) { e.clear_buffer(b, off.max(0) as u64, (size > 0).then_some(size as u64)); }
+        s.encoders.set(enc, e);
+    }
+    pub fn build_rt_as<S: AsF64>(dev: i64, verts: S) -> Vec<i64> {
+        let raw: Vec<f32> = verts.to_f64_vec().into_iter().map(|v| v as f32).collect();
+        let vc = (raw.len() / 3) as u32;
+        let (d, q) = {
+            let s = store().lock().unwrap();
+            let Some(ds) = s.devices.get(dev) else { return vec![-1, -1, -1, 0]; };
+            let Some(q) = ds.queue.clone() else { return vec![-1, -1, -1, 0]; };
+            (ds.device.clone(), q)
+        };
+        let bytes: &[u8] = bytemuck::cast_slice(&raw);
+        let vb = d.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu.rt_verts"), size: bytes.len().max(36) as u64, usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        q.write_buffer(&vb, 0, bytes);
+        let sd = wgpu::BlasTriangleGeometrySizeDescriptor { vertex_format: wgpu::VertexFormat::Float32x3, vertex_count: vc, index_format: None, index_count: None, flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE };
+        let b = d.create_blas(&wgpu::CreateBlasDescriptor { label: Some("gpu.blas"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![sd.clone()] });
+        let mut t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("gpu.tlas"), max_instances: 1, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
+        t[0] = Some(wgpu::TlasInstance::new(&b, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xFF));
+        let mut e1 = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu.blas_build") });
+        e1.build_acceleration_structures(&[wgpu::BlasBuildEntry { blas: &b, geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry { size: &sd, vertex_buffer: &vb, first_vertex: 0, vertex_stride: 12, index_buffer: None, first_index: None, transform_buffer: None, transform_buffer_offset: None }]) }], &[]);
+        q.submit(Some(e1.finish()));
+        let mut e2 = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu.tlas_build") });
+        e2.build_acceleration_structures(&[], std::iter::once(&t));
+        q.submit(Some(e2.finish()));
+        let mut s = store().lock().unwrap();
+        let (bi, ti, vi) = (s.blases.push(b), s.tlases.push(t), s.buffers.push(vb));
+        vec![bi, ti, vi, (vc / 3) as i64]
+    }
+    pub fn submit_encoder(dev: i64, enc: i64, wait: bool) {
+        let (e, d, q) = {
+            let mut s = store().lock().unwrap();
+            let Some(e) = s.encoders.take(enc) else { return; };
+            let Some(ds) = s.devices.get(dev) else { return; };
+            (e, ds.device.clone(), ds.queue.clone())
+        };
+        if let Some(q) = q { q.submit(Some(e.finish())); }
+        if wait { let _ = d.poll(wgpu::PollType::wait_indefinitely()); }
+    }
+    pub fn readback_texture_rgba8(dev: i64, tex: i64, w: i64, h: i64) -> Vec<i64> {
+        if w <= 0 || h <= 0 { return Vec::new(); }
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else { return Vec::new(); };
+        let Some(unpad) = wu.checked_mul(4) else { return Vec::new(); };
+        let Some(pad) = unpad.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT).checked_mul(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) else { return Vec::new(); };
+        let Some(buf_size) = (pad as u64).checked_mul(hu as u64) else { return Vec::new(); };
+        let Some(out_cap) = (unpad as usize).checked_mul(hu as usize) else { return Vec::new(); };
+        let (d, q, t) = {
+            let s = store().lock().unwrap();
+            let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
+            let Some(q) = ds.queue.clone() else { return Vec::new(); };
+            let Some(t) = s.textures.get(tex).cloned() else { return Vec::new(); };
+            (ds.device.clone(), q, t)
+        };
+        let st = d.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu.rb"), size: buf_size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut e = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu.rb_enc") });
+        e.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, wgpu::TexelCopyBufferInfo { buffer: &st, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pad), rows_per_image: Some(hu) } }, wgpu::Extent3d { width: wu, height: hu, depth_or_array_layers: 1 });
+        q.submit(Some(e.finish()));
+        let sl = st.slice(..); let (tx, rx) = std::sync::mpsc::channel();
+        sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = d.poll(wgpu::PollType::wait_indefinitely());
+        if !matches!(rx.recv().ok(), Some(Ok(()))) { return Vec::new(); }
+        let Ok(data) = sl.get_mapped_range() else { return Vec::new(); };
+        let mut out = Vec::with_capacity(out_cap);
+        for row in 0..(hu as usize) { for &b in &data[row * (pad as usize)..row * (pad as usize) + (unpad as usize)] { out.push(b as i64); } }
+        drop(data); st.unmap(); out
+    }
+    pub fn readback_buffer_f32(dev: i64, buf: i64, count: i64) -> Vec<f64> {
+        if count <= 0 { return Vec::new(); }
+        let Some(bytes) = u64::try_from(count).ok().and_then(|c| c.checked_mul(4)) else { return Vec::new(); };
+        let (d, q, b) = {
+            let s = store().lock().unwrap();
+            let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
+            let Some(q) = ds.queue.clone() else { return Vec::new(); };
+            let Some(b) = s.buffers.get(buf).cloned() else { return Vec::new(); };
+            (ds.device.clone(), q, b)
+        };
+        let st = d.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu.rbf"), size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut e = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu.rbf_enc") });
+        e.copy_buffer_to_buffer(&b, 0, &st, 0, bytes);
+        q.submit(Some(e.finish()));
+        let sl = st.slice(..); let (tx, rx) = std::sync::mpsc::channel();
+        sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = d.poll(wgpu::PollType::wait_indefinitely());
+        if !matches!(rx.recv().ok(), Some(Ok(()))) { return Vec::new(); }
+        let Ok(data) = sl.get_mapped_range() else { return Vec::new(); };
+        let floats: &[f32] = bytemuck::cast_slice(&data);
+        let out = floats.iter().map(|&v| v as f64).collect();
+        drop(data); st.unmap(); out
+    }
+    pub fn destroy_handle(kind: i64, id: i64) {
+        let mut s = store().lock().unwrap();
+        match kind {
+            0 => { s.buffers.take(id); }
+            1 => { s.textures.take(id); }
+            2 => { s.views.take(id); }
+            3 => { s.bgs.take(id); }
+            4 => { s.samplers.take(id); }
+            5 => { s.shaders.take(id); }
+            6 => { s.bgls.take(id); }
+            7 => { s.cpipes.take(id); }
+            8 => { s.rpipes.take(id); }
+            9 => { s.encoders.take(id); }
+            10 => { s.devices.take(id); }
+            11 => { s.blases.take(id); }
+            12 => { s.tlases.take(id); }
+            _ => {}
+        }
+    }
+}
+
+pub mod host_leaf {
+    use super::{AsI64, SlotTable};
+    use serde_json::Value;
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::fs::File;
+    use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    #[repr(C)]
+    struct ZStream { next_in: *const u8, avail_in: c_uint, total_in: c_ulong, next_out: *mut u8, avail_out: c_uint, total_out: c_ulong, msg: *const c_char, state: *mut c_void, zalloc: *const c_void, zfree: *const c_void, opaque: *mut c_void, data_type: c_int, adler: c_ulong, reserved: c_ulong }
+    #[link(name = "z")]
+    unsafe extern "C" {
+        fn zlibVersion() -> *const c_char;
+        fn inflateInit2_(s: *mut ZStream, wb: c_int, v: *const c_char, sz: c_int) -> c_int;
+        fn inflate(s: *mut ZStream, flush: c_int) -> c_int;
+        fn inflateEnd(s: *mut ZStream) -> c_int;
+        fn deflateInit2_(s: *mut ZStream, lv: c_int, m: c_int, wb: c_int, ml: c_int, st: c_int, v: *const c_char, sz: c_int) -> c_int;
+        fn deflate(s: *mut ZStream, flush: c_int) -> c_int;
+        fn deflateEnd(s: *mut ZStream) -> c_int;
+    }
+
+    fn epoch() -> &'static Instant { static E: OnceLock<Instant> = OnceLock::new(); E.get_or_init(Instant::now) }
+    fn jsons() -> &'static Mutex<SlotTable<Value>> { static J: OnceLock<Mutex<SlotTable<Value>>> = OnceLock::new(); J.get_or_init(|| Mutex::new(SlotTable::default())) }
+
+    pub fn cli_args() -> Vec<String> { std::env::args().skip(1).collect() }
+    pub fn env_var(name: String) -> String { std::env::var(&name).unwrap_or_default() }
+    pub fn now_ms() -> f64 { epoch().elapsed().as_secs_f64() * 1000.0 }
+    pub fn print_line(msg: String) { println!("{msg}"); }
+    pub fn read_text(p: String) -> String { std::fs::read_to_string(&p).unwrap_or_default() }
+    pub fn write_text(p: String, s: String) -> bool { std::fs::write(&p, s).is_ok() }
+    pub fn read_bytes(p: String) -> Vec<i64> { std::fs::read(&p).unwrap_or_default().into_iter().map(|b| b as i64).collect() }
+    pub fn write_bytes<S: AsI64>(p: String, d: S) -> bool { let b: Vec<u8> = d.to_i64_vec().into_iter().map(|v| v as u8).collect(); std::fs::write(&p, b).is_ok() }
+    pub fn read_file_range(p: String, off: i64, len: i64) -> Vec<i64> {
+        if off < 0 || len <= 0 || len > 256 * 1024 * 1024 { return Vec::new(); }
+        let Ok(mut f) = File::open(&p) else { return Vec::new(); };
+        if f.seek(SeekFrom::Start(off as u64)).is_err() { return Vec::new(); }
+        let mut buf = vec![0u8; len as usize];
+        if f.read_exact(&mut buf).is_err() { return Vec::new(); }
+        buf.into_iter().map(|b| b as i64).collect()
+    }
+    pub fn path_exists(p: String) -> bool { Path::new(&p).exists() }
+    pub fn is_file(p: String) -> bool { Path::new(&p).is_file() }
+    pub fn mkdir_all(p: String) -> bool { std::fs::create_dir_all(&p).is_ok() }
+    pub fn stdin_read_line() -> String { let mut l = String::new(); if io::stdin().lock().read_line(&mut l).unwrap_or(0) == 0 { String::new() } else { l } }
+    pub fn stdout_write_line(s: String) { let mut o = io::stdout(); let _ = writeln!(o, "{s}"); let _ = o.flush(); }
+    pub fn gzip_inflate<S: AsI64>(data: S) -> Vec<i64> {
+        let raw: Vec<u8> = data.to_i64_vec().into_iter().map(|v| v as u8).collect();
+        let mut s: ZStream = unsafe { std::mem::zeroed() };
+        s.next_in = raw.as_ptr(); s.avail_in = raw.len() as c_uint;
+        if unsafe { inflateInit2_(&mut s, 31, zlibVersion(), std::mem::size_of::<ZStream>() as c_int) } != 0 { return Vec::new(); }
+        let (mut out, mut chunk) = (Vec::new(), vec![0u8; 65536]);
+        loop {
+            s.next_out = chunk.as_mut_ptr(); s.avail_out = chunk.len() as c_uint;
+            let rc = unsafe { inflate(&mut s, 0) };
+            out.extend_from_slice(&chunk[..chunk.len() - s.avail_out as usize]);
+            if rc == 1 { break; }
+            if rc != 0 || out.len() > 64 * 1024 * 1024 { unsafe { inflateEnd(&mut s); } return Vec::new(); }
+        }
+        unsafe { inflateEnd(&mut s); }
+        out.into_iter().map(|b| b as i64).collect()
+    }
+    pub fn gzip_deflate<S: AsI64>(data: S) -> Vec<i64> {
+        let raw: Vec<u8> = data.to_i64_vec().into_iter().map(|v| v as u8).collect();
+        let mut s: ZStream = unsafe { std::mem::zeroed() };
+        s.next_in = raw.as_ptr(); s.avail_in = raw.len() as c_uint;
+        if unsafe { deflateInit2_(&mut s, 6, 8, 31, 8, 0, zlibVersion(), std::mem::size_of::<ZStream>() as c_int) } != 0 { return Vec::new(); }
+        let (mut out, mut chunk) = (Vec::new(), vec![0u8; 65536]);
+        loop {
+            s.next_out = chunk.as_mut_ptr(); s.avail_out = chunk.len() as c_uint;
+            let rc = unsafe { deflate(&mut s, 4) };
+            out.extend_from_slice(&chunk[..chunk.len() - s.avail_out as usize]);
+            if rc == 1 { break; }
+            if rc != 0 { unsafe { deflateEnd(&mut s); } return Vec::new(); }
+        }
+        unsafe { deflateEnd(&mut s); }
+        out.into_iter().map(|b| b as i64).collect()
+    }
+    pub fn curl_http_range(_url: String, _start: i64, _end_inc: i64) -> Vec<i64> { Vec::new() }
+    pub fn json_parse(raw: String) -> i64 { let Ok(v) = serde_json::from_str::<Value>(&raw) else { return -1; }; jsons().lock().unwrap().push(v) }
+    pub fn json_drop(id: i64) { jsons().lock().unwrap().take(id); }
+    pub fn json_has(id: i64, k: String) -> bool { jsons().lock().unwrap().get(id).and_then(|v| v.get(&k)).is_some() }
+    pub fn json_text(id: i64, k: String, fb: String) -> String { jsons().lock().unwrap().get(id).and_then(|v| if k.is_empty() { v.as_str() } else { v.get(&k).and_then(|x| x.as_str()) }).map(|s| s.to_string()).unwrap_or(fb) }
+    pub fn json_float(id: i64, k: String, fb: f64) -> f64 { jsons().lock().unwrap().get(id).and_then(|v| if k.is_empty() { v.as_f64() } else { v.get(&k).and_then(|x| x.as_f64()) }).unwrap_or(fb) }
+    pub fn json_int(id: i64, k: String, fb: i64) -> i64 { jsons().lock().unwrap().get(id).and_then(|v| if k.is_empty() { v.as_i64() } else { v.get(&k).and_then(|x| x.as_i64()) }).unwrap_or(fb) }
+    pub fn json_bool(id: i64, k: String, fb: bool) -> bool { jsons().lock().unwrap().get(id).and_then(|v| if k.is_empty() { v.as_bool() } else { v.get(&k).and_then(|x| x.as_bool()) }).unwrap_or(fb) }
+    pub fn json_len(id: i64) -> i64 { jsons().lock().unwrap().get(id).and_then(|v| v.as_array()).map(|a| a.len() as i64).unwrap_or(0) }
+    pub fn json_child(id: i64, k: String) -> i64 { let mut s = jsons().lock().unwrap(); let Some(c) = s.get(id).and_then(|v| v.get(&k)).cloned() else { return -1; }; s.push(c) }
+    pub fn json_item(id: i64, idx: i64) -> i64 { let Ok(idx_u) = usize::try_from(idx) else { return -1; }; let mut s = jsons().lock().unwrap(); let Some(c) = s.get(id).and_then(|v| v.as_array()).and_then(|a| a.get(idx_u)).cloned() else { return -1; }; s.push(c) }
+    pub fn json_floats(id: i64, k: String) -> Vec<f64> { let s = jsons().lock().unwrap(); s.get(id).and_then(|v| if k.is_empty() { Some(v) } else { v.get(&k) }).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default() }
+    pub fn json_ints(id: i64, k: String) -> Vec<i64> { let s = jsons().lock().unwrap(); s.get(id).and_then(|v| if k.is_empty() { Some(v) } else { v.get(&k) }).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default() }
+}
+
+pub mod asset_leaf {
+    use super::{AsF64, AsI64, SlotTable};
+    use image::codecs::hdr::HdrDecoder;
+    use image::{ImageBuffer, ImageDecoder, ImageFormat, Rgb, Rgb32FImage, RgbImage, Rgba};
+    use std::fs::File;
+    use std::io::{BufReader, Cursor};
+    use std::sync::{Mutex, OnceLock};
+
+    struct GltfDoc { doc: gltf::Document, bufs: Vec<gltf::buffer::Data>, imgs: Vec<gltf::image::Data> }
+    fn gltfs() -> &'static Mutex<SlotTable<GltfDoc>> { static S: OnceLock<Mutex<SlotTable<GltfDoc>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
+
+    fn gltf_image_to_rgba(d: &gltf::image::Data) -> Vec<u8> {
+        match d.format {
+            gltf::image::Format::R8G8B8A8 => d.pixels.clone(),
+            gltf::image::Format::R8G8B8 => d.pixels.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+            gltf::image::Format::R8 => d.pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            gltf::image::Format::R8G8 => d.pixels.chunks_exact(2).flat_map(|c| [c[0], c[1], 0, 255]).collect(),
+            _ => vec![255u8; (d.width * d.height * 4) as usize],
+        }
+    }
+
+    pub fn open_image_rgba8(path: String) -> Vec<i64> {
+        let Ok(img) = image::open(&path) else { return Vec::new(); };
+        let rgba = img.to_rgba8();
+        let mut out = Vec::with_capacity(2 + rgba.len());
+        out.push(rgba.width() as i64); out.push(rgba.height() as i64); out.extend(rgba.as_raw().iter().map(|&b| b as i64)); out
+    }
+    pub fn open_image_luma8(path: String) -> Vec<i64> {
+        let Ok(img) = image::open(&path) else { return Vec::new(); };
+        let g = img.to_luma8();
+        let mut out = Vec::with_capacity(2 + g.len());
+        out.push(g.width() as i64); out.push(g.height() as i64); out.extend(g.as_raw().iter().map(|&b| b as i64)); out
+    }
+    pub fn decode_image_rgb8_bytes<S: AsI64>(bytes: S) -> Vec<i64> {
+        let raw: Vec<u8> = bytes.to_i64_vec().into_iter().map(|v| v as u8).collect();
+        let Ok(img) = image::load_from_memory(&raw) else { return Vec::new(); };
+        let rgb = img.to_rgb8();
+        let mut out = Vec::with_capacity(2 + rgb.len());
+        out.push(rgb.width() as i64); out.push(rgb.height() as i64); out.extend(rgb.as_raw().iter().map(|&b| b as i64)); out
+    }
+    pub fn encode_png_rgb8<S: AsI64>(w: i64, h: i64, rgb: S) -> Vec<i64> {
+        if w <= 0 || h <= 0 { return Vec::new(); }
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else { return Vec::new(); };
+        let raw: Vec<u8> = rgb.to_i64_vec().into_iter().map(|v| v as u8).collect();
+        let Some(img) = RgbImage::from_raw(wu, hu, raw) else { return Vec::new(); };
+        let mut buf = Vec::new();
+        if img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png).is_err() { return Vec::new(); }
+        buf.into_iter().map(|b| b as i64).collect()
+    }
+    pub fn save_png_rgba8<S: AsI64>(path: String, w: i64, h: i64, rgba: S) -> bool {
+        if w <= 0 || h <= 0 { return false; }
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else { return false; };
+        let raw: Vec<u8> = rgba.to_i64_vec().into_iter().map(|v| v.clamp(0, 255) as u8).collect();
+        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(wu, hu, raw).map(|img| img.save(&path).is_ok()).unwrap_or(false)
+    }
+    pub fn save_hdr_rgb32f<S: AsF64>(path: String, w: i64, h: i64, rgb: S) -> bool {
+        if w <= 0 || h <= 0 { return false; }
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else { return false; };
+        let src = rgb.to_f64_vec();
+        let mut img = Rgb32FImage::new(wu, hu);
+        for (i, p) in img.pixels_mut().enumerate() { let o = i * 3; if o + 2 < src.len() { *p = Rgb([src[o] as f32, src[o + 1] as f32, src[o + 2] as f32]); } }
+        img.save_with_format(&path, ImageFormat::Hdr).is_ok()
+    }
+    pub fn open_hdr_rgb_f32(path: String) -> Vec<f64> {
+        let Ok(file) = File::open(&path) else { return Vec::new(); };
+        let Ok(dec) = HdrDecoder::new(BufReader::new(file)) else { return Vec::new(); };
+        let meta = dec.metadata();
+        let Some(byte_len) = (meta.width as usize).checked_mul(meta.height as usize).and_then(|n| n.checked_mul(12)) else { return Vec::new(); };
+        let mut bytes = vec![0u8; byte_len];
+        if dec.read_image(&mut bytes).is_err() { return Vec::new(); }
+        let mut out = Vec::with_capacity(2 + byte_len / 4);
+        out.push(meta.width as f64); out.push(meta.height as f64);
+        out.extend(bytes.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as f64));
+        out
+    }
+    pub fn gltf_open(path: String) -> i64 {
+        let Ok((doc, bufs, imgs)) = gltf::import(&path) else { return -1; };
+        gltfs().lock().unwrap().push(GltfDoc { doc, bufs, imgs })
+    }
+    pub fn gltf_drop(id: i64) { gltfs().lock().unwrap().take(id); }
+    pub fn gltf_material_count(id: i64) -> i64 { gltfs().lock().unwrap().get(id).map(|d| d.doc.materials().len() as i64).unwrap_or(0) }
+    pub fn gltf_material_name(id: i64, mi: i64) -> String { usize::try_from(mi).ok().and_then(|i| gltfs().lock().unwrap().get(id).and_then(|d| d.doc.materials().nth(i)).and_then(|m| m.name().map(|s| s.to_string()))).unwrap_or_else(|| "unnamed".to_string()) }
+    pub fn gltf_material_scalars(id: i64, mi: i64) -> Vec<f64> {
+        let Ok(mi_u) = usize::try_from(mi) else { return Vec::new(); };
+        let s = gltfs().lock().unwrap();
+        let Some(m) = s.get(id).and_then(|d| d.doc.materials().nth(mi_u)) else { return Vec::new(); };
+        let p = m.pbr_metallic_roughness(); let (bc, em) = (p.base_color_factor(), m.emissive_factor());
+        let ns = m.normal_texture().map(|n| n.scale()).unwrap_or(1.0);
+        let oc = m.occlusion_texture().map(|o| o.strength()).unwrap_or(1.0);
+        let uv = p.base_color_texture().and_then(|t| t.texture_transform()).map(|x| x.scale()[0]).unwrap_or(1.0);
+        let flags = (if matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask) { 1 } else { 0 }) + (if m.double_sided() || matches!(m.alpha_mode(), gltf::material::AlphaMode::Blend) { 2 } else { 0 });
+        vec![bc[0] as f64, bc[1] as f64, bc[2] as f64, bc[3] as f64, p.metallic_factor() as f64, p.roughness_factor() as f64, ns as f64, oc as f64, uv as f64, em[0] as f64, em[1] as f64, em[2] as f64, m.alpha_cutoff().unwrap_or(0.0) as f64, flags as f64]
+    }
+    pub fn gltf_material_textures(id: i64, mi: i64) -> Vec<i64> {
+        let Ok(mi_u) = usize::try_from(mi) else { return vec![-1; 4]; };
+        let s = gltfs().lock().unwrap();
+        let Some(m) = s.get(id).and_then(|d| d.doc.materials().nth(mi_u)) else { return vec![-1; 4]; };
+        let p = m.pbr_metallic_roughness();
+        vec![p.base_color_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), m.normal_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), p.metallic_roughness_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), m.occlusion_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1)]
+    }
+    pub fn gltf_image_rgba8(id: i64, ii: i64) -> Vec<i64> {
+        let Ok(ii_u) = usize::try_from(ii) else { return Vec::new(); };
+        let s = gltfs().lock().unwrap();
+        let Some(img) = s.get(id).and_then(|d| d.imgs.get(ii_u)) else { return Vec::new(); };
+        let rgba = gltf_image_to_rgba(img);
+        let mut out = Vec::with_capacity(2 + rgba.len()); out.push(img.width as i64); out.push(img.height as i64); out.extend(rgba.into_iter().map(|b| b as i64)); out
+    }
+    pub fn gltf_mesh_count(id: i64) -> i64 { gltfs().lock().unwrap().get(id).map(|d| d.doc.meshes().len() as i64).unwrap_or(0) }
+    pub fn gltf_mesh_prim_count(id: i64, mi: i64) -> i64 { usize::try_from(mi).ok().and_then(|i| gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(i)).map(|m| m.primitives().len() as i64)).unwrap_or(0) }
+    pub fn gltf_prim_meta(id: i64, mi: i64, pi: i64) -> Vec<i64> {
+        let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return vec![0, 0]; };
+        let s = gltfs().lock().unwrap();
+        let Some(d) = s.get(id) else { return vec![0, 0]; };
+        let Some(pr) = d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)) else { return vec![0, 0]; };
+        vec![pr.material().index().unwrap_or(0) as i64, if pr.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_tangents().is_some() { 1 } else { 0 }]
+    }
+    pub fn gltf_prim_positions(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_positions()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect())).unwrap_or_default() }
+    pub fn gltf_prim_normals(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_normals()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect())).unwrap_or_default() }
+    pub fn gltf_prim_tangents(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_tangents()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64, v[3] as f64]).collect())).unwrap_or_default() }
+    pub fn gltf_prim_uvs(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_tex_coords(0)).map(|tc| tc.into_f32().flat_map(|v| [v[0] as f64, v[1] as f64]).collect())).unwrap_or_default() }
+    pub fn gltf_prim_indices(id: i64, mi: i64, pi: i64) -> Vec<i64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_indices()).map(|ind| ind.into_u32().map(|v| v as i64).collect())).unwrap_or_default() }
+}
+
+pub mod vello_leaf {
+    use super::{gpu_leaf, AsF64, AsI64, AsStrVec, SlotTable};
+    use peniko::kurbo::{Affine, Circle, Line, Point, Rect, RoundedRect, Stroke};
+    use peniko::{Blob, Color, Fill, FontData};
+    use skrifa::raw::FileRef;
+    use skrifa::MetadataProvider;
+    use std::num::NonZeroUsize;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use vello::{AaConfig, AaSupport, Glyph, RenderParams, Renderer, RendererOptions, Scene};
+
+    struct Slot { renderer: Renderer, scene: Scene, font: Option<FontData> }
+    fn slots() -> &'static Mutex<SlotTable<Slot>> { static S: OnceLock<Mutex<SlotTable<Slot>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
+
+    fn draw_text(scene: &mut Scene, font: &Option<FontData>, text: &str, x: f64, y: f64, sz: f32, col: Color) {
+        let Some(f) = font else { return; };
+        let Ok(fr) = FileRef::new(f.data.as_ref()) else { return; };
+        let fref = match fr { FileRef::Font(x) => x, FileRef::Collection(c) => match c.get(f.index) { Ok(x) => x, Err(_) => return } };
+        let (cm, gm) = (fref.charmap(), fref.glyph_metrics(skrifa::instance::Size::new(sz), skrifa::instance::LocationRef::default()));
+        let (mut cx, mut gs) = (x as f32, Vec::with_capacity(text.len()));
+        for ch in text.chars() {
+            let gid = cm.map(ch).unwrap_or_default();
+            gs.push(Glyph { id: gid.to_u32(), x: cx, y: y as f32 });
+            cx += gm.advance_width(gid).unwrap_or(sz * 0.5);
+        }
+        scene.draw_glyphs(f).font_size(sz).brush(col).draw(Fill::NonZero, gs.into_iter());
+    }
+
+    pub fn init_overlay(dev: i64, font_path: String) -> i64 {
+        let opt = RendererOptions { use_cpu: false, antialiasing_support: AaSupport::area_only(), num_init_threads: NonZeroUsize::new(1), pipeline_cache: None };
+        let Some(Ok(renderer)) = gpu_leaf::with_device(dev, |d| Renderer::new(d, opt)) else { return -1; };
+        let font = std::fs::read(&font_path).ok().map(|b| FontData::new(Blob::new(Arc::new(b)), 0));
+        slots().lock().unwrap().push(Slot { renderer, scene: Scene::new(), font })
+    }
+    pub fn drop_overlay(handle: i64) { slots().lock().unwrap().take(handle); }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_hud_primitives<F1: AsF64, I1: AsI64, F2: AsF64, I2: AsI64, F3: AsF64, I3: AsI64, S1: AsStrVec, F4: AsF64, I4: AsI64>(
+        dev: i64, handle: i64, view: i64, w: i64, h: i64,
+        rf: F1, rc: I1, cf: F2, cc: I2, lf: F3, lc: I3, ts: S1, tf: F4, tc: I4,
+    ) -> bool {
+        let (rf, rc, cf, cc, lf, lc, ts, tf, tc) = (rf.to_f64_vec(), rc.to_i64_vec(), cf.to_f64_vec(), cc.to_i64_vec(), lf.to_f64_vec(), lc.to_i64_vec(), ts.to_str_vec(), tf.to_f64_vec(), tc.to_i64_vec());
+        let Some((d, q, v)) = gpu_leaf::clone_device_queue_view(dev, view) else { return false; };
+        let mut s = slots().lock().unwrap();
+        let Some(slot) = s.get_mut(handle) else { return false; };
+        slot.scene.reset();
+        let col = |v: &[i64], o: usize| Color::from_rgba8(v[o] as u8, v[o + 1] as u8, v[o + 2] as u8, v[o + 3] as u8);
+        for i in 0..(rf.len() / 6).min(rc.len() / 5) {
+            let (f, c) = (&rf[i * 6..], &rc[i * 5..]);
+            let rr = RoundedRect::from_rect(Rect::new(f[0], f[1], f[2], f[3]), f[4]);
+            if c[0] == 0 { slot.scene.fill(Fill::NonZero, Affine::IDENTITY, col(c, 1), None, &rr); }
+            else { slot.scene.stroke(&Stroke::new(f[5]), Affine::IDENTITY, col(c, 1), None, &rr); }
+        }
+        for i in 0..(cf.len() / 4).min(cc.len() / 5) {
+            let (f, c) = (&cf[i * 4..], &cc[i * 5..]);
+            let ci = Circle::new((f[0], f[1]), f[2]);
+            if c[0] == 0 { slot.scene.fill(Fill::NonZero, Affine::IDENTITY, col(c, 1), None, &ci); }
+            else { slot.scene.stroke(&Stroke::new(f[3]), Affine::IDENTITY, col(c, 1), None, &ci); }
+        }
+        for i in 0..(lf.len() / 5).min(lc.len() / 4) {
+            let (f, c) = (&lf[i * 5..], &lc[i * 4..]);
+            slot.scene.stroke(&Stroke::new(f[4]), Affine::IDENTITY, col(c, 0), None, &Line::new(Point::new(f[0], f[1]), Point::new(f[2], f[3])));
+        }
+        for i in 0..ts.len().min(tf.len() / 3).min(tc.len() / 4) {
+            draw_text(&mut slot.scene, &slot.font, &ts[i], tf[i * 3], tf[i * 3 + 1], tf[i * 3 + 2] as f32, col(&tc, i * 4));
+        }
+        let params = RenderParams { base_color: Color::TRANSPARENT, width: w.max(1) as u32, height: h.max(1) as u32, antialiasing_method: AaConfig::Area };
+        slot.renderer.render_to_texture(&d, &q, &slot.scene, &v, &params).is_ok()
+    }
+}
+
+pub mod oidn_leaf {
+    use super::AsF64;
+    #[cfg(unix)]
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::path::Path;
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    #[cfg(all(unix, target_os = "macos"))] const RTLD: c_int = 0x2 | 0x4;
+    #[cfg(all(unix, not(target_os = "macos")))] const RTLD: c_int = 0x2;
+
+    #[cfg(unix)]
+    struct Lib(*mut c_void);
+    #[cfg(unix)]
+    impl Lib {
+        fn open(p: &str) -> Option<Self> {
+            let c = CString::new(p).ok()?;
+            let h = unsafe { dlopen(c.as_ptr(), RTLD) };
+            (!h.is_null()).then_some(Self(h))
+        }
+        unsafe fn sym<T: Copy>(&self, n: &CStr) -> Option<T> {
+            assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+            let p = unsafe { dlsym(self.0, n.as_ptr()) };
+            (!p.is_null()).then(|| unsafe { std::mem::transmute_copy(&p) })
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Lib { fn drop(&mut self) { if !self.0.is_null() { unsafe { dlclose(self.0) }; } } }
+
+    pub fn is_file(path: String) -> bool { Path::new(&path).is_file() }
+    #[cfg(unix)] pub fn can_open(path: String) -> bool { Lib::open(&path).is_some() }
+    #[cfg(not(unix))] pub fn can_open(_path: String) -> bool { false }
+
+    #[cfg(unix)]
+    pub fn execute_rt<S: AsF64>(lib_path: String, linear_rgb: S, w: i64, h: i64, hdr: bool) -> Vec<f64> {
+        let Some(expected) = (w > 0 && h > 0)
+            .then(|| usize::try_from(w).ok().and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)?.checked_mul(3))))
+            .flatten()
+        else { return Vec::new(); };
+        let src = linear_rgb.to_f64_vec();
+        if src.len() < expected { return Vec::new(); }
+        let Some(lib) = Lib::open(&lib_path) else { return Vec::new(); };
+        type NewDev = unsafe extern "C" fn(c_int) -> *mut c_void;
+        type Ptr = unsafe extern "C" fn(*mut c_void);
+        type NewFlt = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+        type SetImg = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, c_int, usize, usize, usize, usize, usize);
+        type SetBool = unsafe extern "C" fn(*mut c_void, *const c_char, bool);
+        type GetErr = unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int;
+        let Some((new_d, com_d, rel_d, new_f, set_i, set_b, com_f, exe_f, rel_f, get_e)) = (|| unsafe {
+            Some((lib.sym::<NewDev>(c"oidnNewDevice")?, lib.sym::<Ptr>(c"oidnCommitDevice")?, lib.sym::<Ptr>(c"oidnReleaseDevice")?, lib.sym::<NewFlt>(c"oidnNewFilter")?, lib.sym::<SetImg>(c"oidnSetSharedFilterImage")?, lib.sym::<SetBool>(c"oidnSetFilterBool")?, lib.sym::<Ptr>(c"oidnCommitFilter")?, lib.sym::<Ptr>(c"oidnExecuteFilter")?, lib.sym::<Ptr>(c"oidnReleaseFilter")?, lib.sym::<GetErr>(c"oidnGetDeviceError")?))
+        })() else { return Vec::new(); };
+        let dev = unsafe { new_d(0) };
+        if dev.is_null() { return Vec::new(); }
+        unsafe { com_d(dev) };
+        if unsafe { get_e(dev, std::ptr::null_mut()) } != 0 { unsafe { rel_d(dev) }; return Vec::new(); }
+        let flt = unsafe { new_f(dev, c"RT".as_ptr()) };
+        if flt.is_null() { unsafe { rel_d(dev) }; return Vec::new(); }
+        let mut c_in: Vec<f32> = src[..expected].iter().map(|&v| if v.is_finite() { v as f32 } else { 0.0 }).collect();
+        let mut c_out = vec![0.0_f32; expected];
+        unsafe {
+            set_i(flt, c"color".as_ptr(), c_in.as_mut_ptr() as *mut c_void, 3, w as usize, h as usize, 0, 0, 0);
+            set_i(flt, c"output".as_ptr(), c_out.as_mut_ptr() as *mut c_void, 3, w as usize, h as usize, 0, 0, 0);
+            set_b(flt, c"hdr".as_ptr(), hdr);
+            com_f(flt); exe_f(flt);
+        }
+        let err = unsafe { get_e(dev, std::ptr::null_mut()) };
+        unsafe { rel_f(flt); rel_d(dev); }
+        if err == 0 { c_out.into_iter().map(|v| if v.is_finite() { v as f64 } else { 0.0 }).collect() } else { Vec::new() }
+    }
+    #[cfg(not(unix))]
+    pub fn execute_rt<S: AsF64>(_p: String, _r: S, _w: i64, _h: i64, _hdr: bool) -> Vec<f64> { Vec::new() }
+}

@@ -1,0 +1,497 @@
+# Pure-Fate GPU triangle and analytic primitive packing, SAH BVH
+# buffer assembly, and oracle verification host bridge for
+# `@fate/graphics`.
+# Replaces triangle/analytic packing and BVH orchestration in
+# `deck/graphics/code/native/rust/src/bvh.rs`.
+mark stable
+
+load @fate/base/float
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @fate/graphics/render/bvh-pack
+  find build-reference-bvh-from-primitives
+  find packed-reference-bvh
+  find verify-reference-bvh-oracle
+
+firm host-prim-type-sphere, 1
+
+firm host-minimum-analytic-radius, 0.00001
+
+# Flat GPU-uploadable triangle buffer matching `GpuTriangle`:
+#
+# - `floats`: 21 floats per triangle
+#   `[v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z, area,
+#     n0x, n0y, n0z, u0, n1x, n1y, n1z, v0-uv, n2x, n2y, n2z]`
+# - `uints`: 3 integers per triangle
+#   `[material-index, object-identity, flags]`
+form packed-triangle-buffer
+  link floats, like list float
+  link uints, like list number
+  link count, like number
+
+# Flat GPU-uploadable analytic primitive buffer matching
+# `GpuAnalyticPrim`:
+#
+# - `floats`: 9 floats per primitive
+#   `[p0x, p0y, p0z, r0, p1x, p1y, p1z, r1, segment-t]`
+# - `uints`: 3 integers per primitive
+#   `[material-index, object-identity, prim-type]`
+form packed-analytic-prim-buffer
+  link floats, like list float
+  link uints, like list number
+  link count, like number
+
+# Summary of SAH BVH vs brute-force ray-intersection oracle
+# verification.
+form bvh-oracle-result
+  link ray-count, like number
+  link matched-count, like number
+  link mismatched-count, like number
+
+task maximum-bvh-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-bvh-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task push-normalized-or-zero-vector, mark private
+  take output, like list float
+  take component-x, like float
+  take component-y, like float
+  take component-z, like float
+  like list float
+
+  firm length-squared
+    add
+      add(multiply(component-x, component-x), multiply(component-y, component-y))
+      multiply(component-z, component-z)
+
+  fork
+    case is-above(length-squared, 0.000000000000000001)
+      firm inverse-length, divide(1.0, square-root(length-squared))
+      output.push(multiply(component-x, inverse-length))
+      output.push(multiply(component-y, inverse-length))
+      output.push(multiply(component-z, inverse-length))
+    miss
+      output.push(0.0)
+      output.push(0.0)
+      output.push(0.0)
+
+  back output
+
+# Pack flat triangle vertices (`9 * count` floats), optional
+# per-vertex smooth normals (`9 * count` floats or empty),
+# optional UVs (`2 * count` floats or empty), material indices,
+# object identities, and optional flags into GPU-ready flat
+# arrays with exact geometric area and normalized normals.
+task pack-gpu-triangles-host
+  take vertices-f32, like list float
+  take smooth-normals-f32, like list float
+  take uvs-f32, like list float
+  take material-indices, like list number
+  take object-identities, like list number
+  take flags-u32, like list number
+  like packed-triangle-buffer
+
+  firm triangle-count, divide(vertices-f32.length, 9)
+  firm has-smooth-normals, is-minimum(smooth-normals-f32.length, multiply(triangle-count, 9))
+  firm has-uvs, is-minimum(uvs-f32.length, multiply(triangle-count, 2))
+  firm has-flags, is-minimum(flags-u32.length, triangle-count)
+
+  flex floats, like list float
+    make list
+
+  flex uints, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, triangle-count)
+    firm vertex-base, multiply(index, 9)
+    firm v0x, vertices-f32.get(vertex-base)
+    firm v0y, vertices-f32.get(add(vertex-base, 1))
+    firm v0z, vertices-f32.get(add(vertex-base, 2))
+    firm v1x, vertices-f32.get(add(vertex-base, 3))
+    firm v1y, vertices-f32.get(add(vertex-base, 4))
+    firm v1z, vertices-f32.get(add(vertex-base, 5))
+    firm v2x, vertices-f32.get(add(vertex-base, 6))
+    firm v2y, vertices-f32.get(add(vertex-base, 7))
+    firm v2z, vertices-f32.get(add(vertex-base, 8))
+
+    firm edge-1-x, subtract(v1x, v0x)
+    firm edge-1-y, subtract(v1y, v0y)
+    firm edge-1-z, subtract(v1z, v0z)
+    firm edge-2-x, subtract(v2x, v0x)
+    firm edge-2-y, subtract(v2y, v0y)
+    firm edge-2-z, subtract(v2z, v0z)
+
+    firm cross-x
+      subtract(multiply(edge-1-y, edge-2-z), multiply(edge-1-z, edge-2-y))
+
+    firm cross-y
+      subtract(multiply(edge-1-z, edge-2-x), multiply(edge-1-x, edge-2-z))
+
+    firm cross-z
+      subtract(multiply(edge-1-x, edge-2-y), multiply(edge-1-y, edge-2-x))
+
+    firm cross-length-sq
+      add add(multiply(cross-x, cross-x), multiply(cross-y, cross-y))
+        multiply(cross-z, cross-z)
+
+    firm cross-length, square-root(cross-length-sq)
+    firm area, multiply(0.5, cross-length)
+
+    flex face-nx, 0.0
+    flex face-ny, 1.0
+    flex face-nz, 0.0
+
+    case is-above(cross-length, 0.000000001)
+      firm inverse-cross, divide(1.0, cross-length)
+      save face-nx, multiply(cross-x, inverse-cross)
+      save face-ny, multiply(cross-y, inverse-cross)
+      save face-nz, multiply(cross-z, inverse-cross)
+
+    flex uv-u, 0.0
+    flex uv-v, 0.0
+
+    case has-uvs
+      firm uv-base, multiply(index, 2)
+      save uv-u, uvs-f32.get(uv-base)
+      save uv-v, uvs-f32.get(add(uv-base, 1))
+
+    floats.push(v0x)
+    floats.push(v0y)
+    floats.push(v0z)
+    floats.push(v1x)
+    floats.push(v1y)
+    floats.push(v1z)
+    floats.push(v2x)
+    floats.push(v2y)
+    floats.push(v2z)
+    floats.push(area)
+
+    fork
+      case has-smooth-normals
+        save floats
+          push-normalized-or-zero-vector
+            bind output, floats
+            bind component-x, smooth-normals-f32.get(vertex-base)
+            bind component-y, smooth-normals-f32.get(add(vertex-base, 1))
+            bind component-z, smooth-normals-f32.get(add(vertex-base, 2))
+
+        floats.push(uv-u)
+
+        save floats
+          push-normalized-or-zero-vector
+            bind output, floats
+            bind component-x, smooth-normals-f32.get(add(vertex-base, 3))
+            bind component-y, smooth-normals-f32.get(add(vertex-base, 4))
+            bind component-z, smooth-normals-f32.get(add(vertex-base, 5))
+
+        floats.push(uv-v)
+
+        save floats
+          push-normalized-or-zero-vector
+            bind output, floats
+            bind component-x, smooth-normals-f32.get(add(vertex-base, 6))
+            bind component-y, smooth-normals-f32.get(add(vertex-base, 7))
+            bind component-z, smooth-normals-f32.get(add(vertex-base, 8))
+      miss
+        floats.push(face-nx)
+        floats.push(face-ny)
+        floats.push(face-nz)
+        floats.push(uv-u)
+        floats.push(face-nx)
+        floats.push(face-ny)
+        floats.push(face-nz)
+        floats.push(uv-v)
+        floats.push(face-nx)
+        floats.push(face-ny)
+        floats.push(face-nz)
+
+    flex material-index, 0
+    case is-below(index, material-indices.length)
+      save material-index, material-indices.get(index)
+
+    flex object-identity, add(index, 1)
+    case is-below(index, object-identities.length)
+      save object-identity, object-identities.get(index)
+
+    flex triangle-flags, 0
+    case has-flags
+      save triangle-flags, flags-u32.get(index)
+
+    uints.push(material-index)
+    uints.push(object-identity)
+    uints.push(triangle-flags)
+
+    save index, add(index, 1)
+
+  back
+    make packed-triangle-buffer
+      bind floats
+      bind uints
+      bind count, triangle-count
+
+# Pack flat analytic sphere and tapered curve primitives
+# (`8 * count` floats `[p0x, p0y, p0z, r0, p1x, p1y, p1z, r1]`)
+# into GPU-ready flat arrays with minimum-radius clamping.
+task pack-gpu-analytic-prims-host
+  take endpoints-f32, like list float
+  take segment-t-f32, like list float
+  take prim-types, like list number
+  take material-indices, like list number
+  take object-identities, like list number
+  like packed-analytic-prim-buffer
+
+  firm primitive-count, divide(endpoints-f32.length, 8)
+  firm has-segment-t, is-minimum(segment-t-f32.length, primitive-count)
+
+  flex floats, like list float
+    make list
+
+  flex uints, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, primitive-count)
+    firm base, multiply(index, 8)
+    firm p0x, endpoints-f32.get(base)
+    firm p0y, endpoints-f32.get(add(base, 1))
+    firm p0z, endpoints-f32.get(add(base, 2))
+    firm safe-r0, maximum-bvh-float(endpoints-f32.get(add(base, 3)), host-minimum-analytic-radius)
+
+    flex prim-type, host-prim-type-sphere
+    case is-below(index, prim-types.length)
+      save prim-type, prim-types.get(index)
+
+    flex p1x, endpoints-f32.get(add(base, 4))
+    flex p1y, endpoints-f32.get(add(base, 5))
+    flex p1z, endpoints-f32.get(add(base, 6))
+    flex safe-r1, maximum-bvh-float(endpoints-f32.get(add(base, 7)), host-minimum-analytic-radius)
+
+    case is-same(prim-type, host-prim-type-sphere)
+      save p1x, p0x
+      save p1y, p0y
+      save p1z, p0z
+      save safe-r1, safe-r0
+
+    flex segment-t, 0.0
+    case has-segment-t
+      save segment-t, segment-t-f32.get(index)
+
+    floats.push(p0x)
+    floats.push(p0y)
+    floats.push(p0z)
+    floats.push(safe-r0)
+    floats.push(p1x)
+    floats.push(p1y)
+    floats.push(p1z)
+    floats.push(safe-r1)
+    floats.push(segment-t)
+
+    flex material-index, 0
+    case is-below(index, material-indices.length)
+      save material-index, material-indices.get(index)
+
+    flex object-identity, add(index, 1)
+    case is-below(index, object-identities.length)
+      save object-identity, object-identities.get(index)
+
+    uints.push(material-index)
+    uints.push(object-identity)
+    uints.push(prim-type)
+
+    save index, add(index, 1)
+
+  back
+    make packed-analytic-prim-buffer
+      bind floats
+      bind uints
+      bind count, primitive-count
+
+# Build packed GPU-ready SAH BVH node and primitive-reference
+# buffers directly from flat `packed-triangle-buffer` and
+# `packed-analytic-prim-buffer` arrays.
+task build-bvh-buffers-host
+  take triangles-f32, like list float
+  take triangles-u32, like list number
+  take analytic-f32, like list float
+  take analytic-u32, like list number
+  like packed-reference-bvh
+
+  firm triangle-count, divide(triangles-f32.length, 21)
+  firm analytic-count, divide(analytic-f32.length, 9)
+
+  flex triangle-vertex-0-x, like list float
+    make list
+  flex triangle-vertex-0-y, like list float
+    make list
+  flex triangle-vertex-0-z, like list float
+    make list
+  flex triangle-vertex-1-x, like list float
+    make list
+  flex triangle-vertex-1-y, like list float
+    make list
+  flex triangle-vertex-1-z, like list float
+    make list
+  flex triangle-vertex-2-x, like list float
+    make list
+  flex triangle-vertex-2-y, like list float
+    make list
+  flex triangle-vertex-2-z, like list float
+    make list
+  flex triangle-material-index, like list number
+    make list
+  flex triangle-object-identity, like list number
+    make list
+
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm float-base, multiply(triangle-index, 21)
+    firm uint-base, multiply(triangle-index, 3)
+
+    triangle-vertex-0-x.push(triangles-f32.get(float-base))
+    triangle-vertex-0-y.push(triangles-f32.get(add(float-base, 1)))
+    triangle-vertex-0-z.push(triangles-f32.get(add(float-base, 2)))
+    triangle-vertex-1-x.push(triangles-f32.get(add(float-base, 3)))
+    triangle-vertex-1-y.push(triangles-f32.get(add(float-base, 4)))
+    triangle-vertex-1-z.push(triangles-f32.get(add(float-base, 5)))
+    triangle-vertex-2-x.push(triangles-f32.get(add(float-base, 6)))
+    triangle-vertex-2-y.push(triangles-f32.get(add(float-base, 7)))
+    triangle-vertex-2-z.push(triangles-f32.get(add(float-base, 8)))
+    triangle-material-index.push(triangles-u32.get(uint-base))
+    triangle-object-identity.push(triangles-u32.get(add(uint-base, 1)))
+
+    save triangle-index, add(triangle-index, 1)
+
+  flex primitive-point-0-x, like list float
+    make list
+  flex primitive-point-0-y, like list float
+    make list
+  flex primitive-point-0-z, like list float
+    make list
+  flex primitive-radius-0, like list float
+    make list
+  flex primitive-point-1-x, like list float
+    make list
+  flex primitive-point-1-y, like list float
+    make list
+  flex primitive-point-1-z, like list float
+    make list
+  flex primitive-radius-1, like list float
+    make list
+  flex primitive-kind, like list number
+    make list
+  flex primitive-material-index, like list number
+    make list
+  flex primitive-object-identity, like list number
+    make list
+
+  flex analytic-index, 0
+
+  walk case, is-below(analytic-index, analytic-count)
+    firm float-base, multiply(analytic-index, 9)
+    firm uint-base, multiply(analytic-index, 3)
+
+    primitive-point-0-x.push(analytic-f32.get(float-base))
+    primitive-point-0-y.push(analytic-f32.get(add(float-base, 1)))
+    primitive-point-0-z.push(analytic-f32.get(add(float-base, 2)))
+    primitive-radius-0.push(analytic-f32.get(add(float-base, 3)))
+    primitive-point-1-x.push(analytic-f32.get(add(float-base, 4)))
+    primitive-point-1-y.push(analytic-f32.get(add(float-base, 5)))
+    primitive-point-1-z.push(analytic-f32.get(add(float-base, 6)))
+    primitive-radius-1.push(analytic-f32.get(add(float-base, 7)))
+    primitive-material-index.push(analytic-u32.get(uint-base))
+    primitive-object-identity.push(analytic-u32.get(add(uint-base, 1)))
+    primitive-kind.push(analytic-u32.get(add(uint-base, 2)))
+
+    save analytic-index, add(analytic-index, 1)
+
+  back
+    build-reference-bvh-from-primitives
+      bind triangle-vertex-0-x
+      bind triangle-vertex-0-y
+      bind triangle-vertex-0-z
+      bind triangle-vertex-1-x
+      bind triangle-vertex-1-y
+      bind triangle-vertex-1-z
+      bind triangle-vertex-2-x
+      bind triangle-vertex-2-y
+      bind triangle-vertex-2-z
+      bind triangle-material-index
+      bind triangle-object-identity
+      bind primitive-point-0-x
+      bind primitive-point-0-y
+      bind primitive-point-0-z
+      bind primitive-radius-0
+      bind primitive-point-1-x
+      bind primitive-point-1-y
+      bind primitive-point-1-z
+      bind primitive-radius-1
+      bind primitive-kind
+      bind primitive-material-index
+      bind primitive-object-identity
+
+# Build packed GPU-ready SAH BVH buffers from structured
+# `packed-triangle-buffer` and `packed-analytic-prim-buffer`
+# values.
+task build-bvh-from-packed-host
+  take triangles, like packed-triangle-buffer
+  take analytic-prims, like packed-analytic-prim-buffer
+  like packed-reference-bvh
+
+  back
+    build-bvh-buffers-host
+      bind triangles-f32, triangles.floats
+      bind triangles-u32, triangles.uints
+      bind analytic-f32, analytic-prims.floats
+      bind analytic-u32, analytic-prims.uints
+
+# Run the pure-Fate SAH BVH vs brute-force ray oracle over
+# `ray-count` deterministic rays and return matched/mismatched
+# counts.
+task verify-bvh-oracle-host
+  take ray-count, like number
+  like bvh-oracle-result
+
+  flex safe-count, ray-count
+
+  case is-below(safe-count, 0)
+    save safe-count, 0
+
+  firm raw-matched, verify-reference-bvh-oracle(safe-count)
+
+  firm matched-count
+    clamp-bvh-number
+      bind value, raw-matched
+      bind minimum-value, 0
+      bind maximum-value, safe-count
+
+  back
+    make bvh-oracle-result
+      bind ray-count, safe-count
+      bind matched-count
+      bind mismatched-count, subtract(safe-count, matched-count)

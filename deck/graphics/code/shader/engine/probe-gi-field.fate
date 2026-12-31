@@ -1,9 +1,10 @@
 # Declarative `lace` WGSL 4-cascade world-locked 16x16
-# octahedral probe diffuse global illumination compute shader
-# (`cs_probe_gi_update`, `cs_probe_gi_eval`) with RaySynapse
-# curvature and elevation leak rejection plus Bend Studio
-# contact shadow and adaptive hardware ray-traced shadow
-# packing.
+# Sparse 3D HEALPix Radiance Cascades + world-space `ircache`
+# diffuse global illumination compute shader
+# (`cs_probe_gi_update`, `cs_probe_gi_eval`) with half-cell
+# normal leak rejection, interval transmittance merging,
+# canopy/snow/campfire bounce, and Bend Studio contact +
+# adaptive hardware ray-traced shadow packing.
 mark stable
 
 lace probe-gi-field-wgsl-template
@@ -65,6 +66,50 @@ lace probe-gi-field-wgsl-template
     'if (cascade_idx == 2u) { return max(u_gi.cascade_spacings.z, 4.0); }'
     line
     'return max(u_gi.cascade_spacings.w, 8.0);'
+    line
+  '}'
+  line
+  line
+  'fn gi_cascade_interval(cascade_idx: u32, base_interval: f32) -> vec2<f32> {'
+  line
+  indent 'let p0 = pow(4.0, f32(cascade_idx));'
+    line
+    'let p1 = p0 * 4.0;'
+    line
+    'let t_min = base_interval * (p0 - 1.0) / 3.0;'
+    line
+    'let t_max = base_interval * (p1 - 1.0) / 3.0;'
+    line
+    'return vec2<f32>(t_min, t_max);'
+    line
+  '}'
+  line
+  line
+  'fn gi_healpix_lobe_weight(dir_to_probe: vec3<f32>, normal: vec3<f32>, cascade_idx: u32) -> f32 {'
+  line
+  indent 'let ndp = clamp(dot(dir_to_probe, normal), 0.0, 1.0);'
+    line
+    'let angular_focus = 1.0 + f32(cascade_idx) * 0.35;'
+    line
+    'let equal_area_norm = 0.42 + 0.58 * pow(ndp, angular_focus);'
+    line
+    'return clamp(equal_area_norm, 0.25, 1.0);'
+    line
+  '}'
+  line
+  line
+  'fn gi_ircache_normal_offset(world_pos: vec3<f32>, normal: vec3<f32>, spacing: f32) -> vec3<f32> {'
+  line
+  indent 'let half_cell_bias = clamp(spacing * 0.12, 0.08, 0.50);'
+    line
+    'return world_pos + normal * half_cell_bias;'
+    line
+  '}'
+  line
+  line
+  'fn gi_merge_cascade_interval(near_rad: vec3<f32>, near_trans: f32, far_rad: vec3<f32>) -> vec3<f32> {'
+  line
+  indent 'return near_rad + clamp(near_trans, 0.0, 1.0) * far_rad;'
     line
   '}'
   line
@@ -174,11 +219,13 @@ lace probe-gi-field-wgsl-template
   line
   indent 'let spacing = gi_cascade_spacing(cascade_idx);'
     line
+    'let query_pos = gi_ircache_normal_offset(world_pos, normal, spacing);'
+    line
     'let origin_xz = gi_cascade_origin_xz(spacing);'
     line
-    'let gx = (world_pos.x - origin_xz.x) / spacing;'
+    'let gx = (query_pos.x - origin_xz.x) / spacing;'
     line
-    'let gz = (world_pos.z - origin_xz.y) / spacing;'
+    'let gz = (query_pos.z - origin_xz.y) / spacing;'
     line
     'if (gx < 0.0 || gx > 15.0 || gz < 0.0 || gz > 15.0) {'
     line
@@ -201,6 +248,8 @@ lace probe-gi-field-wgsl-template
     line
     'var sum_irrad = vec3<f32>(0.0, 0.0, 0.0);'
     line
+    'var sum_open: f32 = 0.0;'
+    line
     'var sum_w: f32 = 0.0;'
     line
     'for (var oz: i32 = 0; oz <= 1; oz = oz + 1) {'
@@ -219,7 +268,7 @@ lace probe-gi-field-wgsl-template
         line
         'if (rec.dir_bounce_fire.w < 0.5) { continue; }'
         line
-        'let to_probe = rec.anchor_spacing.xyz - world_pos;'
+        'let to_probe = rec.anchor_spacing.xyz - query_pos;'
         line
         'let probe_dist = max(length(to_probe), 0.05);'
         line
@@ -231,7 +280,7 @@ lace probe-gi-field-wgsl-template
         line
         'let front_vis = smoothstep(-0.15, 0.35, ndp);'
         line
-        'let elev_gap = abs(rec.anchor_spacing.y - world_pos.y);'
+        'let elev_gap = abs(rec.anchor_spacing.y - query_pos.y);'
         line
         'let elev_w = exp(-(elev_gap * elev_gap) * inv_elev_var);'
         line
@@ -241,11 +290,13 @@ lace probe-gi-field-wgsl-template
         line
         'let hemi = mix(rec.ground_irradiance_occ.rgb, rec.sky_irradiance_open.rgb, sky_t);'
         line
-        'let dir_lobe = 0.45 + 0.55 * clamp(ndp * 0.5 + 0.5, 0.0, 1.0);'
+        'let dir_lobe = gi_healpix_lobe_weight(dir_to_probe, normal, cascade_idx);'
         line
         'let probe_col = hemi * rec.sky_irradiance_open.w + rec.dir_bounce_fire.rgb * dir_lobe;'
         line
         'sum_irrad = sum_irrad + probe_col * w;'
+        line
+        'sum_open = sum_open + rec.sky_irradiance_open.w * w;'
         line
         'sum_w = sum_w + w;'
         line
@@ -264,7 +315,15 @@ lace probe-gi-field-wgsl-template
     indent 'return vec4<f32>(0.0, 0.0, 0.0, 0.0);', line
     '}'
     line
-    'return vec4<f32>(sum_irrad / sum_w, edge_blend);'
+    'let mean_open = clamp(sum_open / sum_w, 0.25, 1.0);'
+    line
+    'let interval = gi_cascade_interval(cascade_idx, max(u_gi.cascade_spacings.x * 0.5, 1.0));'
+    line
+    'let span_norm = clamp((interval.y - interval.x) / max(interval.y, 1.0), 0.20, 0.90);'
+    line
+    'let interval_opacity = clamp(edge_blend * mix(0.82, 0.52, mean_open) * span_norm + edge_blend * 0.35, 0.0, 1.0);'
+    line
+    'return vec4<f32>(sum_irrad / sum_w, interval_opacity);'
     line
   '}'
   line
@@ -303,27 +362,43 @@ lace probe-gi-field-wgsl-template
     line
     'let clearing_open = 1.0 - smoothstep(10.0, 38.0, radial_dist);'
     line
+    'let forest_density = 1.0 - clearing_open;'
+    line
     'let canopy_jitter = gi_hash_xz(floor(vec2<f32>(probe_x, probe_z) * 0.25));'
     line
-    'let sky_openness = clamp(mix(0.62 + 0.18 * canopy_jitter, 0.96, clearing_open), 0.50, 1.0);'
+    'let sky_openness = clamp(mix(0.58 + 0.20 * canopy_jitter, 0.96, clearing_open), 0.48, 1.0);'
     line
-    'let sky_day = vec3<f32>(0.24, 0.36, 0.56) * sky_scale;'
+    'let snow_band = smoothstep(14.0, 52.0, probe_y);'
     line
-    'let sky_night = vec3<f32>(0.016, 0.024, 0.048);'
+    'let sky_day_azure = vec3<f32>(0.065, 0.115, 0.205) * sky_scale;'
     line
-    'let sky_irrad = mix(sky_night, sky_day, day_factor) + u_gi.sun_color_sky.rgb * (0.06 * sun_elev * day_factor);'
+    'let sky_night_indigo = vec3<f32>(0.010, 0.016, 0.032);'
     line
-    'let ground_albedo = mix(vec3<f32>(0.11, 0.13, 0.075), vec3<f32>(0.16, 0.13, 0.09), clearing_open);'
+    'let alpine_snow_bounce = vec3<f32>(0.075, 0.115, 0.175) * (0.35 + 0.65 * snow_band) * day_factor * sky_scale;'
     line
-    'let ground_sun = u_gi.sun_color_sky.rgb * (0.28 * sun_elev * day_factor * sky_openness);'
+    'let sky_irrad = mix(sky_night_indigo, sky_day_azure, day_factor) + alpine_snow_bounce * 0.45 + u_gi.sun_color_sky.rgb * (0.022 * sun_elev * day_factor);'
     line
-    'let ground_irrad = ground_albedo * (ground_sun + mix(vec3<f32>(0.01, 0.012, 0.016), vec3<f32>(0.18, 0.22, 0.28), day_factor));'
+    'let canopy_emerald_trans = vec3<f32>(0.095, 0.195, 0.060) * forest_density * (0.65 + 0.35 * canopy_jitter) * sun_elev * day_factor;'
     line
-    'var dir_bounce = u_gi.sun_color_sky.rgb * (0.085 * sun_elev * day_factor * sky_openness);'
+    'let ground_albedo = mix(vec3<f32>(0.08, 0.115, 0.060), vec3<f32>(0.115, 0.105, 0.085), clearing_open);'
+    line
+    'let snow_ground_albedo = mix(ground_albedo, vec3<f32>(0.20, 0.24, 0.30), snow_band * 0.65);'
+    line
+    'let ground_sun = u_gi.sun_color_sky.rgb * (0.15 * sun_elev * day_factor * sky_openness);'
+    line
+    'let ground_irrad = snow_ground_albedo * (ground_sun + mix(vec3<f32>(0.008, 0.012, 0.020), vec3<f32>(0.095, 0.125, 0.165), day_factor)) + canopy_emerald_trans * 0.55;'
+    line
+    'let interval = gi_cascade_interval(cascade_idx, max(u_gi.cascade_spacings.x * 0.5, 1.0));'
+    line
+    'let cascade_far_weight = clamp(1.0 - f32(cascade_idx) * 0.14, 0.50, 1.0);'
+    line
+    'var dir_bounce = (u_gi.sun_color_sky.rgb * (0.032 * sun_elev * day_factor * sky_openness) + canopy_emerald_trans * 0.45 + alpine_snow_bounce * 0.20) * cascade_far_weight;'
     line
     'let fire_radius = u_gi.campfire_pos_rad.w;'
     line
     'let fire_int = u_gi.campfire_color_int.w;'
+    line
+    'let fire_day_scale = mix(1.0, 0.020, day_factor);'
     line
     'if (fire_radius > 0.5 && fire_int > 0.001) {'
     line
@@ -333,11 +408,17 @@ lace probe-gi-field-wgsl-template
       line
       'let fire_dist = sqrt(max(fire_dist2, 0.04));'
       line
-      'if (fire_dist < fire_radius) {'
+      'let interval_reach = max(fire_radius, interval.y * 0.5);'
       line
-      indent 'let fire_falloff = (1.0 - smoothstep(fire_radius * 0.25, fire_radius, fire_dist)) / (0.65 + fire_dist2 * 0.22);'
+      'if (fire_dist < min(fire_radius, interval_reach)) {'
+      line
+      indent 'let hearth_prox = 1.0 - smoothstep(fire_radius * 0.18, fire_radius, fire_dist);'
         line
-        'dir_bounce = dir_bounce + u_gi.campfire_color_int.rgb * (fire_int * fire_falloff * 0.42);'
+        'let fire_falloff = hearth_prox / (0.55 + fire_dist2 * 0.20);'
+        line
+        'let warm_hearth_tint = mix(u_gi.campfire_color_int.rgb, vec3<f32>(1.0, 0.42, 0.12), 0.25);'
+        line
+        'dir_bounce = dir_bounce + warm_hearth_tint * (fire_int * fire_day_scale * fire_falloff * 0.24);'
         line
       '}'
       line
@@ -406,31 +487,69 @@ lace probe-gi-field-wgsl-template
     line
     'if (gi_enabled) {'
     line
-    indent 'var accum_col = vec3<f32>(0.0, 0.0, 0.0);'
+    indent 'var accum_rad = vec3<f32>(0.0, 0.0, 0.0);'
       line
-      'var remaining: f32 = 1.0;'
+      'var accum_trans: f32 = 1.0;'
       line
       'for (var c: u32 = 0u; c < 4u; c = c + 1u) {'
       line
-      indent 'if (remaining <= 0.01) { break; }'
+      indent 'if (accum_trans <= 0.01) { break; }'
         line
         'let tap = gi_eval_cascade(c, world_pos, normal);'
         line
         'if (tap.w > 0.001) {'
         line
-        indent 'let take_w = remaining * tap.w;'
+        indent 'let interval_opacity = clamp(tap.w, 0.0, 1.0);'
           line
-          'accum_col = accum_col + tap.rgb * take_w;'
+          'let interval_rad = tap.rgb * interval_opacity;'
           line
-          'remaining = remaining - take_w;'
+          'accum_rad = gi_merge_cascade_interval(accum_rad, accum_trans, interval_rad);'
+          line
+          'accum_trans = accum_trans * (1.0 - interval_opacity);'
           line
         '}'
         line
       '}'
       line
-      'let cov = clamp(1.0 - remaining, 0.0, 1.0);'
+      'let cov = clamp(1.0 - accum_trans, 0.0, 1.0);'
       line
-      'gi_rgb = select(vec3<f32>(0.0), accum_col / max(cov, 0.001), cov > 0.001);'
+      'gi_rgb = select(vec3<f32>(0.0), accum_rad / max(cov, 0.001), cov > 0.001);'
+      line
+      'let day_factor = clamp(u_gi.sun_dir_day.w, 0.0, 1.0);'
+      line
+      'let sky_scale = max(u_gi.sun_color_sky.w, 0.15);'
+      line
+      'let zenith_fill = vec3<f32>(0.045, 0.085, 0.155) * sky_scale * mix(0.18, 1.0, day_factor) * clamp(normal.y * 0.5 + 0.5, 0.15, 1.0);'
+      line
+      'let fire_radius = u_gi.campfire_pos_rad.w;'
+      line
+      'let fire_int = u_gi.campfire_color_int.w;'
+      line
+      'var hearth_bounce = vec3<f32>(0.0, 0.0, 0.0);'
+      line
+      'if (fire_radius > 0.5 && fire_int > 0.001) {'
+      line
+      indent 'let to_fire = u_gi.campfire_pos_rad.xyz - world_pos;'
+        line
+        'let d2 = dot(to_fire, to_fire);'
+        line
+        'let d = sqrt(max(d2, 0.04));'
+        line
+        'if (d < fire_radius) {'
+        line
+        indent 'let ndf = clamp(dot(normal, to_fire / d) * 0.65 + 0.35, 0.0, 1.0);'
+          line
+          'let atten = (1.0 - smoothstep(fire_radius * 0.15, fire_radius, d)) / (0.65 + d2 * 0.28);'
+          line
+          'let fire_day_scale = mix(1.0, 0.018, day_factor);'
+          line
+          'hearth_bounce = u_gi.campfire_color_int.rgb * (fire_int * fire_day_scale * atten * ndf * 0.16);'
+          line
+        '}'
+        line
+      '}'
+      line
+      'gi_rgb = gi_rgb + zenith_fill * 0.28 + hearth_bounce;'
       line
     '}'
     line
@@ -451,8 +570,9 @@ lace probe-gi-field-wgsl-template
   '}'
   line
 
-# Emit the Naga-valid WGSL 4-cascade octahedral Probe GI and
-# packed shadow visibility compute module.
+# Emit the Naga-valid WGSL 4-cascade Sparse 3D HEALPix Radiance
+# Cascades + `ircache` Probe GI and packed shadow visibility
+# compute module.
 task render-probe-gi-field-wgsl
   like text
 

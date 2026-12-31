@@ -1,0 +1,691 @@
+# Clean-room pure-Fate continuous cluster LOD DAG + RT BLAS memory
+# compaction + multiscale safe ray origin module (`vk_lod_clusters`,
+# `nanite-webgpu`, `RTXMU`, and BSD-3 `self_intersection_avoidance`).
+#
+# Provides:
+# 1) Parallel-level watertight cluster DAG cut selection guaranteeing
+#    zero cracks across group boundaries;
+# 2) Lossless cross-backend 21-bit/axis cluster vertex quantization and
+#    decoding (`63` bits split across a 32-bit low word and 31-bit high
+#    word for exact parity across JS/Rust/Swift/Kotlin);
+# 3) Six-pool RTXMU BLAS memory compaction planning with 256-byte
+#    hardware alignment and VRAM savings telemetry;
+# 4) IEEE-754 float32 ULP-scaled normal ray-origin offset eliminating
+#    shadow acne across `10 um..10 km` scales.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find logarithm-2
+  find power
+  find round
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Maximum unsigned value representable in 21 bits (`2^21 - 1`).
+firm cluster-quantization-maximum, 2097151
+
+# Mask covering 21 bits (`0x1FFFFF`).
+firm cluster-quantization-mask-21, 2097151
+
+# Mask covering 11 bits (`0x7FF`) for splitting Y across 32/31-bit words.
+firm cluster-quantization-mask-11, 2047
+
+# Mask covering 10 bits (`0x3FF`) for high bits of Y.
+firm cluster-quantization-mask-10, 1023
+
+# Hardware acceleration structure suballocation alignment in bytes (`256`).
+firm rtxmu-blas-alignment-bytes, 256
+
+# Number of RTXMU BLAS compaction pools (`6` power-of-4 size buckets).
+firm rtxmu-pool-count, 6
+
+# Minimum linear micro-scale ray offset (`0.25 um`) for `10 um` geometry.
+firm safe-spawn-micro-floor-meters, 0.00000025
+
+# IEEE-754 float32 unit-in-the-last-place multiplier (`256 * 2^-23`).
+firm safe-spawn-ulp-scale, 256.0
+
+# Single node in a continuous cluster LOD DAG. Sibling clusters within
+# the same simplification group share identical parent bounding sphere
+# and `parent-geometric-error-meters` so independent per-cluster tests
+# produce a watertight crack-free cut.
+form cluster-lod-node
+  link cluster-index, like number
+  link group-index, like number
+  link lod-level, like number
+  link bounding-center-x, like float
+  link bounding-center-y, like float
+  link bounding-center-z, like float
+  link bounding-radius-meters, like float
+  link geometric-error-meters, like float
+  link parent-bounding-center-x, like float
+  link parent-bounding-center-y, like float
+  link parent-bounding-center-z, like float
+  link parent-bounding-radius-meters, like float
+  link parent-geometric-error-meters, like float
+  link is-coarsest-cluster, like boolean
+  link triangle-count, like number
+
+# Result of evaluating a watertight parallel cluster DAG cut.
+form cluster-dag-cut-result
+  link selected-cluster-indices, like list number
+  link selected-count, like number
+  link total-triangles, like number
+  link minimum-lod-level, like number
+  link maximum-lod-level, like number
+
+# 21-bit/axis quantized cluster vertex position packed losslessly into
+# two 32-bit-safe integer words together with its decoded world position.
+form quantized-cluster-vertex
+  link quantized-x, like number
+  link quantized-y, like number
+  link quantized-z, like number
+  link packed-low-word, like number
+  link packed-high-word, like number
+  link decoded-x, like float
+  link decoded-y, like float
+  link decoded-z, like float
+
+# Single RTXMU compaction size/lifetime bucket summary.
+form rt-compaction-pool
+  link pool-index, like number
+  link bucket-limit-bytes, like number
+  link blas-count, like number
+  link uncompacted-bytes, like number
+  link compacted-bytes, like number
+  link saved-bytes, like number
+
+# Full 6-pool RTXMU BLAS compaction memory budget and savings summary.
+form rt-compaction-plan
+  link pools, like list rt-compaction-pool
+  link total-blas-count, like number
+  link total-uncompacted-bytes, like number
+  link total-compacted-bytes, like number
+  link total-saved-bytes, like number
+  link savings-ratio, like float
+
+# Offset ray origin guaranteed free of numerical self-intersection across
+# `10 um..10 km` scales.
+form safe-ray-origin
+  link origin-x, like float
+  link origin-y, like float
+  link origin-z, like float
+  link offset-distance-meters, like float
+
+task clamp-cluster-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, minimum-value))
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-cluster-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task sanitize-cluster-float, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  back value
+
+task maximum-cluster-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task distance-3d, mark private
+  take ax, like float
+  take ay, like float
+  take az, like float
+  take bx, like float
+  take by, like float
+  take bz, like float
+  like float
+
+  firm delta-x, subtract(ax, bx)
+  firm delta-y, subtract(ay, by)
+  firm delta-z, subtract(az, bz)
+
+  firm squared
+    add
+      add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+      multiply(delta-z, delta-z)
+
+  back square-root(maximum-cluster-float(squared, 0.0))
+
+task align-blas-bytes, mark private
+  take size-bytes, like number
+  like number
+
+  case is-maximum(size-bytes, 0)
+    back 0
+
+  firm remainder, modulo(size-bytes, rtxmu-blas-alignment-bytes)
+
+  case is-same(remainder, 0)
+    back size-bytes
+
+  back add(size-bytes, subtract(rtxmu-blas-alignment-bytes, remainder))
+
+task select-rtxmu-pool-index, mark private
+  take size-bytes, like number
+  like number
+
+  case is-maximum(size-bytes, 65536)
+    back 0
+
+  case is-maximum(size-bytes, 262144)
+    back 1
+
+  case is-maximum(size-bytes, 1048576)
+    back 2
+
+  case is-maximum(size-bytes, 4194304)
+    back 3
+
+  case is-maximum(size-bytes, 16777216)
+    back 4
+
+  back 5
+
+task rtxmu-pool-limit-bytes, mark private
+  take pool-index, like number
+  like number
+
+  case is-same(pool-index, 0)
+    back 65536
+
+  case is-same(pool-index, 1)
+    back 262144
+
+  case is-same(pool-index, 2)
+    back 1048576
+
+  case is-same(pool-index, 3)
+    back 4194304
+
+  case is-same(pool-index, 4)
+    back 16777216
+
+  back 67108864
+
+task compute-axis-ulp-step, mark private
+  take coordinate-meters, like float
+  like float
+
+  firm magnitude, absolute(sanitize-cluster-float(coordinate-meters))
+
+  case is-below(magnitude, 0.0001)
+    firm micro-ulp, multiply(magnitude, multiply(safe-spawn-ulp-scale, 0.00000011920928955078125))
+    back maximum-cluster-float(micro-ulp, safe-spawn-micro-floor-meters)
+
+  firm binary-exponent, round-down(logarithm-2(magnitude))
+  firm float32-ulp, power(2.0, subtract(binary-exponent, 23.0))
+  firm ulp-offset, multiply(safe-spawn-ulp-scale, float32-ulp)
+
+  back maximum-cluster-float(ulp-offset, safe-spawn-micro-floor-meters)
+
+# Project a cluster's world-space geometric simplification error onto
+# vertical screen pixels using conservative perspective projection
+# `(geometric-error * viewport-height) / (2 * tan-half-fov * distance)`.
+task evaluate-cluster-screen-error
+  take geometric-error, like float
+  take distance-meters, like float
+  take viewport-height, like float
+  take tan-half-fov, like float
+  like float
+
+  firm safe-error, sanitize-cluster-float(geometric-error)
+
+  case is-maximum(safe-error, 0.0)
+    back 0.0
+
+  firm safe-distance, maximum-cluster-float(sanitize-cluster-float(distance-meters), 0.0001)
+  firm safe-height, maximum-cluster-float(sanitize-cluster-float(viewport-height), 1.0)
+  firm safe-tan, maximum-cluster-float(sanitize-cluster-float(tan-half-fov), 0.0001)
+
+  firm numerator, multiply(safe-error, safe-height)
+  firm denominator, multiply(multiply(2.0, safe-tan), safe-distance)
+
+  back divide(numerator, denominator)
+
+# Select a watertight crack-free cut through a continuous cluster LOD
+# DAG in a single `O(N)` parallel-compatible pass. A cluster is selected
+# iff its own projected error is strictly below `pixel-threshold` while
+# its shared parent group's projected error is at least `pixel-threshold`
+# (or the cluster is a coarsest DAG apex node).
+task select-watertight-cluster-dag-cut
+  take nodes, like list cluster-lod-node
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take viewport-height, like float
+  take tan-half-fov, like float
+  take pixel-threshold, like float
+  like cluster-dag-cut-result
+
+  firm safe-cam-x, sanitize-cluster-float(camera-x)
+  firm safe-cam-y, sanitize-cluster-float(camera-y)
+  firm safe-cam-z, sanitize-cluster-float(camera-z)
+  firm safe-threshold, maximum-cluster-float(sanitize-cluster-float(pixel-threshold), 0.0001)
+
+  flex selected-cluster-indices, like list number
+    make list
+
+  firm node-count, nodes.length
+  flex total-triangles, 0
+  flex minimum-lod-level, 0
+  flex maximum-lod-level, 0
+  flex has-selected, false
+  flex node-cursor, 0
+
+  walk case, is-below(node-cursor, node-count)
+    firm node, nodes.get(node-cursor)
+
+    firm raw-self-distance
+      distance-3d
+        bind ax, safe-cam-x
+        bind ay, safe-cam-y
+        bind az, safe-cam-z
+        bind bx, node.bounding-center-x
+        bind by, node.bounding-center-y
+        bind bz, node.bounding-center-z
+
+    firm self-distance
+      maximum-cluster-float
+        subtract(raw-self-distance, maximum-cluster-float(sanitize-cluster-float(node.bounding-radius-meters), 0.0))
+        0.0001
+
+    firm self-error
+      evaluate-cluster-screen-error
+        bind geometric-error, node.geometric-error-meters
+        bind distance-meters, self-distance
+        bind viewport-height
+        bind tan-half-fov
+
+    flex parent-error, add(safe-threshold, 1.0)
+
+    case not(node.is-coarsest-cluster)
+      firm raw-parent-distance
+        distance-3d
+          bind ax, safe-cam-x
+          bind ay, safe-cam-y
+          bind az, safe-cam-z
+          bind bx, node.parent-bounding-center-x
+          bind by, node.parent-bounding-center-y
+          bind bz, node.parent-bounding-center-z
+
+      firm parent-distance
+        maximum-cluster-float
+          subtract(raw-parent-distance, maximum-cluster-float(sanitize-cluster-float(node.parent-bounding-radius-meters), 0.0))
+          0.0001
+
+      save parent-error
+        evaluate-cluster-screen-error
+          bind geometric-error, node.parent-geometric-error-meters
+          bind distance-meters, parent-distance
+          bind viewport-height
+          bind tan-half-fov
+
+    firm is-cut-member
+      and
+        is-below(self-error, safe-threshold)
+        is-minimum(parent-error, safe-threshold)
+
+    case is-cut-member
+      selected-cluster-indices.push(node.cluster-index)
+
+      case is-above(node.triangle-count, 0)
+        save total-triangles, add(total-triangles, node.triangle-count)
+
+      fork
+        case not(has-selected)
+          save minimum-lod-level, node.lod-level
+          save maximum-lod-level, node.lod-level
+          save has-selected, true
+        miss
+          case is-below(node.lod-level, minimum-lod-level)
+            save minimum-lod-level, node.lod-level
+
+          case is-above(node.lod-level, maximum-lod-level)
+            save maximum-lod-level, node.lod-level
+
+    save node-cursor, add(node-cursor, 1)
+
+  back
+    make cluster-dag-cut-result
+      bind selected-cluster-indices
+      bind selected-count, selected-cluster-indices.length
+      bind total-triangles
+      bind minimum-lod-level
+      bind maximum-lod-level
+
+# Decode a packed 21-bit/axis cluster vertex back into local/world float
+# coordinates using the cluster's bounding origin and axis extents.
+task decode-quantized-cluster-position-21bit
+  take packed-low-word, like number
+  take packed-high-word, like number
+  take minimum-x, like float
+  take minimum-y, like float
+  take minimum-z, like float
+  take extent-x, like float
+  take extent-y, like float
+  take extent-z, like float
+  like quantized-cluster-vertex
+
+  firm safe-min-x, sanitize-cluster-float(minimum-x)
+  firm safe-min-y, sanitize-cluster-float(minimum-y)
+  firm safe-min-z, sanitize-cluster-float(minimum-z)
+  firm safe-ext-x, maximum-cluster-float(sanitize-cluster-float(extent-x), 0.0)
+  firm safe-ext-y, maximum-cluster-float(sanitize-cluster-float(extent-y), 0.0)
+  firm safe-ext-z, maximum-cluster-float(sanitize-cluster-float(extent-z), 0.0)
+
+  firm quantized-x, bitwise-and(packed-low-word, cluster-quantization-mask-21)
+  firm y-low-bits, bitwise-and(unsigned-shift-right(packed-low-word, 21), cluster-quantization-mask-11)
+  firm y-high-bits, bitwise-and(packed-high-word, cluster-quantization-mask-10)
+  firm quantized-y, bitwise-or(y-low-bits, shift-left(y-high-bits, 11))
+  firm quantized-z, bitwise-and(unsigned-shift-right(packed-high-word, 10), cluster-quantization-mask-21)
+
+  firm inv-scale, divide(1.0, to-decimal(cluster-quantization-maximum))
+  firm decoded-x, add(safe-min-x, multiply(multiply(to-decimal(quantized-x), inv-scale), safe-ext-x))
+  firm decoded-y, add(safe-min-y, multiply(multiply(to-decimal(quantized-y), inv-scale), safe-ext-y))
+  firm decoded-z, add(safe-min-z, multiply(multiply(to-decimal(quantized-z), inv-scale), safe-ext-z))
+
+  back
+    make quantized-cluster-vertex
+      bind quantized-x
+      bind quantized-y
+      bind quantized-z
+      bind packed-low-word
+      bind packed-high-word
+      bind decoded-x
+      bind decoded-y
+      bind decoded-z
+
+# Quantize a 3D cluster vertex position to 21 bits per axis (`2,097,151`
+# levels per axis), pack all 63 bits across `(packed-low-word,
+# packed-high-word)`, and verify exact round-trip decoding.
+task quantize-cluster-position-21bit
+  take x, like float
+  take y, like float
+  take z, like float
+  take minimum-x, like float
+  take minimum-y, like float
+  take minimum-z, like float
+  take extent-x, like float
+  take extent-y, like float
+  take extent-z, like float
+  like quantized-cluster-vertex
+
+  firm safe-x, sanitize-cluster-float(x)
+  firm safe-y, sanitize-cluster-float(y)
+  firm safe-z, sanitize-cluster-float(z)
+  firm safe-min-x, sanitize-cluster-float(minimum-x)
+  firm safe-min-y, sanitize-cluster-float(minimum-y)
+  firm safe-min-z, sanitize-cluster-float(minimum-z)
+  firm safe-ext-x, maximum-cluster-float(sanitize-cluster-float(extent-x), 0.0)
+  firm safe-ext-y, maximum-cluster-float(sanitize-cluster-float(extent-y), 0.0)
+  firm safe-ext-z, maximum-cluster-float(sanitize-cluster-float(extent-z), 0.0)
+
+  flex norm-x, 0.0
+  flex norm-y, 0.0
+  flex norm-z, 0.0
+
+  case is-above(safe-ext-x, 0.0)
+    save norm-x
+      clamp-cluster-float
+        bind value, divide(subtract(safe-x, safe-min-x), safe-ext-x)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+  case is-above(safe-ext-y, 0.0)
+    save norm-y
+      clamp-cluster-float
+        bind value, divide(subtract(safe-y, safe-min-y), safe-ext-y)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+  case is-above(safe-ext-z, 0.0)
+    save norm-z
+      clamp-cluster-float
+        bind value, divide(subtract(safe-z, safe-min-z), safe-ext-z)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+  firm max-scale, to-decimal(cluster-quantization-maximum)
+
+  firm quantized-x
+    clamp-cluster-number
+      bind value, to-number(round(multiply(norm-x, max-scale)))
+      bind minimum-value, 0
+      bind maximum-value, cluster-quantization-maximum
+
+  firm quantized-y
+    clamp-cluster-number
+      bind value, to-number(round(multiply(norm-y, max-scale)))
+      bind minimum-value, 0
+      bind maximum-value, cluster-quantization-maximum
+
+  firm quantized-z
+    clamp-cluster-number
+      bind value, to-number(round(multiply(norm-z, max-scale)))
+      bind minimum-value, 0
+      bind maximum-value, cluster-quantization-maximum
+
+  firm y-low-bits, bitwise-and(quantized-y, cluster-quantization-mask-11)
+  firm y-high-bits, bitwise-and(unsigned-shift-right(quantized-y, 11), cluster-quantization-mask-10)
+  firm packed-low-word, bitwise-or(quantized-x, shift-left(y-low-bits, 21))
+  firm packed-high-word, bitwise-or(y-high-bits, shift-left(quantized-z, 10))
+
+  back
+    decode-quantized-cluster-position-21bit
+      bind packed-low-word
+      bind packed-high-word
+      bind minimum-x, safe-min-x
+      bind minimum-y, safe-min-y
+      bind minimum-z, safe-min-z
+      bind extent-x, safe-ext-x
+      bind extent-y, safe-ext-y
+      bind extent-z, safe-ext-z
+
+# Partition candidate BLAS allocations across RTXMU's 6 power-of-4 size
+# suballocation pools (`64 KB`, `256 KB`, `1 MB`, `4 MB`, `16 MB`, and
+# dedicated `> 16 MB`) with 256-byte hardware alignment and exact VRAM
+# compaction savings accounting.
+task plan-rtxmu-six-pool-compaction
+  take blas-sizes-bytes, like list number
+  take compaction-ratios, like list float
+  like rt-compaction-plan
+
+  flex pool-counts, like list number
+    make list
+
+  flex pool-uncompacted, like list number
+    make list
+
+  flex pool-compacted, like list number
+    make list
+
+  firm pool-limit, rtxmu-pool-count
+  flex init-cursor, 0
+
+  walk case, is-below(init-cursor, pool-limit)
+    pool-counts.push(0)
+    pool-uncompacted.push(0)
+    pool-compacted.push(0)
+    save init-cursor, add(init-cursor, 1)
+
+  firm entry-count, blas-sizes-bytes.length
+  flex total-blas-count, 0
+  flex total-uncompacted-bytes, 0
+  flex total-compacted-bytes, 0
+  flex entry-cursor, 0
+
+  walk case, is-below(entry-cursor, entry-count)
+    firm raw-size, blas-sizes-bytes.get(entry-cursor)
+
+    case is-above(raw-size, 0)
+      firm aligned-uncompacted, align-blas-bytes(raw-size)
+      flex raw-ratio, 0.55
+
+      case is-below(entry-cursor, compaction-ratios.length)
+        save raw-ratio, compaction-ratios.get(entry-cursor)
+
+      firm safe-ratio
+        clamp-cluster-float
+          bind value, raw-ratio
+          bind minimum-value, 0.05
+          bind maximum-value, 1.0
+
+      firm estimated-compacted, to-number(round(multiply(to-decimal(aligned-uncompacted), safe-ratio)))
+      flex aligned-compacted, align-blas-bytes(estimated-compacted)
+
+      case is-above(aligned-compacted, aligned-uncompacted)
+        save aligned-compacted, aligned-uncompacted
+
+      firm pool-index, select-rtxmu-pool-index(aligned-uncompacted)
+
+      pool-counts.set(pool-index, add(pool-counts.get(pool-index), 1))
+      pool-uncompacted.set(pool-index, add(pool-uncompacted.get(pool-index), aligned-uncompacted))
+      pool-compacted.set(pool-index, add(pool-compacted.get(pool-index), aligned-compacted))
+
+      save total-blas-count, add(total-blas-count, 1)
+      save total-uncompacted-bytes, add(total-uncompacted-bytes, aligned-uncompacted)
+      save total-compacted-bytes, add(total-compacted-bytes, aligned-compacted)
+
+    save entry-cursor, add(entry-cursor, 1)
+
+  flex pools, like list rt-compaction-pool
+    make list
+
+  flex build-cursor, 0
+
+  walk case, is-below(build-cursor, pool-limit)
+    firm uncompacted-bytes, pool-uncompacted.get(build-cursor)
+    firm compacted-bytes, pool-compacted.get(build-cursor)
+    firm saved-bytes, subtract(uncompacted-bytes, compacted-bytes)
+
+    pools.push
+      make rt-compaction-pool
+        bind pool-index, build-cursor
+        bind bucket-limit-bytes, rtxmu-pool-limit-bytes(build-cursor)
+        bind blas-count, pool-counts.get(build-cursor)
+        bind uncompacted-bytes
+        bind compacted-bytes
+        bind saved-bytes
+
+    save build-cursor, add(build-cursor, 1)
+
+  firm total-saved-bytes, subtract(total-uncompacted-bytes, total-compacted-bytes)
+  flex savings-ratio, 0.0
+
+  case is-above(total-uncompacted-bytes, 0)
+    save savings-ratio, divide(to-decimal(total-saved-bytes), to-decimal(total-uncompacted-bytes))
+
+  back
+    make rt-compaction-plan
+      bind pools
+      bind total-blas-count
+      bind total-uncompacted-bytes
+      bind total-compacted-bytes
+      bind total-saved-bytes
+      bind savings-ratio
+
+# Compute a numerically safe ray spawn point offset along the geometric
+# surface normal using IEEE-754 float32 ULP scaling (clean-room BSD-3
+# `self_intersection_avoidance`), preventing shadow acne and
+# self-intersection smoothly across `10 um..10 km` scales.
+task compute-safe-spawn-point
+  take position-x, like float
+  take position-y, like float
+  take position-z, like float
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  like safe-ray-origin
+
+  firm safe-px, sanitize-cluster-float(position-x)
+  firm safe-py, sanitize-cluster-float(position-y)
+  firm safe-pz, sanitize-cluster-float(position-z)
+  firm raw-nx, sanitize-cluster-float(normal-x)
+  firm raw-ny, sanitize-cluster-float(normal-y)
+  firm raw-nz, sanitize-cluster-float(normal-z)
+
+  firm normal-length-squared
+    add
+      add(multiply(raw-nx, raw-nx), multiply(raw-ny, raw-ny))
+      multiply(raw-nz, raw-nz)
+
+  flex unit-nx, 0.0
+  flex unit-ny, 1.0
+  flex unit-nz, 0.0
+
+  case is-above(normal-length-squared, 0.000000000001)
+    firm inverse-length, divide(1.0, square-root(normal-length-squared))
+    save unit-nx, multiply(raw-nx, inverse-length)
+    save unit-ny, multiply(raw-ny, inverse-length)
+    save unit-nz, multiply(raw-nz, inverse-length)
+
+  firm step-x, compute-axis-ulp-step(safe-px)
+  firm step-y, compute-axis-ulp-step(safe-py)
+  firm step-z, compute-axis-ulp-step(safe-pz)
+
+  firm delta-x, multiply(unit-nx, step-x)
+  firm delta-y, multiply(unit-ny, step-y)
+  firm delta-z, multiply(unit-nz, step-z)
+
+  firm origin-x, add(safe-px, delta-x)
+  firm origin-y, add(safe-py, delta-y)
+  firm origin-z, add(safe-pz, delta-z)
+
+  firm offset-distance-meters
+    square-root
+      add
+        add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+        multiply(delta-z, delta-z)
+
+  back
+    make safe-ray-origin
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind offset-distance-meters

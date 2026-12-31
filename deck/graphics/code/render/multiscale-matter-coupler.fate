@@ -1,0 +1,902 @@
+# Clean-room pure-Fate coupled multiscale matter physics and
+# homogenization module for `@fate/graphics`:
+# 1) `FSM2` (MIT) forest-canopy-snowpack radiative energy & mass
+#    balance coupled to local campfire `sigma * T^4 / (4 pi r^2)`
+#    heat flux, latent meltwater retention, and overburden compaction;
+# 2) `OpenPNM` / `porespy` (MIT) porous capillary wetting with
+#    Lucas-Washburn imbibition depth, Purcell entry pressure, and
+#    wet optical albedo darkening + roughness reduction;
+# 3) `cb-geo/mpm` (MIT) Drucker-Prager snow and mud footprint
+#    compaction with volume-conserving lateral berm displacement and
+#    density hardening;
+# 4) `GooseFFT` (MIT) + `libROM` (Apache-2.0) Voigt/Reuss/Hashin-
+#    Shtrikman bounds, bounded iterative Galerkin homogenization, and
+#    positive-definite SPD log-RBF-exp tensor interpolation;
+# 5) `sundials` (BSD-3) multirate MRI-GARK / Ketcheson Relaxation RK
+#    step coupler enforcing discrete nonlinear energy conservation
+#    across fast (fire/water) and slow (snow/soil) time scales.
+#
+# Imports strictly `@fate/base/*` so `world-engine-export.fate`
+# compiles directly into native Rust with zero cross-deck dependencies.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find is-finite
+  find natural-logarithm
+  find pi
+  find power
+  find sine
+  find square-root
+  find to-decimal
+
+# Thermodynamic and cryospheric physical constants (SI units).
+firm stefan-boltzmann-constant, 0.00000005670374419
+firm latent-heat-fusion-ice-joules-per-kilogram, 334000.0
+firm specific-heat-ice-joules-per-kilogram-kelvin, 2108.0
+firm water-freezing-kelvin, 273.15
+firm minimum-snow-temperature-kelvin, 180.0
+firm snow-thermal-emissivity, 0.98
+firm minimum-snow-density, 50.0
+firm maximum-ice-density, 917.0
+firm standard-gravity-meters-per-second-squared, 9.80665
+
+# Liquid water capillary and optical constants (20 C, SI units).
+firm water-surface-tension-newtons-per-meter, 0.0728
+firm water-dynamic-viscosity-pascal-seconds, 0.001002
+firm water-fresnel-f0, 0.0204
+
+# Snowpack state and flux audit returned by `step-fsm2-snowpack-energy-balance`.
+form fsm2-snowpack-state
+  link snow-mass-kilograms-per-square-meter, like float
+  link liquid-water-kilograms-per-square-meter, like float
+  link snow-temperature-kelvin, like float
+  link snow-density-kilograms-per-cubic-meter, like float
+  link snow-depth-meters, like float
+  link meltwater-runoff-kilograms-per-square-meter, like float
+  link campfire-radiative-flux-watts-per-square-meter, like float
+  link net-surface-energy-flux-watts-per-square-meter, like float
+  link mass-conservation-residual, like float
+
+# Porous capillary wetting and optical surface state returned by
+# `evaluate-porous-moisture-optics`.
+form porous-moisture-optics-result
+  link capillary-entry-pressure-pascals, like float
+  link imbibition-depth-meters, like float
+  link effective-saturation, like float
+  link wet-albedo-red, like float
+  link wet-albedo-green, like float
+  link wet-albedo-blue, like float
+  link wet-roughness, like float
+  link wet-specular-f0, like float
+
+# Volume-conserving Drucker-Prager footprint compaction result returned
+# by `evaluate-mpm-drucker-prager-compaction`.
+form mpm-footprint-compaction-result
+  link sinkage-depth-meters, like float
+  link plastic-volumetric-strain, like float
+  link rim-berm-height-meters, like float
+  link hardened-density-kilograms-per-cubic-meter, like float
+  link hardened-cohesion-pascals, like float
+  link yield-ratio, like float
+  link conserved-volume-ratio, like float
+
+# Multiscale effective stiffness bounds, Galerkin fixed-point result,
+# and SPD log-RBF-exp surrogate returned by
+# `evaluate-galerkin-homogenized-stiffness`.
+form homogenized-stiffness-result
+  link voigt-upper-bound-pascals, like float
+  link reuss-lower-bound-pascals, like float
+  link hashin-shtrikman-lower-pascals, like float
+  link hashin-shtrikman-upper-pascals, like float
+  link galerkin-effective-modulus-pascals, like float
+  link log-spd-surrogate-modulus-pascals, like float
+  link bounds-satisfied, like boolean
+  link galerkin-residual, like float
+
+# Energy-conserving multirate step result returned by
+# `step-relaxation-rk-conservative`.
+form relaxation-rk-step-result
+  link fast-state-next, like float
+  link slow-state-next, like float
+  link relaxation-gamma, like float
+  link effective-time-step-seconds, like float
+  link initial-energy, like float
+  link final-energy, like float
+  link energy-drift, like float
+  link substeps-executed, like number
+
+task clamp-matter-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case not(is-finite(value))
+    back minimum-value
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task sanitize-non-negative-matter, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+task darken-wet-channel, mark private
+  take dry-albedo, like float
+  take saturation, like float
+  like float
+
+  firm clamped-dry
+    clamp-matter-float
+      bind value, dry-albedo
+      bind minimum-value, 0.001
+      bind maximum-value, 1.0
+
+  firm exponent-factor, add(1.0, multiply(0.85, saturation))
+  firm internal-reflected, power(clamped-dry, exponent-factor)
+  firm blended, add(multiply(clamped-dry, subtract(1.0, saturation)), multiply(internal-reflected, saturation))
+
+  back
+    clamp-matter-float
+      bind value, blended
+      bind minimum-value, 0.0
+      bind maximum-value, clamped-dry
+
+# Step the coupled forest-canopy-snowpack energy and mass balance
+# (`FSM2` MIT) including local campfire radiative heat flux
+# `sigma * T^4 / (4 pi r^2)`. Conserves total water mass
+# `snow + liquid + runoff` identically while updating snow temperature,
+# meltwater retention, and overburden-compacted snow density.
+task step-fsm2-snowpack-energy-balance
+  take snow-mass-kilograms-per-square-meter, like float
+  take liquid-water-kilograms-per-square-meter, like float
+  take snow-temperature-kelvin, like float
+  take snow-density-kilograms-per-cubic-meter, like float
+  take shortwave-down-watts-per-square-meter, like float
+  take snow-albedo, like float
+  take longwave-sky-watts-per-square-meter, like float
+  take canopy-transmittance, like float
+  take canopy-temperature-kelvin, like float
+  take turbulent-flux-watts-per-square-meter, like float
+  take campfire-temperature-kelvin, like float
+  take campfire-radiating-area-square-meters, like float
+  take campfire-distance-meters, like float
+  take time-step-seconds, like float
+  like fsm2-snowpack-state
+
+  firm initial-snow, sanitize-non-negative-matter(snow-mass-kilograms-per-square-meter)
+  firm initial-liquid, sanitize-non-negative-matter(liquid-water-kilograms-per-square-meter)
+  firm initial-total-mass, add(initial-snow, initial-liquid)
+
+  firm safe-temperature
+    clamp-matter-float
+      bind value, snow-temperature-kelvin
+      bind minimum-value, minimum-snow-temperature-kelvin
+      bind maximum-value, water-freezing-kelvin
+
+  firm safe-density
+    clamp-matter-float
+      bind value, snow-density-kilograms-per-cubic-meter
+      bind minimum-value, minimum-snow-density
+      bind maximum-value, maximum-ice-density
+
+  firm safe-albedo
+    clamp-matter-float
+      bind value, snow-albedo
+      bind minimum-value, 0.05
+      bind maximum-value, 0.95
+
+  firm safe-transmittance
+    clamp-matter-float
+      bind value, canopy-transmittance
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-canopy-temperature
+    clamp-matter-float
+      bind value, canopy-temperature-kelvin
+      bind minimum-value, 200.0
+      bind maximum-value, 340.0
+
+  firm safe-step, sanitize-non-negative-matter(time-step-seconds)
+  firm safe-shortwave, sanitize-non-negative-matter(shortwave-down-watts-per-square-meter)
+  firm safe-longwave-sky, sanitize-non-negative-matter(longwave-sky-watts-per-square-meter)
+
+  flex safe-turbulent, turbulent-flux-watts-per-square-meter
+
+  case not(is-finite(safe-turbulent))
+    save safe-turbulent, 0.0
+
+  # Campfire radiative heat flux `sigma * T^4 * area / (4 * pi * r^2)`
+  # clamped so flux never exceeds blackbody surface emission `sigma * T^4`.
+  firm safe-fire-temperature
+    clamp-matter-float
+      bind value, campfire-temperature-kelvin
+      bind minimum-value, 0.0
+      bind maximum-value, 2200.0
+
+  firm safe-fire-area, sanitize-non-negative-matter(campfire-radiating-area-square-meters)
+  firm safe-fire-distance
+    clamp-matter-float
+      bind value, campfire-distance-meters
+      bind minimum-value, 0.1
+      bind maximum-value, 100000.0
+
+  firm fire-temperature-fourth
+    multiply
+      multiply(safe-fire-temperature, safe-fire-temperature)
+      multiply(safe-fire-temperature, safe-fire-temperature)
+
+  firm fire-surface-flux, multiply(stefan-boltzmann-constant, fire-temperature-fourth)
+  firm spherical-shell-area
+    multiply(multiply(4.0, pi()), multiply(safe-fire-distance, safe-fire-distance))
+
+  firm campfire-flux
+    clamp-matter-float
+      bind value, divide(multiply(fire-surface-flux, safe-fire-area), spherical-shell-area)
+      bind minimum-value, 0.0
+      bind maximum-value, fire-surface-flux
+
+  # Two-stream canopy-coupled shortwave and longwave surface balance.
+  firm absorbed-shortwave
+    multiply(multiply(subtract(1.0, safe-albedo), safe-transmittance), safe-shortwave)
+
+  firm canopy-temperature-fourth
+    multiply
+      multiply(safe-canopy-temperature, safe-canopy-temperature)
+      multiply(safe-canopy-temperature, safe-canopy-temperature)
+
+  firm incoming-longwave
+    add
+      multiply(safe-transmittance, safe-longwave-sky)
+      multiply(subtract(1.0, safe-transmittance), multiply(stefan-boltzmann-constant, canopy-temperature-fourth))
+
+  firm snow-temperature-fourth
+    multiply
+      multiply(safe-temperature, safe-temperature)
+      multiply(safe-temperature, safe-temperature)
+
+  firm outgoing-longwave
+    multiply(multiply(snow-thermal-emissivity, stefan-boltzmann-constant), snow-temperature-fourth)
+
+  firm net-flux
+    add
+      add(subtract(add(absorbed-shortwave, incoming-longwave), outgoing-longwave), campfire-flux)
+      safe-turbulent
+
+  firm energy-input-joules, multiply(net-flux, safe-step)
+
+  flex next-snow, initial-snow
+  flex next-liquid, initial-liquid
+  flex next-temperature, safe-temperature
+  flex runoff, 0.0
+
+  case and(is-above(energy-input-joules, 0.0), is-above(next-snow, 0.0))
+    firm heat-capacity, multiply(next-snow, specific-heat-ice-joules-per-kilogram-kelvin)
+    firm cold-content, multiply(heat-capacity, subtract(water-freezing-kelvin, next-temperature))
+
+    case is-maximum(energy-input-joules, cold-content)
+      save next-temperature, add(next-temperature, divide(energy-input-joules, heat-capacity))
+
+    case is-above(energy-input-joules, cold-content)
+      save next-temperature, water-freezing-kelvin
+      firm melt-energy, subtract(energy-input-joules, cold-content)
+      firm potential-melt, divide(melt-energy, latent-heat-fusion-ice-joules-per-kilogram)
+
+      flex melted-mass, potential-melt
+
+      case is-above(melted-mass, next-snow)
+        save melted-mass, next-snow
+
+      save next-snow, subtract(next-snow, melted-mass)
+      save next-liquid, add(next-liquid, melted-mass)
+
+  case is-below(energy-input-joules, 0.0)
+    firm cooling-energy, subtract(0.0, energy-input-joules)
+    firm refreeze-capacity, multiply(next-liquid, latent-heat-fusion-ice-joules-per-kilogram)
+
+    case is-maximum(cooling-energy, refreeze-capacity)
+      firm refrozen-mass, divide(cooling-energy, latent-heat-fusion-ice-joules-per-kilogram)
+      save next-liquid, subtract(next-liquid, refrozen-mass)
+      save next-snow, add(next-snow, refrozen-mass)
+      save next-temperature, water-freezing-kelvin
+
+    case is-above(cooling-energy, refreeze-capacity)
+      save next-snow, add(next-snow, next-liquid)
+      save next-liquid, 0.0
+      firm remaining-cooling, subtract(cooling-energy, refreeze-capacity)
+
+      case is-above(next-snow, 0.0)
+        firm post-heat-capacity, multiply(next-snow, specific-heat-ice-joules-per-kilogram-kelvin)
+        firm cooled-temperature, subtract(next-temperature, divide(remaining-cooling, post-heat-capacity))
+        save next-temperature
+          clamp-matter-float
+            bind value, cooled-temperature
+            bind minimum-value, minimum-snow-temperature-kelvin
+            bind maximum-value, water-freezing-kelvin
+
+  # Overburden and thermal metamorphism snowpack compaction (`FSM2`).
+  flex next-density, safe-density
+
+  case and(is-above(next-snow, 0.0), is-above(safe-step, 0.0))
+    firm overburden-stress, multiply(multiply(0.5, next-snow), standard-gravity-meters-per-second-squared)
+    firm temperature-below-freezing, subtract(water-freezing-kelvin, next-temperature)
+    firm viscosity-exponent, add(multiply(0.08, temperature-below-freezing), multiply(0.023, safe-density))
+    firm snow-viscosity, multiply(3700000.0, exponent(viscosity-exponent))
+    firm compaction-rate, divide(overburden-stress, snow-viscosity)
+    firm updated-density, multiply(safe-density, add(1.0, multiply(compaction-rate, safe-step)))
+
+    save next-density
+      clamp-matter-float
+        bind value, updated-density
+        bind minimum-value, minimum-snow-density
+        bind maximum-value, maximum-ice-density
+
+  # Irreducible liquid water holding capacity; excess drains as runoff.
+  firm pore-ratio, subtract(divide(maximum-ice-density, next-density), 1.0)
+  firm water-capacity, multiply(multiply(0.03, next-snow), pore-ratio)
+
+  case is-above(next-liquid, water-capacity)
+    save runoff, subtract(next-liquid, water-capacity)
+    save next-liquid, water-capacity
+
+  firm next-depth, divide(next-snow, next-density)
+  firm final-total-mass, add(add(next-snow, next-liquid), runoff)
+  firm mass-conservation-residual, absolute(subtract(final-total-mass, initial-total-mass))
+
+  back
+    make fsm2-snowpack-state
+      bind snow-mass-kilograms-per-square-meter, next-snow
+      bind liquid-water-kilograms-per-square-meter, next-liquid
+      bind snow-temperature-kelvin, next-temperature
+      bind snow-density-kilograms-per-cubic-meter, next-density
+      bind snow-depth-meters, next-depth
+      bind meltwater-runoff-kilograms-per-square-meter, runoff
+      bind campfire-radiative-flux-watts-per-square-meter, campfire-flux
+      bind net-surface-energy-flux-watts-per-square-meter, net-flux
+      bind mass-conservation-residual
+
+# Evaluate porous capillary wetting and optical darkening (`OpenPNM` /
+# `porespy` MIT): Lucas-Washburn imbibition depth
+# `sqrt(gamma * r * cos(theta) * t / (2 * mu))`, Purcell capillary
+# entry pressure `2 * gamma * cos(theta) / r`, and wet diffuse albedo
+# darkening + surface roughness reduction for bark, rock, and soil.
+task evaluate-porous-moisture-optics
+  take pore-radius-meters, like float
+  take contact-angle-radians, like float
+  take wetting-time-seconds, like float
+  take optical-skin-depth-meters, like float
+  take dry-albedo-red, like float
+  take dry-albedo-green, like float
+  take dry-albedo-blue, like float
+  take dry-roughness, like float
+  take dry-specular-f0, like float
+  like porous-moisture-optics-result
+
+  firm safe-radius
+    clamp-matter-float
+      bind value, pore-radius-meters
+      bind minimum-value, 0.00000001
+      bind maximum-value, 0.01
+
+  firm safe-angle
+    clamp-matter-float
+      bind value, contact-angle-radians
+      bind minimum-value, 0.0
+      bind maximum-value, pi()
+
+  firm safe-time, sanitize-non-negative-matter(wetting-time-seconds)
+
+  firm safe-skin-depth
+    clamp-matter-float
+      bind value, optical-skin-depth-meters
+      bind minimum-value, 0.00001
+      bind maximum-value, 1.0
+
+  firm safe-roughness
+    clamp-matter-float
+      bind value, dry-roughness
+      bind minimum-value, 0.04
+      bind maximum-value, 1.0
+
+  firm safe-f0
+    clamp-matter-float
+      bind value, dry-specular-f0
+      bind minimum-value, 0.01
+      bind maximum-value, 0.25
+
+  firm cos-theta, cosine(safe-angle)
+
+  firm capillary-entry-pressure-pascals
+    divide(multiply(multiply(2.0, water-surface-tension-newtons-per-meter), cos-theta), safe-radius)
+
+  flex imbibition-depth-meters, 0.0
+
+  case and(is-above(cos-theta, 0.0), is-above(safe-time, 0.0))
+    firm numerator
+      multiply
+        multiply(water-surface-tension-newtons-per-meter, safe-radius)
+        multiply(cos-theta, safe-time)
+    firm denominator, multiply(2.0, water-dynamic-viscosity-pascal-seconds)
+    save imbibition-depth-meters, square-root(divide(numerator, denominator))
+
+  firm raw-saturation, subtract(1.0, exponent(subtract(0.0, divide(imbibition-depth-meters, safe-skin-depth))))
+  firm effective-saturation
+    clamp-matter-float
+      bind value, raw-saturation
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm wet-albedo-red
+    darken-wet-channel
+      bind dry-albedo, dry-albedo-red
+      bind saturation, effective-saturation
+  firm wet-albedo-green
+    darken-wet-channel
+      bind dry-albedo, dry-albedo-green
+      bind saturation, effective-saturation
+  firm wet-albedo-blue
+    darken-wet-channel
+      bind dry-albedo, dry-albedo-blue
+      bind saturation, effective-saturation
+
+  firm target-wet-roughness
+    clamp-matter-float
+      bind value, multiply(safe-roughness, 0.35)
+      bind minimum-value, 0.06
+      bind maximum-value, safe-roughness
+
+  firm wet-roughness
+    add
+      multiply(safe-roughness, subtract(1.0, effective-saturation))
+      multiply(target-wet-roughness, effective-saturation)
+
+  firm wet-specular-f0
+    add
+      multiply(safe-f0, subtract(1.0, effective-saturation))
+      multiply(water-fresnel-f0, effective-saturation)
+
+  back
+    make porous-moisture-optics-result
+      bind capillary-entry-pressure-pascals
+      bind imbibition-depth-meters
+      bind effective-saturation
+      bind wet-albedo-red
+      bind wet-albedo-green
+      bind wet-albedo-blue
+      bind wet-roughness
+      bind wet-specular-f0
+
+# Evaluate volume-conserving MPM Drucker-Prager snow/mud footprint
+# compaction (`cb-geo/mpm` MIT): checks plastic yield under boot load,
+# splits displaced footprint volume cleanly into pore-collapse density
+# hardening plus lateral rim berm uplift, and computes hardened cohesion.
+task evaluate-mpm-drucker-prager-compaction
+  take boot-pressure-pascals, like float
+  take boot-area-square-meters, like float
+  take rim-berm-area-square-meters, like float
+  take layer-thickness-meters, like float
+  take initial-density-kilograms-per-cubic-meter, like float
+  take maximum-density-kilograms-per-cubic-meter, like float
+  take cohesion-pascals, like float
+  take friction-angle-radians, like float
+  take young-modulus-pascals, like float
+  take hardening-coefficient, like float
+  like mpm-footprint-compaction-result
+
+  firm safe-pressure, sanitize-non-negative-matter(boot-pressure-pascals)
+
+  firm safe-boot-area
+    clamp-matter-float
+      bind value, boot-area-square-meters
+      bind minimum-value, 0.001
+      bind maximum-value, 10.0
+
+  firm safe-berm-area
+    clamp-matter-float
+      bind value, rim-berm-area-square-meters
+      bind minimum-value, 0.001
+      bind maximum-value, 20.0
+
+  firm safe-thickness
+    clamp-matter-float
+      bind value, layer-thickness-meters
+      bind minimum-value, 0.005
+      bind maximum-value, 10.0
+
+  firm safe-initial-density
+    clamp-matter-float
+      bind value, initial-density-kilograms-per-cubic-meter
+      bind minimum-value, 50.0
+      bind maximum-value, 2600.0
+
+  firm safe-maximum-density
+    clamp-matter-float
+      bind value, maximum-density-kilograms-per-cubic-meter
+      bind minimum-value, safe-initial-density
+      bind maximum-value, 2800.0
+
+  firm safe-cohesion
+    clamp-matter-float
+      bind value, cohesion-pascals
+      bind minimum-value, 10.0
+      bind maximum-value, 5000000.0
+
+  firm safe-friction
+    clamp-matter-float
+      bind value, friction-angle-radians
+      bind minimum-value, 0.0
+      bind maximum-value, 1.2
+
+  firm safe-modulus
+    clamp-matter-float
+      bind value, young-modulus-pascals
+      bind minimum-value, 1000.0
+      bind maximum-value, 10000000000.0
+
+  firm safe-hardening
+    clamp-matter-float
+      bind value, hardening-coefficient
+      bind minimum-value, 0.0
+      bind maximum-value, 25.0
+
+  # Drucker-Prager yield envelope parameters.
+  firm sin-phi, sine(safe-friction)
+  firm cos-phi, cosine(safe-friction)
+  firm sqrt-three, square-root(3.0)
+  firm dp-denominator, multiply(sqrt-three, subtract(3.0, sin-phi))
+  firm alpha-dp, divide(multiply(6.0, sin-phi), dp-denominator)
+  firm k-dp, divide(multiply(multiply(6.0, safe-cohesion), cos-phi), dp-denominator)
+
+  # Uniaxial boot stress decomposition into mean stress `p` and deviatoric `q`.
+  firm mean-stress, divide(safe-pressure, 3.0)
+  firm deviatoric-stress, safe-pressure
+  firm yield-threshold, add(k-dp, multiply(alpha-dp, mean-stress))
+  firm yield-ratio, divide(deviatoric-stress, yield-threshold)
+
+  flex sinkage-depth-meters, 0.0
+  flex plastic-volumetric-strain, 0.0
+  flex rim-berm-height-meters, 0.0
+  flex hardened-density, safe-initial-density
+  flex hardened-cohesion, safe-cohesion
+  flex conserved-volume-ratio, 1.0
+
+  case is-above(deviatoric-stress, yield-threshold)
+    firm excess-stress, subtract(deviatoric-stress, yield-threshold)
+    firm elastic-strain, divide(yield-threshold, safe-modulus)
+    firm plastic-multiplier, divide(excess-stress, add(safe-modulus, multiply(safe-cohesion, add(1.0, safe-hardening))))
+    firm total-axial-strain
+      clamp-matter-float
+        bind value, add(elastic-strain, plastic-multiplier)
+        bind minimum-value, 0.0
+        bind maximum-value, 0.85
+
+    save sinkage-depth-meters, multiply(safe-thickness, total-axial-strain)
+
+    # Pore-collapse volumetric strain limited by remaining void space.
+    firm maximum-pore-strain, subtract(1.0, divide(safe-initial-density, safe-maximum-density))
+    save plastic-volumetric-strain
+      clamp-matter-float
+        bind value, multiply(plastic-multiplier, 0.65)
+        bind minimum-value, 0.0
+        bind maximum-value, maximum-pore-strain
+
+    save hardened-density
+      clamp-matter-float
+        bind value, divide(safe-initial-density, subtract(1.0, plastic-volumetric-strain))
+        bind minimum-value, safe-initial-density
+        bind maximum-value, safe-maximum-density
+
+    save hardened-cohesion
+      multiply(safe-cohesion, exponent(multiply(safe-hardening, plastic-volumetric-strain)))
+
+    # Strict volume balance: displaced volume = compacted void + lateral berm.
+    firm displaced-volume, multiply(safe-boot-area, sinkage-depth-meters)
+    firm compacted-fraction, subtract(1.0, divide(safe-initial-density, hardened-density))
+    firm compacted-volume, multiply(displaced-volume, compacted-fraction)
+    firm berm-volume, subtract(displaced-volume, compacted-volume)
+    save rim-berm-height-meters, divide(berm-volume, safe-berm-area)
+
+    case is-above(displaced-volume, 0.0)
+      save conserved-volume-ratio, divide(add(compacted-volume, multiply(rim-berm-height-meters, safe-berm-area)), displaced-volume)
+
+  back
+    make mpm-footprint-compaction-result
+      bind sinkage-depth-meters
+      bind plastic-volumetric-strain
+      bind rim-berm-height-meters
+      bind hardened-density-kilograms-per-cubic-meter, hardened-density
+      bind hardened-cohesion-pascals, hardened-cohesion
+      bind yield-ratio
+      bind conserved-volume-ratio
+
+# Evaluate multiscale microstructure homogenization (`GooseFFT` MIT)
+# and SPD log-RBF-exp surrogate interpolation (`libROM` Apache-2.0):
+# computes exact Voigt, Reuss, and 3D Hashin-Shtrikman bounds,
+# runs a bounded 8-iteration Lippmann-Schwinger / Galerkin polarization
+# fixed-point solver, and interpolates two SPD tensor moduli on the
+# Riemannian log-Euclidean manifold (`exp(sum w_i log(E_i))`).
+task evaluate-galerkin-homogenized-stiffness
+  take phase-one-modulus-pascals, like float
+  take phase-two-modulus-pascals, like float
+  take phase-one-volume-fraction, like float
+  take surrogate-reference-modulus-a, like float
+  take surrogate-reference-modulus-b, like float
+  take query-distance-a, like float
+  take query-distance-b, like float
+  take rbf-length-scale, like float
+  like homogenized-stiffness-result
+
+  firm safe-modulus-one
+    clamp-matter-float
+      bind value, phase-one-modulus-pascals
+      bind minimum-value, 1.0
+      bind maximum-value, 1000000000000.0
+
+  firm safe-modulus-two
+    clamp-matter-float
+      bind value, phase-two-modulus-pascals
+      bind minimum-value, 1.0
+      bind maximum-value, 1000000000000.0
+
+  firm safe-fraction-one
+    clamp-matter-float
+      bind value, phase-one-volume-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-fraction-two, subtract(1.0, safe-fraction-one)
+
+  # Order phases so Hashin-Shtrikman lower/upper bounds are exact.
+  flex low-modulus, safe-modulus-one
+  flex high-modulus, safe-modulus-two
+  flex low-fraction, safe-fraction-one
+  flex high-fraction, safe-fraction-two
+
+  case is-above(safe-modulus-one, safe-modulus-two)
+    save low-modulus, safe-modulus-two
+    save high-modulus, safe-modulus-one
+    save low-fraction, safe-fraction-two
+    save high-fraction, safe-fraction-one
+
+  firm voigt-upper-bound-pascals, add(multiply(safe-fraction-one, safe-modulus-one), multiply(safe-fraction-two, safe-modulus-two))
+  firm reuss-lower-bound-pascals, divide(1.0, add(divide(safe-fraction-one, safe-modulus-one), divide(safe-fraction-two, safe-modulus-two)))
+
+  flex hashin-shtrikman-lower-pascals, low-modulus
+  flex hashin-shtrikman-upper-pascals, high-modulus
+
+  firm contrast, subtract(high-modulus, low-modulus)
+
+  case is-above(contrast, 0.000001)
+    firm lower-denominator, add(divide(1.0, contrast), divide(low-fraction, multiply(3.0, low-modulus)))
+    firm upper-denominator, subtract(divide(high-fraction, multiply(3.0, high-modulus)), divide(1.0, contrast))
+
+    save hashin-shtrikman-lower-pascals, add(low-modulus, divide(high-fraction, lower-denominator))
+    save hashin-shtrikman-upper-pascals, add(high-modulus, divide(low-fraction, upper-denominator))
+
+  case is-maximum(contrast, 0.000001)
+    save hashin-shtrikman-lower-pascals, voigt-upper-bound-pascals
+    save hashin-shtrikman-upper-pascals, voigt-upper-bound-pascals
+
+  # Bounded 8-iteration Lippmann-Schwinger / Galerkin self-consistent
+  # contrast step (strict O(1) cost, guaranteed inside HS bounds).
+  flex effective-modulus, multiply(0.5, add(hashin-shtrikman-lower-pascals, hashin-shtrikman-upper-pascals))
+  flex galerkin-residual, 0.0
+  flex iteration-index, 0
+
+  walk case, is-below(iteration-index, 8)
+    firm weight-low, divide(low-fraction, add(low-modulus, multiply(2.0, effective-modulus)))
+    firm weight-high, divide(high-fraction, add(high-modulus, multiply(2.0, effective-modulus)))
+    firm numerator
+      add(multiply(weight-low, low-modulus), multiply(weight-high, high-modulus))
+    firm denominator, add(weight-low, weight-high)
+
+    firm next-modulus
+      clamp-matter-float
+        bind value, divide(numerator, denominator)
+        bind minimum-value, hashin-shtrikman-lower-pascals
+        bind maximum-value, hashin-shtrikman-upper-pascals
+
+    save galerkin-residual, divide(absolute(subtract(next-modulus, effective-modulus)), add(effective-modulus, 1.0))
+    save effective-modulus, next-modulus
+    save iteration-index, add(iteration-index, 1)
+
+  # Positive-definite SPD Log-Euclidean RBF-exp surrogate (`libROM`).
+  firm safe-reference-a
+    clamp-matter-float
+      bind value, surrogate-reference-modulus-a
+      bind minimum-value, 1.0
+      bind maximum-value, 1000000000000.0
+
+  firm safe-reference-b
+    clamp-matter-float
+      bind value, surrogate-reference-modulus-b
+      bind minimum-value, 1.0
+      bind maximum-value, 1000000000000.0
+
+  firm safe-scale
+    clamp-matter-float
+      bind value, rbf-length-scale
+      bind minimum-value, 0.001
+      bind maximum-value, 1000000.0
+
+  firm safe-distance-a, sanitize-non-negative-matter(query-distance-a)
+  firm safe-distance-b, sanitize-non-negative-matter(query-distance-b)
+
+  firm rbf-a, exponent(subtract(0.0, divide(multiply(safe-distance-a, safe-distance-a), multiply(2.0, multiply(safe-scale, safe-scale)))))
+  firm rbf-b, exponent(subtract(0.0, divide(multiply(safe-distance-b, safe-distance-b), multiply(2.0, multiply(safe-scale, safe-scale)))))
+  firm rbf-sum, add(rbf-a, rbf-b)
+
+  flex weight-a, 0.5
+  flex weight-b, 0.5
+
+  case is-above(rbf-sum, 0.000000000001)
+    save weight-a, divide(rbf-a, rbf-sum)
+    save weight-b, divide(rbf-b, rbf-sum)
+
+  firm log-interpolated
+    add(multiply(weight-a, natural-logarithm(safe-reference-a)), multiply(weight-b, natural-logarithm(safe-reference-b)))
+  firm log-spd-surrogate-modulus-pascals, exponent(log-interpolated)
+
+  firm tolerance, multiply(voigt-upper-bound-pascals, 0.000001)
+  firm bounds-satisfied
+    and
+      is-minimum(add(hashin-shtrikman-lower-pascals, tolerance), reuss-lower-bound-pascals)
+      is-minimum(add(effective-modulus, tolerance), hashin-shtrikman-lower-pascals)
+      is-maximum(subtract(effective-modulus, tolerance), hashin-shtrikman-upper-pascals)
+      is-maximum(subtract(hashin-shtrikman-upper-pascals, tolerance), voigt-upper-bound-pascals)
+      is-above(log-spd-surrogate-modulus-pascals, 0.0)
+
+  back
+    make homogenized-stiffness-result
+      bind voigt-upper-bound-pascals
+      bind reuss-lower-bound-pascals
+      bind hashin-shtrikman-lower-pascals
+      bind hashin-shtrikman-upper-pascals
+      bind galerkin-effective-modulus-pascals, effective-modulus
+      bind log-spd-surrogate-modulus-pascals
+      bind bounds-satisfied
+      bind galerkin-residual
+
+# Step a coupled fast/slow two-rate conservative exchange system using
+# multirate MRI-GARK substepping (`sundials` BSD-3) combined with the
+# exact Ketcheson Relaxation Runge-Kutta parameter `gamma`.
+# Conserves the coupled energy invariant
+# `E(u, v) = 0.5 * (c_fast * u^2 + c_slow * v^2)` to floating-point
+# precision across arbitrary fast/slow stiffness ratios.
+task step-relaxation-rk-conservative
+  take fast-state, like float
+  take slow-state, like float
+  take fast-capacity, like float
+  take slow-capacity, like float
+  take coupling-rate, like float
+  take macro-time-step-seconds, like float
+  take fast-substep-count, like number
+  like relaxation-rk-step-result
+
+  flex safe-fast, fast-state
+
+  case not(is-finite(safe-fast))
+    save safe-fast, 0.0
+
+  flex safe-slow, slow-state
+
+  case not(is-finite(safe-slow))
+    save safe-slow, 0.0
+
+  firm safe-fast-capacity
+    clamp-matter-float
+      bind value, fast-capacity
+      bind minimum-value, 0.0001
+      bind maximum-value, 1000000000.0
+
+  firm safe-slow-capacity
+    clamp-matter-float
+      bind value, slow-capacity
+      bind minimum-value, 0.0001
+      bind maximum-value, 1000000000.0
+
+  firm safe-coupling
+    clamp-matter-float
+      bind value, coupling-rate
+      bind minimum-value, 0.0
+      bind maximum-value, 100000.0
+
+  firm safe-step
+    clamp-matter-float
+      bind value, macro-time-step-seconds
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  flex substeps, fast-substep-count
+
+  case is-below(substeps, 1)
+    save substeps, 1
+  case is-above(substeps, 64)
+    save substeps, 64
+
+  firm initial-energy
+    multiply
+      0.5
+      add
+        multiply(safe-fast-capacity, multiply(safe-fast, safe-fast))
+        multiply(safe-slow-capacity, multiply(safe-slow, safe-slow))
+
+  firm sub-step, divide(safe-step, to-decimal(substeps))
+
+  flex work-fast, safe-fast
+  flex work-slow, safe-slow
+  flex substep-index, 0
+
+  # Multirate explicit midpoint substeps accumulating the tentative macro increment.
+  walk case, is-below(substep-index, substeps)
+    firm stage-one-fast, subtract(0.0, divide(multiply(safe-coupling, work-slow), safe-fast-capacity))
+    firm stage-one-slow, divide(multiply(safe-coupling, work-fast), safe-slow-capacity)
+
+    firm midpoint-fast, add(work-fast, multiply(multiply(0.5, sub-step), stage-one-fast))
+    firm midpoint-slow, add(work-slow, multiply(multiply(0.5, sub-step), stage-one-slow))
+
+    firm stage-two-fast, subtract(0.0, divide(multiply(safe-coupling, midpoint-slow), safe-fast-capacity))
+    firm stage-two-slow, divide(multiply(safe-coupling, midpoint-fast), safe-slow-capacity)
+
+    save work-fast, add(work-fast, multiply(sub-step, stage-two-fast))
+    save work-slow, add(work-slow, multiply(sub-step, stage-two-slow))
+    save substep-index, add(substep-index, 1)
+
+  firm delta-fast, subtract(work-fast, safe-fast)
+  firm delta-slow, subtract(work-slow, safe-slow)
+
+  # Exact Ketcheson Relaxation RK parameter solving `E(y + gamma * dy) = E(y)`:
+  # `gamma = -2 * <y, dy>_C / <dy, dy>_C`.
+  firm inner-state-delta
+    add
+      multiply(safe-fast-capacity, multiply(safe-fast, delta-fast))
+      multiply(safe-slow-capacity, multiply(safe-slow, delta-slow))
+
+  firm inner-delta-delta
+    add
+      multiply(safe-fast-capacity, multiply(delta-fast, delta-fast))
+      multiply(safe-slow-capacity, multiply(delta-slow, delta-slow))
+
+  flex relaxation-gamma, 1.0
+
+  case is-above(inner-delta-delta, 0.000000000000000001)
+    firm exact-gamma, divide(multiply(-2.0, inner-state-delta), inner-delta-delta)
+
+    case and(is-finite(exact-gamma), is-above(exact-gamma, 0.0))
+      save relaxation-gamma, exact-gamma
+
+  firm fast-state-next, add(safe-fast, multiply(relaxation-gamma, delta-fast))
+  firm slow-state-next, add(safe-slow, multiply(relaxation-gamma, delta-slow))
+  firm effective-time-step-seconds, multiply(relaxation-gamma, safe-step)
+
+  firm final-energy
+    multiply
+      0.5
+      add
+        multiply(safe-fast-capacity, multiply(fast-state-next, fast-state-next))
+        multiply(safe-slow-capacity, multiply(slow-state-next, slow-state-next))
+
+  firm energy-drift, absolute(subtract(final-energy, initial-energy))
+
+  back
+    make relaxation-rk-step-result
+      bind fast-state-next
+      bind slow-state-next
+      bind relaxation-gamma
+      bind effective-time-step-seconds
+      bind initial-energy
+      bind final-energy
+      bind energy-drift
+      bind substeps-executed, substeps

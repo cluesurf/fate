@@ -1,0 +1,1172 @@
+# Pure-Fate live Metal-3 / WebGPU hardware ray-query (`wgpu_ray_query`) and
+# 2-bounce hardware path-tracing verification driver over the single bottom-leaf
+# `gpu-leaf`, `host-leaf`, and `asset-leaf` FFI wrappers. Replaces the hardware
+# ray-query dispatch, readback, oracle parity, and PNG export logic in
+# `deck/graphics/code/native/rust/src/metal_rt.rs`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find pi
+  find round-down
+  find square-root
+  find tangent
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find ends-with
+
+load @fate/graphics/render/asset-leaf
+  find asset-save-png-rgba8
+
+load @fate/graphics/render/gpu-leaf
+  find gpu-begin-encoder
+  find gpu-build-rt-as
+  find gpu-create-bgl
+  find gpu-create-bind-group
+  find gpu-create-buffer
+  find gpu-create-compute-pipeline
+  find gpu-create-shader
+  find gpu-destroy-handle
+  find gpu-device-has-ray-query
+  find gpu-embedded-wgsl
+  find gpu-pop-error-scope
+  find gpu-push-error-scope
+  find gpu-readback-buffer-f32
+  find gpu-run-compute-pass
+  find gpu-submit-encoder
+  find gpu-write-buffer-f32
+  find gpu-write-buffer-mixed
+  find gpu-write-buffer-u32
+  find push-bg-buffer
+  find push-bg-tlas
+  find push-bgl-storage
+  find push-bgl-tlas
+  find push-bgl-uniform
+  find push-compute-bind-group
+  find push-compute-dispatch
+  find push-compute-pipeline
+  find stage-compute
+
+load @fate/graphics/render/host-leaf
+  find host-mkdir-all
+  find host-now-milliseconds
+  find host-print-line
+  find host-write-text
+
+load @fate/graphics/render/pathtrace-driver
+  find compute-physical-camera-basis
+
+load @fate/graphics/render/reference-lab-host
+  find build-packed-lab-scene-host
+
+load @fate/graphics/render/world-bvh-oracle
+  find intersect-ray-triangle-mt, name oracle-ray-triangle
+
+# Summary returned by live Metal-3 hardware ray-query + path-trace verification.
+form metal-rt-verification-result
+  link supported, like boolean
+  link passed, like boolean
+  link tlas-build-ms, like float
+  link trace-ms, like float
+  link pathtrace-ms, like float
+  link matched-rays, like number
+  link total-rays, like number
+  link error-message, like text
+
+task clamp-unit-to-byte, mark private
+  take value, like float
+  like number
+
+  flex clamped, value
+
+  case is-below(clamped, 0.0)
+    save clamped, 0.0
+
+  case is-above(clamped, 1.0)
+    save clamped, 1.0
+
+  firm scaled, to-number(round-down(multiply(clamped, 255.0)))
+
+  case is-below(scaled, 0)
+    back 0
+
+  case is-above(scaled, 255)
+    back 255
+
+  back scaled
+
+task join-output-path, mark private
+  take directory-path, like text
+  take file-name, like text
+  like text
+
+  case is-same(directory-path.length, 0)
+    back file-name
+
+  case ends-with(directory-path, '/')
+    back '{directory-path}{file-name}'
+
+  back '{directory-path}/{file-name}'
+
+task make-error-result, mark private
+  take supported, like boolean
+  take tlas-build-ms, like float
+  take trace-ms, like float
+  take pathtrace-ms, like float
+  take matched-rays, like number
+  take total-rays, like number
+  take error-message, like text
+  like metal-rt-verification-result
+
+  back
+    make metal-rt-verification-result
+      bind supported, supported
+      bind passed, false
+      bind tlas-build-ms, tlas-build-ms
+      bind trace-ms, trace-ms
+      bind pathtrace-ms, pathtrace-ms
+      bind matched-rays, matched-rays
+      bind total-rays, total-rays
+      bind error-message, error-message
+
+task cpu-oracle-hit-distance, mark private
+  take tri-positions, like list float
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  like float
+
+  firm triangle-count, divide(tri-positions.length, 9)
+  flex best-distance, 10000.0
+  flex found-hit, false
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm base, multiply(triangle-index, 9)
+    firm hit-record
+      oracle-ray-triangle
+        bind ray-origin-x, ray-origin-x
+        bind ray-origin-y, ray-origin-y
+        bind ray-origin-z, ray-origin-z
+        bind ray-direction-x, ray-direction-x
+        bind ray-direction-y, ray-direction-y
+        bind ray-direction-z, ray-direction-z
+        bind vertex-0-x, tri-positions.get(base)
+        bind vertex-0-y, tri-positions.get(add(base, 1))
+        bind vertex-0-z, tri-positions.get(add(base, 2))
+        bind vertex-1-x, tri-positions.get(add(base, 3))
+        bind vertex-1-y, tri-positions.get(add(base, 4))
+        bind vertex-1-z, tri-positions.get(add(base, 5))
+        bind vertex-2-x, tri-positions.get(add(base, 6))
+        bind vertex-2-y, tri-positions.get(add(base, 7))
+        bind vertex-2-z, tri-positions.get(add(base, 8))
+        bind minimum-distance, 0.001
+        bind maximum-distance, best-distance
+
+    case and(hit-record.hit, is-below(hit-record.distance, best-distance))
+      save best-distance, hit-record.distance
+      save found-hit, true
+
+    save triangle-index, add(triangle-index, 1)
+
+  case found-hit
+    back best-distance
+
+  back -1.0
+
+task build-triangle-word-kinds, mark private
+  take triangle-count, like number
+  like list number
+
+  flex kinds, like list number
+    make list
+
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    # v0.xyz (f32 x 3) + material_index (u32)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(1)
+    # v1.xyz (f32 x 3) + object_id (u32)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(1)
+    # v2.xyz + area (f32 x 4)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    # n0.xyz + u0 (f32 x 4)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    # n1.xyz + v0_uv (f32 x 4)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    # n2.xyz (f32 x 3) + flags (u32)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(0)
+    kinds.push(1)
+    save triangle-index, add(triangle-index, 1)
+
+  back kinds
+
+task encode-hits-png-bytes, mark private
+  take hits, like list float
+  take ray-count, like number
+  like list number
+
+  flex rgba-bytes, like list number
+    make list
+
+  flex ray-index, 0
+
+  walk case, is-below(ray-index, ray-count)
+    firm base, multiply(ray-index, 4)
+    firm hit-distance, hits.get(base)
+
+    fork
+      case is-above(hit-distance, 0.0)
+        firm bary-u, hits.get(add(base, 1))
+        firm bary-v, hits.get(add(base, 2))
+        firm depth-shade
+          divide(1.0, add(1.0, multiply(hit-distance, 0.25)))
+
+        rgba-bytes.push(clamp-unit-to-byte(bary-u))
+        rgba-bytes.push(clamp-unit-to-byte(bary-v))
+        rgba-bytes.push(clamp-unit-to-byte(depth-shade))
+        rgba-bytes.push(255)
+      miss
+        rgba-bytes.push(12)
+        rgba-bytes.push(16)
+        rgba-bytes.push(24)
+        rgba-bytes.push(255)
+
+    save ray-index, add(ray-index, 1)
+
+  back rgba-bytes
+
+task encode-radiance-png-bytes, mark private
+  take radiance, like list float
+  take ray-count, like number
+  like list number
+
+  flex rgba-bytes, like list number
+    make list
+
+  flex ray-index, 0
+
+  walk case, is-below(ray-index, ray-count)
+    firm base, multiply(ray-index, 4)
+
+    rgba-bytes.push(clamp-unit-to-byte(radiance.get(base)))
+    rgba-bytes.push(clamp-unit-to-byte(radiance.get(add(base, 1))))
+    rgba-bytes.push(clamp-unit-to-byte(radiance.get(add(base, 2))))
+    rgba-bytes.push(255)
+    save ray-index, add(ray-index, 1)
+
+  back rgba-bytes
+
+task count-oracle-parity-matches, mark private
+  take hits, like list float
+  take tri-positions, like list float
+  take width, like number
+  take height, like number
+  take cam-origin-x, like float
+  take cam-origin-y, like float
+  take cam-origin-z, like float
+  take cam-fwd-x, like float
+  take cam-fwd-y, like float
+  take cam-fwd-z, like float
+  take cam-right-x, like float
+  take cam-right-y, like float
+  take cam-right-z, like float
+  take cam-up-x, like float
+  take cam-up-y, like float
+  take cam-up-z, like float
+  take aspect, like float
+  take tan-half-fov, like float
+  like number
+
+  firm width-float, to-decimal(width)
+  firm height-float, to-decimal(height)
+  flex matched, 0
+  flex grid-y, 0
+
+  walk case, is-below(grid-y, 8)
+    flex grid-x, 0
+
+    walk case, is-below(grid-x, 8)
+      flex pixel-x
+        divide(multiply(add(multiply(grid-x, 2), 1), width), 16)
+
+      case is-minimum(pixel-x, width)
+        save pixel-x, subtract(width, 1)
+
+      flex pixel-y
+        divide(multiply(add(multiply(grid-y, 2), 1), height), 16)
+
+      case is-minimum(pixel-y, height)
+        save pixel-y, subtract(height, 1)
+
+      firm pixel-index, add(multiply(pixel-y, width), pixel-x)
+      firm gpu-distance, hits.get(multiply(pixel-index, 4))
+
+      firm ndc-x
+        subtract
+          multiply(divide(add(to-decimal(pixel-x), 0.5), width-float), 2.0)
+          1.0
+
+      firm ndc-y
+        subtract
+          1.0
+          multiply(divide(add(to-decimal(pixel-y), 0.5), height-float), 2.0)
+
+      firm right-scale, multiply(multiply(ndc-x, aspect), tan-half-fov)
+      firm up-scale, multiply(ndc-y, tan-half-fov)
+
+      firm raw-dir-x
+        add
+          add(cam-fwd-x, multiply(cam-right-x, right-scale))
+          multiply(cam-up-x, up-scale)
+
+      firm raw-dir-y
+        add
+          add(cam-fwd-y, multiply(cam-right-y, right-scale))
+          multiply(cam-up-y, up-scale)
+
+      firm raw-dir-z
+        add
+          add(cam-fwd-z, multiply(cam-right-z, right-scale))
+          multiply(cam-up-z, up-scale)
+
+      firm dir-length
+        square-root
+          add
+            add(multiply(raw-dir-x, raw-dir-x), multiply(raw-dir-y, raw-dir-y))
+            multiply(raw-dir-z, raw-dir-z)
+
+      flex inv-length, 0.0
+
+      case is-above(dir-length, 0.000000001)
+        save inv-length, divide(1.0, dir-length)
+
+      firm cpu-distance
+        cpu-oracle-hit-distance
+          bind tri-positions, tri-positions
+          bind ray-origin-x, cam-origin-x
+          bind ray-origin-y, cam-origin-y
+          bind ray-origin-z, cam-origin-z
+          bind ray-direction-x, multiply(raw-dir-x, inv-length)
+          bind ray-direction-y, multiply(raw-dir-y, inv-length)
+          bind ray-direction-z, multiply(raw-dir-z, inv-length)
+
+      firm both-miss
+        and(is-below(gpu-distance, 0.0), is-below(cpu-distance, 0.0))
+
+      firm both-hit-close
+        and
+          is-above(gpu-distance, 0.0)
+          is-above(cpu-distance, 0.0)
+          is-maximum(absolute(subtract(gpu-distance, cpu-distance)), 0.02)
+
+      case or(both-miss, both-hit-close)
+        save matched, add(matched, 1)
+
+      save grid-x, add(grid-x, 1)
+
+    save grid-y, add(grid-y, 1)
+
+  back matched
+
+# Execute full Metal-3 / WebGPU hardware ray-query primary-hit oracle parity
+# verification plus 2-bounce hardware path tracing purely in `.fate`.
+task run-metal-rt-hardware-verification-host
+  take device, like number
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  take output-dir, like text
+  take cam-origin-x, like float
+  take cam-origin-y, like float
+  take cam-origin-z, like float
+  take cam-fwd-x, like float
+  take cam-fwd-y, like float
+  take cam-fwd-z, like float
+  take cam-right-x, like float
+  take cam-right-y, like float
+  take cam-right-z, like float
+  take cam-up-x, like float
+  take cam-up-y, like float
+  take cam-up-z, like float
+  take fov-deg, like float
+  take sun-x, like float
+  take sun-y, like float
+  take sun-z, like float
+  take sun-intensity, like float
+  take sky-r, like float
+  take sky-g, like float
+  take sky-b, like float
+  take exposure, like float
+  take tri-positions, like list float
+  take tri-packed-f32, like list float
+  take tri-packed-u32, like list number
+  take mat-packed-f32, like list float
+  like metal-rt-verification-result
+
+  firm total-oracle-rays, 64
+
+  case is-above(output-dir.length, 0)
+    host-mkdir-all(output-dir)
+
+  case not(gpu-device-has-ray-query(device))
+    back
+      make-error-result
+        bind supported, false
+        bind tlas-build-ms, 0.0
+        bind trace-ms, 0.0
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'EXPERIMENTAL_RAY_QUERY unavailable on active GPU device'
+
+  case is-below(tri-positions.length, 9)
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, 0.0
+        bind trace-ms, 0.0
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Hardware RT verification requires at least one triangle'
+
+  firm query-wgsl, gpu-embedded-wgsl('hardware_rt_query')
+
+  case is-same(query-wgsl.length, 0)
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, 0.0
+        bind trace-ms, 0.0
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Embedded WGSL source for hardware_rt_query is empty'
+
+  firm pathtrace-wgsl, gpu-embedded-wgsl('hardware_rt_pathtrace')
+
+  case is-same(pathtrace-wgsl.length, 0)
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, 0.0
+        bind trace-ms, 0.0
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Embedded WGSL source for hardware_rt_pathtrace is empty'
+
+  flex safe-width, width
+
+  case is-below(safe-width, 8)
+    save safe-width, 8
+
+  flex safe-height, height
+
+  case is-below(safe-height, 8)
+    save safe-height, 8
+
+  flex safe-samples, samples-per-pixel
+
+  case is-below(safe-samples, 1)
+    save safe-samples, 1
+
+  firm ray-count, multiply(safe-width, safe-height)
+  firm groups-x, divide(add(safe-width, 7), 8)
+  firm groups-y, divide(add(safe-height, 7), 8)
+
+  firm as-start-ms, host-now-milliseconds()
+  firm rt-handles, gpu-build-rt-as(device, tri-positions)
+  firm tlas-build-ms, subtract(host-now-milliseconds(), as-start-ms)
+
+  case is-below(rt-handles.length, 2)
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, tlas-build-ms
+        bind trace-ms, 0.0
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Failed to build hardware RT BLAS and TLAS handles'
+
+  firm tlas-handle, rt-handles.get(1)
+  firm radians-per-degree, divide(pi(), 180.0)
+  firm tan-half-fov, tangent(multiply(multiply(fov-deg, radians-per-degree), 0.5))
+  firm aspect, divide(to-decimal(safe-width), to-decimal(safe-height))
+  firm compute-vis, stage-compute()
+
+  # ---- Pass 1: Hardware Ray-Query Primary Hit Verification ----
+  firm query-uniform-buf
+    gpu-create-buffer(device, 'metalrt.uniform', 80, 68)
+
+  flex query-uniform-kinds, like list number
+    make list
+
+  flex word-index, 0
+
+  walk case, is-below(word-index, 16)
+    query-uniform-kinds.push(0)
+    save word-index, add(word-index, 1)
+
+  query-uniform-kinds.push(1)
+  query-uniform-kinds.push(1)
+  query-uniform-kinds.push(1)
+  query-uniform-kinds.push(1)
+
+  flex query-uniform-floats, like list float
+    make list
+
+  query-uniform-floats.push(cam-origin-x)
+  query-uniform-floats.push(cam-origin-y)
+  query-uniform-floats.push(cam-origin-z)
+  query-uniform-floats.push(tan-half-fov)
+  query-uniform-floats.push(cam-fwd-x)
+  query-uniform-floats.push(cam-fwd-y)
+  query-uniform-floats.push(cam-fwd-z)
+  query-uniform-floats.push(aspect)
+  query-uniform-floats.push(cam-right-x)
+  query-uniform-floats.push(cam-right-y)
+  query-uniform-floats.push(cam-right-z)
+  query-uniform-floats.push(0.0)
+  query-uniform-floats.push(cam-up-x)
+  query-uniform-floats.push(cam-up-y)
+  query-uniform-floats.push(cam-up-z)
+  query-uniform-floats.push(0.0)
+
+  flex query-uniform-ints, like list number
+    make list
+
+  query-uniform-ints.push(safe-width)
+  query-uniform-ints.push(safe-height)
+  query-uniform-ints.push(0)
+  query-uniform-ints.push(0)
+
+  gpu-write-buffer-mixed
+    bind device, device
+    bind buffer, query-uniform-buf
+    bind byte-offset, 0
+    bind kinds, query-uniform-kinds
+    bind floats, query-uniform-floats
+    bind ints, query-uniform-ints
+
+  firm out-hits-buf
+    gpu-create-buffer(device, 'metalrt.out_hits', multiply(ray-count, 16), 40)
+
+  gpu-push-error-scope(device)
+  firm query-shader, gpu-create-shader(device, 'metalrt.query', query-wgsl)
+
+  flex query-bgl-entries, like list number
+    make list
+
+  push-bgl-uniform(query-bgl-entries, 0, compute-vis)
+  push-bgl-tlas(query-bgl-entries, 1, compute-vis)
+  push-bgl-storage(query-bgl-entries, 2, compute-vis, false)
+
+  firm query-bgl, gpu-create-bgl(device, 'metalrt.bgl', query-bgl-entries)
+
+  flex query-layouts, like list number
+    make list
+
+  query-layouts.push(query-bgl)
+
+  firm query-pipeline
+    gpu-create-compute-pipeline
+      bind device, device
+      bind label, 'metalrt.pipeline'
+      bind layouts, query-layouts
+      bind shader, query-shader
+      bind entry-point, 'cs_hardware_rt_query'
+
+  flex query-bg-entries, like list number
+    make list
+
+  push-bg-buffer(query-bg-entries, 0, query-uniform-buf)
+  push-bg-tlas(query-bg-entries, 1, tlas-handle)
+  push-bg-buffer(query-bg-entries, 2, out-hits-buf)
+
+  firm query-bg
+    gpu-create-bind-group(device, 'metalrt.bg', query-bgl, query-bg-entries)
+
+  firm query-setup-error, gpu-pop-error-scope(device)
+
+  case is-above(query-setup-error.length, 0)
+    gpu-destroy-handle(3, query-bg)
+    gpu-destroy-handle(0, out-hits-buf)
+    gpu-destroy-handle(0, query-uniform-buf)
+
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, tlas-build-ms
+        bind trace-ms, 0.0
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Hardware RT query pipeline validation failed: {query-setup-error}'
+
+  firm trace-start-ms, host-now-milliseconds()
+  firm query-encoder, gpu-begin-encoder(device, 'metalrt.trace')
+
+  flex query-ops, like list number
+    make list
+
+  push-compute-pipeline(query-ops, query-pipeline)
+  push-compute-bind-group(query-ops, 0, query-bg)
+  push-compute-dispatch(query-ops, groups-x, groups-y, 1)
+
+  gpu-run-compute-pass(query-encoder, 'metalrt.pass', query-ops)
+  gpu-submit-encoder(device, query-encoder, true)
+  firm trace-ms, subtract(host-now-milliseconds(), trace-start-ms)
+
+  firm hits, gpu-readback-buffer-f32(device, out-hits-buf, multiply(ray-count, 4))
+
+  gpu-destroy-handle(3, query-bg)
+  gpu-destroy-handle(0, out-hits-buf)
+  gpu-destroy-handle(0, query-uniform-buf)
+
+  case is-below(hits.length, multiply(ray-count, 4))
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, tlas-build-ms
+        bind trace-ms, trace-ms
+        bind pathtrace-ms, 0.0
+        bind matched-rays, 0
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Hardware RT hit readback buffer was truncated'
+
+  firm matched-rays
+    count-oracle-parity-matches
+      bind hits, hits
+      bind tri-positions, tri-positions
+      bind width, safe-width
+      bind height, safe-height
+      bind cam-origin-x, cam-origin-x
+      bind cam-origin-y, cam-origin-y
+      bind cam-origin-z, cam-origin-z
+      bind cam-fwd-x, cam-fwd-x
+      bind cam-fwd-y, cam-fwd-y
+      bind cam-fwd-z, cam-fwd-z
+      bind cam-right-x, cam-right-x
+      bind cam-right-y, cam-right-y
+      bind cam-right-z, cam-right-z
+      bind cam-up-x, cam-up-x
+      bind cam-up-y, cam-up-y
+      bind cam-up-z, cam-up-z
+      bind aspect, aspect
+      bind tan-half-fov, tan-half-fov
+
+  case is-above(output-dir.length, 0)
+    firm hits-rgba, encode-hits-png-bytes(hits, ray-count)
+    firm hits-path, join-output-path(output-dir, 'metalrt-hits.png')
+
+    asset-save-png-rgba8(hits-path, safe-width, safe-height, hits-rgba)
+
+  # ---- Pass 2: 2-Bounce Hardware Ray-Query Path Tracer ----
+  firm sun-length
+    square-root
+      add(add(multiply(sun-x, sun-x), multiply(sun-y, sun-y)), multiply(sun-z, sun-z))
+
+  flex sun-dir-x, 0.0
+  flex sun-dir-y, 0.0
+  flex sun-dir-z, 0.0
+
+  case is-above(sun-length, 0.000000001)
+    firm inv-sun, divide(1.0, sun-length)
+
+    save sun-dir-x, multiply(sun-x, inv-sun)
+    save sun-dir-y, multiply(sun-y, inv-sun)
+    save sun-dir-z, multiply(sun-z, inv-sun)
+
+  flex safe-sun-intensity, sun-intensity
+
+  case is-below(safe-sun-intensity, 1.2)
+    save safe-sun-intensity, 1.2
+
+  flex safe-exposure, exposure
+
+  case is-below(safe-exposure, 0.5)
+    save safe-exposure, 0.5
+
+  firm pt-uniform-buf
+    gpu-create-buffer(device, 'metalrt.pt_uniform', 112, 68)
+
+  flex pt-uniform-kinds, like list number
+    make list
+
+  flex pt-word-index, 0
+
+  walk case, is-below(pt-word-index, 16)
+    pt-uniform-kinds.push(0)
+    save pt-word-index, add(pt-word-index, 1)
+
+  pt-uniform-kinds.push(1)
+  pt-uniform-kinds.push(1)
+  pt-uniform-kinds.push(1)
+  pt-uniform-kinds.push(1)
+
+  flex pt-tail-index, 0
+
+  walk case, is-below(pt-tail-index, 8)
+    pt-uniform-kinds.push(0)
+    save pt-tail-index, add(pt-tail-index, 1)
+
+  flex pt-uniform-floats, like list float
+    make list
+
+  pt-uniform-floats.push(cam-origin-x)
+  pt-uniform-floats.push(cam-origin-y)
+  pt-uniform-floats.push(cam-origin-z)
+  pt-uniform-floats.push(tan-half-fov)
+  pt-uniform-floats.push(cam-fwd-x)
+  pt-uniform-floats.push(cam-fwd-y)
+  pt-uniform-floats.push(cam-fwd-z)
+  pt-uniform-floats.push(aspect)
+  pt-uniform-floats.push(cam-right-x)
+  pt-uniform-floats.push(cam-right-y)
+  pt-uniform-floats.push(cam-right-z)
+  pt-uniform-floats.push(0.0)
+  pt-uniform-floats.push(cam-up-x)
+  pt-uniform-floats.push(cam-up-y)
+  pt-uniform-floats.push(cam-up-z)
+  pt-uniform-floats.push(0.0)
+  pt-uniform-floats.push(sun-dir-x)
+  pt-uniform-floats.push(sun-dir-y)
+  pt-uniform-floats.push(sun-dir-z)
+  pt-uniform-floats.push(safe-sun-intensity)
+  pt-uniform-floats.push(sky-r)
+  pt-uniform-floats.push(sky-g)
+  pt-uniform-floats.push(sky-b)
+  pt-uniform-floats.push(safe-exposure)
+
+  flex pt-uniform-ints, like list number
+    make list
+
+  pt-uniform-ints.push(safe-width)
+  pt-uniform-ints.push(safe-height)
+  pt-uniform-ints.push(safe-samples)
+  pt-uniform-ints.push(1)
+
+  gpu-write-buffer-mixed
+    bind device, device
+    bind buffer, pt-uniform-buf
+    bind byte-offset, 0
+    bind kinds, pt-uniform-kinds
+    bind floats, pt-uniform-floats
+    bind ints, pt-uniform-ints
+
+  flex packed-tri-count, divide(tri-packed-f32.length, 21)
+  firm packed-tri-u32-count, divide(tri-packed-u32.length, 3)
+
+  case is-below(packed-tri-u32-count, packed-tri-count)
+    save packed-tri-count, packed-tri-u32-count
+
+  flex tri-buffer-bytes, multiply(packed-tri-count, 96)
+
+  case is-below(tri-buffer-bytes, 96)
+    save tri-buffer-bytes, 96
+
+  firm tri-buf
+    gpu-create-buffer(device, 'metalrt.pt_triangles', tri-buffer-bytes, 72)
+
+  case is-above(packed-tri-count, 0)
+    firm tri-kinds, build-triangle-word-kinds(packed-tri-count)
+
+    gpu-write-buffer-mixed
+      bind device, device
+      bind buffer, tri-buf
+      bind byte-offset, 0
+      bind kinds, tri-kinds
+      bind floats, tri-packed-f32
+      bind ints, tri-packed-u32
+
+  flex mat-buffer-bytes, multiply(mat-packed-f32.length, 4)
+
+  case is-below(mat-buffer-bytes, 80)
+    save mat-buffer-bytes, 80
+
+  firm mat-buf
+    gpu-create-buffer(device, 'metalrt.pt_materials', mat-buffer-bytes, 72)
+
+  case is-above(mat-packed-f32.length, 0)
+    gpu-write-buffer-f32(device, mat-buf, 0, mat-packed-f32)
+
+  firm out-radiance-buf
+    gpu-create-buffer(device, 'metalrt.pt_out_radiance', multiply(ray-count, 16), 40)
+
+  firm out-stats-buf
+    gpu-create-buffer(device, 'metalrt.pt_out_stats', 16, 104)
+
+  flex zero-stats, like list number
+    make list
+
+  zero-stats.push(0)
+  zero-stats.push(0)
+  zero-stats.push(0)
+  zero-stats.push(0)
+  gpu-write-buffer-u32(device, out-stats-buf, 0, zero-stats)
+
+  gpu-push-error-scope(device)
+  firm pt-shader, gpu-create-shader(device, 'metalrt.pathtrace', pathtrace-wgsl)
+
+  flex pt-bgl-entries, like list number
+    make list
+
+  push-bgl-uniform(pt-bgl-entries, 0, compute-vis)
+  push-bgl-tlas(pt-bgl-entries, 1, compute-vis)
+  push-bgl-storage(pt-bgl-entries, 2, compute-vis, true)
+  push-bgl-storage(pt-bgl-entries, 3, compute-vis, true)
+  push-bgl-storage(pt-bgl-entries, 4, compute-vis, false)
+  push-bgl-storage(pt-bgl-entries, 5, compute-vis, false)
+
+  firm pt-bgl, gpu-create-bgl(device, 'metalrt.pt_bgl', pt-bgl-entries)
+
+  flex pt-layouts, like list number
+    make list
+
+  pt-layouts.push(pt-bgl)
+
+  firm pt-pipeline
+    gpu-create-compute-pipeline
+      bind device, device
+      bind label, 'metalrt.pt_pipeline'
+      bind layouts, pt-layouts
+      bind shader, pt-shader
+      bind entry-point, 'cs_hardware_rt_pathtrace'
+
+  flex pt-bg-entries, like list number
+    make list
+
+  push-bg-buffer(pt-bg-entries, 0, pt-uniform-buf)
+  push-bg-tlas(pt-bg-entries, 1, tlas-handle)
+  push-bg-buffer(pt-bg-entries, 2, tri-buf)
+  push-bg-buffer(pt-bg-entries, 3, mat-buf)
+  push-bg-buffer(pt-bg-entries, 4, out-radiance-buf)
+  push-bg-buffer(pt-bg-entries, 5, out-stats-buf)
+
+  firm pt-bg
+    gpu-create-bind-group(device, 'metalrt.pt_bg', pt-bgl, pt-bg-entries)
+
+  firm pt-setup-error, gpu-pop-error-scope(device)
+
+  case is-above(pt-setup-error.length, 0)
+    gpu-destroy-handle(3, pt-bg)
+    gpu-destroy-handle(0, out-stats-buf)
+    gpu-destroy-handle(0, out-radiance-buf)
+    gpu-destroy-handle(0, mat-buf)
+    gpu-destroy-handle(0, tri-buf)
+    gpu-destroy-handle(0, pt-uniform-buf)
+
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, tlas-build-ms
+        bind trace-ms, trace-ms
+        bind pathtrace-ms, 0.0
+        bind matched-rays, matched-rays
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Hardware RT pathtrace pipeline validation failed: {pt-setup-error}'
+
+  firm pt-start-ms, host-now-milliseconds()
+  firm pt-encoder, gpu-begin-encoder(device, 'metalrt.pt_trace')
+
+  flex pt-ops, like list number
+    make list
+
+  push-compute-pipeline(pt-ops, pt-pipeline)
+  push-compute-bind-group(pt-ops, 0, pt-bg)
+  push-compute-dispatch(pt-ops, groups-x, groups-y, 1)
+
+  gpu-run-compute-pass(pt-encoder, 'metalrt.pt_pass', pt-ops)
+  gpu-submit-encoder(device, pt-encoder, true)
+  firm pathtrace-ms, subtract(host-now-milliseconds(), pt-start-ms)
+
+  firm radiance
+    gpu-readback-buffer-f32(device, out-radiance-buf, multiply(ray-count, 4))
+
+  gpu-destroy-handle(3, pt-bg)
+  gpu-destroy-handle(0, out-stats-buf)
+  gpu-destroy-handle(0, out-radiance-buf)
+  gpu-destroy-handle(0, mat-buf)
+  gpu-destroy-handle(0, tri-buf)
+  gpu-destroy-handle(0, pt-uniform-buf)
+
+  case is-below(radiance.length, multiply(ray-count, 4))
+    back
+      make-error-result
+        bind supported, true
+        bind tlas-build-ms, tlas-build-ms
+        bind trace-ms, trace-ms
+        bind pathtrace-ms, pathtrace-ms
+        bind matched-rays, matched-rays
+        bind total-rays, total-oracle-rays
+        bind error-message, 'Hardware RT pathtrace radiance readback buffer was truncated'
+
+  case is-above(output-dir.length, 0)
+    firm pt-rgba, encode-radiance-png-bytes(radiance, ray-count)
+    firm pt-path, join-output-path(output-dir, 'metalrt-pathtrace.png')
+
+    asset-save-png-rgba8(pt-path, safe-width, safe-height, pt-rgba)
+
+  firm parity-passed, is-same(matched-rays, total-oracle-rays)
+  flex final-error, ''
+
+  case not(parity-passed)
+    save final-error, 'Oracle parity mismatch: matched {matched-rays} of {total-oracle-rays} rays'
+
+  back
+    make metal-rt-verification-result
+      bind supported, true
+      bind passed, parity-passed
+      bind tlas-build-ms, tlas-build-ms
+      bind trace-ms, trace-ms
+      bind pathtrace-ms, pathtrace-ms
+      bind matched-rays, matched-rays
+      bind total-rays, total-oracle-rays
+      bind error-message, final-error
+
+# CLI summary report emitted by `run-hardware-rt-benchmark-cli-host`.
+form metal-rt-cli-report
+  link scene-name, like text
+  link width, like number
+  link height, like number
+  link samples-per-pixel, like number
+  link supported, like boolean
+  link passed, like boolean
+  link tlas-build-milliseconds, like float
+  link trace-milliseconds, like float
+  link pathtrace-milliseconds, like float
+  link million-rays-per-second, like float
+  link matched-rays, like number
+  link total-rays, like number
+  link error-message, like text
+
+lace quote-metal-rt-json
+  mark braces, 2
+  take value, like text
+
+  '"{{value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')}}"'
+
+lace metal-rt-cli-metrics-json-template
+  mark braces, 2
+  take report, like metal-rt-cli-report
+
+  '{\n'
+  '  "scene_name": '
+  lace quote-metal-rt-json(report.scene-name)
+  ',\n'
+  '  "width": {{report.width}},\n'
+  '  "height": {{report.height}},\n'
+  '  "samples_per_pixel": {{report.samples-per-pixel}},\n'
+  '  "supported": '
+  fork
+    case report.supported
+      'true'
+    miss
+      'false'
+  ',\n'
+  '  "passed": '
+  fork
+    case report.passed
+      'true'
+    miss
+      'false'
+  ',\n'
+  '  "tlas_build_ms": {{report.tlas-build-milliseconds}},\n'
+  '  "trace_ms": {{report.trace-milliseconds}},\n'
+  '  "pathtrace_ms": {{report.pathtrace-milliseconds}},\n'
+  '  "million_rays_per_second": {{report.million-rays-per-second}},\n'
+  '  "matched_rays": {{report.matched-rays}},\n'
+  '  "total_rays": {{report.total-rays}},\n'
+  '  "error_message": '
+  lace quote-metal-rt-json(report.error-message)
+  '\n}\n'
+
+# Run the standalone Metal-3 hardware ray-query + 2-bounce path-trace
+# CLI benchmark directly on `cornell-box`, replacing `metal_rt.rs` 100%.
+# Writes `metalrt-hits.png`, `metalrt-pathtrace.png`, and
+# `metalrt-metrics.json` via declarative `lace`. Returns `''` on success
+# or a non-empty error message.
+task run-hardware-rt-benchmark-cli-host
+  # roam-reason: executes GPU hardware ray-query benchmark and writes PNG/JSON outputs
+  mark roam
+  take device, like number
+  take output-directory, like text
+  take width, like number
+  take height, like number
+  take frame-count, like number
+  like text
+
+  firm scene, build-packed-lab-scene-host('cornell-box')
+
+  case is-above(scene.error-message.length, 0)
+    back scene.error-message
+
+  flex safe-width, width
+
+  case is-below(safe-width, 8)
+    save safe-width, 8
+
+  flex safe-height, height
+
+  case is-below(safe-height, 8)
+    save safe-height, 8
+
+  flex safe-samples, frame-count
+
+  case is-below(safe-samples, 1)
+    save safe-samples, 1
+
+  firm basis
+    compute-physical-camera-basis
+      bind origin-x, scene.camera-origin-x
+      bind origin-y, scene.camera-origin-y
+      bind origin-z, scene.camera-origin-z
+      bind target-x, scene.camera-target-x
+      bind target-y, scene.camera-target-y
+      bind target-z, scene.camera-target-z
+      bind up-x, scene.camera-up-x
+      bind up-y, scene.camera-up-y
+      bind up-z, scene.camera-up-z
+      bind fov-degrees, scene.camera-fov-degrees
+      bind width, safe-width
+      bind height, safe-height
+
+  firm sun-length
+    square-root
+      add
+        add(multiply(scene.sun-dir-x, scene.sun-dir-x), multiply(scene.sun-dir-y, scene.sun-dir-y))
+        multiply(scene.sun-dir-z, scene.sun-dir-z)
+
+  flex normalized-sun-x, 0.0
+  flex normalized-sun-y, 0.0
+  flex normalized-sun-z, 0.0
+
+  case is-above(sun-length, 0.000000001)
+    firm inverse-sun, divide(1.0, sun-length)
+    save normalized-sun-x, multiply(scene.sun-dir-x, inverse-sun)
+    save normalized-sun-y, multiply(scene.sun-dir-y, inverse-sun)
+    save normalized-sun-z, multiply(scene.sun-dir-z, inverse-sun)
+
+  flex sun-intensity
+    divide(add(add(scene.sun-color-r, scene.sun-color-g), scene.sun-color-b), 3.0)
+
+  case is-below(sun-intensity, 1.2)
+    save sun-intensity, 1.2
+
+  flex effective-exposure, scene.exposure
+
+  case is-below(effective-exposure, 0.5)
+    save effective-exposure, 0.5
+
+  # Extract flat 9-float triangle vertex positions from packed 21-float triangles.
+  flex triangle-positions, like list float
+    make list
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, scene.triangle-count)
+    firm base, multiply(triangle-index, 21)
+    triangle-positions.push(scene.triangles-f32.get(base))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 1)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 2)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 3)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 4)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 5)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 6)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 7)))
+    triangle-positions.push(scene.triangles-f32.get(add(base, 8)))
+    save triangle-index, add(triangle-index, 1)
+
+  firm result
+    run-metal-rt-hardware-verification-host
+      bind device
+      bind width, safe-width
+      bind height, safe-height
+      bind samples-per-pixel, safe-samples
+      bind output-dir, output-directory
+      bind cam-origin-x, basis.origin-x
+      bind cam-origin-y, basis.origin-y
+      bind cam-origin-z, basis.origin-z
+      bind cam-fwd-x, basis.forward-x
+      bind cam-fwd-y, basis.forward-y
+      bind cam-fwd-z, basis.forward-z
+      bind cam-right-x, basis.right-x
+      bind cam-right-y, basis.right-y
+      bind cam-right-z, basis.right-z
+      bind cam-up-x, basis.up-x
+      bind cam-up-y, basis.up-y
+      bind cam-up-z, basis.up-z
+      bind fov-deg, scene.camera-fov-degrees
+      bind sun-x, normalized-sun-x
+      bind sun-y, normalized-sun-y
+      bind sun-z, normalized-sun-z
+      bind sun-intensity
+      bind sky-r, scene.sky-r
+      bind sky-g, scene.sky-g
+      bind sky-b, scene.sky-b
+      bind exposure, effective-exposure
+      bind tri-positions, triangle-positions
+      bind tri-packed-f32, scene.triangles-f32
+      bind tri-packed-u32, scene.triangles-u32
+      bind mat-packed-f32, scene.materials-f32
+
+  flex million-rays-per-second, 0.0
+
+  case is-above(result.trace-ms, 0.000001)
+    save million-rays-per-second
+      divide(to-decimal(multiply(safe-width, safe-height)), multiply(result.trace-ms, 1000.0))
+
+  firm report
+    make metal-rt-cli-report
+      bind scene-name, scene.scene-name
+      bind width, safe-width
+      bind height, safe-height
+      bind samples-per-pixel, safe-samples
+      bind supported, result.supported
+      bind passed, result.passed
+      bind tlas-build-milliseconds, result.tlas-build-ms
+      bind trace-milliseconds, result.trace-ms
+      bind pathtrace-milliseconds, result.pathtrace-ms
+      bind million-rays-per-second
+      bind matched-rays, result.matched-rays
+      bind total-rays, result.total-rays
+      bind error-message, result.error-message
+
+  case is-above(output-directory.length, 0)
+    host-mkdir-all(output-directory)
+    firm metrics-path, join-output-path(output-directory, 'metalrt-metrics.json')
+    firm json-body, lace metal-rt-cli-metrics-json-template(report)
+    host-write-text(metrics-path, json-body)
+
+  host-print-line
+    bind message
+      'benchmark-metalrt {safe-width}x{safe-height} ({safe-samples}spp) | supported={result.supported} passed={result.passed} tlas={result.tlas-build-ms}ms trace={result.trace-ms}ms pt={result.pathtrace-ms}ms parity={result.matched-rays}/{result.total-rays}'
+
+  back result.error-message
