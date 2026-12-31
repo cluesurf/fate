@@ -143,7 +143,12 @@ impl ApplicationHandler for InteractiveApp {
                         Some(Ok(Ok(SendSession(mut s)))) => {
                             self.loader_rx = None;
                             if let Some(cfg) = self.surface_config.as_ref() {
-                                if (cfg.width, cfg.height) != self.load_size { if let Ok(r) = resize_interactive_session_host(s, cfg.width as i64, cfg.height as i64) { s = r; } }
+                                if (cfg.width, cfg.height) != self.load_size {
+                                    match resize_interactive_session_host(s, cfg.width as i64, cfg.height as i64) {
+                                        Ok(r) => s = r,
+                                        Err(e) => { eprintln!("Initial resize failed: {e:?}"); event_loop.exit(); return; }
+                                    }
+                                }
                             }
                             if let Some(ref w) = self.window { w.set_title("ClueSurf Unified Graphics Engine (Fate -> Slang -> wgpu + Vello)"); }
                             println!("Native Metal scene ready in {:.1} ms", self.boot_start.elapsed().as_secs_f64() * 1000.0);
@@ -155,12 +160,12 @@ impl ApplicationHandler for InteractiveApp {
                         None => {}
                     }
                 }
-                if let (Some(queue), Some(s)) = (self.queue.as_ref(), self.session.take()) {
+                if let Some(s) = self.session.take() {
                     if let Some(frame) = self.acquire_frame() {
                         let view_id = gpu_leaf::register_texture_view(frame.texture.create_view(&wgpu::TextureViewDescriptor::default()));
                         self.session = step_and_render_interactive_session_host(s, view_id).ok();
                         gpu_leaf::destroy_handle(2, view_id);
-                        queue.present(frame);
+                        if let Some(queue) = self.queue.as_ref() { queue.present(frame); }
                     } else { self.session = Some(s); return; }
                 }
                 if let Some(ref w) = self.window { w.request_redraw(); }

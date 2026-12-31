@@ -62,6 +62,7 @@ load @fate/base/text
   find starts-with, name daemon-state-starts-with
   find substring, name daemon-state-substring
   find to-lower-case, name daemon-state-to-lower-case
+  find trim, name daemon-state-trim
 
 load @fate/compiler/check/holding
   find owed
@@ -157,9 +158,18 @@ load @fate/command/work/build/role-reading
   find role-reader
 
 load @fate/command/work/cache/compile-store
+  find compiler-version
+  find package-root
   find process-cache
   find sealed-base-store-path
   find sealed-base-store-pin-path
+  find user-sealed-base-store-path
+  find user-sealed-base-store-pin-path
+  find workspace-sealed-base-store-path
+  find workspace-sealed-base-store-pin-path
+
+load @fate/command/work/small/home-folder
+  find read-env, name daemon-state-read-env
 
 load @fate/command/work/cache/node-compile-cache
   find compile-cache-clean
@@ -389,6 +399,100 @@ form daemon-test-summary
   link raw-diagnostics, like list diagnostic
   link revision, like number
 
+# One emitted multi-unit file returned by the resident daemon's
+# warm `emit` verb.
+form daemon-emit-unit-file
+  link path, like text
+  link content, like text
+
+# One inter-unit dependency edge returned by the resident
+# daemon's warm `emit` verb.
+form daemon-emit-unit-edge
+  link from, like text
+  link to, like text
+
+# Input parameters for the resident daemon's warm `emit` verb.
+form daemon-emit-request
+  link root, like text
+  link file, like text
+  link target, like text
+
+  link units, like boolean
+    fall false
+
+  link source-map, like boolean
+    fall false
+
+  link output-file, like text
+    fall ''
+
+  link skip-format, like boolean
+    fall false
+
+  link monolith, like boolean
+    fall false
+
+  link auto-units, like boolean
+    fall false
+
+# Warm target emission summary returned by the `emit` verb over
+# UDS so CLI builds skip cold frontend compilation and stdlib
+# store mounting.
+form daemon-emit-summary
+  link ok, like boolean
+  link handled, like boolean
+  link target, like text
+  link source, like text
+  link has-units, like boolean
+  link unit-main, like text
+  link unit-files, like list daemon-emit-unit-file
+  link unit-edges, like list daemon-emit-unit-edge
+  link source-map-json, like text
+  link errors, like list text
+  link diagnostics, like list daemon-diagnostic-item
+  link raw-diagnostics, like list diagnostic
+  link warnings, like list diagnostic
+  link revision, like number
+
+# Input parameters for the resident daemon's warm `emit-machine`
+# verb (`--emit machine` / `--emit asm`).
+form daemon-machine-emit-request
+  link root, like text
+  link file, like text
+  link mode, like text
+
+  link machine-target, like text
+    fall ''
+
+  link output-path, like text
+    fall ''
+
+  link entry-name, like text
+    fall ''
+
+  link profile, like text
+    fall ''
+
+# Warm direct machine/assembly emission summary returned by the
+# `emit-machine` verb over UDS.
+form daemon-machine-emit-summary
+  link ok, like boolean
+  link handled, like boolean
+  link mode, like text
+  link target-name, like text
+  link output-path, like text
+  link assembly, like text
+  link code-size, like number
+  link binary-size, like number
+  link cached, like boolean
+  link compile-milliseconds, like number
+  link link-milliseconds, like number
+  link total-milliseconds, like number
+  link requires-rustc-fallback, like boolean
+  link fallback-reason, like text
+  link errors, like list text
+  link revision, like number
+
 # Resident compiler daemon state held in memory across requests.
 form resident-daemon-state, mark shared
   link project-root, like text
@@ -411,6 +515,10 @@ form resident-daemon-state, mark shared
       like boolean
 
   link cached-resolver, like maybe project-resolver
+
+  link cached-resolvers, like hash text, project-resolver
+    fall make hash
+
   link cached-reader, like maybe role-reader
   link cached-finder, like deck-finder
   link install-root, like text
@@ -425,6 +533,21 @@ form resident-daemon-state, mark shared
         take separate, like boolean
         take platform, like text
         like daemon-build-summary
+    fall make none
+
+  link emit-handler
+    like maybe
+      like task
+        take request, like daemon-emit-request
+        like daemon-emit-summary
+    fall make none
+
+  link machine-emit-handler
+    like maybe
+      like task
+        mark async
+        take request, like daemon-machine-emit-request
+        like daemon-machine-emit-summary
     fall make none
 
 # Default 3-step memory thresholds (256 MiB / 512 MiB / 768 MiB,
@@ -484,55 +607,133 @@ task parse-eviction-tier
       back make daemon-eviction-tier.retain-sealed-base-only
     miss back make daemon-eviction-tier.none
 
-# Try mounting a verified sealed `base-store.beam` from
-# `<project-root>/.base/@fate/code/base-store.beam` or
-# `<install-root>/cache/base-store.beam`, failing closed cleanly
-# to an unmounted fallback when absent or mismatched.
+task try-mount-base-store-if-present, mark private
+  take store-file, like text
+  take pin-file, like text
+  take compiler-digest, like text
+  like sealed-base-store-state
+
+  case
+    or
+      is-absent(store-file)
+      is-absent(pin-file)
+      not(daemon-state-file-exists(store-file))
+      not(daemon-state-file-exists(pin-file))
+
+    back make-unmounted-base-store('missing-sealed-base-store')
+
+  back
+    try-mount-base-store-pair
+      bind store-file
+      bind pin-file
+      bind compiler-digest
+
+# Try mounting a verified sealed `base-store.beam` across all
+# canonical locations matching `compile-store.fate`:
+#
+# 0. `$FATE_SEALED_BASE_DIR/base-store.{beam,pin.json}`
+# 1. `<project-root>/.base/@fate/code/base-store.{beam,pin.json}`
+# 2. `<package-root>/.base/@fate/code/base-store.{beam,pin.json}`
+# 3. `<package-root>/cache/base-store.{beam,pin.json}`
+# 4. `<install-root>/cache/base-store.{beam,pin.json}`
+# 5. `~/.base/@fate/code/base-store.{beam,pin.json}`
+#
+# Fails closed cleanly to an unmounted fallback when absent or
+# mismatched.
 task daemon-mount-workspace-base-store
+  # roam-reason: delegates to user-home directory settlement on final fallback
+  mark roam
   take project-root, like text
   take compiler-digest, like text
   like sealed-base-store-state
 
-  firm workspace-store
-    daemon-state-path-join(project-root, '.base/@fate/code/base-store.beam')
+  sift daemon-state-read-env('SEALED_BASE_DIR')
+    case some
+      take override-raw
 
-  firm workspace-pin
-    daemon-state-path-join project-root
-      '.base/@fate/code/base-store.pin.json'
+      firm override-directory, daemon-state-trim(override-raw)
+
+      case is-present(override-directory)
+        firm override-mounted
+          try-mount-base-store-if-present
+            bind store-file
+              daemon-state-path-join(override-directory, 'base-store.beam')
+            bind pin-file
+              daemon-state-path-join(override-directory, 'base-store.pin.json')
+            bind compiler-digest
+
+        case sealed-base-store-is-mounted(override-mounted)
+          back override-mounted
+    case none
+      firm no-override, 0
+
+  case is-present(project-root)
+    firm workspace-mounted
+      try-mount-base-store-if-present
+        bind store-file, workspace-sealed-base-store-path(project-root)
+        bind pin-file, workspace-sealed-base-store-pin-path(project-root)
+        bind compiler-digest
+
+    case sealed-base-store-is-mounted(workspace-mounted)
+      back workspace-mounted
+
+  firm package-directory, package-root()
 
   case
     and
-      daemon-state-file-exists(workspace-store)
-      daemon-state-file-exists(workspace-pin)
+      is-present(package-directory)
+      is-different(package-directory, project-root)
 
-    firm mounted-workspace
-      try-mount-base-store-pair
-        bind store-file, workspace-store
-        bind pin-file, workspace-pin
+    firm package-workspace-mounted
+      try-mount-base-store-if-present
+        bind store-file, workspace-sealed-base-store-path(package-directory)
+        bind pin-file, workspace-sealed-base-store-pin-path(package-directory)
         bind compiler-digest
 
-    case sealed-base-store-is-mounted(mounted-workspace)
-      back mounted-workspace
+    case sealed-base-store-is-mounted(package-workspace-mounted)
+      back package-workspace-mounted
+
+  case is-present(package-directory)
+    firm package-bundled-mounted
+      try-mount-base-store-if-present
+        bind store-file, sealed-base-store-path(package-directory)
+        bind pin-file, sealed-base-store-pin-path(package-directory)
+        bind compiler-digest
+
+    case sealed-base-store-is-mounted(package-bundled-mounted)
+      back package-bundled-mounted
 
   firm install-root, find-install-root()
 
-  case is-present(install-root)
-    firm install-store, sealed-base-store-path(install-root)
-    firm install-pin, sealed-base-store-pin-path(install-root)
+  case
+    and
+      is-present(install-root)
+      is-different(install-root, package-directory)
 
-    case
-      and
-        daemon-state-file-exists(install-store)
-        daemon-state-file-exists(install-pin)
+    firm install-mounted
+      try-mount-base-store-if-present
+        bind store-file, sealed-base-store-path(install-root)
+        bind pin-file, sealed-base-store-pin-path(install-root)
+        bind compiler-digest
 
-      firm mounted-install
-        try-mount-base-store-pair
-          bind store-file, install-store
-          bind pin-file, install-pin
-          bind compiler-digest
+    case sealed-base-store-is-mounted(install-mounted)
+      back install-mounted
 
-      case sealed-base-store-is-mounted(mounted-install)
-        back mounted-install
+  fork
+    mark unsafe
+    firm user-mounted
+      try-mount-base-store-if-present
+        bind store-file, user-sealed-base-store-path()
+        bind pin-file, user-sealed-base-store-pin-path()
+        bind compiler-digest
+
+    case sealed-base-store-is-mounted(user-mounted)
+      back user-mounted
+
+  halt take
+    take ignored-home-problem
+
+    firm dropped-home-problem, ignored-home-problem
 
   back make-unmounted-base-store('no-sealed-base-store')
 
@@ -556,9 +757,17 @@ task try-mount-base-store-pair, mark private
     case is-absent(stdlib-root)
       back make-unmounted-base-store('missing-stdlib-merkle-root')
 
+    case
+      and
+        is-present(compiler-digest)
+        is-present(pin-compiler)
+        is-different(pin-compiler, compiler-digest)
+
+      back make-unmounted-base-store('compiler-digest-mismatch')
+
     flex effective-compiler, compiler-digest
 
-    case is-present(pin-compiler)
+    case is-absent(effective-compiler)
       save effective-compiler, pin-compiler
 
     firm expected-pin
@@ -1698,27 +1907,42 @@ task build-resident-overlays, mark private
 task resident-resolver-for, mark private
   take state, like resident-daemon-state
   take resolver-root, like text
+  take target-environment, like text
+    fall 'node'
   like project-resolver
 
-  sift state.cached-resolver
-    case some
-      take existing
-      back existing
+  flex effective-environment, target-environment
 
-    case none
-      flex fallback-root, state.install-root
+  case is-absent(effective-environment)
+    save effective-environment, 'node'
 
-      case is-absent(fallback-root)
-        save fallback-root, resolver-root
+  firm resolver-key, '{effective-environment}|{resolver-root}'
 
-      firm created
-        make-project-resolver
-          bind root, resolver-root
-          bind env, 'node'
-          bind fallback-link-root, fallback-root
+  case state.cached-resolvers.has(resolver-key)
+    back state.cached-resolvers.get(resolver-key)
 
-      save state.cached-resolver, make some, created
-      back created
+  flex fallback-root, state.install-root
+
+  case is-absent(fallback-root)
+    save fallback-root, resolver-root
+
+  firm created
+    make-project-resolver
+      bind root, resolver-root
+      bind env, effective-environment
+      bind fallback-link-root, fallback-root
+
+  state.cached-resolvers.set(resolver-key, created)
+
+  case is-same(effective-environment, 'node')
+    sift state.cached-resolver
+      case none
+        save state.cached-resolver, make some, created
+      case some
+        take kept-default
+        firm keep-existing, kept-default
+
+  back created
 
 task resident-reader-for, mark private
   take state, like resident-daemon-state
@@ -1744,6 +1968,11 @@ task clear-resident-resolver-reads, mark private
       resolver.reads.clear()
     case none
       firm nothing-to-clear, 0
+
+  walk state.cached-resolvers.values()
+    take cached-entry
+
+    cached-entry.reads.clear()
 
 form resident-unit-check-result, mark private
   link ok, like boolean
@@ -3575,6 +3804,92 @@ task daemon-status
       bind watching, state.watching
       bind error-count, diag-snapshot.error-count
       bind warning-count, diag-snapshot.warning-count
+
+# Register the live target emit handler used by UDS `emit`
+# requests (`node`, `rust`, `swift`, `kotlin`) inside the
+# resident daemon process.
+task daemon-set-emit-handler
+  take state, like resident-daemon-state
+  take handler
+    like task
+      take request, like daemon-emit-request
+      like daemon-emit-summary
+
+  save state.emit-handler, make some, handler
+
+# Run a warm single-file target emit through the resident
+# daemon's registered handler, returning `handled: false` when
+# running in lightweight standalone mode without an emit handler.
+task daemon-emit-file-state
+  take state, like resident-daemon-state
+  take request, like daemon-emit-request
+  like daemon-emit-summary
+
+  sift state.emit-handler
+    case some
+      take handler
+      back handler(request)
+    case none
+      back
+        make daemon-emit-summary
+          bind ok, false
+          bind handled, false
+          bind target, request.target
+          bind source, ''
+          bind has-units, false
+          bind unit-main, ''
+          bind unit-files, make list
+          bind unit-edges, make list
+          bind source-map-json, ''
+          bind errors, make list
+          bind diagnostics, make list
+          bind raw-diagnostics, make list
+          bind warnings, make list
+          bind revision, state.revision
+
+# Register the live direct machine/assembly emit handler used by
+# UDS `emit-machine` requests (`--emit machine` / `--emit asm`).
+task daemon-set-machine-emit-handler
+  take state, like resident-daemon-state
+  take handler
+    like task
+      mark async
+      take request, like daemon-machine-emit-request
+      like daemon-machine-emit-summary
+
+  save state.machine-emit-handler, make some, handler
+
+# Run a warm direct machine/assembly emit through the resident
+# daemon's registered handler, returning `handled: false` when
+# unavailable.
+task daemon-emit-machine-state, mark async
+  take state, like resident-daemon-state
+  take request, like daemon-machine-emit-request
+  like daemon-machine-emit-summary
+
+  sift state.machine-emit-handler
+    case some
+      take handler
+      back handler(request)
+    case none
+      back
+        make daemon-machine-emit-summary
+          bind ok, false
+          bind handled, false
+          bind mode, request.mode
+          bind target-name, request.machine-target
+          bind output-path, request.output-path
+          bind assembly, ''
+          bind code-size, 0
+          bind binary-size, 0
+          bind cached, false
+          bind compile-milliseconds, 0
+          bind link-milliseconds, 0
+          bind total-milliseconds, 0
+          bind requires-rustc-fallback, false
+          bind fallback-reason, ''
+          bind errors, make list
+          bind revision, state.revision
 
 # Request clean daemon shutdown.
 task daemon-request-shutdown
