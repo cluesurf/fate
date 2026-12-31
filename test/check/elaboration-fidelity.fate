@@ -35,9 +35,31 @@ load @fate/base/test/temp
 load @fate/base/text
   find trim
 
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
 load @fate/compiler/parser/diagnostic
   find position
   find span
+  find severity
+
+load @fate/compiler/compile/templates
+  find expand-templates
+
+load @fate/compiler/compile/minting
+  find mill, name mill-tree
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/check/checker-switches
+  find switches-from-env
 
 load @fate/compiler/compile/node
   find statement
@@ -121,12 +143,12 @@ task test-span
       bind end, end-pos
       bind file, make some, 'fidelity.fate'
 
-task compile-fixture
+task compile-fixture-outcome
   mark private
   take source, like text
   like compile-outcome
 
-  firm out
+  back
     compile-text source
       make compile-choice
         bind file, 'fidelity.fate'
@@ -135,11 +157,71 @@ task compile-fixture
         bind env, 'node'
         bind optimize, false
 
+task compile-fixture
+  mark private
+  take source, like text
+  like compile-outcome
+
+  firm out, compile-fixture-outcome(source)
+
   case not(out.ok)
     firm joined, out.messages.join(' | ')
     halt 'fixture compile failed: {joined}'
 
   back out
+
+# Run parse -> expand -> mill (lean) -> resolve -> infer without static proof
+# refusal so negative-control fixtures whose contracts fail statically can still
+# be lowered to Core IR and verified for dynamic runtime contract traps.
+task front-end-lean-fixture
+  mark private
+  take source, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, 'fidelity.fate'
+        bind text, source
+  case not(parsed.ok)
+    halt 'fixture parse failed'
+
+  flex no-templates, make hash
+  flex no-enums, make hash
+  flex no-problems, make list
+  firm expanded, expand-templates(parsed.tree, no-templates, no-enums, no-problems)
+  firm no-role-arg, make none
+  firm built, mill-tree(expanded, 'fidelity.fate', no-role-arg, true)
+  case not(built.ok)
+    halt 'fixture mill failed'
+
+  flex program, built.program
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved, resolve-program(program, 'fidelity.fate', no-groups, no-scope, no-only)
+  walk resolved
+    take problem
+    case is-unequal(problem.severity, make severity.warning)
+      halt 'fixture resolve failed: {problem.message}'
+
+  firm no-profile, make none
+  flex infer-groups, make hash
+  firm switches, switches-from-env()
+  firm checked
+    infer-program program
+      'fidelity.fate'
+      false
+      no-only
+      switches
+      no-profile
+      infer-groups
+  walk checked.diagnostics
+    take problem
+    case is-unequal(problem.severity, make severity.warning)
+      halt 'fixture infer failed: {problem.message}'
+
+  back checked.program
 
 task has-violation-code
   mark private
@@ -254,7 +336,7 @@ test 'fidelity: integer arithmetic matches Core IR, kernel WHNF, Node, and Nativ
         like number
         firm sum, add(multiply(a, b), subtract(a, b))
         firm q, divide(sum, 3)
-        firm r, remainder(sum, 3)
+        firm r, modulo(sum, 3)
         back add(multiply(q, 10), r)
 
       task run
@@ -733,14 +815,6 @@ test 'proof-elide: layered COW flow-env preserves elisions, Wave 1 proofs-verifi
           back add(v4, 10)
         back add(v4, 20)
 
-      task wrapping-u64-add
-        take x, like u64
-        take y, like u64
-        like u64
-        case and(is-maximum(x, 100), is-maximum(y, 100))
-          back add(x, y)
-        back x
-
   firm compiled, compile-fixture(source)
   flex empty-ctx, like list, like statement
     make list
@@ -768,8 +842,9 @@ test 'proof-elide: layered COW flow-env preserves elisions, Wave 1 proofs-verifi
       bind proofs-verified, false
   want is-below(unverified-facts.elided-arith-count, verified-facts.elided-arith-count)
 
-  # Separate u64-only program must have ZERO arithmetic elisions even
-  # when narrowed, because `u64` is `uint64-wrap` rather than `int64-checked`.
+  # Separate u64-only program must compile cleanly through Core IR and have
+  # ZERO arithmetic elisions even when narrowed, because `u64` is
+  # `uint64-wrap` rather than `int64-checked`.
   firm u64-only-source
     role fate
       task u64-add
@@ -786,6 +861,52 @@ test 'proof-elide: layered COW flow-env preserves elisions, Wave 1 proofs-verifi
       bind context-program, empty-ctx
       bind proofs-verified, true
   want is-same(u64-facts.elided-arith-count, 0)
+  firm u64-core
+    desugar-program-to-core
+      bind program, u64-compiled.program
+      bind proofs-verified, true
+  want verify-core-program(u64-core).ok
+  want verify-core-elision-contract(u64-core, u64-facts.safe-arith-keys).ok
+
+  # Combined `guarded-chain` + `wrapping-u64-add` through front-end + Core IR:
+  # elides only the `int64-checked` chain and rejects elision on `uint64-wrap`.
+  firm combined-source
+    role fate
+      task guarded-chain
+        take a, like number
+        take b, like number
+        have is-minimum(a, 0)
+        have is-maximum(a, 100)
+        have is-minimum(b, 0)
+        have is-maximum(b, 100)
+        like number
+        firm v1, add(a, 1)
+        firm v2, add(v1, 1)
+        firm v3, add(v2, 1)
+        firm v4, add(v3, b)
+        case is-above(a, 50)
+          back add(v4, 10)
+        back add(v4, 20)
+
+      task wrapping-u64-add
+        take x, like u64
+        take y, like u64
+        like u64
+        case and(is-maximum(x, 100), is-maximum(y, 100))
+          back add(x, y)
+        back x
+  firm combined-program, front-end-lean-fixture(combined-source)
+  firm combined-facts
+    compute-elision-facts-with-verification
+      bind program, combined-program
+      bind context-program, empty-ctx
+      bind proofs-verified, true
+  want is-same(combined-facts.elided-arith-count, verified-facts.elided-arith-count)
+  firm combined-core
+    desugar-program-to-core
+      bind program, combined-program
+      bind proofs-verified, true
+  want verify-core-elision-contract(combined-core, combined-facts.safe-arith-keys).ok
 
 # ---- 4. Paired Negative Controls for Core IR `verify.fate` ----
 
@@ -1149,12 +1270,15 @@ test 'fidelity: lead, land, and fall contracts agree when valid and trap in Core
       task countdown-sum
         take n, like number
         lead is-minimum(n, 0)
+        lead is-maximum(n, 100)
         land is-minimum(back, 0)
+        land is-maximum(back, multiply(n, 100))
         fall n
         like number
-        case is-same(n, 0)
+        case is-maximum(n, 0)
           back 0
-        back add(n, countdown-sum(subtract(n, 1)))
+        firm rest, countdown-sum(subtract(n, 1))
+        back add(n, rest)
 
       task run
         like text
@@ -1189,7 +1313,8 @@ test 'fidelity: lead, land, and fall contracts agree when valid and trap in Core
     miss void
   want lead-trapped
 
-  # Negative control: violating `land` postcondition traps `land-contract-violation`.
+  # Negative control: violating `land` postcondition is refused statically by
+  # the compiler AND traps `land-contract-violation` dynamically in Core IR.
   firm broken-post-source
     role fate
       task broken-post
@@ -1197,11 +1322,14 @@ test 'fidelity: lead, land, and fall contracts agree when valid and trap in Core
         land is-above(back, 0)
         like number
         back subtract(0, n)
-  firm post-compiled, compile-fixture(broken-post-source)
+  firm post-compile, compile-fixture-outcome(broken-post-source)
+  want not(post-compile.ok)
+  firm post-program, front-end-lean-fixture(broken-post-source)
   firm post-artifact
     lower-and-verify-core-cached
-      bind statements, post-compiled.program
-      bind proofs-verified, true
+      bind statements, post-program
+      bind proofs-verified, false
+  want post-artifact.report.ok
   flex pos-args, like list, like core-value
     make list
   pos-args.push(make-core-int(3))
@@ -1391,7 +1519,8 @@ test 'negative control: guarded-only sift without fallback and non-decreasing fa
   want not(guarded-report.ok)
   want has-violation-code(guarded-report.violations, 'core-non-exhaustive-decision')
 
-  # Non-decreasing recursive `fall` measure traps `fall-measure-violation`.
+  # Non-decreasing recursive `fall` measure is refused statically by the
+  # compiler AND traps `fall-measure-violation` dynamically in Core IR.
   firm bad-fall-source
     role fate
       task stuck-recursion
@@ -1401,11 +1530,14 @@ test 'negative control: guarded-only sift without fallback and non-decreasing fa
         case is-same(n, 0)
           back 0
         back stuck-recursion(n)
-  firm fall-compiled, compile-fixture(bad-fall-source)
+  firm fall-compile, compile-fixture-outcome(bad-fall-source)
+  want not(fall-compile.ok)
+  firm fall-program, front-end-lean-fixture(bad-fall-source)
   firm fall-artifact
     lower-and-verify-core-cached
-      bind statements, fall-compiled.program
-      bind proofs-verified, true
+      bind statements, fall-program
+      bind proofs-verified, false
+  want fall-artifact.report.ok
   flex fall-args, like list, like core-value
     make list
   fall-args.push(make-core-int(2))

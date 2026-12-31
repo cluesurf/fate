@@ -377,7 +377,7 @@ All language surfaces share one indentation parser, formatter, linter, type chec
 
 Following the LCF design used by Lean and Rocq, Fate keeps proof search outside the trusted computing base so a bug in a solver or tactic can never forge a false proof. Search procedures (linear arithmetic, Omega splits, polynomial ring and Horner normalization, sum-of-squares, Sturm, and CAD) emit certificates that replay independently in exact arbitrary-precision `big-integer` arithmetic inside an isolated certificate checker (`deck/compiler/code/check/cert-tcb.fate`) with zero floating-point rounding.
 
-- Pure kernel proofs and `.tproof-min` bundles are dual-checked by a small SHA-256-sealed micro-kernel (`deck/proof/code/kernel/`, pinned by `KERNEL.lock`) and an independent zero-dependency Rust verifier (`deck/verify-rust/`).
+- Pure kernel proofs and canonical `.beam` bundles (`deck.proof.beam`) are dual-checked by a small SHA-256-sealed micro-kernel (`deck/proof/code/kernel/`, pinned by `kernel.lock.fate`) and an independent zero-dependency Rust verifier (`deck/verify-rust/`).
 - Optional Lean 4 export (`fate prove --lean`) re-checks pure kernel claims and discharged theorems in Lean 4 and fails closed on `sorryAx`, `Classical.choice`, `propext`, or custom axioms.
 - Public exports carrying executable `lead` preconditions enforce those preconditions automatically at runtime across TypeScript, Rust, C ABI, Swift, Kotlin, and WebAssembly while verified internal calls stay zero-cost.
 - `fate run --sandbox` and MCP execution fail closed through macOS Seatbelt (`sandbox-exec`), Linux Bubblewrap (`bwrap`), or Wasmtime WASI when confinement is required.

@@ -6,7 +6,7 @@ This document defines the exact security and verification boundary of Fate: what
 
 | Tier | Enforcement point | Guarantees | Mechanisms |
 | --- | --- | --- | --- |
-| Tier 1 | Build time (`fate check`, `fate prove`, `fate prove --lean`) | Bounds, non-zero divisors, termination, contracts, theorems, typed effects, affine ownership, strict `unknown` narrowing | Dependent kernel, isolated exact-BigInt `cert-tcb.fate`, SHA-256-sealed 8-primitive micro-kernel (`KERNEL.lock`), independent Rust Checker B (`fate-verify-min`), Lean 4 export |
+| Tier 1 | Build time (`fate check`, `fate prove`, `fate prove --lean`) | Bounds, non-zero divisors, termination, contracts, theorems, typed effects, affine ownership, strict `unknown` narrowing | Dependent kernel, isolated exact-BigInt `cert-tcb.fate`, SHA-256-sealed 8-primitive micro-kernel (`kernel.lock.fate`), independent Rust Checker B (`fate-verify-min`), Lean 4 export |
 | Tier 2 | Run time (generated code and CLI sandboxes) | Uncatchable integer overflow traps, fallback bounds and division traps, FFI return validation, OS process confinement, path and SSRF guards | Emitted overflow guards (`__fateIntStop` / `checked_*` / `fateStop` / `FateStop`), Seatbelt (`sandbox-exec`), Bubblewrap (`bwrap`), Wasmtime WASI, `@fate/base` capability wrappers |
 | Tier 3 | Trusted computing base (assumed, not mechanized) | Correct translation from `.fate` to target code, target compiler soundness, native crypto/TLS correctness, hardware execution | Parser, mill, elaborator, emitters, `tsc`, `rustc`, `swiftc`, `kotlinc`, audited platform crypto libraries, foreign `bind` boundaries, `mark base` axioms |
 
@@ -32,11 +32,11 @@ Solver heuristics (Fourier-Motzkin, Chvatal-Gomory cuts, Omega integer splits, p
 
 ### Frozen 8-primitive micro-kernel and dual independent checkers
 
-Pure kernel proofs and `.tproof-min` proof bundles are checked by two independent implementations:
+Pure kernel proofs and canonical `.beam` proof bundles (`deck.proof.beam`) are checked by two independent implementations:
 
 - **Checker A (`deck/proof/code/kernel/`, 1,376 LOC)**: five pure `.fate` modules (`ast.fate`, `base.fate`, `check.fate`, `level.fate`, `reduce.fate`) implementing the 8-primitive dependent calculus with universe acyclicity (Bellman-Ford), QTT usage tracking (`0`/`1`/`many`), `Prop -> Type` large elimination refusal, and transitive axiom/open-claim/oracle manifests.
-- **SHA-256 lockfile (`deck/proof/code/kernel/KERNEL.lock`)**: pins the exact SHA-256 digest of every kernel file, verified by static soundness hygiene checks and embedded in canonical `.tproof-min` headers. Any edit to the micro-kernel requires explicit security audit and resealing.
-- **Checker B (`deck/verify-rust/`, crate `fate-verify-min`, 1,800 LOC)**: standalone zero-dependency Rust verifier (`src/lib.rs` 1,653 LOC, `src/main.rs` 147 LOC) compiling directly with `rustc --edition 2021` and implementing its own FIPS 180-4 SHA-256 and full `.tproof-min` DAG, level, WHNF, bidirectional typing, QTT, and manifest checks completely independent of Fate compiler codegen. Release builds compile with checked overflow enforcement (`overflow-checks = true` / `-C overflow-checks=yes`) alongside checked parser index arithmetic.
+- **Declarative SHA-256 seal (`deck/proof/code/kernel/kernel.lock.fate`)**: pins the exact SHA-256 digest of every kernel file, verified by static soundness hygiene checks and embedded in canonical `.beam` proof headers. Any edit to the micro-kernel requires explicit security audit and resealing.
+- **Checker B (`deck/verify-rust/`, crate `fate-verify-min`, 1,800 LOC)**: standalone zero-dependency Rust verifier (`src/lib.rs` 1,653 LOC, `src/main.rs` 147 LOC) compiling directly with `rustc --edition 2021` and implementing its own FIPS 180-4 SHA-256 and full `.beam` proof DAG, level, WHNF, bidirectional typing, QTT, and manifest checks completely independent of Fate compiler codegen. Release builds compile with checked overflow enforcement (`overflow-checks = true` / `-C overflow-checks=yes`) alongside checked parser index arithmetic.
 
 ### Optional Lean 4 dual check (`fate prove --lean`)
 

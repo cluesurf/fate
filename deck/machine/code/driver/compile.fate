@@ -131,7 +131,11 @@ load @fate/machine/emit/pe
   find emit-pe-executable
   find pe-architecture
   find pe-image-input
+  find pe-relocation
+  find pe-relocation-kind
+  find pe-section-kind
   find pe-subsystem
+  find pe-symbol
   find verify-pe-headers
 
 load @fate/machine/emit/slots
@@ -520,15 +524,34 @@ task allocate-lir-module
 
   back allocated
 
+# Symbol entry locating one packed read-only data blob inside
+# `.rodata` / `__TEXT,__const` / `.rdata`.
+form packed-rodata-symbol, mark hide
+  link name, like text
+  link offset, like number
+  link size, like number
+
+# Contiguous read-only section payload paired with all internal
+# blob symbols (`__term_rodata_<id>` and named aliases).
+form packed-rodata-bundle, mark hide
+  link data, like bytes
+  link symbols, like list, like packed-rodata-symbol
+
 # Pack module read-only data blobs into a contiguous aligned
-# byte buffer for container `.rodata` / `__const` / `.rdata`
-# linking.
-task pack-rodata-bytes, mark private
+# byte buffer and symbol table for container `.rodata` /
+# `__const` / `.rdata` linking.
+task pack-rodata-bundle, mark private
   take blobs, like list tir-rodata-blob
-  like bytes
+  like packed-rodata-bundle
+
+  flex rodata-symbols, like list, like packed-rodata-symbol
+    make list
 
   case is-equal(blobs.length, 0)
-    back from-text('')
+    back
+      make packed-rodata-bundle
+        bind data, from-text('')
+        bind symbols, rodata-symbols
 
   flex raw, like list number
     make list
@@ -548,15 +571,46 @@ task pack-rodata-bytes, mark private
 
           save pad-index, add(pad-index, 1)
 
+    firm blob-offset, raw.length
+    firm blob-size, blob.octets.length
+    firm canonical-name, '__term_rodata_{blob.id}'
+
+    rodata-symbols.push
+      make packed-rodata-symbol
+        bind name, canonical-name
+        bind offset, blob-offset
+        bind size, blob-size
+
+    case
+      and
+        is-present(blob.name)
+        is-different(blob.name, canonical-name)
+
+      rodata-symbols.push
+        make packed-rodata-symbol
+          bind name, blob.name
+          bind offset, blob-offset
+          bind size, blob-size
+
     walk blob.octets
       take octet
 
       raw.push(octet)
 
-  case is-equal(raw.length, 0)
-    back from-text('')
+    case blob.is-string
+      raw.push(0)
 
-  back from-byte-list(raw)
+  firm packed-bytes
+    fork
+      case is-equal(raw.length, 0)
+        from-text('')
+      miss
+        from-byte-list(raw)
+
+  back
+    make packed-rodata-bundle
+      bind data, packed-bytes
+      bind symbols, rodata-symbols
 
 # Convert AArch64 emitted symbols & relocations and wrap into a
 # signed 64-bit Apple Silicon Mach-O executable.
@@ -564,7 +618,7 @@ task link-a64-macho
   mark private
   mark roam
   take emitted, like emitted-a64-module
-  take rodata-bytes, like bytes
+  take rodata, like packed-rodata-bundle
   take proof-elided, like number
   take diagnostics, like list text
   like machine-compile-result
@@ -583,6 +637,16 @@ task link-a64-macho
         bind section, make macho-section-kind.text
         bind offset, sym.offset
         bind is-external, sym.is-external
+
+  walk rodata.symbols
+    take ro-sym
+
+    symbols.push
+      make macho-symbol
+        bind name, ro-sym.name
+        bind section, make macho-section-kind.const-data
+        bind offset, ro-sym.offset
+        bind is-external, false
 
   flex relocations, like list macho-relocation
     make list
@@ -618,7 +682,7 @@ task link-a64-macho
         bind architecture, make macho-architecture.aarch64
         bind identifier, 'term-machine'
         bind text-bytes, emitted.text-bytes
-        bind const-bytes, rodata-bytes
+        bind const-bytes, rodata.data
         bind cstring-bytes, empty-bytes
         bind data-bytes, empty-bytes
         bind bss-size, 0
@@ -627,6 +691,11 @@ task link-a64-macho
         bind symbols
         bind relocations
         bind libsystem-imports, no-imports
+
+  case not(macho-res.ok)
+    walk macho-res.diagnostics
+      take msg
+      diagnostics.push(msg)
 
   firm sig-ok, verify-macho-code-signature(macho-res.binary)
 
@@ -648,6 +717,7 @@ task link-a64-macho
 
   firm passed
     and
+      macho-res.ok
       sig-ok
       audit.passed
       is-equal(diagnostics.length, 0)
@@ -681,7 +751,7 @@ task link-a64-elf
   mark private
   mark roam
   take emitted, like emitted-a64-module
-  take rodata-bytes, like bytes
+  take rodata, like packed-rodata-bundle
   take tiny-elf, like boolean
   take proof-elided, like number
   take diagnostics, like list text
@@ -702,6 +772,17 @@ task link-a64-elf
         bind offset, sym.offset
         bind size, sym.size
         bind is-global, sym.is-external
+
+  walk rodata.symbols
+    take ro-sym
+
+    symbols.push
+      make elf-symbol
+        bind name, ro-sym.name
+        bind section, make elf-section-kind.rodata
+        bind offset, ro-sym.offset
+        bind size, ro-sym.size
+        bind is-global, false
 
   flex relocations, like list elf-relocation
     make list
@@ -741,7 +822,7 @@ task link-a64-elf
         bind machine, make elf-machine.aarch64
         bind kind, file-kind
         bind text-bytes, emitted.text-bytes
-        bind rodata-bytes
+        bind rodata-bytes, rodata.data
         bind data-bytes, empty-bytes
         bind bss-size, 0
         bind entry-offset, emitted.entry-offset
@@ -749,6 +830,11 @@ task link-a64-elf
         bind symbols
         bind relocations
         bind tiny-mode, tiny-elf
+
+  case not(elf-res.ok)
+    walk elf-res.diagnostics
+      take msg
+      diagnostics.push(msg)
 
   firm wx-ok, verify-elf-wx-invariants(elf-res.binary)
 
@@ -772,7 +858,7 @@ task link-a64-elf
 
         diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
 
-  firm passed, and(audit-ok, is-equal(diagnostics.length, 0))
+  firm passed, and(elf-res.ok, audit-ok, is-equal(diagnostics.length, 0))
 
   firm elf-text-file-offset
     fork
@@ -807,7 +893,7 @@ task link-x64-elf
   mark private
   mark roam
   take emitted, like emitted-x64-module
-  take rodata-bytes, like bytes
+  take rodata, like packed-rodata-bundle
   take tiny-elf, like boolean
   take proof-elided, like number
   take diagnostics, like list text
@@ -828,6 +914,17 @@ task link-x64-elf
         bind offset, sym.offset
         bind size, sym.size
         bind is-global, sym.is-external
+
+  walk rodata.symbols
+    take ro-sym
+
+    symbols.push
+      make elf-symbol
+        bind name, ro-sym.name
+        bind section, make elf-section-kind.rodata
+        bind offset, ro-sym.offset
+        bind size, ro-sym.size
+        bind is-global, false
 
   flex relocations, like list elf-relocation
     make list
@@ -873,7 +970,7 @@ task link-x64-elf
         bind machine, make elf-machine.x86-64
         bind kind, file-kind
         bind text-bytes, emitted.text-bytes
-        bind rodata-bytes
+        bind rodata-bytes, rodata.data
         bind data-bytes, empty-bytes
         bind bss-size, 0
         bind entry-offset, emitted.entry-offset
@@ -881,6 +978,11 @@ task link-x64-elf
         bind symbols
         bind relocations
         bind tiny-mode, tiny-elf
+
+  case not(elf-res.ok)
+    walk elf-res.diagnostics
+      take msg
+      diagnostics.push(msg)
 
   firm wx-ok, verify-elf-wx-invariants(elf-res.binary)
 
@@ -904,7 +1006,7 @@ task link-x64-elf
 
         diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
 
-  firm passed, and(audit-ok, is-equal(diagnostics.length, 0))
+  firm passed, and(elf-res.ok, audit-ok, is-equal(diagnostics.length, 0))
 
   firm elf-text-file-offset
     fork
@@ -939,7 +1041,7 @@ task link-x64-macho
   mark private
   mark roam
   take emitted, like emitted-x64-module
-  take rodata-bytes, like bytes
+  take rodata, like packed-rodata-bundle
   take proof-elided, like number
   take diagnostics, like list text
   like machine-compile-result
@@ -958,6 +1060,16 @@ task link-x64-macho
         bind section, make macho-section-kind.text
         bind offset, sym.offset
         bind is-external, sym.is-external
+
+  walk rodata.symbols
+    take ro-sym
+
+    symbols.push
+      make macho-symbol
+        bind name, ro-sym.name
+        bind section, make macho-section-kind.const-data
+        bind offset, ro-sym.offset
+        bind is-external, false
 
   flex relocations, like list macho-relocation
     make list
@@ -994,7 +1106,7 @@ task link-x64-macho
         bind architecture, make macho-architecture.x86-64
         bind identifier, 'term-machine'
         bind text-bytes, emitted.text-bytes
-        bind const-bytes, rodata-bytes
+        bind const-bytes, rodata.data
         bind cstring-bytes, empty-bytes
         bind data-bytes, empty-bytes
         bind bss-size, 0
@@ -1003,6 +1115,11 @@ task link-x64-macho
         bind symbols
         bind relocations
         bind libsystem-imports, no-imports
+
+  case not(macho-res.ok)
+    walk macho-res.diagnostics
+      take msg
+      diagnostics.push(msg)
 
   firm sig-ok, verify-macho-code-signature(macho-res.binary)
 
@@ -1024,6 +1141,7 @@ task link-x64-macho
 
   firm passed
     and
+      macho-res.ok
       sig-ok
       audit.passed
       is-equal(diagnostics.length, 0)
@@ -1058,7 +1176,7 @@ task link-x64-pe
   mark private
   mark roam
   take emitted, like emitted-x64-module
-  take rodata-bytes, like bytes
+  take rodata, like packed-rodata-bundle
   take proof-elided, like number
   take diagnostics, like list text
   like machine-compile-result
@@ -1068,17 +1186,71 @@ task link-x64-pe
   flex default-imports, like list text
     make list
 
+  flex pe-symbols, like list, like pe-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+
+    pe-symbols.push
+      make pe-symbol
+        bind name, sym.name
+        bind section, make pe-section-kind.text
+        bind offset, sym.offset
+
+  walk rodata.symbols
+    take ro-sym
+
+    pe-symbols.push
+      make pe-symbol
+        bind name, ro-sym.name
+        bind section, make pe-section-kind.rdata
+        bind offset, ro-sym.offset
+
+  flex pe-relocations, like list, like pe-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+
+    sift rel.kind
+      case rel32
+        pe-relocations.push
+          make pe-relocation
+            bind kind, make pe-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+
+      case rip32
+        pe-relocations.push
+          make pe-relocation
+            bind kind, make pe-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+
+      case abs64
+        pe-relocations.push
+          make pe-relocation
+            bind kind, make pe-relocation-kind.x86-64-absolute-64
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+
   firm pe-res
     emit-pe-executable
       make pe-image-input
         bind architecture, make pe-architecture.x86-64
         bind subsystem, make pe-subsystem.console
         bind text-bytes, emitted.text-bytes
-        bind rdata-bytes, rodata-bytes
+        bind rdata-bytes, rodata.data
         bind data-bytes, empty-bytes
         bind entry-offset, emitted.entry-offset
         bind import-dll, 'kernel32.dll'
         bind import-symbols, default-imports
+        bind symbols, pe-symbols
+        bind relocations, pe-relocations
 
   firm headers-ok, verify-pe-headers(pe-res.binary)
 
@@ -1282,7 +1454,7 @@ task compile-tir-to-machine, mark roam
       case is-above(diagnostics.length, 0)
         back make-error-result(diagnostics, proof-elided)
 
-      firm rodata-bytes, pack-rodata-bytes(opt-mod.rodata)
+      firm rodata, pack-rodata-bundle(opt-mod.rodata)
 
       sift opts.target-name
         case 'aarch64-darwin'
@@ -1302,7 +1474,7 @@ task compile-tir-to-machine, mark roam
           firm linked
             link-a64-macho
               bind emitted
-              bind rodata-bytes
+              bind rodata
               bind proof-elided
               bind diagnostics
 
@@ -1336,7 +1508,7 @@ task compile-tir-to-machine, mark roam
           firm linked
             link-a64-elf
               bind emitted
-              bind rodata-bytes
+              bind rodata
               bind tiny-elf, opts.tiny-elf
               bind proof-elided
               bind diagnostics
@@ -1373,7 +1545,7 @@ task compile-tir-to-machine, mark roam
           firm linked
             link-x64-elf
               bind emitted
-              bind rodata-bytes
+              bind rodata
               bind tiny-elf, opts.tiny-elf
               bind proof-elided
               bind diagnostics
@@ -1410,7 +1582,7 @@ task compile-tir-to-machine, mark roam
           firm linked
             link-x64-macho
               bind emitted
-              bind rodata-bytes
+              bind rodata
               bind proof-elided
               bind diagnostics
 
@@ -1446,7 +1618,7 @@ task compile-tir-to-machine, mark roam
           firm linked
             link-x64-pe
               bind emitted
-              bind rodata-bytes
+              bind rodata
               bind proof-elided
               bind diagnostics
 

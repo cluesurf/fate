@@ -295,13 +295,24 @@ pub mod gpu_leaf {
         let Some(packed) = super::asset_leaf::pack_gltf_primitive(gltf_id, mi, pi, needs_tangents, lod1_d, lod2_d, lod3_d) else { return Vec::new(); };
         let mut s = store().lock().unwrap();
         let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
-        let Some(q) = ds.queue.as_ref() else { return Vec::new(); };
         let vb_bytes: &[u8] = bytemuck::cast_slice(&packed.verts);
         let ib_bytes: &[u8] = bytemuck::cast_slice(&packed.indices);
-        let vb = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.vertices"), size: (vb_bytes.len() as u64).max(4), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let ib = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.indices"), size: (ib_bytes.len() as u64).max(4), usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        q.write_buffer(&vb, 0, vb_bytes);
-        q.write_buffer(&ib, 0, ib_bytes);
+        let vb_size = ((vb_bytes.len() as u64).max(4) + 3) & !3;
+        let ib_size = ((ib_bytes.len() as u64).max(4) + 3) & !3;
+        let vb = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.vertices"), size: vb_size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
+        if !vb_bytes.is_empty() {
+            if let Ok(mut view) = vb.slice(..vb_bytes.len() as u64).get_mapped_range_mut() {
+                view.copy_from_slice(vb_bytes);
+            }
+        }
+        vb.unmap();
+        let ib = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.indices"), size: ib_size, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
+        if !ib_bytes.is_empty() {
+            if let Ok(mut view) = ib.slice(..ib_bytes.len() as u64).get_mapped_range_mut() {
+                view.copy_from_slice(ib_bytes);
+            }
+        }
+        ib.unmap();
         let vb_id = s.buffers.push(vb);
         let ib_id = s.buffers.push(ib);
         vec![
@@ -804,14 +815,62 @@ pub mod asset_leaf {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    struct GltfDoc { doc: gltf::Document, bufs: Vec<gltf::buffer::Data>, imgs: Vec<gltf::image::Data> }
+    struct PrepackedPrim {
+        verts: Arc<Vec<f32>>,
+        base_indices: Vec<u32>,
+        min: [f32; 3],
+        max: [f32; 3],
+        has_tangents: bool,
+    }
+    struct GltfDoc {
+        doc: gltf::Document,
+        bufs: Vec<gltf::buffer::Data>,
+        imgs: Vec<gltf::image::Data>,
+        prepacked: HashMap<(usize, usize), PrepackedPrim>,
+    }
     fn gltfs() -> &'static Mutex<SlotTable<Arc<GltfDoc>>> { static S: OnceLock<Mutex<SlotTable<Arc<GltfDoc>>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
     fn gltf_prefetch_cache() -> &'static Mutex<HashMap<String, Arc<GltfDoc>>> { static S: OnceLock<Mutex<HashMap<String, Arc<GltfDoc>>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }
+    fn image_prefetch_cache() -> &'static Mutex<HashMap<String, image::RgbaImage>> { static S: OnceLock<Mutex<HashMap<String, image::RgbaImage>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }
     fn decoded_images() -> &'static Mutex<SlotTable<image::RgbaImage>> { static S: OnceLock<Mutex<SlotTable<image::RgbaImage>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
 
+    pub fn image_prefetch<S: AsStrVec>(paths: S) -> i64 {
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = paths.to_str_vec().into_iter().filter(|p| !p.is_empty() && seen.insert(p.clone())).collect();
+        if unique.is_empty() { return 0; }
+        let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(unique.len()).clamp(1, 12);
+        let cursor = AtomicUsize::new(0);
+        let results: Mutex<Vec<(String, image::RgbaImage)>> = Mutex::new(Vec::with_capacity(unique.len()));
+        std::thread::scope(|sc| {
+            for _ in 0..n_workers {
+                let unique_ref = &unique;
+                let cursor_ref = &cursor;
+                let results_ref = &results;
+                sc.spawn(move || {
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= unique_ref.len() { break; }
+                        let p = &unique_ref[idx];
+                        if let Ok(img) = image::open(p) {
+                            results_ref.lock().unwrap().push((p.clone(), img.to_rgba8()));
+                        }
+                    }
+                });
+            }
+        });
+        let loaded = results.into_inner().unwrap();
+        let count = loaded.len() as i64;
+        let mut cache = image_prefetch_cache().lock().unwrap();
+        for (k, v) in loaded { cache.insert(k, v); }
+        count
+    }
+    pub fn image_clear_prefetch() { image_prefetch_cache().lock().unwrap().clear(); }
     pub fn open_image_handle(path: String) -> Vec<i64> {
-        let Ok(img) = image::open(&path) else { return vec![-1, 0, 0]; };
-        let rgba = img.to_rgba8();
+        let rgba = if let Some(cached) = image_prefetch_cache().lock().unwrap().remove(&path) {
+            cached
+        } else {
+            let Ok(img) = image::open(&path) else { return vec![-1, 0, 0]; };
+            img.to_rgba8()
+        };
         let (w, h) = (rgba.width() as i64, rgba.height() as i64);
         let id = decoded_images().lock().unwrap().push(rgba);
         vec![id, w, h]
@@ -855,6 +914,13 @@ pub mod asset_leaf {
         out.push(rgba.width() as i64); out.push(rgba.height() as i64); out.extend(rgba.as_raw().iter().map(|&b| b as i64)); out
     }
     pub fn open_image_luma8(path: String) -> Vec<i64> {
+        if let Some(rgba) = image_prefetch_cache().lock().unwrap().remove(&path) {
+            let mut out = Vec::with_capacity(2 + (rgba.width() * rgba.height()) as usize);
+            out.push(rgba.width() as i64);
+            out.push(rgba.height() as i64);
+            for px in rgba.as_raw().chunks_exact(4) { out.push(px[0] as i64); }
+            return out;
+        }
         let Ok(img) = image::open(&path) else { return Vec::new(); };
         let g = img.to_luma8();
         let mut out = Vec::with_capacity(2 + g.len());
@@ -926,7 +992,17 @@ pub mod asset_leaf {
                                     img.format = gltf::image::Format::R8G8B8A8;
                                 }
                             }
-                            results_ref.lock().unwrap().push((p.clone(), Arc::new(GltfDoc { doc, bufs, imgs })));
+                            let mut prepacked = HashMap::new();
+                            for (mi, mesh) in doc.meshes().enumerate() {
+                                for (pi, pr) in mesh.primitives().enumerate() {
+                                    let is_masked = matches!(pr.material().alpha_mode(), gltf::material::AlphaMode::Mask);
+                                    let needs_t = !is_masked && pr.material().normal_texture().is_some();
+                                    if let Some(pp) = prepack_gltf_primitive(&bufs, pr, needs_t) {
+                                        prepacked.insert((mi, pi), pp);
+                                    }
+                                }
+                            }
+                            results_ref.lock().unwrap().push((p.clone(), Arc::new(GltfDoc { doc, bufs, imgs, prepacked })));
                         }
                     }
                 });
@@ -944,7 +1020,7 @@ pub mod asset_leaf {
             return gltfs().lock().unwrap().push(cached);
         }
         let Ok((doc, bufs, imgs)) = gltf::import(&path) else { return -1; };
-        gltfs().lock().unwrap().push(Arc::new(GltfDoc { doc, bufs, imgs }))
+        gltfs().lock().unwrap().push(Arc::new(GltfDoc { doc, bufs, imgs, prepacked: HashMap::new() }))
     }
     pub fn gltf_drop(id: i64) { gltfs().lock().unwrap().take(id); }
     pub fn gltf_material_count(id: i64) -> i64 { gltfs().lock().unwrap().get(id).map(|d| d.doc.materials().len() as i64).unwrap_or(0) }
@@ -992,7 +1068,7 @@ pub mod asset_leaf {
         vec![pr.material().index().unwrap_or(0) as i64, has_t, ic]
     }
     pub(crate) struct PackedGltfPrim {
-        pub verts: Vec<f32>,
+        pub verts: Arc<Vec<f32>>,
         pub indices: Vec<u32>,
         pub lod0_count: usize,
         pub lod_offsets: [usize; 5],
@@ -1000,12 +1076,8 @@ pub mod asset_leaf {
         pub min: [f32; 3],
         pub max: [f32; 3],
     }
-    pub(crate) fn pack_gltf_primitive(id: i64, mi: i64, pi: i64, needs_tangents: bool, lod1_d: i64, lod2_d: i64, lod3_d: i64) -> Option<PackedGltfPrim> {
-        let (mi_u, pi_u) = (usize::try_from(mi).ok()?, usize::try_from(pi).ok()?);
-        let s = gltfs().lock().unwrap();
-        let d = s.get(id)?;
-        let pr = d.doc.meshes().nth(mi_u)?.primitives().nth(pi_u)?;
-        let r = pr.reader(|b| d.bufs.get(b.index()).map(|v| &v[..]));
+    fn prepack_gltf_primitive(bufs: &[gltf::buffer::Data], pr: gltf::Primitive<'_>, needs_tangents: bool) -> Option<PrepackedPrim> {
+        let r = pr.reader(|b| bufs.get(b.index()).map(|v| &v[..]));
         let pos: Vec<[f32; 3]> = r.read_positions()?.collect();
         let vc = pos.len();
         if vc == 0 { return None; }
@@ -1024,17 +1096,56 @@ pub mod asset_leaf {
             .or_else(|| r.read_tex_coords(0))
             .map(|tc| tc.into_f32().collect())
             .unwrap_or_default();
+        let mut eff_sc = uv_sc;
+        let is_opaque_bark = !matches!(mat.alpha_mode(), gltf::material::AlphaMode::Mask)
+            && mat.name().map(|n| {
+                let lo = n.to_ascii_lowercase();
+                lo.contains("bark") || lo.contains("trunk") || lo.contains("branch")
+            }).unwrap_or(false);
+        if is_opaque_bark && !raw_uv.is_empty() && eff_sc[1].abs() < 0.25 {
+            let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+            for uv in &raw_uv {
+                if uv[1] < min_v { min_v = uv[1]; }
+                if uv[1] > max_v { max_v = uv[1]; }
+            }
+            let raw_v_span = (max_v - min_v).max(0.25);
+            if raw_v_span * eff_sc[1].abs() < 0.85 {
+                let target_sc = (2.4 / raw_v_span).clamp(1.2, 4.0);
+                eff_sc[1] = if eff_sc[1] < 0.0 { -target_sc } else { target_sc };
+            }
+        }
+        let (cx, cz, min_y_uv) = if raw_uv.is_empty() {
+            let (mut sx, mut sz, mut my) = (0.0_f64, 0.0_f64, f32::INFINITY);
+            for p in &pos {
+                sx += p[0] as f64;
+                sz += p[2] as f64;
+                if p[1] < my { my = p[1]; }
+            }
+            let inv = 1.0 / (vc as f64);
+            ((sx * inv) as f32, (sz * inv) as f32, my)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         let mut uvs = Vec::with_capacity(vc);
         for i in 0..vc {
-            let uv = raw_uv.get(i).copied().unwrap_or([0.0, 0.0]);
-            let su = uv[0] * uv_sc[0];
-            let sv = uv[1] * uv_sc[1];
+            let uv = if raw_uv.is_empty() {
+                let p = pos[i];
+                let angle = (p[2] - cz).atan2(p[0] - cx);
+                let u = (angle.abs() / std::f32::consts::PI) * 2.0;
+                let v = (p[1] - min_y_uv) * 0.65;
+                [u, v]
+            } else {
+                raw_uv.get(i).copied().unwrap_or([0.0, 0.0])
+            };
+            let su = uv[0] * eff_sc[0];
+            let sv = uv[1] * eff_sc[1];
             let tu = if uv_rot == 0.0 { su + uv_off[0] } else { su * cos_r + sv * sin_r + uv_off[0] };
             let tv = if uv_rot == 0.0 { sv + uv_off[1] } else { -su * sin_r + sv * cos_r + uv_off[1] };
             uvs.push([tu, tv]);
         }
         let base_indices: Vec<u32> = r.read_indices().map(|ind| ind.into_u32().collect()).unwrap_or_else(|| (0..vc as u32).collect());
         let mut tans: Vec<[f32; 4]> = r.read_tangents().map(|it| it.collect()).unwrap_or_default();
+        let has_tangents = tans.len() >= vc || needs_tangents;
         if needs_tangents && tans.len() < vc {
             let mut tan1 = vec![[0.0_f32; 3]; vc];
             let mut tan2 = vec![[0.0_f32; 3]; vc];
@@ -1089,10 +1200,24 @@ pub mod asset_leaf {
             let uv = uvs[i];
             verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], t[0], t[1], t[2], t[3], uv[0], uv[1]]);
         }
-        let lod0_count = base_indices.len();
+        Some(PrepackedPrim { verts: Arc::new(verts), base_indices, min, max, has_tangents })
+    }
+    pub(crate) fn pack_gltf_primitive(id: i64, mi: i64, pi: i64, needs_tangents: bool, lod1_d: i64, lod2_d: i64, lod3_d: i64) -> Option<PackedGltfPrim> {
+        let (mi_u, pi_u) = (usize::try_from(mi).ok()?, usize::try_from(pi).ok()?);
+        let doc_arc = {
+            let s = gltfs().lock().unwrap();
+            Arc::clone(s.get(id)?)
+        };
+        let (verts, mut indices, min, max) = if let Some(pp) = doc_arc.prepacked.get(&(mi_u, pi_u)).filter(|p| !needs_tangents || p.has_tangents) {
+            (Arc::clone(&pp.verts), pp.base_indices.clone(), pp.min, pp.max)
+        } else {
+            let pr = doc_arc.doc.meshes().nth(mi_u)?.primitives().nth(pi_u)?;
+            let pp = prepack_gltf_primitive(&doc_arc.bufs, pr, needs_tangents)?;
+            (pp.verts, pp.base_indices, pp.min, pp.max)
+        };
+        let lod0_count = indices.len();
         let mut lod_offsets = [0usize; 5];
         let mut lod_counts = [lod0_count; 5];
-        let mut indices = base_indices;
         if lod0_count > 3000 {
             let tri_count = lod0_count / 3;
             let quad_pairs = (tri_count % 2 == 0) && tri_count >= 4;

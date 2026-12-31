@@ -19,14 +19,14 @@ We acknowledge reports within 72 hours, confirm reproduction and severity, and c
 
 | Version | Security support |
 | --- | --- |
-| `0.4.x` (latest, currently `0.4.2`) | Supported |
+| `0.4.x` (latest, currently `0.4.4`) | Supported |
 | `< 0.4.0` | Unsupported |
 
 ## Security Boundaries in Scope
 
 The following classes of defects are treated as security vulnerabilities:
 
-- **Proof kernel and verifier soundness bypasses**: accepting an invalid proof in `deck/proof/code/kernel/`, `deck/verify-rust/` (`fate-verify-min`), `deck/compiler/code/check/cert-tcb.fate`, or `fate prove --lean` without a declared `mark base` axiom or `mark open` placeholder, or bypassing `KERNEL.lock` digest enforcement.
+- **Proof kernel and verifier soundness bypasses**: accepting an invalid proof in `deck/proof/code/kernel/`, `deck/verify-rust/` (`fate-verify-min`), `deck/compiler/code/check/cert-tcb.fate`, or `fate prove --lean` without a declared `mark base` axiom or `mark open` placeholder, or bypassing `kernel.lock.fate` digest enforcement.
 - **Compile-time sandbox and capability escapes**: bypassing `--sandbox <pure|script|plugin|local>`, `mark pure`, `need <capability>`, `fate audit --capabilities --unsafe`, or `fate list --diff --strict`.
 - **OS confinement escapes**: breaking out of `fate run --sandbox` or MCP `fate_run` confinement under macOS Seatbelt (`/usr/bin/sandbox-exec`), Linux Bubblewrap (`bwrap`), or Wasmtime WASI, or causing a confinement check to silently fall back to unconfined execution.
 - **Supply-chain and package integrity flaws**: bypassing SHA-256 or Ed25519 verification in `fate.surf/load`, `fate.surf/load.ps1`, `fate install`, `fate verify`, or `lock.fate` OCI resolution.
