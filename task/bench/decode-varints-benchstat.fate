@@ -17,6 +17,12 @@
 # `lace` templates so results pipe directly into `benchstat`.
 # Self-contained using `@fate/base/clock` (`read-nanoseconds`).
 
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
 load @fate/base/byte-builder
   find byte-builder
   find make-byte-builder
@@ -40,11 +46,8 @@ load @fate/base/encoding/snappy
   find snappy-error-message
 
 load @fate/base/encoding/utf8-view
-  find make-utf8-slice-view
-  find utf8-slice-view
-  find utf8-slice-view-equals-bytes
-  find utf8-slice-view-hash
   find utf8-view-error-message
+  find validate-utf8-range
 
 load @fate/base/encoding/varint
   find decode-packed-signed-into
@@ -144,6 +147,84 @@ task read-wire-octet, mark private
       bind value, source
       bind index
       bind fallback, 0
+
+# Deterministic 53-bit cyrb53 hash over a borrowed slice
+# `source[start .. start + byte-count)` matching
+# `utf8-slice-view-hash` without copying the backing buffer.
+task hash-bytes-range, mark private
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like number
+
+  flex lane-one, 3735928559
+  flex lane-two, 1103547991
+  flex index, 0
+
+  walk case, is-below(index, byte-count)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, byte-count)
+    fall subtract(byte-count, index)
+
+    firm octet, read-wire-octet(source, add(start, index))
+
+    save lane-one
+      multiply-32(bitwise-exclusive-or(lane-one, octet), 2654435761)
+
+    save lane-two
+      multiply-32(bitwise-exclusive-or(lane-two, octet), 1597334677)
+
+    save index, add(index, 1)
+
+  firm masked-one, bitwise-and(lane-one, 4294967295)
+  firm shifted-one, unsigned-shift-right(masked-one, 16)
+
+  firm mix-one
+    multiply-32(bitwise-exclusive-or(lane-one, shifted-one), 2246822507)
+
+  firm masked-two, bitwise-and(lane-two, 4294967295)
+  firm shifted-two, unsigned-shift-right(masked-two, 13)
+
+  firm mix-two
+    multiply-32(bitwise-exclusive-or(lane-two, shifted-two), 3266489909)
+
+  firm folded-one, bitwise-exclusive-or(mix-one, mix-two)
+  firm folded-two, bitwise-exclusive-or(mix-two, mix-one)
+  firm low-bits, bitwise-and(folded-one, 4294967295)
+  firm high-bits, bitwise-and(folded-two, 2097151)
+
+  back add(multiply(high-bits, 4294967296), low-bits)
+
+# Zero-copy byte-range equality comparing `source[start .. start
+#
+# + byte-count)` against `expected` without cloning either
+# buffer.
+task bytes-range-equals, mark private
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  take expected, like bytes
+  like boolean
+
+  case is-different(byte-count, bytes-length(expected))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, byte-count)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, byte-count)
+    fall subtract(byte-count, index)
+
+    case
+      is-different read-wire-octet(source, add(start, index))
+        read-wire-octet(expected, index)
+
+      back false
+
+    save index, add(index, 1)
+
+  back true
 
 # Deterministic pseudo-random step (LCG mod 2^31 - 1) producing
 # reproducible realistic varint distributions with zero external
@@ -365,41 +446,26 @@ task build-remote-write-fixture
 
   back snappy-compress(frame-builder.finish())
 
-# Zero-copy decode of a Snappy-compressed Prometheus Remote
-# Write 2.0-style wire frame. Decompresses once into reusable
-# scratch storage, validates every symbol in-place as a
-# zero-copy `utf8-slice-view` (zero string heap allocations),
-# and decodes every timeseries' packed varints using
-# count-then-reserve into reusable buffers.
-task decode-remote-write-frame
-  take compressed, like bytes
-  take snappy-scratch, like list number
+# Borrowed zero-copy wire decode over an already-decompressed
+# Remote Write payload. Validates every UTF-8 symbol in-place
+# with `validate-utf8-range` and indexes symbols by `(start,
+# length)` offsets in reusable caller-owned scratch lists so the
+# backing `bytes` buffer is borrowed (`&[u8]`) with zero clones
+# and strictly linear O(N) scaling.
+task decode-remote-write-payload, mark private
+  take payload, like bytes
+  take metric-name-key, like bytes
+  take symbol-start-scratch, like list number
+  take symbol-length-scratch, like list number
   take label-scratch, like list number
   take delta-scratch, like list number
   take value-scratch, like list number
   like result remote-write-decode-summary, text
 
-  firm decompressed
-    snappy-decompress-into
-      bind compressed
-      bind scratch, snappy-scratch
-      bind maximum-uncompressed-bytes, default-maximum-snappy-bytes
-
-  flex payload, bytes-from-text('')
-
-  sift decompressed
-    case okay
-      take value, name raw-frame
-      save payload, raw-frame
-    case error
-      take value, name problem
-      back make error, snappy-error-message(problem)
-
   firm total-bytes, bytes-length(payload)
-  firm metric-name-key, bytes-from-text('__name__')
 
-  flex symbols, like list utf8-slice-view
-    make list
+  symbol-start-scratch.clear()
+  symbol-length-scratch.clear()
 
   flex cursor, 0
   flex series-count, 0
@@ -459,23 +525,27 @@ task decode-remote-write-frame
 
     fork
       case is-same(field-tag, 10)
-        # Field 1: zero-copy RFC 3629 validated UTF-8 symbol
-        # view.
-        firm view-result
-          make-utf8-slice-view
+        # Field 1: in-place RFC 3629 UTF-8 validation + offset
+        # table entry with zero buffer clones and zero string
+        # heap allocations.
+        firm validated
+          validate-utf8-range
             bind source, payload
             bind start, field-start
             bind byte-count, field-length
 
-        sift view-result
+        sift validated
           case okay
-            take value, name symbol-view
+            symbol-start-scratch.push(field-start)
+            symbol-length-scratch.push(field-length)
 
-            symbols.push(symbol-view)
+            firm symbol-hash
+              hash-bytes-range
+                bind source, payload
+                bind start, field-start
+                bind byte-count, field-length
 
-            save checksum
-              modulo add(checksum, utf8-slice-view-hash(symbol-view))
-                9007199254740991
+            save checksum, modulo(add(checksum, symbol-hash), 9007199254740991)
 
           case error
             take value, name problem
@@ -483,6 +553,7 @@ task decode-remote-write-frame
       case is-same(field-tag, 34)
         # Field 4: timeseries message with packed varint inner
         # fields.
+        firm symbol-count, symbol-start-scratch.length
         save series-count, add(series-count, 1)
         flex inner-cursor, field-start
 
@@ -562,20 +633,25 @@ task decode-remote-write-frame
 
                     case
                       or
-                        is-minimum(name-index, symbols.length)
-                        is-minimum(value-index, symbols.length)
+                        is-minimum(name-index, symbol-count)
+                        is-minimum(value-index, symbol-count)
 
                       back make error, 'label symbol index out of range'
 
-                    firm name-view, symbols.get(name-index)
-                    firm value-view, symbols.get(value-index)
+                    firm name-start, symbol-start-scratch.get(name-index)
+                    firm name-length, symbol-length-scratch.get(name-index)
+                    firm value-length, symbol-length-scratch.get(value-index)
 
-                    case utf8-slice-view-equals-bytes(name-view, metric-name-key)
+                    case
+                      bytes-range-equals
+                        bind source, payload
+                        bind start, name-start
+                        bind byte-count, name-length
+                        bind expected, metric-name-key
+
                       save matched-name-labels, add(matched-name-labels, 1)
 
-                    firm pair-bytes
-                      add(name-view.byte-length(), value-view.byte-length())
-
+                    firm pair-bytes, add(name-length, value-length)
                     save checksum, modulo(add(checksum, pair-bytes), 9007199254740991)
                     save pair-index, add(pair-index, 2)
 
@@ -651,11 +727,52 @@ task decode-remote-write-frame
     make okay
       bind value
         make remote-write-decode-summary
-          bind symbol-count, symbols.length
+          bind symbol-count, symbol-start-scratch.length
           bind series-count
           bind sample-count
           bind matched-name-labels
           bind checksum
+
+# Zero-copy decode of a Snappy-compressed Prometheus Remote
+# Write 2.0-style wire frame. Decompresses once into reusable
+# scratch storage, validates every symbol in-place with
+# `validate-utf8-range` into reusable offset tables (zero buffer
+# clones, zero string heap allocations), and decodes every
+# timeseries' packed varints into reusable buffers.
+task decode-remote-write-frame
+  take compressed, like bytes
+  take metric-name-key, like bytes
+  take snappy-scratch, like list number
+  take symbol-start-scratch, like list number
+  take symbol-length-scratch, like list number
+  take label-scratch, like list number
+  take delta-scratch, like list number
+  take value-scratch, like list number
+  like result remote-write-decode-summary, text
+
+  firm decompressed
+    snappy-decompress-into
+      bind compressed
+      bind scratch, snappy-scratch
+      bind maximum-uncompressed-bytes, default-maximum-snappy-bytes
+
+  sift decompressed
+    case okay
+      take value, name raw-frame
+
+      back
+        decode-remote-write-payload
+          bind payload, raw-frame
+          bind metric-name-key
+          bind symbol-start-scratch
+          bind symbol-length-scratch
+          bind label-scratch
+          bind delta-scratch
+          bind value-scratch
+
+    case error
+      take value, name problem
+      back make error, snappy-error-message(problem)
 
 # Build a formatted `benchfmt-row` from elapsed nanoseconds and
 # processed byte volume.
@@ -706,6 +823,7 @@ task run-decode-benchmarks
   firm varint-bytes, bytes-length(varint-payload)
   firm remote-write-payload, build-remote-write-fixture(series-count)
   firm remote-write-bytes, bytes-length(remote-write-payload)
+  firm metric-name-key, bytes-from-text('__name__')
 
   flex rows, like list benchfmt-row
     make list
@@ -714,6 +832,12 @@ task run-decode-benchmarks
     make list
 
   flex snappy-scratch, like list number
+    make list
+
+  flex symbol-start-scratch, like list number
+    make list
+
+  flex symbol-length-scratch, like list number
     make list
 
   flex label-scratch, like list number
@@ -727,7 +851,8 @@ task run-decode-benchmarks
 
   flex total-checksum, 0
 
-  # Warmup pass for JIT / allocator stabilization.
+  # Warmup pass for JIT / allocator stabilization across all
+  # three benchmarks so Round 0 does not pay cold buffer growth.
   firm warmup-scan
     scan-packed-unsigned-summary
       bind source, varint-payload
@@ -745,10 +870,32 @@ task run-decode-benchmarks
       take value, name problem
       back make error, varint-error-message(problem)
 
+  firm warmup-packed
+    decode-packed-unsigned-into
+      bind source, varint-payload
+      bind start, 0
+      bind byte-count, varint-bytes
+      bind destination, reusable-packed
+      bind maximum-capacity, sample-count
+
+  sift warmup-packed
+    case okay
+      take value, name decoded-count
+
+      save total-checksum
+        modulo(add(total-checksum, decoded-count), 9007199254740991)
+
+    case error
+      take value, name problem
+      back make error, varint-error-message(problem)
+
   firm warmup-remote
     decode-remote-write-frame
       bind compressed, remote-write-payload
+      bind metric-name-key
       bind snappy-scratch
+      bind symbol-start-scratch
+      bind symbol-length-scratch
       bind label-scratch
       bind delta-scratch
       bind value-scratch
@@ -861,7 +1008,10 @@ task run-decode-benchmarks
       firm step
         decode-remote-write-frame
           bind compressed, remote-write-payload
+          bind metric-name-key
           bind snappy-scratch
+          bind symbol-start-scratch
+          bind symbol-length-scratch
           bind label-scratch
           bind delta-scratch
           bind value-scratch

@@ -1095,18 +1095,31 @@ pub mod asset_leaf {
         let mut indices = base_indices;
         if lod0_count > 3000 {
             let tri_count = lod0_count / 3;
+            let quad_pairs = (tri_count % 2 == 0) && tri_count >= 4;
             let denoms = [lod1_d.max(1) as usize, lod2_d.max(1) as usize, lod3_d.max(1) as usize];
             for (slot, &denom) in denoms.iter().enumerate() {
                 if denom > 1 {
                     let off = indices.len();
-                    indices.reserve((tri_count / denom + 1) * 3);
+                    indices.reserve((tri_count / denom + 2) * 3);
                     let mut ti = 0usize;
-                    while ti < tri_count {
-                        let b = ti * 3;
-                        indices.push(indices[b]);
-                        indices.push(indices[b + 1]);
-                        indices.push(indices[b + 2]);
-                        ti += denom;
+                    if quad_pairs {
+                        let step = denom * 2;
+                        while ti + 1 < tri_count {
+                            let b = ti * 3;
+                            indices.extend_from_slice(&[
+                                indices[b], indices[b + 1], indices[b + 2],
+                                indices[b + 3], indices[b + 4], indices[b + 5],
+                            ]);
+                            ti += step;
+                        }
+                    } else {
+                        while ti < tri_count {
+                            let b = ti * 3;
+                            indices.push(indices[b]);
+                            indices.push(indices[b + 1]);
+                            indices.push(indices[b + 2]);
+                            ti += denom;
+                        }
                     }
                     lod_offsets[slot + 1] = off;
                     lod_counts[slot + 1] = indices.len() - off;

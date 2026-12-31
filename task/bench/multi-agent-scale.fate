@@ -9,13 +9,15 @@
 # Run via:
 #   fate run task/bench/multi-agent-scale.fate -- multi-agent-scale
 #     [--agents 20] [--iterations 3] [--compiler <path>]
-#     [--mode daemon|cold|both] [--maximum-total-rss-megabytes 4096]
+#     [--thin-client <path>] [--mode daemon|cold|both]
+#     [--maximum-total-rss-megabytes 4096]
 #     [--maximum-p95-milliseconds 500] [--json]
 
 load @fate/base/bytes
   find byte-at-or, name scale-bench-byte-at-or
   find from-text, name scale-bench-bytes-from-text
   find length, name scale-bench-bytes-length
+  find to-text, name scale-bench-bytes-to-text
 
 load @fate/base/clock
   find read-nanoseconds, name scale-bench-read-nanoseconds
@@ -25,6 +27,9 @@ load @fate/base/console
   find error, name scale-bench-error
   find log, name scale-bench-log
 
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name scale-bench-sha256-text
+
 load @fate/base/environment
   find directory, name scale-bench-current-directory
   find has-variable, name scale-bench-has-variable
@@ -32,6 +37,7 @@ load @fate/base/environment
 
 load @fate/base/file/blocking
   find exists, name scale-bench-path-exists
+  find read, name scale-bench-read-path
   find write-path, name scale-bench-write-path
 
 load @fate/base/file/create
@@ -43,16 +49,27 @@ load @fate/base/file/remove
 load @fate/base/float
   find round, name scale-bench-float-round
   find to-decimal, name scale-bench-to-decimal
+  find to-number, name scale-bench-to-number
 
 load @fate/base/hash
   find hash
 
 load @fate/base/json
+  find as-boolean, name scale-bench-json-as-boolean
+  find as-number, name scale-bench-json-as-number
+  find as-text, name scale-bench-json-as-text
+  find format, name scale-bench-json-stringify
   find from-boolean, name scale-bench-json-from-boolean
   find from-number, name scale-bench-json-from-number
   find from-text, name scale-bench-json-from-text
+  find get-field, name scale-bench-json-field
+  find is-boolean, name scale-bench-json-is-boolean
+  find is-object, name scale-bench-json-is-object
+  find is-text, name scale-bench-json-is-text
+  find json-kind, name scale-bench-json-kind
   find make-array, name scale-bench-json-make-array
   find make-object, name scale-bench-json-make-object
+  find parse, name scale-bench-json-parse
   find push-item, name scale-bench-json-push-item
   find set-field, name scale-bench-json-set-field
 
@@ -65,6 +82,9 @@ load @fate/base/list
 load @fate/base/machine
   find read-architecture, name scale-bench-architecture
   find read-platform, name scale-bench-platform
+
+load @fate/base/maybe
+  find maybe
 
 load @fate/base/ordering
   find ordering
@@ -90,6 +110,13 @@ load @fate/base/process/current
 load @fate/base/process/run
   find run, name scale-bench-process-run
 
+load @fate/base/system/ipc
+  find ipc-close-connection
+  find ipc-connect
+  find ipc-receive-frame
+  find ipc-send-frame
+  find make-unix-socket-address
+
 load @fate/base/task
   find gather, name scale-bench-gather
 
@@ -97,6 +124,7 @@ load @fate/base/text
   find contains, name scale-bench-contains
   find pad-left, name scale-bench-pad-left
   find split, name scale-bench-split
+  find substring, name scale-bench-substring
   find to-lower-case, name scale-bench-to-lower-case
   find trim, name scale-bench-trim
 
@@ -107,12 +135,30 @@ load @fate/base/text
 firm scale-bytes-per-megabyte, 1048576.0
 
 # Exact bytes per kibibyte (`1024`) for Linux `/usr/bin/time -v`
-# RSS.
+# RSS and POSIX `ps -o rss=`.
 firm scale-bytes-per-kilobyte, 1024
 
 # Per-step subprocess wall-clock timeout in milliseconds (120
 # seconds).
 firm scale-step-timeout-milliseconds, 120000
+
+# Maximum POSIX `sun_path` safe byte budget for Unix domain
+# sockets (matches `daemon/transport.fate` and
+# `thin-client.fate`).
+firm scale-daemon-socket-path-byte-limit, 100
+
+# Per-request UDS RPC timeout in milliseconds under 20-way
+# concurrent agent load (30 seconds).
+firm scale-daemon-uds-timeout-milliseconds, 30000
+
+# Readiness poll attempts (`200 * 50 ms = 10 seconds`) waiting
+# for the resident daemon UDS listener to answer `status`.
+firm scale-daemon-ready-attempts, 200
+
+# Graceful shutdown wait attempts (`100 * 50 ms = 5 seconds`)
+# after sending UDS `shutdown` so `/usr/bin/time` prints peak
+# RSS.
+firm scale-daemon-shutdown-wait-attempts, 100
 
 # ---- Structured Benchmark Forms ----
 
@@ -160,6 +206,12 @@ form multi-agent-budget-verdict
   link mean-rss-per-agent-mb, like float
   link reasons, like list text
 
+# Parsed outcome of one resident daemon NDJSON UDS response.
+form daemon-uds-response-outcome
+  link ok, like boolean
+  link lock-collision, like boolean
+  link detail, like text
+
 # Aggregated metrics for one execution mode (`cold` or
 # `daemon`).
 form multi-agent-mode-report
@@ -183,6 +235,12 @@ form multi-agent-mode-report
   link base-store-present, like boolean
   link diagnostics, like list text
 
+  link daemon-transport, like text
+    fall ''
+
+  link thin-client, like text
+    fall ''
+
 # Unified top-level benchmark report across executed modes.
 form multi-agent-scale-report
   link ok, like boolean
@@ -205,6 +263,9 @@ form multi-agent-scale-report
   link within-latency-budget, like boolean
   link modes, like list multi-agent-mode-report
   link diagnostics, like list text
+
+  link thin-client, like text
+    fall ''
 
 # ---- Pure Parsing, Math, Source Generation, and Budget Helpers ----
 
@@ -854,6 +915,18 @@ task encode-mode-report-object, mark private
       bind value, item.base-store-present
 
   save object
+    bench-put-text
+      bind object
+      bind key, 'daemon_transport'
+      bind value, item.daemon-transport
+
+  save object
+    bench-put-text
+      bind object
+      bind key, 'thin_client'
+      bind value, item.thin-client
+
+  save object
     bench-put-raw
       bind object
       bind key, 'diagnostics'
@@ -907,6 +980,12 @@ task encode-multi-agent-report-json
       bind object, root-object
       bind key, 'compiler'
       bind value, report.compiler
+
+  save root-object
+    bench-put-text
+      bind object, root-object
+      bind key, 'thin_client'
+      bind value, report.thin-client
 
   save root-object
     bench-put-text
@@ -1068,6 +1147,619 @@ task resolve-compiler-binary, mark private
     back native-term
 
   back 'fate'
+
+# Resolve an optional thin-client executable path:
+#   1. Explicit `--thin-client` CLI override when provided
+#   2. `FATE_THIN_CLIENT` environment variable when present
+#   3. Sibling `fate-thin` or `thin-client` next to `compiler`
+#   4. Workspace `host/native/fate-thin` or `host/native/thin-client`
+# Returns `''` when no thin client binary is present so daemon
+# mode routes directly over UDS RPC.
+task resolve-thin-client-binary, mark private
+  take thin-client-override, like text
+  take compiler, like text
+  take workspace-root, like text
+  like text
+
+  firm trimmed, scale-bench-trim(thin-client-override)
+
+  case is-present(trimmed)
+    back scale-bench-resolve-path(scale-bench-current-directory(), trimmed)
+
+  case scale-bench-has-variable('FATE_THIN_CLIENT')
+    firm environment-override
+      scale-bench-trim(scale-bench-variable('FATE_THIN_CLIENT'))
+
+    case is-present(environment-override)
+      firm resolved-environment
+        scale-bench-resolve-path scale-bench-current-directory()
+          environment-override
+
+      case scale-bench-path-exists(resolved-environment)
+        back resolved-environment
+
+  case scale-bench-path-exists(compiler)
+    firm compiler-directory, scale-bench-path-directory(compiler)
+
+    firm sibling-fate-thin
+      scale-bench-path-join(compiler-directory, 'fate-thin')
+
+    case scale-bench-path-exists(sibling-fate-thin)
+      back sibling-fate-thin
+
+    firm sibling-thin-client
+      scale-bench-path-join(compiler-directory, 'thin-client')
+
+    case scale-bench-path-exists(sibling-thin-client)
+      back sibling-thin-client
+
+  firm workspace-fate-thin
+    scale-bench-path-join(workspace-root, 'host/native/fate-thin')
+
+  case scale-bench-path-exists(workspace-fate-thin)
+    back workspace-fate-thin
+
+  firm workspace-thin-client
+    scale-bench-path-join(workspace-root, 'host/native/thin-client')
+
+  case scale-bench-path-exists(workspace-thin-client)
+    back workspace-thin-client
+
+  back ''
+
+# Compute the exact POSIX-safe Unix domain socket path matching
+# `default-daemon-socket-path` (`daemon/transport.fate`) and
+# `resolve-thin-client-socket` (`thin-client.fate`):
+# `<daemon-root>/.base/@fate/code/daemon.sock` when within the
+# 100-byte `sun_path` budget, otherwise
+# `/tmp/fate-d-<sha256[:16]>.sock`.
+task resolve-daemon-socket-path
+  take daemon-root, like text
+  like text
+
+  firm preferred
+    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.sock')
+
+  firm byte-size
+    scale-bench-bytes-length(scale-bench-bytes-from-text(preferred))
+
+  case is-maximum(byte-size, scale-daemon-socket-path-byte-limit)
+    back preferred
+
+  firm digest-hex, scale-bench-sha256-text(daemon-root)
+
+  firm digest-prefix
+    scale-bench-substring
+      bind value, digest-hex
+      bind start-index, 0
+      bind end-index, 16
+
+  back '/tmp/fate-d-{digest-prefix}.sock'
+
+# Read the resident daemon's integer process identifier from
+# `<daemon-root>/.base/@fate/code/daemon.json`, returning `0` if
+# unavailable or invalid.
+task read-daemon-descriptor-process-identifier, mark private
+  take daemon-root, like text
+  like number
+
+  firm descriptor-path
+    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.json')
+
+  case not(scale-bench-path-exists(descriptor-path))
+    back 0
+
+  fork
+    mark unsafe
+    firm raw-text, scale-bench-read-path(descriptor-path)
+    firm parsed, scale-bench-json-parse(raw-text)
+
+    case not(scale-bench-json-is-object(parsed))
+      back 0
+
+    firm process-identifier-field, scale-bench-json-field(parsed, 'pid')
+
+    case is-same(scale-bench-json-kind(process-identifier-field), 'number')
+      firm process-identifier
+        scale-bench-to-number
+          scale-bench-json-as-number(process-identifier-field)
+
+      case is-above(process-identifier, 0)
+        back process-identifier
+
+    back 0
+
+  halt take
+    take ignored-problem
+
+    back 0
+
+# Read the resident daemon's bound UDS socket path from
+# `<daemon-root>/.base/@fate/code/daemon.json`, returning `''`
+# if unavailable.
+task read-daemon-descriptor-socket, mark private
+  take daemon-root, like text
+  like text
+
+  firm descriptor-path
+    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.json')
+
+  case not(scale-bench-path-exists(descriptor-path))
+    back ''
+
+  fork
+    mark unsafe
+    firm raw-text, scale-bench-read-path(descriptor-path)
+    firm parsed, scale-bench-json-parse(raw-text)
+
+    case not(scale-bench-json-is-object(parsed))
+      back ''
+
+    firm socket-field, scale-bench-json-field(parsed, 'socket')
+
+    case scale-bench-json-is-text(socket-field)
+      back scale-bench-trim(scale-bench-json-as-text(socket-field))
+
+    back ''
+
+  halt take
+    take ignored-problem
+
+    back ''
+
+# Sample live resident set size in bytes for `process-id` via
+# POSIX `ps -o rss= -p <pid>` as a fallback if `/usr/bin/time`
+# output is unavailable.
+task sample-process-rss-bytes
+  mark private
+  mark async
+  take process-id, like number
+  take host-platform, like text
+  like number
+
+  case is-maximum(process-id, 0)
+    back 0
+
+  firm is-posix
+    or
+      is-same(host-platform, 'darwin')
+      is-same(host-platform, 'linux')
+
+  case not(is-posix)
+    back 0
+
+  firm arguments, like list text
+    make list, '-o', 'rss=', '-p', '{process-id}'
+
+  flex empty-environment, like hash text, text
+    make hash
+
+  fork
+    mark unsafe
+    firm ran
+      scale-bench-process-run
+        bind command, 'ps'
+        bind argument-list, arguments
+        bind directory, ''
+        bind environment, empty-environment
+        bind limit, 5000
+
+    case is-different(ran.code, 0)
+      back 0
+
+    firm kilobytes, parse-strict-unsigned-integer(ran.output, 15)
+
+    case is-above(kilobytes, 0)
+      back multiply(kilobytes, scale-bytes-per-kilobyte)
+
+    back 0
+
+  halt take
+    take ignored-problem
+
+    back 0
+
+# Perform one length-prefixed NDJSON round-trip over the
+# resident daemon's Unix domain socket at `socket-path`.
+task send-daemon-uds-request
+  mark private
+  mark async
+  take socket-path, like text
+  take request-line, like text
+  take timeout-milliseconds, like number
+  like maybe text
+
+  case is-absent(socket-path)
+    back make none
+  case not(scale-bench-path-exists(socket-path))
+    back make none
+
+  firm address, make-unix-socket-address(socket-path)
+
+  firm connected
+    ipc-connect
+      bind address
+      bind timeout-milliseconds
+
+  sift connected
+    case error
+      back make none
+
+    case okay
+      take value, name connection
+
+      firm sent
+        ipc-send-frame
+          bind connection
+          bind payload, scale-bench-bytes-from-text(request-line)
+
+      sift sent
+        case error
+          ipc-close-connection(connection)
+          back make none
+
+        case okay
+          firm received
+            ipc-receive-frame
+              bind connection
+              bind timeout-milliseconds
+
+          ipc-close-connection(connection)
+
+          sift received
+            case error
+              back make none
+
+            case okay
+              take value, name response-bytes
+
+              firm response-text, scale-bench-bytes-to-text(response-bytes)
+              back make some, response-text
+
+# Validate one NDJSON response line from the resident daemon.
+task parse-daemon-uds-response, mark private
+  take raw-response, like text
+  like daemon-uds-response-outcome
+
+  firm trimmed, scale-bench-trim(raw-response)
+
+  case is-absent(trimmed)
+    back
+      make daemon-uds-response-outcome
+        bind ok, false
+        bind lock-collision, false
+        bind detail, 'empty NDJSON response from resident daemon'
+
+  fork
+    mark unsafe
+    firm parsed, scale-bench-json-parse(trimmed)
+
+    case not(scale-bench-json-is-object(parsed))
+      back
+        make daemon-uds-response-outcome
+          bind ok, false
+          bind lock-collision, false
+          bind detail, 'non-object NDJSON response from resident daemon'
+
+    firm ok-field, scale-bench-json-field(parsed, 'ok')
+
+    case not(scale-bench-json-is-boolean(ok-field))
+      back
+        make daemon-uds-response-outcome
+          bind ok, false
+          bind lock-collision, false
+          bind detail, 'daemon NDJSON response missing boolean ok field'
+
+    firm ok-value, scale-bench-json-as-boolean(ok-field)
+    firm handled-field, scale-bench-json-field(parsed, 'handled')
+    flex handled-value, true
+
+    case scale-bench-json-is-boolean(handled-field)
+      save handled-value, scale-bench-json-as-boolean(handled-field)
+
+    firm error-field, scale-bench-json-field(parsed, 'error')
+    flex error-text, ''
+
+    case scale-bench-json-is-text(error-field)
+      save error-text, scale-bench-trim(scale-bench-json-as-text(error-field))
+
+    flex exit-code, 1
+
+    case and(ok-value, handled-value)
+      save exit-code, 0
+
+    firm collided
+      detect-lock-collision
+        bind exit-code
+        bind output-text, trimmed
+        bind error-text
+
+    firm overall-ok
+      and
+        ok-value
+        handled-value
+        not(collided)
+
+    flex detail-text, ''
+
+    case not(overall-ok)
+      fork
+        case is-present(error-text)
+          save detail-text, error-text
+        case not(handled-value)
+          save detail-text, 'daemon returned handled=false for request'
+        miss
+          save detail-text, trimmed
+
+    back
+      make daemon-uds-response-outcome
+        bind ok, overall-ok
+        bind lock-collision, collided
+        bind detail, detail-text
+
+  halt take
+    take problem
+
+    back
+      make daemon-uds-response-outcome
+        bind ok, false
+        bind lock-collision, false
+        bind detail, 'malformed daemon NDJSON response: {problem.note}'
+
+# Build a canonical NDJSON `check-file` request line for one
+# agent source file.
+task build-daemon-check-file-request, mark private
+  take request-id, like text
+  take target-file, like text
+  like text
+
+  flex payload, scale-bench-json-make-object()
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'id'
+      bind value, request-id
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'action'
+      bind value, 'check-file'
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'file'
+      bind value, target-file
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'include_reverse_dependents'
+      bind value, true
+
+  save payload
+    bench-put-number
+      bind object, payload
+      bind key, 'maximum_errors'
+      bind value, 50
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'show_all'
+      bind value, false
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'fail_fast'
+      bind value, false
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'group_by'
+      bind value, 'location'
+
+  firm rendered, scale-bench-json-stringify(payload)
+  back '{rendered}\n'
+
+# Build a canonical NDJSON `emit` request line for one agent
+# entry module.
+task build-daemon-emit-request, mark private
+  take request-id, like text
+  take project-root, like text
+  take target-file, like text
+  like text
+
+  flex payload, scale-bench-json-make-object()
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'id'
+      bind value, request-id
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'action'
+      bind value, 'emit'
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'root'
+      bind value, project-root
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'file'
+      bind value, target-file
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'target'
+      bind value, 'node'
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'units'
+      bind value, false
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'source_map'
+      bind value, false
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'output_file'
+      bind value, ''
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'skip_format'
+      bind value, true
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'monolith'
+      bind value, false
+
+  save payload
+    bench-put-boolean
+      bind object, payload
+      bind key, 'auto_units'
+      bind value, false
+
+  firm rendered, scale-bench-json-stringify(payload)
+  back '{rendered}\n'
+
+# Build a canonical NDJSON `test` request line for one agent
+# test file.
+task build-daemon-test-request, mark private
+  take request-id, like text
+  take test-file, like text
+  like text
+
+  flex file-list, like list text
+    make list
+
+  file-list.push(test-file)
+
+  flex payload, scale-bench-json-make-object()
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'id'
+      bind value, request-id
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'action'
+      bind value, 'test'
+
+  save payload
+    bench-put-raw
+      bind object, payload
+      bind key, 'files'
+      bind value, encode-text-array(file-list)
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'filter'
+      bind value, ''
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'case_filter'
+      bind value, ''
+
+  save payload
+    bench-put-text
+      bind object, payload
+      bind key, 'environment'
+      bind value, 'node'
+
+  firm rendered, scale-bench-json-stringify(payload)
+  back '{rendered}\n'
+
+# Execute one timed daemon UDS RPC step (`check`, `build`, or
+# `test`) directly against the single resident daemon socket.
+task run-daemon-uds-step
+  mark private
+  mark async
+  take agent-index, like number
+  take iteration, like number
+  take step-name, like text
+  take socket-path, like text
+  take request-line, like text
+  like agent-step-sample
+
+  firm started-nanoseconds, scale-bench-read-nanoseconds()
+
+  firm reply
+    send-daemon-uds-request
+      bind socket-path
+      bind request-line
+      bind timeout-milliseconds, scale-daemon-uds-timeout-milliseconds
+
+  firm ended-nanoseconds, scale-bench-read-nanoseconds()
+
+  firm elapsed-milliseconds
+    round-two-decimals
+      divide
+        scale-bench-to-decimal(subtract(ended-nanoseconds, started-nanoseconds))
+        1000000.0
+
+  sift reply
+    case none
+      back
+        make agent-step-sample
+          bind index, agent-index
+          bind iteration
+          bind name, step-name
+          bind exit-code, -1
+          bind ok, false
+          bind lock-collision, false
+          bind elapsed-milliseconds
+          bind peak-rss-bytes, 0
+          bind detail, 'resident daemon UDS request failed or timed out'
+
+    case some
+      take raw-response
+
+      firm parsed, parse-daemon-uds-response(raw-response)
+      flex exit-code, 1
+
+      case parsed.ok
+        save exit-code, 0
+
+      back
+        make agent-step-sample
+          bind index, agent-index
+          bind iteration
+          bind name, step-name
+          bind exit-code
+          bind ok, parsed.ok
+          bind lock-collision, parsed.lock-collision
+          bind elapsed-milliseconds
+          bind peak-rss-bytes, 0
+          bind detail, parsed.detail
 
 # Build `/usr/bin/time` wrapper arguments for macOS (`-l`) or
 # Linux (`-v`) around `compiler` and `compiler-arguments`.
@@ -1265,22 +1957,35 @@ task initialize-agent-worktree, mark private
   back and(wrote-deck, wrote-helper, wrote-base, wrote-test)
 
 # Run `iterations` consecutive edit -> check -> build -> test
-# cycles for one concurrent agent inside its isolated worktree.
+# cycles for one concurrent agent. In `daemon` mode, routes
+# every cycle through the single resident daemon (via the
+# lightweight `thin-client` binary for `check`/`build` plus
+# direct UDS RPC for `test`, or direct UDS RPC for all three
+# steps when no thin-client binary is present) so concurrent
+# agents never spawn 20 cold compiler processes.
 task run-single-agent-cycles
   mark private
   mark async
   take agent-index, like number
   take agent-directory, like text
+  take bench-root, like text
   take iterations, like number
   take compiler, like text
+  take thin-client, like text
+  take daemon-socket-path, like text
+  take use-daemon, like boolean
   take host-platform, like text
   take environment, like hash text, text
   like agent-cycle-result
 
+  firm agent-tag, format-agent-tag(agent-index)
   firm code-file, scale-bench-path-join(agent-directory, 'code/base.fate')
 
   firm test-file
     scale-bench-path-join(agent-directory, 'test/cycle.fate')
+
+  firm relative-code-file, 'agent-{agent-tag}/code/base.fate'
+  firm use-thin-client, and(use-daemon, is-present(thin-client))
 
   flex total-runs, 0
   flex failures, 0
@@ -1293,7 +1998,7 @@ task run-single-agent-cycles
   flex diagnostics, like list text
     make list
 
-  firm check-arguments, like list text
+  firm cold-check-arguments, like list text
     make list
       'check'
       'code/base.fate'
@@ -1301,14 +2006,25 @@ task run-single-agent-cycles
       '--color'
       'never'
 
-  firm build-arguments, like list text
+  firm cold-build-arguments, like list text
     make list
       'build', '--plain', '--color', 'never'
 
-  firm test-arguments, like list text
+  firm cold-test-arguments, like list text
     make list
       'test', '--no-cache', '--plain', '--color'
       'never'
+
+  firm thin-check-arguments, like list text
+    make list, 'check', relative-code-file
+
+  firm thin-build-arguments, like list text
+    make list
+      'build'
+      '--emit'
+      'node'
+      '--skip-format'
+      relative-code-file
 
   flex iteration, 1
 
@@ -1336,44 +2052,130 @@ task run-single-agent-cycles
       save iteration, add(iteration, 1)
       turn next
 
-    firm check-sample
-      run-timed-agent-step
-        bind agent-index
-        bind iteration
-        bind step-name, 'check'
-        bind agent-directory
-        bind compiler
-        bind compiler-arguments, check-arguments
-        bind host-platform
-        bind environment
-
-    firm build-sample
-      run-timed-agent-step
-        bind agent-index
-        bind iteration
-        bind step-name, 'build'
-        bind agent-directory
-        bind compiler
-        bind compiler-arguments, build-arguments
-        bind host-platform
-        bind environment
-
-    firm test-sample
-      run-timed-agent-step
-        bind agent-index
-        bind iteration
-        bind step-name, 'test'
-        bind agent-directory
-        bind compiler
-        bind compiler-arguments, test-arguments
-        bind host-platform
-        bind environment
-
-    firm step-samples, like list agent-step-sample
+    flex step-samples, like list agent-step-sample
       make list
-        check-sample
-        build-sample
-        test-sample
+
+    fork
+      case use-thin-client
+        firm check-sample
+          run-timed-agent-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'check'
+            bind agent-directory, bench-root
+            bind compiler, thin-client
+            bind compiler-arguments, thin-check-arguments
+            bind host-platform
+            bind environment
+
+        firm build-sample
+          run-timed-agent-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'build'
+            bind agent-directory, bench-root
+            bind compiler, thin-client
+            bind compiler-arguments, thin-build-arguments
+            bind host-platform
+            bind environment
+
+        firm test-request
+          build-daemon-test-request
+            bind request-id, 'agent-{agent-tag}-iteration-{iteration}-test'
+            bind test-file
+
+        firm test-sample
+          run-daemon-uds-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'test'
+            bind socket-path, daemon-socket-path
+            bind request-line, test-request
+
+        step-samples.push(check-sample)
+        step-samples.push(build-sample)
+        step-samples.push(test-sample)
+      case use-daemon
+        firm check-request
+          build-daemon-check-file-request
+            bind request-id, 'agent-{agent-tag}-iteration-{iteration}-check'
+            bind target-file, code-file
+
+        firm check-sample
+          run-daemon-uds-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'check'
+            bind socket-path, daemon-socket-path
+            bind request-line, check-request
+
+        firm build-request
+          build-daemon-emit-request
+            bind request-id, 'agent-{agent-tag}-iteration-{iteration}-build'
+            bind project-root, agent-directory
+            bind target-file, code-file
+
+        firm build-sample
+          run-daemon-uds-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'build'
+            bind socket-path, daemon-socket-path
+            bind request-line, build-request
+
+        firm test-request
+          build-daemon-test-request
+            bind request-id, 'agent-{agent-tag}-iteration-{iteration}-test'
+            bind test-file
+
+        firm test-sample
+          run-daemon-uds-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'test'
+            bind socket-path, daemon-socket-path
+            bind request-line, test-request
+
+        step-samples.push(check-sample)
+        step-samples.push(build-sample)
+        step-samples.push(test-sample)
+      miss
+        firm check-sample
+          run-timed-agent-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'check'
+            bind agent-directory
+            bind compiler
+            bind compiler-arguments, cold-check-arguments
+            bind host-platform
+            bind environment
+
+        firm build-sample
+          run-timed-agent-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'build'
+            bind agent-directory
+            bind compiler
+            bind compiler-arguments, cold-build-arguments
+            bind host-platform
+            bind environment
+
+        firm test-sample
+          run-timed-agent-step
+            bind agent-index
+            bind iteration
+            bind step-name, 'test'
+            bind agent-directory
+            bind compiler
+            bind compiler-arguments, cold-test-arguments
+            bind host-platform
+            bind environment
+
+        step-samples.push(check-sample)
+        step-samples.push(build-sample)
+        step-samples.push(test-sample)
 
     walk step-samples
       take sample
@@ -1392,7 +2194,7 @@ task run-single-agent-cycles
         save failures, add(failures, 1)
 
         firm step-prefix
-          'agent {sample.index} iter {sample.iteration} {sample.name}'
+          'agent {sample.index} iteration {sample.iteration} {sample.name}'
 
         firm step-message
           '{step-prefix} exit {sample.exit-code}: {sample.detail}'
@@ -1417,8 +2219,12 @@ task run-single-agent-cycles
 task make-agent-worker-task, mark private
   take agent-index, like number
   take agent-directory, like text
+  take bench-root, like text
   take iterations, like number
   take compiler, like text
+  take thin-client, like text
+  take daemon-socket-path, like text
+  take use-daemon, like boolean
   take host-platform, like text
   take environment, like hash text, text
   like task
@@ -1434,16 +2240,23 @@ task make-agent-worker-task, mark private
         run-single-agent-cycles
           bind agent-index
           bind agent-directory
+          bind bench-root
           bind iterations
           bind compiler
+          bind thin-client
+          bind daemon-socket-path
+          bind use-daemon
           bind host-platform
           bind environment
 
 # Build a fresh environment override map for cold or daemon
-# mode.
+# mode. Always sets `FATE_AUTO_DAEMON=0` so worker invocations
+# never auto-spawn rogue per-agent daemons.
 task build-mode-environment, mark private
   take workspace-root, like text
   take shared-cache-directory, like text
+  take compiler, like text
+  take daemon-socket-path, like text
   take use-daemon, like boolean
   like hash text, text
 
@@ -1457,56 +2270,184 @@ task build-mode-environment, mark private
   overrides.set('TERM_STDLIB', stdlib-directory)
   overrides.set('FATE_CACHE_HOME', shared-cache-directory)
   overrides.set('TERM_CACHE_HOME', shared-cache-directory)
+  overrides.set('FATE_AUTO_DAEMON', '0')
+  overrides.set('TERM_AUTO_DAEMON', '0')
+  overrides.set('FATE_CORE_BIN', compiler)
 
   fork
     case use-daemon
       overrides.set('FATE_NO_DAEMON', '0')
       overrides.set('TERM_NO_DAEMON', '0')
+
+      case is-present(daemon-socket-path)
+        overrides.set('FATE_DAEMON_SOCKET', daemon-socket-path)
+        overrides.set('TERM_DAEMON_SOCKET', daemon-socket-path)
     miss
       overrides.set('FATE_NO_DAEMON', '1')
       overrides.set('TERM_NO_DAEMON', '1')
 
   back overrides
 
-# Wait briefly for a freshly started shared resident daemon to
-# expose its UDS socket or discovery descriptor.
+# Wait for the freshly started shared resident daemon to expose
+# its real UDS socket (honoring the 100-byte POSIX `sun_path`
+# fallback to `/tmp/fate-d-<sha256[:16]>.sock`) and answer a
+# live UDS `status` probe with `"ok": true`. Returns the
+# verified socket path or `''` on failure/timeout.
 task wait-for-daemon-ready
   mark private
   mark async
   take daemon-root, like text
+  take expected-socket-path, like text
   take daemon-child, like scale-bench-child
-  like boolean
+  like text
 
-  firm socket-path
-    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.sock')
-
-  firm descriptor-path
-    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.json')
-
+  firm status-probe, '{"id":"bench-ready","action":"status"}\n'
   flex attempt, 0
 
-  walk case, is-below(attempt, 60)
+  walk case, is-below(attempt, scale-daemon-ready-attempts)
     hold is-minimum(attempt, 0)
-    fall subtract(60, attempt)
+    fall subtract(scale-daemon-ready-attempts, attempt)
 
-    firm ready
-      or
-        scale-bench-path-exists(socket-path)
-        scale-bench-path-exists(descriptor-path)
+    firm descriptor-socket, read-daemon-descriptor-socket(daemon-root)
+    flex candidate-socket, expected-socket-path
 
-    case ready
-      back true
+    case is-present(descriptor-socket)
+      save candidate-socket, descriptor-socket
+
+    case scale-bench-path-exists(candidate-socket)
+      firm reply
+        send-daemon-uds-request
+          bind socket-path, candidate-socket
+          bind request-line, status-probe
+          bind timeout-milliseconds, 1000
+
+      sift reply
+        case some
+          take raw-response
+
+          firm parsed, parse-daemon-uds-response(raw-response)
+
+          case parsed.ok
+            back candidate-socket
+
+        case none
+          void
 
     firm state, scale-bench-child-state(daemon-child)
 
     case state.ended
-      back false
+      back ''
 
     scale-bench-sleep(50)
 
     save attempt, add(attempt, 1)
 
-  back false
+  back ''
+
+# Gracefully stop the resident daemon via UDS `shutdown` so
+# `/usr/bin/time` prints the daemon's true kernel peak RSS to
+# stderr instead of being killed by a process-group signal.
+# Samples `ps -o rss=` beforehand as a fail-safe fallback.
+task stop-resident-daemon
+  mark private
+  mark async
+  take daemon-root, like text
+  take socket-path, like text
+  take daemon-child, like scale-bench-child
+  take host-platform, like text
+  take diagnostics, like list text
+  like number
+
+  firm daemon-process-identifier
+    read-daemon-descriptor-process-identifier(daemon-root)
+
+  firm sampled-rss-bytes
+    sample-process-rss-bytes(daemon-process-identifier, host-platform)
+
+  case is-present(socket-path)
+    firm shutdown-request, '{"id":"bench-shutdown","action":"shutdown"}\n'
+
+    send-daemon-uds-request
+      bind socket-path
+      bind request-line, shutdown-request
+      bind timeout-milliseconds, 5000
+
+  flex wait-attempt, 0
+
+  walk case, is-below(wait-attempt, scale-daemon-shutdown-wait-attempts)
+    hold is-minimum(wait-attempt, 0)
+    fall subtract(scale-daemon-shutdown-wait-attempts, wait-attempt)
+
+    case scale-bench-child-state(daemon-child).ended
+      halt
+
+    scale-bench-sleep(50)
+
+    save wait-attempt, add(wait-attempt, 1)
+
+  # If UDS shutdown did not exit within 5s, signal ONLY the
+  # daemon child PID (never `/usr/bin/time`) so `/usr/bin/time`
+  # still reports `ru_maxrss` on stderr.
+  case
+    and
+      not(scale-bench-child-state(daemon-child).ended)
+      is-above(daemon-process-identifier, 0)
+
+    flex empty-environment, like hash text, text
+      make hash
+
+    firm kill-arguments, like list text
+      make list, '-TERM', '{daemon-process-identifier}'
+
+    fork
+      mark unsafe
+      scale-bench-process-run
+        bind command, 'kill'
+        bind argument-list, kill-arguments
+        bind directory, ''
+        bind environment, empty-environment
+        bind limit, 3000
+
+    halt take
+      take kill-error
+
+      case is-present(kill-error.note)
+        void
+
+    flex signal-attempt, 0
+
+    walk case, is-below(signal-attempt, 40)
+      hold is-minimum(signal-attempt, 0)
+      fall subtract(40, signal-attempt)
+
+      case scale-bench-child-state(daemon-child).ended
+        halt
+
+      scale-bench-sleep(50)
+
+      save signal-attempt, add(signal-attempt, 1)
+
+  flex timed-rss-bytes, 0
+
+  fork
+    mark unsafe
+    case not(scale-bench-child-state(daemon-child).ended)
+      scale-bench-child-stop(daemon-child, 'gentle')
+
+    firm daemon-outcome, scale-bench-child-wait(daemon-child)
+    save timed-rss-bytes, parse-peak-rss-bytes(daemon-outcome.error)
+
+  halt take
+    take stop-problem
+
+    firm stop-message, 'shared daemon stop failed: {stop-problem.note}'
+
+    diagnostics.push(stop-message)
+
+  case is-above(timed-rss-bytes, 0)
+    back timed-rss-bytes
+
+  back sampled-rss-bytes
 
 # Execute one complete concurrent benchmark mode (`cold` or
 # `daemon`) across `agents` isolated worktrees and return its
@@ -1516,6 +2457,7 @@ task run-multi-agent-mode, mark async
   take agents, like number
   take iterations, like number
   take compiler, like text
+  take thin-client, like text
   take workspace-root, like text
   take bench-root, like text
   take agent-directories, like list text
@@ -1525,6 +2467,14 @@ task run-multi-agent-mode, mark async
   like multi-agent-mode-report
 
   firm use-daemon, is-same(mode-name, 'daemon')
+  flex daemon-transport, 'cold'
+
+  case use-daemon
+    fork
+      case is-present(thin-client)
+        save daemon-transport, 'thin-client+uds'
+      miss
+        save daemon-transport, 'uds'
 
   firm shared-cache-directory
     scale-bench-path-join(bench-root, 'cache-{mode-name}')
@@ -1544,10 +2494,17 @@ task run-multi-agent-mode, mark async
 
     diagnostics.push(cache-folder-error)
 
+  flex expected-daemon-socket, ''
+
+  case use-daemon
+    save expected-daemon-socket, resolve-daemon-socket-path(bench-root)
+
   firm environment
     build-mode-environment
       bind workspace-root
       bind shared-cache-directory
+      bind compiler
+      bind daemon-socket-path, expected-daemon-socket
       bind use-daemon
 
   firm base-store-rack
@@ -1563,6 +2520,7 @@ task run-multi-agent-mode, mark async
 
   flex daemon-peak-rss-bytes, 0
   flex daemon-started, false
+  flex active-daemon-socket, ''
 
   flex daemon-handles, like list scale-bench-child
     make list
@@ -1603,11 +2561,18 @@ task run-multi-agent-mode, mark async
       daemon-handles.push(spawned-daemon)
 
       save daemon-started, true
-      firm daemon-ready, wait-for-daemon-ready(bench-root, spawned-daemon)
 
-      case not(daemon-ready)
-        firm ready-message
-          'shared daemon did not expose UDS socket within 3000ms'
+      save active-daemon-socket
+        wait-for-daemon-ready
+          bind daemon-root, bench-root
+          bind expected-socket-path, expected-daemon-socket
+          bind daemon-child, spawned-daemon
+
+      case is-absent(active-daemon-socket)
+        firm ready-prefix
+          'shared daemon did not answer UDS status probe within 10000ms'
+
+        firm ready-message, '{ready-prefix}: {expected-daemon-socket}'
 
         diagnostics.push(ready-message)
 
@@ -1617,6 +2582,57 @@ task run-multi-agent-mode, mark async
       firm start-message, 'shared daemon start failed: {daemon-problem.note}'
 
       diagnostics.push(start-message)
+
+  # Fail closed if daemon mode could not establish a live UDS
+  # resident daemon: never silently spawn 20 cold compilers.
+  case and(use-daemon, is-absent(active-daemon-socket))
+    case and(daemon-started, is-present(daemon-handles))
+      firm active-daemon, daemon-handles.get(0)
+
+      save daemon-peak-rss-bytes
+        stop-resident-daemon
+          bind daemon-root, bench-root
+          bind socket-path, expected-daemon-socket
+          bind daemon-child, active-daemon
+          bind host-platform
+          bind diagnostics
+
+    firm failed-daemon-rss-mb
+      round-two-decimals
+        divide scale-bench-to-decimal(daemon-peak-rss-bytes)
+          scale-bytes-per-megabyte
+
+    back
+      make multi-agent-mode-report
+        bind ok, false
+        bind agents
+        bind iterations
+        bind mode, mode-name
+        bind total-runs, 0
+        bind failures, 1
+        bind lock-collisions, 0
+        bind p50-ms, 0.0
+        bind p95-ms, 0.0
+        bind maximum-ms, 0.0
+        bind combined-peak-rss-mb, failed-daemon-rss-mb
+        bind mean-rss-per-agent-mb, 0.0
+        bind maximum-total-rss-megabytes
+        bind maximum-p95-milliseconds
+        bind within-ram-budget, false
+        bind within-latency-budget, false
+        bind daemon-peak-rss-mb, failed-daemon-rss-mb
+        bind base-store-present
+        bind diagnostics
+        bind daemon-transport
+        bind thin-client
+
+  firm worker-environment
+    build-mode-environment
+      bind workspace-root
+      bind shared-cache-directory
+      bind compiler
+      bind daemon-socket-path, active-daemon-socket
+      bind use-daemon
 
   flex worker-tasks
     like list
@@ -1638,10 +2654,14 @@ task run-multi-agent-mode, mark async
       make-agent-worker-task
         bind agent-index, current-agent-index
         bind agent-directory, current-agent-directory
+        bind bench-root
         bind iterations
         bind compiler
+        bind thin-client
+        bind daemon-socket-path, active-daemon-socket
+        bind use-daemon
         bind host-platform
-        bind environment
+        bind environment, worker-environment
 
     save agent-cursor, add(agent-cursor, 1)
 
@@ -1650,19 +2670,13 @@ task run-multi-agent-mode, mark async
   case and(daemon-started, is-present(daemon-handles))
     firm active-daemon, daemon-handles.get(0)
 
-    fork
-      mark unsafe
-      scale-bench-child-stop(active-daemon, 'gentle')
-
-      firm daemon-outcome, scale-bench-child-wait(active-daemon)
-      save daemon-peak-rss-bytes, parse-peak-rss-bytes(daemon-outcome.error)
-
-    halt take
-      take stop-problem
-
-      firm stop-message, 'shared daemon stop failed: {stop-problem.note}'
-
-      diagnostics.push(stop-message)
+    save daemon-peak-rss-bytes
+      stop-resident-daemon
+        bind daemon-root, bench-root
+        bind socket-path, active-daemon-socket
+        bind daemon-child, active-daemon
+        bind host-platform
+        bind diagnostics
 
   flex total-runs, 0
   flex failures, 0
@@ -1735,6 +2749,8 @@ task run-multi-agent-mode, mark async
       bind daemon-peak-rss-mb
       bind base-store-present
       bind diagnostics
+      bind daemon-transport
+      bind thin-client
 
 # Run the complete concurrent multi-agent scaling benchmark
 # harness for the requested mode (`daemon`, `cold`, or `both`).
@@ -1745,12 +2761,20 @@ task run-multi-agent-scale, mark async
   take mode, like text
   take maximum-total-rss-megabytes, like number
   take maximum-p95-milliseconds, like number
+  take thin-client, like text
+    fall ''
   like multi-agent-scale-report
 
   firm workspace-root, discover-workspace-root()
 
   firm resolved-compiler
     resolve-compiler-binary(compiler, workspace-root)
+
+  firm resolved-thin-client
+    resolve-thin-client-binary
+      bind thin-client-override, thin-client
+      bind compiler, resolved-compiler
+      bind workspace-root
 
   firm host-platform, scale-bench-platform()
   firm host-architecture, scale-bench-architecture()
@@ -1784,6 +2808,13 @@ task run-multi-agent-scale, mark async
   case is-maximum(iterations, 0)
     top-diagnostics.push('--iterations must be at least 1')
 
+  case
+    and
+      is-present(scale-bench-trim(thin-client))
+      not(scale-bench-path-exists(resolved-thin-client))
+
+    top-diagnostics.push '--thin-client binary does not exist: {resolved-thin-client}'
+
   case is-present(top-diagnostics)
     flex empty-modes, like list multi-agent-mode-report
       make list
@@ -1810,6 +2841,7 @@ task run-multi-agent-scale, mark async
         bind within-latency-budget, false
         bind modes, empty-modes
         bind diagnostics, top-diagnostics
+        bind thin-client, resolved-thin-client
 
   firm process-identifier, scale-bench-read-process().id
 
@@ -1871,6 +2903,7 @@ task run-multi-agent-scale, mark async
         bind agents
         bind iterations
         bind compiler, resolved-compiler
+        bind thin-client, resolved-thin-client
         bind workspace-root
         bind bench-root
         bind agent-directories
@@ -1962,6 +2995,7 @@ task run-multi-agent-scale, mark async
       bind within-latency-budget, all-within-latency
       bind modes, mode-reports
       bind diagnostics, top-diagnostics
+      bind thin-client, resolved-thin-client
 
 # ---- CLI Entry Point ----
 
@@ -1969,6 +3003,7 @@ task multi-agent-scale-command, mark async
   take agents, like number
   take iterations, like number
   take compiler, like text
+  take thin-client, like text
   take mode, like text
   take maximum-total-rss-megabytes, like number
   take maximum-p95-milliseconds, like number
@@ -1982,6 +3017,7 @@ task multi-agent-scale-command, mark async
       bind mode
       bind maximum-total-rss-megabytes
       bind maximum-p95-milliseconds
+      bind thin-client
 
   fork
     case json
@@ -2013,11 +3049,14 @@ task multi-agent-scale-command, mark async
         firm latency-stats
           'p50={item.p50-ms}ms p95={item.p95-ms}ms max={item.maximum-ms}ms'
 
-        firm rss-stats
+        firm rss-summary
           'rss={item.combined-peak-rss-mb}MB ({item.mean-rss-per-agent-mb}MB/agent)'
 
+        firm daemon-summary
+          'daemon={item.daemon-peak-rss-mb}MB transport={item.daemon-transport}'
+
         scale-bench-log '  [{item.mode}] {mode-verdict} {run-stats}'
-        scale-bench-log '    {latency-stats} {rss-stats}'
+        scale-bench-log '    {latency-stats} {rss-summary} {daemon-summary}'
 
       walk report.diagnostics
         take diagnostic-line
@@ -2043,6 +3082,12 @@ hook multi-agent-scale
   # Path to the fate compiler binary (auto-detected when
   # omitted)
   take compiler
+    like text
+    fall ''
+
+  # Path to the fate thin-client binary (auto-detected when
+  # present; routes directly over UDS RPC when absent)
+  take thin-client
     like text
     fall ''
 
