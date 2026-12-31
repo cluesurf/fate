@@ -5,6 +5,7 @@
 mark stable
 
 load @fate/base/float
+  find absolute
   find power
   find round-down
   find square-root
@@ -244,7 +245,7 @@ task downsample-rgba-mip-level
 
           flex unit-x, 0.0
           flex unit-y, 0.0
-          flex unit-z, 0.0
+          flex unit-z, 1.0
 
           case is-above(length-squared, 0.000000000001)
             firm inverse-length, divide(1.0, square-root(length-squared))
@@ -256,7 +257,7 @@ task downsample-rgba-mip-level
             to-number
               round-down
                 clamp-float
-                  bind value, multiply(add(multiply(unit-x, 0.5), 0.5), 255.0)
+                  bind value, add(multiply(add(multiply(unit-x, 0.5), 0.5), 255.0), 0.5)
                   bind minimum-value, 0.0
                   bind maximum-value, 255.0
 
@@ -264,7 +265,7 @@ task downsample-rgba-mip-level
             to-number
               round-down
                 clamp-float
-                  bind value, multiply(add(multiply(unit-y, 0.5), 0.5), 255.0)
+                  bind value, add(multiply(add(multiply(unit-y, 0.5), 0.5), 255.0), 0.5)
                   bind minimum-value, 0.0
                   bind maximum-value, 255.0
 
@@ -272,7 +273,7 @@ task downsample-rgba-mip-level
             to-number
               round-down
                 clamp-float
-                  bind value, multiply(add(multiply(unit-z, 0.5), 0.5), 255.0)
+                  bind value, add(multiply(add(multiply(unit-z, 0.5), 0.5), 255.0), 0.5)
                   bind minimum-value, 0.0
                   bind maximum-value, 255.0
 
@@ -385,6 +386,313 @@ task downsample-rgba-mip-level
 
   back output
 
+# Measure mip-0 reference alpha coverage (`count(alpha >= cutoff) / total`)
+# in one linear O(W*H) pass for DirectXTex coverage equalization.
+task measure-alpha-coverage
+  take rgba, like list number
+  take width, like number
+  take height, like number
+  take alpha-cutoff, like float
+  like float
+
+  firm total-pixels, multiply(width, height)
+  firm expected-bytes, multiply(total-pixels, 4)
+
+  case
+    or
+      is-maximum(total-pixels, 0)
+      is-below(rgba.length, expected-bytes)
+
+    back 0.0
+
+  firm cutoff-byte
+    to-number
+      round-down
+        clamp-float
+          bind value, add(multiply(alpha-cutoff, 255.0), 0.5)
+          bind minimum-value, 1.0
+          bind maximum-value, 254.0
+
+  flex covered-count, 0
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, total-pixels)
+    firm alpha-byte, rgba.get(add(multiply(pixel-index, 4), 3))
+
+    case is-minimum(alpha-byte, cutoff-byte)
+      save covered-count, add(covered-count, 1)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back divide(to-decimal(covered-count), to-decimal(total-pixels))
+
+# Clean-room DirectXTex `ScaleMipMapsAlphaForCoverage` 256-bin
+# histogram solver: O(W*H + 256 + 10) per mip (< 2 ms at 2K).
+# Preserves mip-0 silhouette alpha coverage on alpha-masked
+# foliage without mutating RGB channels.
+task equalize-mip-alpha-coverage
+  take rgba, like list number
+  take width, like number
+  take height, like number
+  take target-coverage, like float
+  take alpha-cutoff, like float
+  like list number
+
+  firm total-pixels, multiply(width, height)
+  firm expected-bytes, multiply(total-pixels, 4)
+
+  case
+    or
+      is-maximum(total-pixels, 0)
+      is-below(rgba.length, expected-bytes)
+      is-maximum(target-coverage, 0.0001)
+      is-minimum(target-coverage, 0.9999)
+
+    back rgba
+
+  firm cutoff-byte
+    to-number
+      round-down
+        clamp-float
+          bind value, add(multiply(alpha-cutoff, 255.0), 0.5)
+          bind minimum-value, 1.0
+          bind maximum-value, 254.0
+
+  # Step 1: 256-bin alpha histogram in one linear O(W*H) pass.
+  flex histogram, like list number
+    make list
+
+  flex bin-index, 0
+
+  walk case, is-below(bin-index, 256)
+    histogram.push(0)
+    save bin-index, add(bin-index, 1)
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, total-pixels)
+    firm raw-alpha, rgba.get(add(multiply(pixel-index, 4), 3))
+    firm safe-alpha
+      minimum-asset-number(maximum-asset-number(raw-alpha, 0), 255)
+    histogram.set(safe-alpha, add(histogram.get(safe-alpha), 1))
+    save pixel-index, add(pixel-index, 1)
+
+  # Step 2: 257-entry prefix sum so each binary-search step is O(1).
+  flex prefix, like list number
+    make list
+
+  prefix.push(0)
+  flex running-sum, 0
+  save bin-index, 0
+
+  walk case, is-below(bin-index, 256)
+    save running-sum, add(running-sum, histogram.get(bin-index))
+    prefix.push(running-sum)
+    save bin-index, add(bin-index, 1)
+
+  # Step 3: 10-iteration binary search over scale in [0.25, 4.0].
+  firm threshold-float, subtract(to-decimal(cutoff-byte), 0.5)
+  firm total-pixels-float, to-decimal(total-pixels)
+  firm prefix-total, prefix.get(256)
+  flex low-scale, 0.25
+  flex high-scale, 4.0
+  flex best-scale, 1.0
+  flex best-error, 2.0
+  flex iteration, 0
+
+  walk case, is-below(iteration, 10)
+    firm mid-scale, multiply(add(low-scale, high-scale), 0.5)
+    firm raw-minimum-bin, divide(threshold-float, mid-scale)
+    firm candidate-bin, to-number(round-down(add(raw-minimum-bin, 0.999999)))
+    firm clamped-bin
+      minimum-asset-number(maximum-asset-number(candidate-bin, 1), 256)
+    firm covered-sum, subtract(prefix-total, prefix.get(clamped-bin))
+    firm coverage, divide(to-decimal(covered-sum), total-pixels-float)
+    firm coverage-error, absolute(subtract(coverage, target-coverage))
+
+    case is-below(coverage-error, best-error)
+      save best-error, coverage-error
+      save best-scale, mid-scale
+
+    fork
+      case is-below(coverage, target-coverage)
+        save low-scale, mid-scale
+      miss
+        save high-scale, mid-scale
+
+    save iteration, add(iteration, 1)
+
+  # Step 4: Build 256-entry scaled-alpha lookup table and apply in O(W*H).
+  flex alpha-table, like list number
+    make list
+
+  alpha-table.push(0)
+  save bin-index, 1
+
+  walk case, is-below(bin-index, 256)
+    firm scaled-alpha
+      to-number
+        round-down
+          clamp-float
+            bind value, add(multiply(to-decimal(bin-index), best-scale), 0.5)
+            bind minimum-value, 0.0
+            bind maximum-value, 255.0
+
+    alpha-table.push(scaled-alpha)
+    save bin-index, add(bin-index, 1)
+
+  flex output, like list number
+    make list
+
+  save pixel-index, 0
+
+  walk case, is-below(pixel-index, total-pixels)
+    firm base-offset, multiply(pixel-index, 4)
+    firm old-alpha, rgba.get(add(base-offset, 3))
+    firm safe-old-alpha
+      minimum-asset-number(maximum-asset-number(old-alpha, 0), 255)
+
+    output.push(rgba.get(base-offset))
+    output.push(rgba.get(add(base-offset, 1)))
+    output.push(rgba.get(add(base-offset, 2)))
+    output.push(alpha-table.get(safe-old-alpha))
+    save pixel-index, add(pixel-index, 1)
+
+  back output
+
+# Downsample one RGBA8 mip level with explicit `is-alpha-masked`
+# gating: opaque sRGB maps use equal-weight linear averaging with
+# zero alpha mutation, while alpha-masked foliage uses
+# alpha-weighted linear RGB averaging and unboosted average alpha
+# ready for `equalize-mip-alpha-coverage`.
+task downsample-rgba-mip-level-masked
+  take source-rgba, like list number
+  take source-width, like number
+  take source-height, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  take is-alpha-masked, like boolean
+  like list number
+
+  case or(is-normal, not(is-srgb))
+    back
+      downsample-rgba-mip-level
+        bind source-rgba
+        bind source-width
+        bind source-height
+        bind is-srgb
+        bind is-normal
+
+  flex output, like list number
+    make list
+
+  firm expected-bytes, multiply(multiply(source-width, source-height), 4)
+
+  case
+    or
+      is-maximum(source-width, 0)
+      is-maximum(source-height, 0)
+      is-below(source-rgba.length, expected-bytes)
+
+    back output
+
+  firm next-width
+    maximum-asset-number(integer-floor-divide(source-width, 2), 1)
+
+  firm next-height
+    maximum-asset-number(integer-floor-divide(source-height, 2), 1)
+
+  firm maximum-source-x, subtract(source-width, 1)
+  firm maximum-source-y, subtract(source-height, 1)
+  flex destination-y, 0
+
+  walk case, is-below(destination-y, next-height)
+    firm source-y-0
+      minimum-asset-number(multiply(destination-y, 2), maximum-source-y)
+
+    firm source-y-1
+      minimum-asset-number add(multiply(destination-y, 2), 1)
+        maximum-source-y
+
+    firm row-offset-0, multiply(source-y-0, source-width)
+    firm row-offset-1, multiply(source-y-1, source-width)
+    flex destination-x, 0
+
+    walk case, is-below(destination-x, next-width)
+      firm source-x-0
+        minimum-asset-number(multiply(destination-x, 2), maximum-source-x)
+
+      firm source-x-1
+        minimum-asset-number add(multiply(destination-x, 2), 1)
+          maximum-source-x
+
+      firm offset-00, multiply(add(row-offset-0, source-x-0), 4)
+      firm offset-10, multiply(add(row-offset-0, source-x-1), 4)
+      firm offset-01, multiply(add(row-offset-1, source-x-0), 4)
+      firm offset-11, multiply(add(row-offset-1, source-x-1), 4)
+
+      firm red-00, srgb-byte-to-linear(source-rgba.get(offset-00))
+      firm red-10, srgb-byte-to-linear(source-rgba.get(offset-10))
+      firm red-01, srgb-byte-to-linear(source-rgba.get(offset-01))
+      firm red-11, srgb-byte-to-linear(source-rgba.get(offset-11))
+      firm green-00, srgb-byte-to-linear(source-rgba.get(add(offset-00, 1)))
+      firm green-10, srgb-byte-to-linear(source-rgba.get(add(offset-10, 1)))
+      firm green-01, srgb-byte-to-linear(source-rgba.get(add(offset-01, 1)))
+      firm green-11, srgb-byte-to-linear(source-rgba.get(add(offset-11, 1)))
+      firm blue-00, srgb-byte-to-linear(source-rgba.get(add(offset-00, 2)))
+      firm blue-10, srgb-byte-to-linear(source-rgba.get(add(offset-10, 2)))
+      firm blue-01, srgb-byte-to-linear(source-rgba.get(add(offset-01, 2)))
+      firm blue-11, srgb-byte-to-linear(source-rgba.get(add(offset-11, 2)))
+      firm alpha-byte-00, source-rgba.get(add(offset-00, 3))
+      firm alpha-byte-10, source-rgba.get(add(offset-10, 3))
+      firm alpha-byte-01, source-rgba.get(add(offset-01, 3))
+      firm alpha-byte-11, source-rgba.get(add(offset-11, 3))
+
+      fork
+        case is-alpha-masked
+          firm alpha-00, divide(to-decimal(alpha-byte-00), 255.0)
+          firm alpha-10, divide(to-decimal(alpha-byte-10), 255.0)
+          firm alpha-01, divide(to-decimal(alpha-byte-01), 255.0)
+          firm alpha-11, divide(to-decimal(alpha-byte-11), 255.0)
+          firm weight-00, maximum-asset-float(alpha-00, 0.05)
+          firm weight-10, maximum-asset-float(alpha-10, 0.05)
+          firm weight-01, maximum-asset-float(alpha-01, 0.05)
+          firm weight-11, maximum-asset-float(alpha-11, 0.05)
+          firm weight-sum, add(add(weight-00, weight-10), add(weight-01, weight-11))
+          firm red-sum
+            add add(multiply(red-00, weight-00), multiply(red-10, weight-10))
+              add(multiply(red-01, weight-01), multiply(red-11, weight-11))
+          firm green-sum
+            add
+              add multiply(green-00, weight-00), multiply(green-10, weight-10)
+              add multiply(green-01, weight-01), multiply(green-11, weight-11)
+          firm blue-sum
+            add
+              add multiply(blue-00, weight-00), multiply(blue-10, weight-10)
+              add multiply(blue-01, weight-01), multiply(blue-11, weight-11)
+          firm alpha-total, add(add(alpha-byte-00, alpha-byte-10), add(alpha-byte-01, alpha-byte-11))
+
+          output.push(linear-to-srgb-byte(divide(red-sum, weight-sum)))
+          output.push(linear-to-srgb-byte(divide(green-sum, weight-sum)))
+          output.push(linear-to-srgb-byte(divide(blue-sum, weight-sum)))
+          output.push(integer-floor-divide(add(alpha-total, 2), 4))
+        miss
+          firm red-avg, multiply(add(add(red-00, red-10), add(red-01, red-11)), 0.25)
+          firm green-avg, multiply(add(add(green-00, green-10), add(green-01, green-11)), 0.25)
+          firm blue-avg, multiply(add(add(blue-00, blue-10), add(blue-01, blue-11)), 0.25)
+          firm alpha-total, add(add(alpha-byte-00, alpha-byte-10), add(alpha-byte-01, alpha-byte-11))
+
+          output.push(linear-to-srgb-byte(red-avg))
+          output.push(linear-to-srgb-byte(green-avg))
+          output.push(linear-to-srgb-byte(blue-avg))
+          output.push(integer-floor-divide(alpha-total, 4))
+
+      save destination-x, add(destination-x, 1)
+
+    save destination-y, add(destination-y, 1)
+
+  back output
+
 # Classify a glTF material into foliage, bark, alpha-masking,
 # cutoff, wind, subsurface, and surface-mode shader flags
 # matching `assets.rs::load_gltf_asset`.
@@ -438,22 +746,42 @@ task classify-gltf-material
       contains(lower-name, 'petal')
       contains(lower-name, 'lupine')
       contains(lower-name, 'dandelion')
+      contains(lower-name, 'pine')
+      contains(lower-name, 'fir')
+      contains(lower-name, 'cedar')
+      contains(lower-name, 'spruce')
+      contains(lower-name, 'oak')
+      contains(lower-name, 'bush')
+      contains(lower-name, 'frond')
+      contains(lower-name, 'canopy')
+      contains(lower-name, 'crown')
+      contains(lower-name, 'plant')
+      contains(lower-name, 'clover')
+      contains(lower-name, 'manzanita')
+      contains(lower-name, 'vine')
+      contains(lower-name, 'ivy')
+      contains(lower-name, 'reed')
+      contains(lower-name, 'sedge')
 
   firm is-foliage
     and
       not(is-solid-stone)
       not(is-cushion-moss)
-      not(matches-bark)
       matches-foliage
-
-  firm is-bark, and(not(is-solid-stone), and(not(is-foliage), matches-bark))
-
-  firm is-alpha-masked
-    and
-      not(is-solid-stone)
       or
         alpha-mode-mask
-        and double-sided, is-foliage
+        not(matches-bark)
+
+  firm is-bark, and(not(is-solid-stone), not(is-foliage), matches-bark)
+
+  firm is-alpha-masked
+    or
+      alpha-mode-mask
+      and
+        not(is-solid-stone)
+        not(is-bark)
+        double-sided
+        is-foliage
 
   flex alpha-cutoff, 0.0
 

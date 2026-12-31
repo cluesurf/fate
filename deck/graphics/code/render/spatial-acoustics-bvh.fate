@@ -1,0 +1,574 @@
+# Clean-room pure-Fate BVH spatial acoustics and lock-free real-time
+# audio graph planning module for `@fate/graphics`:
+# 1) `ValveSoftware/steam-audio` (Apache-2.0) 1st-order Ambisonic
+#    ACN/SN3D Spherical-Harmonic (`W, Y, Z, X`) ray-traced reflection
+#    energy accumulation and 3-band material absorption / scattering /
+#    transmission;
+# 2) Energy-matched backward-Schroeder hybrid reverb crossover
+#    computing exact `sqrt(alpha)` gain between geometric early
+#    reflections and parametric Eyring RT60 late reverberation;
+# 3) Terrain and ridge knife-edge acoustic diffraction attenuation
+#    via exact Fresnel number `N = 2 * delta_path / lambda` and the
+#    smooth ITU-R P.526 diffraction loss model;
+# 4) `tesselode/kira` (MIT/Apache-2.0) zero-allocation lock-free
+#    SPSC audio ring buffer planning, atomic sample-clock progression,
+#    click-free `30 ms` anti-click linear ramping, and stagnation-aware
+#    chunked parameter interpolation.
+#
+# Imports strictly `@fate/base/*` so `world-engine-export.fate`
+# compiles directly into native Rust with zero cross-deck dependencies.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find is-finite
+  find logarithm-10
+  find natural-logarithm
+  find power
+  find round
+  find square-root
+  find to-decimal
+  find to-number
+
+# Standard atmospheric acoustics constants (20 C, sea level).
+firm speed-of-sound-meters-per-second, 343.2
+firm eyring-constant, 0.161
+firm energy-decay-sixty-db-factor, 13.815510557964274
+firm amplitude-decay-sixty-db-factor, 6.907755278982137
+
+# ISO 9613-1 representative atmospheric absorption (Np/m) at 250/1000/4000 Hz.
+firm air-absorption-low-nepers-per-meter, 0.0005
+firm air-absorption-mid-nepers-per-meter, 0.0025
+firm air-absorption-high-nepers-per-meter, 0.012
+
+# Anti-click linear fade duration (30 milliseconds) and parameter stagnation epsilon.
+firm anti-click-ramp-seconds, 0.03
+firm parameter-stagnation-epsilon, 0.000001
+
+# First-order Ambisonic ACN/SN3D spherical-harmonic directional frame
+# (`W = 1`, `Y = ny`, `Z = nz`, `X = nx` scaled by reflection amplitude).
+form ambisonic-sh1-frame
+  link coefficient-w, like float
+  link coefficient-y, like float
+  link coefficient-z, like float
+  link coefficient-x, like float
+  link arrival-delay-seconds, like float
+  link attenuated-amplitude, like float
+
+# Three-band surface acoustic reflection, scattering, and transmission
+# energy decomposition.
+form acoustic-reflection-bands
+  link low-energy, like float
+  link mid-energy, like float
+  link high-energy, like float
+  link specular-energy, like float
+  link scattered-energy, like float
+  link transmitted-energy, like float
+
+# Energy-matched backward-Schroeder hybrid reverb crossover plan
+# bridging early geometric reflections to an Eyring RT60 late tail.
+form schroeder-hybrid-reverb-plan
+  link eyring-rt60-seconds, like float
+  link decay-rate-per-second, like float
+  link early-reflection-energy, like float
+  link parametric-tail-energy, like float
+  link energy-match-alpha, like float
+  link crossover-amplitude-gain, like float
+  link transition-time-seconds, like float
+  link schroeder-mixing-time-seconds, like float
+
+# Terrain/ridge knife-edge acoustic diffraction evaluation.
+form acoustic-diffraction-result
+  link path-difference-meters, like float
+  link wavelength-meters, like float
+  link fresnel-number, like float
+  link attenuation-decibels, like float
+  link linear-amplitude-gain, like float
+  link in-shadow-zone, like boolean
+
+# Zero-allocation lock-free SPSC audio ring buffer, atomic sample clock,
+# 30 ms anti-click ramp, and stagnation-aware parameter interpolation plan.
+form lockfree-audio-ring-plan
+  link sample-rate-hertz, like number
+  link block-frame-count, like number
+  link ring-capacity-frames, like number
+  link low-watermark-frames, like number
+  link high-watermark-frames, like number
+  link anti-click-ramp-frames, like number
+  link anti-click-gain, like float
+  link interpolation-chunk-frames, like number
+  link interpolated-parameter-value, like float
+  link parameter-is-stagnant, like boolean
+  link next-sample-clock-frames, like number
+  link underrun-risk, like boolean
+  link overrun-risk, like boolean
+
+task clamp-acoustic-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case not(is-finite(value))
+    back minimum-value
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-acoustic-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task sanitize-non-negative-acoustic, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+task next-power-of-two-bounded, mark private
+  take minimum-capacity, like number
+  like number
+
+  flex capacity, 64
+  flex shift-index, 0
+
+  walk case, is-below(shift-index, 20)
+    case is-below(capacity, minimum-capacity)
+      save capacity, multiply(capacity, 2)
+
+    save shift-index, add(shift-index, 1)
+
+  back capacity
+
+# Evaluate 3-band (`250 Hz`, `1000 Hz`, `4000 Hz`) acoustic surface
+# absorption, atmospheric attenuation, specular/diffuse scattering split,
+# and acoustic transmission with strict energy conservation.
+task evaluate-acoustic-material-absorption
+  take incident-low-energy, like float
+  take incident-mid-energy, like float
+  take incident-high-energy, like float
+  take low-absorption, like float
+  take mid-absorption, like float
+  take high-absorption, like float
+  take scattering-coefficient, like float
+  take transmission-coefficient, like float
+  take propagation-distance-meters, like float
+  like acoustic-reflection-bands
+
+  firm safe-low-in, sanitize-non-negative-acoustic(incident-low-energy)
+  firm safe-mid-in, sanitize-non-negative-acoustic(incident-mid-energy)
+  firm safe-high-in, sanitize-non-negative-acoustic(incident-high-energy)
+
+  firm safe-absorption-low
+    clamp-acoustic-float
+      bind value, low-absorption
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-absorption-mid
+    clamp-acoustic-float
+      bind value, mid-absorption
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-absorption-high
+    clamp-acoustic-float
+      bind value, high-absorption
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-scattering
+    clamp-acoustic-float
+      bind value, scattering-coefficient
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-transmission
+    clamp-acoustic-float
+      bind value, transmission-coefficient
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-distance, sanitize-non-negative-acoustic(propagation-distance-meters)
+
+  firm air-low, exponent(subtract(0.0, multiply(air-absorption-low-nepers-per-meter, safe-distance)))
+  firm air-mid, exponent(subtract(0.0, multiply(air-absorption-mid-nepers-per-meter, safe-distance)))
+  firm air-high, exponent(subtract(0.0, multiply(air-absorption-high-nepers-per-meter, safe-distance)))
+
+  firm low-energy, multiply(multiply(safe-low-in, subtract(1.0, safe-absorption-low)), air-low)
+  firm mid-energy, multiply(multiply(safe-mid-in, subtract(1.0, safe-absorption-mid)), air-mid)
+  firm high-energy, multiply(multiply(safe-high-in, subtract(1.0, safe-absorption-high)), air-high)
+
+  firm total-reflected, divide(add(add(low-energy, mid-energy), high-energy), 3.0)
+  firm specular-energy, multiply(total-reflected, subtract(1.0, safe-scattering))
+  firm scattered-energy, multiply(total-reflected, safe-scattering)
+
+  firm total-absorbed
+    divide
+      add
+        add(multiply(multiply(safe-low-in, safe-absorption-low), air-low), multiply(multiply(safe-mid-in, safe-absorption-mid), air-mid))
+        multiply(multiply(safe-high-in, safe-absorption-high), air-high)
+      3.0
+
+  firm transmitted-energy, multiply(total-absorbed, safe-transmission)
+
+  back
+    make acoustic-reflection-bands
+      bind low-energy
+      bind mid-energy
+      bind high-energy
+      bind specular-energy
+      bind scattered-energy
+      bind transmitted-energy
+
+# Encode a single BVH-traced acoustic reflection ray into a 1st-order
+# Ambisonic ACN/SN3D spherical-harmonic frame (`W, Y, Z, X`) with
+# inverse-distance geometric spreading, reflection gain, and acoustic
+# time-of-flight delay.
+task encode-sh1-reflection-ray
+  take incoming-direction-x, like float
+  take incoming-direction-y, like float
+  take incoming-direction-z, like float
+  take path-length-meters, like float
+  take reflection-energy, like float
+  like ambisonic-sh1-frame
+
+  flex safe-x, incoming-direction-x
+
+  case not(is-finite(safe-x))
+    save safe-x, 0.0
+
+  flex safe-y, incoming-direction-y
+
+  case not(is-finite(safe-y))
+    save safe-y, 0.0
+
+  flex safe-z, incoming-direction-z
+
+  case not(is-finite(safe-z))
+    save safe-z, 0.0
+
+  firm safe-distance
+    clamp-acoustic-float
+      bind value, path-length-meters
+      bind minimum-value, 0.1
+      bind maximum-value, 100000.0
+
+  firm safe-energy, sanitize-non-negative-acoustic(reflection-energy)
+
+  firm length-squared
+    add
+      add(multiply(safe-x, safe-x), multiply(safe-y, safe-y))
+      multiply(safe-z, safe-z)
+
+  flex unit-x, 0.0
+  flex unit-y, 0.0
+  flex unit-z, 0.0
+
+  case is-above(length-squared, 0.000000000001)
+    firm inverse-length, divide(1.0, square-root(length-squared))
+    save unit-x, multiply(safe-x, inverse-length)
+    save unit-y, multiply(safe-y, inverse-length)
+    save unit-z, multiply(safe-z, inverse-length)
+
+  firm distance-gain, divide(1.0, safe-distance)
+  firm attenuated-amplitude, multiply(square-root(safe-energy), distance-gain)
+  firm arrival-delay-seconds, divide(safe-distance, speed-of-sound-meters-per-second)
+
+  back
+    make ambisonic-sh1-frame
+      bind coefficient-w, attenuated-amplitude
+      bind coefficient-y, multiply(attenuated-amplitude, unit-y)
+      bind coefficient-z, multiply(attenuated-amplitude, unit-z)
+      bind coefficient-x, multiply(attenuated-amplitude, unit-x)
+      bind arrival-delay-seconds
+      bind attenuated-amplitude
+
+# Linearly accumulate two 1st-order Ambisonic spherical-harmonic frames
+# in `O(1)` time while preserving earliest arrival delay.
+task accumulate-sh1-frame
+  take first-frame, like ambisonic-sh1-frame
+  take second-frame, like ambisonic-sh1-frame
+  like ambisonic-sh1-frame
+
+  flex earliest-delay, first-frame.arrival-delay-seconds
+
+  case is-below(second-frame.arrival-delay-seconds, earliest-delay)
+    save earliest-delay, second-frame.arrival-delay-seconds
+
+  firm next-w, add(first-frame.coefficient-w, second-frame.coefficient-w)
+  firm next-y, add(first-frame.coefficient-y, second-frame.coefficient-y)
+  firm next-z, add(first-frame.coefficient-z, second-frame.coefficient-z)
+  firm next-x, add(first-frame.coefficient-x, second-frame.coefficient-x)
+
+  back
+    make ambisonic-sh1-frame
+      bind coefficient-w, next-w
+      bind coefficient-y, next-y
+      bind coefficient-z, next-z
+      bind coefficient-x, next-x
+      bind arrival-delay-seconds, earliest-delay
+      bind attenuated-amplitude, add(first-frame.attenuated-amplitude, second-frame.attenuated-amplitude)
+
+# Compute the energy-matched backward-Schroeder hybrid reverb crossover
+# gain `sqrt(alpha)` (`ValveSoftware/steam-audio` Apache-2.0) bridging
+# ray-traced geometric early reflections into an Eyring RT60 parametric
+# late tail with continuous energy density across the transition point.
+task compute-schroeder-hybrid-reverb-gain
+  take room-volume-cubic-meters, like float
+  take surface-area-square-meters, like float
+  take mean-absorption, like float
+  take early-tail-measured-energy, like float
+  take transition-time-seconds, like float
+  like schroeder-hybrid-reverb-plan
+
+  firm safe-volume
+    clamp-acoustic-float
+      bind value, room-volume-cubic-meters
+      bind minimum-value, 1.0
+      bind maximum-value, 1000000000.0
+
+  firm safe-area
+    clamp-acoustic-float
+      bind value, surface-area-square-meters
+      bind minimum-value, 6.0
+      bind maximum-value, 100000000.0
+
+  firm safe-absorption
+    clamp-acoustic-float
+      bind value, mean-absorption
+      bind minimum-value, 0.01
+      bind maximum-value, 0.995
+
+  firm safe-early-energy, sanitize-non-negative-acoustic(early-tail-measured-energy)
+
+  firm safe-transition-time
+    clamp-acoustic-float
+      bind value, transition-time-seconds
+      bind minimum-value, 0.005
+      bind maximum-value, 2.0
+
+  # Exact Eyring reverberation time `T60 = 0.161 * V / (-S * ln(1 - alpha))`.
+  firm negative-log-reflection, subtract(0.0, natural-logarithm(subtract(1.0, safe-absorption)))
+  firm raw-reverberation-seconds, divide(multiply(eyring-constant, safe-volume), multiply(safe-area, negative-log-reflection))
+
+  firm eyring-rt60-seconds
+    clamp-acoustic-float
+      bind value, raw-reverberation-seconds
+      bind minimum-value, 0.05
+      bind maximum-value, 12.0
+
+  firm decay-rate-per-second, divide(amplitude-decay-sixty-db-factor, eyring-rt60-seconds)
+  firm energy-decay-rate, divide(energy-decay-sixty-db-factor, eyring-rt60-seconds)
+
+  # Backward-integrated Schroeder energy of the unit-amplitude exponential
+  # parametric reverb tail from `transition-time-seconds` to infinity.
+  firm tail-envelope, exponent(subtract(0.0, multiply(energy-decay-rate, safe-transition-time)))
+  firm parametric-tail-energy, divide(tail-envelope, energy-decay-rate)
+
+  flex energy-match-alpha, 0.0
+
+  case is-above(parametric-tail-energy, 0.000000000001)
+    save energy-match-alpha
+      clamp-acoustic-float
+        bind value, divide(safe-early-energy, parametric-tail-energy)
+        bind minimum-value, 0.0
+        bind maximum-value, 16.0
+
+  firm crossover-amplitude-gain, square-root(energy-match-alpha)
+  firm schroeder-mixing-time-seconds, divide(square-root(safe-volume), 1000.0)
+
+  back
+    make schroeder-hybrid-reverb-plan
+      bind eyring-rt60-seconds
+      bind decay-rate-per-second
+      bind early-reflection-energy, safe-early-energy
+      bind parametric-tail-energy
+      bind energy-match-alpha
+      bind crossover-amplitude-gain
+      bind transition-time-seconds, safe-transition-time
+      bind schroeder-mixing-time-seconds
+
+# Evaluate terrain or ridge knife-edge acoustic diffraction attenuation
+# using exact Fresnel number `N = 2 * delta_path / lambda` and the
+# smooth ITU-R P.526 diffraction loss approximation.
+task evaluate-uniform-diffraction-loss
+  take source-to-edge-meters, like float
+  take edge-to-listener-meters, like float
+  take direct-distance-meters, like float
+  take frequency-hertz, like float
+  take line-of-sight-obstructed, like boolean
+  like acoustic-diffraction-result
+
+  firm safe-source-edge, sanitize-non-negative-acoustic(source-to-edge-meters)
+  firm safe-edge-listener, sanitize-non-negative-acoustic(edge-to-listener-meters)
+  firm safe-direct, sanitize-non-negative-acoustic(direct-distance-meters)
+
+  firm safe-frequency
+    clamp-acoustic-float
+      bind value, frequency-hertz
+      bind minimum-value, 20.0
+      bind maximum-value, 20000.0
+
+  firm wavelength-meters, divide(speed-of-sound-meters-per-second, safe-frequency)
+  firm raw-difference, subtract(add(safe-source-edge, safe-edge-listener), safe-direct)
+
+  flex path-difference-meters, raw-difference
+
+  case is-below(path-difference-meters, 0.0)
+    save path-difference-meters, 0.0
+
+  flex signed-fresnel-number, divide(multiply(2.0, path-difference-meters), wavelength-meters)
+
+  case not(line-of-sight-obstructed)
+    save signed-fresnel-number, subtract(0.0, signed-fresnel-number)
+
+  # Knife-edge Fresnel-Kirchhoff parameter `nu = sign(N) * sqrt(2 * |N|)`.
+  flex fresnel-nu, square-root(multiply(2.0, absolute(signed-fresnel-number)))
+
+  case is-below(signed-fresnel-number, 0.0)
+    save fresnel-nu, subtract(0.0, fresnel-nu)
+
+  flex attenuation-decibels, 0.0
+
+  case is-above(fresnel-nu, -0.78)
+    firm shifted, subtract(fresnel-nu, 0.1)
+    firm argument, add(square-root(add(multiply(shifted, shifted), 1.0)), shifted)
+
+    case is-above(argument, 0.000001)
+      firm raw-loss, add(6.9, multiply(20.0, logarithm-10(argument)))
+      save attenuation-decibels
+        clamp-acoustic-float
+          bind value, raw-loss
+          bind minimum-value, 0.0
+          bind maximum-value, 60.0
+
+  firm linear-amplitude-gain, power(10.0, divide(subtract(0.0, attenuation-decibels), 20.0))
+
+  back
+    make acoustic-diffraction-result
+      bind path-difference-meters
+      bind wavelength-meters
+      bind fresnel-number, signed-fresnel-number
+      bind attenuation-decibels
+      bind linear-amplitude-gain
+      bind in-shadow-zone, line-of-sight-obstructed
+
+# Plan a zero-allocation lock-free SPSC audio ring buffer block
+# (`tesselode/kira` MIT/Apache-2.0): power-of-two capacity and
+# low/high watermarks, exact `30 ms` anti-click linear ramp gain,
+# stagnation-aware chunked parameter interpolation, and monotonic
+# atomic sample-clock progression.
+task plan-lockfree-audio-ring-block
+  take sample-rate-hertz, like number
+  take block-frame-count, like number
+  take buffered-frames, like number
+  take current-sample-clock-frames, like number
+  take ramp-elapsed-frames, like number
+  take parameter-current, like float
+  take parameter-target, like float
+  like lockfree-audio-ring-plan
+
+  firm safe-sample-rate
+    clamp-acoustic-number
+      bind value, sample-rate-hertz
+      bind minimum-value, 8000
+      bind maximum-value, 384000
+
+  firm safe-block-frames
+    clamp-acoustic-number
+      bind value, block-frame-count
+      bind minimum-value, 16
+      bind maximum-value, 4096
+
+  firm safe-buffered
+    clamp-acoustic-number
+      bind value, buffered-frames
+      bind minimum-value, 0
+      bind maximum-value, 1048576
+
+  firm safe-clock
+    clamp-acoustic-number
+      bind value, current-sample-clock-frames
+      bind minimum-value, 0
+      bind maximum-value, 9000000000000
+
+  firm ring-capacity-frames, next-power-of-two-bounded(multiply(safe-block-frames, 4))
+  firm low-watermark-frames, divide(ring-capacity-frames, 4)
+  firm high-watermark-frames, multiply(low-watermark-frames, 3)
+
+  firm anti-click-ramp-frames
+    clamp-acoustic-number
+      bind value, to-number(round(multiply(to-decimal(safe-sample-rate), anti-click-ramp-seconds)))
+      bind minimum-value, 1
+      bind maximum-value, 32768
+
+  firm clamped-elapsed
+    clamp-acoustic-number
+      bind value, ramp-elapsed-frames
+      bind minimum-value, 0
+      bind maximum-value, anti-click-ramp-frames
+
+  firm anti-click-gain, divide(to-decimal(clamped-elapsed), to-decimal(anti-click-ramp-frames))
+
+  flex safe-current, parameter-current
+
+  case not(is-finite(safe-current))
+    save safe-current, 0.0
+
+  flex safe-target, parameter-target
+
+  case not(is-finite(safe-target))
+    save safe-target, safe-current
+
+  firm parameter-delta, subtract(safe-target, safe-current)
+  firm parameter-is-stagnant, is-maximum(absolute(parameter-delta), parameter-stagnation-epsilon)
+
+  flex interpolation-chunk-frames, safe-block-frames
+  flex interpolated-parameter-value, safe-target
+
+  case not(parameter-is-stagnant)
+    save interpolation-chunk-frames
+      clamp-acoustic-number
+        bind value, 32
+        bind minimum-value, 16
+        bind maximum-value, safe-block-frames
+
+    firm chunk-fraction, divide(to-decimal(interpolation-chunk-frames), to-decimal(safe-block-frames))
+    save interpolated-parameter-value, add(safe-current, multiply(parameter-delta, chunk-fraction))
+
+  firm next-sample-clock-frames, add(safe-clock, safe-block-frames)
+  firm underrun-risk, is-below(safe-buffered, low-watermark-frames)
+  firm overrun-risk, is-above(safe-buffered, high-watermark-frames)
+
+  back
+    make lockfree-audio-ring-plan
+      bind sample-rate-hertz, safe-sample-rate
+      bind block-frame-count, safe-block-frames
+      bind ring-capacity-frames
+      bind low-watermark-frames
+      bind high-watermark-frames
+      bind anti-click-ramp-frames
+      bind anti-click-gain
+      bind interpolation-chunk-frames
+      bind interpolated-parameter-value
+      bind parameter-is-stagnant
+      bind next-sample-clock-frames
+      bind underrun-risk
+      bind overrun-risk

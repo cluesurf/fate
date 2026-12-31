@@ -1,0 +1,1260 @@
+# Pure-Fate GPU physics, shallow-water, PBR seamlessness, wetted-surface
+# drainage, and 360-degree pose calibration solvers for `@fate/graphics`:
+# - Stelling-Duinmeijer (2003) momentum-conserving SWE face-flux step with
+#   per-face gravity CFL clamping
+# - Zero-atomic element-corner + compressed sparse row (CSR) nodal force gather
+# - Stable Neo-Hookean tetrahedral elasticity (Smith et al. 2018)
+# - Separating-plane Direct-Axis-Truncation (DAT) contact resolution
+# - Helmholtz discrete 2D curl residual and per-axis p99-outlier seamless
+#   PBR tile seam verifier
+# - Sub-byte residual height packer and dual-reservoir (skin + pore) drainage
+# - Solid-angle cos(latitude) weighted Wahba/Kabsch 360-degree pose calibration
+#   via bounded 3x3 symmetric Jacobi SVD + analytical order-1 SH rotation
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find power
+  find round
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Result of one Stelling-Duinmeijer staggered face-flux update.
+form shallow-water-face-update
+  link face-depth-meters, like float
+  link face-gravity-clamped, like float
+  link updated-velocity, like float
+  link updated-flux, like float
+
+# Stable Neo-Hookean elastic energy and First Piola-Kirchhoff stress invariants.
+form neo-hookean-evaluation
+  link elastic-energy, like float
+  link volume-determinant, like float
+  link first-invariant, like float
+  link stress-frobenius-norm, like float
+
+# Nodal force accumulator buffer produced by zero-atomic CSR gather.
+form nodal-force-buffer
+  link force-x, like list float
+  link force-y, like list float
+  link force-z, like list float
+
+# Result of separating-plane Direct-Axis-Truncation contact projection.
+form contact-resolution-result
+  link resolved-x, like float
+  link resolved-y, like float
+  link resolved-z, like float
+  link signed-distance, like float
+  link barrier-energy, like float
+  link penetrated, like boolean
+
+# Seamless PBR tile verification report comparing wrap borders against
+# interior 99th-percentile row and column jumps.
+form seamless-tile-report
+  link vertical-border-jump, like float
+  link horizontal-border-jump, like float
+  link vertical-outlier-score, like float
+  link horizontal-outlier-score, like float
+  link passed, like boolean
+
+# Dual-reservoir wetted-surface state separating rapid skin runoff from
+# slower porous substrate drainage.
+form drainage-reservoir-state
+  link skin-depth-millimeters, like float
+  link pore-depth-millimeters, like float
+  link absorbed-millimeters, like float
+
+# Row-major 3x3 proper rotation matrix in SO(3).
+form rotation-matrix-3x3
+  link entry-00, like float
+  link entry-01, like float
+  link entry-02, like float
+  link entry-10, like float
+  link entry-11, like float
+  link entry-12, like float
+  link entry-20, like float
+  link entry-21, like float
+  link entry-22, like float
+  link determinant, like float
+
+# Real order-0 and order-1 Spherical Harmonics coefficients (Y00, Y1-1, Y10, Y11).
+form spherical-harmonics-order-one
+  link band-zero, like float
+  link band-one-y, like float
+  link band-one-z, like float
+  link band-one-x, like float
+
+task clamp-number-float, mark private
+  take value, like float
+  take lower-bound, like float
+  take upper-bound, like float
+  like float
+
+  case is-below(value, lower-bound)
+    back lower-bound
+
+  case is-above(value, upper-bound)
+    back upper-bound
+
+  back value
+
+task maximum-float, mark private
+  take first-value, like float
+  take second-value, like float
+  like float
+
+  case is-above(first-value, second-value)
+    back first-value
+
+  back second-value
+
+task minimum-float, mark private
+  take first-value, like float
+  take second-value, like float
+  like float
+
+  case is-below(first-value, second-value)
+    back first-value
+
+  back second-value
+
+task evaluate-smoothstep-value, mark private
+  take edge-start, like float
+  take edge-end, like float
+  take sample-value, like float
+  like float
+
+  firm span, subtract(edge-end, edge-start)
+
+  case is-maximum(absolute(span), 0.000000001)
+    case is-below(sample-value, edge-start)
+      back 0.0
+    back 1.0
+
+  firm normalized
+    clamp-number-float
+      bind value, divide(subtract(sample-value, edge-start), span)
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  back multiply(multiply(normalized, normalized), subtract(3.0, multiply(2.0, normalized)))
+
+# Stelling-Duinmeijer (2003) upwinded water depth passing across a staggered face.
+task compute-upwind-face-depth
+  take left-depth, like float
+  take left-bed, like float
+  take right-depth, like float
+  take right-bed, like float
+  take face-velocity, like float
+  like float
+
+  firm maximum-bed, maximum-float(left-bed, right-bed)
+  firm left-surface, add(left-depth, left-bed)
+  firm right-surface, add(right-depth, right-bed)
+
+  firm upstream-surface
+    fork
+      case is-above(face-velocity, 0.0)
+        left-surface
+      case is-below(face-velocity, 0.0)
+        right-surface
+      miss
+        maximum-float(left-surface, right-surface)
+
+  back maximum-float(subtract(upstream-surface, maximum-bed), 0.0)
+
+# Per-face gravity CFL clamp keeping gravity wave speed within 0.66 cells per step.
+task compute-face-gravity-clamped
+  take left-depth, like float
+  take left-bed, like float
+  take right-depth, like float
+  take right-bed, like float
+  take base-gravity, like float
+  take courant-ratio, like float
+  like float
+
+  firm maximum-surface, maximum-float(add(left-depth, left-bed), add(right-depth, right-bed))
+  firm maximum-bed, maximum-float(left-bed, right-bed)
+  firm effective-depth, maximum-float(subtract(maximum-surface, maximum-bed), 0.0001)
+
+  case is-maximum(absolute(courant-ratio), 0.000001)
+    back base-gravity
+
+  firm wave-courant-squared, 0.4356
+  firm clamped-limit, divide(wave-courant-squared, multiply(multiply(courant-ratio, courant-ratio), effective-depth))
+
+  back minimum-float(base-gravity, clamped-limit)
+
+# One staggered 1D Stelling-Duinmeijer momentum-conserving SWE face-flux update.
+# Lake-at-rest (constant free surface height with zero velocity) preserves exact
+# zero velocity and zero flux across arbitrary uneven bed topography.
+task step-stelling-duinmeijer-face-flux
+  take west-depth, like float
+  take west-bed, like float
+  take west-velocity, like float
+  take center-depth, like float
+  take center-bed, like float
+  take center-velocity, like float
+  take east-depth, like float
+  take east-bed, like float
+  take east-velocity, like float
+  take far-east-depth, like float
+  take far-east-bed, like float
+  take far-east-velocity, like float
+  take delta-time, like float
+  take cell-spacing, like float
+  take gravity, like float
+  take manning-roughness, like float
+  like shallow-water-face-update
+
+  firm safe-spacing, maximum-float(cell-spacing, 0.0001)
+  firm safe-delta-time, maximum-float(delta-time, 0.0)
+  firm courant-ratio, divide(safe-delta-time, safe-spacing)
+
+  firm face-depth
+    compute-upwind-face-depth
+      bind left-depth, center-depth
+      bind left-bed, center-bed
+      bind right-depth, east-depth
+      bind right-bed, east-bed
+      bind face-velocity, center-velocity
+
+  firm face-gravity
+    compute-face-gravity-clamped
+      bind left-depth, center-depth
+      bind left-bed, center-bed
+      bind right-depth, east-depth
+      bind right-bed, east-bed
+      bind base-gravity, gravity
+      bind courant-ratio, courant-ratio
+
+  case is-maximum(face-depth, 0.0004)
+    back
+      make shallow-water-face-update
+        bind face-depth-meters, face-depth
+        bind face-gravity-clamped, face-gravity
+        bind updated-velocity, 0.0
+        bind updated-flux, 0.0
+
+  firm west-face-depth
+    compute-upwind-face-depth
+      bind left-depth, west-depth
+      bind left-bed, west-bed
+      bind right-depth, center-depth
+      bind right-bed, center-bed
+      bind face-velocity, west-velocity
+
+  firm east-face-depth
+    compute-upwind-face-depth
+      bind left-depth, east-depth
+      bind left-bed, east-bed
+      bind right-depth, far-east-depth
+      bind right-bed, far-east-bed
+      bind face-velocity, east-velocity
+
+  firm flux-west, multiply(west-face-depth, west-velocity)
+  firm flux-center, multiply(face-depth, center-velocity)
+  firm flux-east, multiply(east-face-depth, east-velocity)
+
+  firm average-depth, maximum-float(multiply(0.5, add(center-depth, east-depth)), multiply(0.5, face-depth))
+  firm safe-average-depth, maximum-float(average-depth, 0.004)
+
+  firm inflow-flux, multiply(0.5, add(flux-west, flux-center))
+  firm outflow-flux, multiply(0.5, add(flux-center, flux-east))
+
+  firm advection
+    add
+      multiply(maximum-float(inflow-flux, 0.0), subtract(center-velocity, west-velocity))
+      multiply(minimum-float(outflow-flux, 0.0), subtract(east-velocity, center-velocity))
+
+  firm center-head, add(center-depth, center-bed)
+  firm east-head, add(east-depth, east-bed)
+
+  firm raw-velocity
+    subtract
+      subtract(center-velocity, divide(multiply(courant-ratio, advection), safe-average-depth))
+      multiply(multiply(face-gravity, courant-ratio), subtract(east-head, center-head))
+
+  firm friction-depth, maximum-float(average-depth, 0.002)
+  firm speed, absolute(raw-velocity)
+  firm manning-term, divide(multiply(multiply(gravity, multiply(manning-roughness, manning-roughness)), speed), power(friction-depth, 1.3333333333333333))
+  firm viscous-term, divide(0.000003, multiply(friction-depth, friction-depth))
+  firm damped-velocity, divide(raw-velocity, add(1.0, multiply(safe-delta-time, add(manning-term, viscous-term))))
+
+  firm deep-blend
+    evaluate-smoothstep-value
+      bind edge-start, 0.6
+      bind edge-end, 1.5
+      bind sample-value, friction-depth
+
+  firm flow-courant-limit, add(0.45, multiply(subtract(0.30, 0.45), deep-blend))
+
+  flex velocity-cap, multiply(3.2, square-root(multiply(gravity, add(friction-depth, 0.02))))
+
+  case is-above(courant-ratio, 0.000001)
+    save velocity-cap, minimum-float(divide(flow-courant-limit, courant-ratio), velocity-cap)
+
+  firm bounded-velocity
+    clamp-number-float
+      bind value, damped-velocity
+      bind lower-bound, subtract(0.0, velocity-cap)
+      bind upper-bound, velocity-cap
+
+  back
+    make shallow-water-face-update
+      bind face-depth-meters, face-depth
+      bind face-gravity-clamped, face-gravity
+      bind updated-velocity, bounded-velocity
+      bind updated-flux, multiply(face-depth, bounded-velocity)
+
+# Stable Neo-Hookean tetrahedral elasticity energy and First Piola-Kirchhoff
+# stress norm (Smith et al. 2018): exact zero energy and zero stress at F = I,
+# strictly positive energy under stretch or compression.
+task evaluate-stable-neo-hookean-tetrahedron
+  take deformation-00, like float
+  take deformation-01, like float
+  take deformation-02, like float
+  take deformation-10, like float
+  take deformation-11, like float
+  take deformation-12, like float
+  take deformation-20, like float
+  take deformation-21, like float
+  take deformation-22, like float
+  take rest-volume, like float
+  take shear-modulus-mu, like float
+  take lame-lambda, like float
+  like neo-hookean-evaluation
+
+  firm first-invariant
+    add
+      add
+        add(multiply(deformation-00, deformation-00), multiply(deformation-01, deformation-01))
+        add(multiply(deformation-02, deformation-02), multiply(deformation-10, deformation-10))
+      add
+        add(multiply(deformation-11, deformation-11), multiply(deformation-12, deformation-12))
+        add(add(multiply(deformation-20, deformation-20), multiply(deformation-21, deformation-21)), multiply(deformation-22, deformation-22))
+
+  # Cofactor matrix of deformation gradient F = dJ / dF
+  firm cofactor-00, subtract(multiply(deformation-11, deformation-22), multiply(deformation-12, deformation-21))
+  firm cofactor-01, subtract(multiply(deformation-12, deformation-20), multiply(deformation-10, deformation-22))
+  firm cofactor-02, subtract(multiply(deformation-10, deformation-21), multiply(deformation-11, deformation-20))
+  firm cofactor-10, subtract(multiply(deformation-02, deformation-21), multiply(deformation-01, deformation-22))
+  firm cofactor-11, subtract(multiply(deformation-00, deformation-22), multiply(deformation-02, deformation-20))
+  firm cofactor-12, subtract(multiply(deformation-01, deformation-20), multiply(deformation-00, deformation-21))
+  firm cofactor-20, subtract(multiply(deformation-01, deformation-12), multiply(deformation-02, deformation-11))
+  firm cofactor-21, subtract(multiply(deformation-02, deformation-10), multiply(deformation-00, deformation-12))
+  firm cofactor-22, subtract(multiply(deformation-00, deformation-11), multiply(deformation-01, deformation-10))
+
+  firm determinant
+    add
+      add(multiply(deformation-00, cofactor-00), multiply(deformation-01, cofactor-01))
+      multiply(deformation-02, cofactor-02)
+
+  firm volume-shift, subtract(determinant, 1.0)
+  firm energy-density
+    add
+      subtract(multiply(0.5, multiply(shear-modulus-mu, subtract(first-invariant, 3.0))), multiply(shear-modulus-mu, volume-shift))
+      multiply(0.5, multiply(lame-lambda, multiply(volume-shift, volume-shift)))
+
+  firm safe-volume, maximum-float(rest-volume, 0.0)
+  firm cofactor-weight, subtract(multiply(lame-lambda, volume-shift), shear-modulus-mu)
+
+  firm stress-00, add(multiply(shear-modulus-mu, deformation-00), multiply(cofactor-weight, cofactor-00))
+  firm stress-01, add(multiply(shear-modulus-mu, deformation-01), multiply(cofactor-weight, cofactor-01))
+  firm stress-02, add(multiply(shear-modulus-mu, deformation-02), multiply(cofactor-weight, cofactor-02))
+  firm stress-10, add(multiply(shear-modulus-mu, deformation-10), multiply(cofactor-weight, cofactor-10))
+  firm stress-11, add(multiply(shear-modulus-mu, deformation-11), multiply(cofactor-weight, cofactor-11))
+  firm stress-12, add(multiply(shear-modulus-mu, deformation-12), multiply(cofactor-weight, cofactor-12))
+  firm stress-20, add(multiply(shear-modulus-mu, deformation-20), multiply(cofactor-weight, cofactor-20))
+  firm stress-21, add(multiply(shear-modulus-mu, deformation-21), multiply(cofactor-weight, cofactor-21))
+  firm stress-22, add(multiply(shear-modulus-mu, deformation-22), multiply(cofactor-weight, cofactor-22))
+
+  firm stress-sum-squares
+    add
+      add
+        add(multiply(stress-00, stress-00), multiply(stress-01, stress-01))
+        add(multiply(stress-02, stress-02), multiply(stress-10, stress-10))
+      add
+        add(multiply(stress-11, stress-11), multiply(stress-12, stress-12))
+        add(add(multiply(stress-20, stress-20), multiply(stress-21, stress-21)), multiply(stress-22, stress-22))
+
+  back
+    make neo-hookean-evaluation
+      bind elastic-energy, multiply(safe-volume, energy-density)
+      bind volume-determinant, determinant
+      bind first-invariant, first-invariant
+      bind stress-frobenius-norm, square-root(maximum-float(stress-sum-squares, 0.0))
+
+# Zero-atomic deterministic element-corner to vertex force gather over a
+# compressed sparse row (CSR) incidence table.
+task gather-csr-corner-forces
+  take vertex-count, like number
+  take row-offsets, like list number
+  take corner-indices, like list number
+  take corner-forces-x, like list float
+  take corner-forces-y, like list float
+  take corner-forces-z, like list float
+  like nodal-force-buffer
+
+  flex output-x, like list float
+    make list
+  flex output-y, like list float
+    make list
+  flex output-z, like list float
+    make list
+
+  flex vertex-index, 0
+
+  walk test
+    hook test, is-below(vertex-index, vertex-count)
+    hook hold
+      flex sum-x, 0.0
+      flex sum-y, 0.0
+      flex sum-z, 0.0
+
+      case is-below(add(vertex-index, 1), row-offsets.length)
+        firm start-slot, row-offsets.get(vertex-index)
+        firm end-slot, row-offsets.get(add(vertex-index, 1))
+        flex slot, start-slot
+
+        walk test
+          hook test, and(is-below(slot, end-slot), is-below(slot, corner-indices.length))
+          hook hold
+            firm corner, corner-indices.get(slot)
+
+            case and(is-minimum(corner, 0), is-below(corner, corner-forces-x.length))
+              save sum-x, add(sum-x, corner-forces-x.get(corner))
+              save sum-y, add(sum-y, corner-forces-y.get(corner))
+              save sum-z, add(sum-z, corner-forces-z.get(corner))
+
+            save slot, add(slot, 1)
+
+      output-x.push(sum-x)
+      output-y.push(sum-y)
+      output-z.push(sum-z)
+      save vertex-index, add(vertex-index, 1)
+
+  back
+    make nodal-force-buffer
+      bind force-x, output-x
+      bind force-y, output-y
+      bind force-z, output-z
+
+# Separating-plane Direct-Axis-Truncation (DAT) contact resolution projecting
+# penetrating points back onto the safe contact margin with C^2 cubic barrier.
+task resolve-separating-plane-contact
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  take plane-origin-x, like float
+  take plane-origin-y, like float
+  take plane-origin-z, like float
+  take plane-normal-x, like float
+  take plane-normal-y, like float
+  take plane-normal-z, like float
+  take contact-margin, like float
+  take barrier-stiffness, like float
+  like contact-resolution-result
+
+  firm normal-squared
+    add
+      add(multiply(plane-normal-x, plane-normal-x), multiply(plane-normal-y, plane-normal-y))
+      multiply(plane-normal-z, plane-normal-z)
+
+  firm normal-length, maximum-float(square-root(maximum-float(normal-squared, 0.0)), 0.000000001)
+  firm unit-x, divide(plane-normal-x, normal-length)
+  firm unit-y, divide(plane-normal-y, normal-length)
+  firm unit-z, divide(plane-normal-z, normal-length)
+
+  firm signed-distance
+    add
+      add(multiply(subtract(point-x, plane-origin-x), unit-x), multiply(subtract(point-y, plane-origin-y), unit-y))
+      multiply(subtract(point-z, plane-origin-z), unit-z)
+
+  firm safe-margin, maximum-float(contact-margin, 0.000001)
+  firm gap, subtract(safe-margin, signed-distance)
+
+  case is-maximum(gap, 0.0)
+    back
+      make contact-resolution-result
+        bind resolved-x, point-x
+        bind resolved-y, point-y
+        bind resolved-z, point-z
+        bind signed-distance, signed-distance
+        bind barrier-energy, 0.0
+        bind penetrated, false
+
+  firm normalized-gap, divide(gap, safe-margin)
+  firm energy, multiply(maximum-float(barrier-stiffness, 0.0), multiply(multiply(normalized-gap, normalized-gap), normalized-gap))
+
+  back
+    make contact-resolution-result
+      bind resolved-x, add(point-x, multiply(unit-x, gap))
+      bind resolved-y, add(point-y, multiply(unit-y, gap))
+      bind resolved-z, add(point-z, multiply(unit-z, gap))
+      bind signed-distance, signed-distance
+      bind barrier-energy, energy
+      bind penetrated, true
+
+# Normalized Helmholtz discrete 2D curl residual of a tangent-space normal map:
+# RMS(dp/dy - dq/dx) / RMS(|slope|). Identically 0 on integrable height gradients.
+task compute-helmholtz-curl-residual
+  take normal-x-grid, like list float
+  take normal-y-grid, like list float
+  take normal-z-grid, like list float
+  take grid-width, like number
+  take grid-height, like number
+  like float
+
+  firm total-pixels, multiply(grid-width, grid-height)
+
+  case or(is-maximum(grid-width, 1), is-maximum(grid-height, 1))
+    back 0.0
+
+  case is-below(normal-x-grid.length, total-pixels)
+    back 0.0
+
+  flex slope-x-grid, like list float
+    make list
+  flex slope-y-grid, like list float
+    make list
+
+  flex pixel-index, 0
+  flex slope-energy-sum, 0.0
+
+  walk test
+    hook test, is-below(pixel-index, total-pixels)
+    hook hold
+      firm safe-z, maximum-float(normal-z-grid.get(pixel-index), 0.15)
+      firm slope-x, divide(normal-x-grid.get(pixel-index), safe-z)
+      firm slope-y, divide(normal-y-grid.get(pixel-index), safe-z)
+      slope-x-grid.push(slope-x)
+      slope-y-grid.push(slope-y)
+      save slope-energy-sum, add(slope-energy-sum, add(multiply(slope-x, slope-x), multiply(slope-y, slope-y)))
+      save pixel-index, add(pixel-index, 1)
+
+  flex curl-energy-sum, 0.0
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, grid-height)
+    hook hold
+      firm next-row, modulo(add(row, 1), grid-height)
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, grid-width)
+        hook hold
+          firm next-column, modulo(add(column, 1), grid-width)
+          firm current-offset, add(multiply(row, grid-width), column)
+          firm south-offset, add(multiply(next-row, grid-width), column)
+          firm east-offset, add(multiply(row, grid-width), next-column)
+
+          firm derivative-p-by-y, subtract(slope-x-grid.get(south-offset), slope-x-grid.get(current-offset))
+          firm derivative-q-by-x, subtract(slope-y-grid.get(east-offset), slope-y-grid.get(current-offset))
+          firm curl-value, subtract(derivative-p-by-y, derivative-q-by-x)
+
+          save curl-energy-sum, add(curl-energy-sum, multiply(curl-value, curl-value))
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  firm curl-root-mean-square, square-root(divide(curl-energy-sum, to-decimal(total-pixels)))
+  firm slope-root-mean-square, square-root(divide(slope-energy-sum, to-decimal(total-pixels)))
+
+  back divide(curl-root-mean-square, maximum-float(slope-root-mean-square, 0.00000001))
+
+# O(N log N) bottom-up merge sort for computing exact empirical percentiles
+# without quadratic insertion-sort scaling.
+task sort-float-list-ascending, mark private
+  take source-values, like list float
+  like list float
+
+  firm count, source-values.length
+  flex current, like list float
+    make list
+  flex scratch, like list float
+    make list
+
+  flex copy-index, 0
+
+  walk test
+    hook test, is-below(copy-index, count)
+    hook hold
+      firm item, source-values.get(copy-index)
+      current.push(item)
+      scratch.push(item)
+      save copy-index, add(copy-index, 1)
+
+  flex run-width, 1
+
+  walk test
+    hook test, is-below(run-width, count)
+    hook hold
+      flex left-start, 0
+
+      walk test
+        hook test, is-below(left-start, count)
+        hook hold
+          firm middle-raw, add(left-start, run-width)
+          firm middle
+            fork
+              case is-below(middle-raw, count)
+                middle-raw
+              miss
+                count
+
+          firm right-end-raw, add(left-start, multiply(run-width, 2))
+          firm right-end
+            fork
+              case is-below(right-end-raw, count)
+                right-end-raw
+              miss
+                count
+
+          flex left-cursor, left-start
+          flex right-cursor, middle
+          flex write-cursor, left-start
+
+          walk test
+            hook test, is-below(write-cursor, right-end)
+            hook hold
+              firm take-left
+                fork
+                  case is-minimum(left-cursor, middle)
+                    false
+                  case is-minimum(right-cursor, right-end)
+                    true
+                  miss
+                    is-maximum(current.get(left-cursor), current.get(right-cursor))
+
+              case take-left
+                scratch.set(write-cursor, current.get(left-cursor))
+                save left-cursor, add(left-cursor, 1)
+
+              case not(take-left)
+                scratch.set(write-cursor, current.get(right-cursor))
+                save right-cursor, add(right-cursor, 1)
+
+              save write-cursor, add(write-cursor, 1)
+
+          save left-start, add(left-start, multiply(run-width, 2))
+
+      flex swap-index, 0
+
+      walk test
+        hook test, is-below(swap-index, count)
+        hook hold
+          current.set(swap-index, scratch.get(swap-index))
+          save swap-index, add(swap-index, 1)
+
+      save run-width, multiply(run-width, 2)
+
+  back current
+
+task compute-percentile-99, mark private
+  take values, like list float
+  like float
+
+  case is-same(values.length, 0)
+    back 0.0
+
+  firm sorted, sort-float-list-ascending(values)
+  firm last-index, subtract(sorted.length, 1)
+  firm exact-position, multiply(0.99, to-decimal(last-index))
+  firm low-index, to-number(round-down(exact-position))
+  firm high-index
+    fork
+      case is-below(add(low-index, 1), sorted.length)
+        add(low-index, 1)
+      miss
+        low-index
+
+  firm weight, subtract(exact-position, to-decimal(low-index))
+  firm low-value, sorted.get(low-index)
+  firm high-value, sorted.get(high-index)
+
+  back add(low-value, multiply(subtract(high-value, low-value), weight))
+
+# Per-axis p99-outlier seamless PBR tile seam verifier comparing wrap-around
+# border jumps against the 99th percentile of all interior line jumps.
+task verify-seamless-tile-edges
+  take height-grid, like list float
+  take grid-width, like number
+  take grid-height, like number
+  take outlier-limit, like float
+  like seamless-tile-report
+
+  firm total-pixels, multiply(grid-width, grid-height)
+
+  case or(is-below(grid-width, 3), is-below(grid-height, 3))
+    back
+      make seamless-tile-report
+        bind vertical-border-jump, 0.0
+        bind horizontal-border-jump, 0.0
+        bind vertical-outlier-score, 0.0
+        bind horizontal-outlier-score, 0.0
+        bind passed, true
+
+  case is-below(height-grid.length, total-pixels)
+    back
+      make seamless-tile-report
+        bind vertical-border-jump, 0.0
+        bind horizontal-border-jump, 0.0
+        bind vertical-outlier-score, 0.0
+        bind horizontal-outlier-score, 0.0
+        bind passed, false
+
+  # Vertical row jumps: row 0 compares row 0 vs row H-1 (wrap border).
+  flex vertical-border-jump, 0.0
+  flex vertical-interior-jumps, like list float
+    make list
+
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, grid-height)
+    hook hold
+      firm previous-row, modulo(add(subtract(row, 1), grid-height), grid-height)
+      flex row-jump-sum, 0.0
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, grid-width)
+        hook hold
+          firm current-value, height-grid.get(add(multiply(row, grid-width), column))
+          firm previous-value, height-grid.get(add(multiply(previous-row, grid-width), column))
+          save row-jump-sum, add(row-jump-sum, absolute(subtract(current-value, previous-value)))
+          save column, add(column, 1)
+
+      firm mean-row-jump, divide(row-jump-sum, to-decimal(grid-width))
+
+      case is-same(row, 0)
+        save vertical-border-jump, mean-row-jump
+
+      case is-above(row, 0)
+        vertical-interior-jumps.push(mean-row-jump)
+
+      save row, add(row, 1)
+
+  # Horizontal column jumps: column 0 compares column 0 vs column width - 1 (wrap border).
+  flex horizontal-border-jump, 0.0
+  flex horizontal-interior-jumps, like list float
+    make list
+
+  flex column-cursor, 0
+
+  walk test
+    hook test, is-below(column-cursor, grid-width)
+    hook hold
+      firm previous-column, modulo(add(subtract(column-cursor, 1), grid-width), grid-width)
+      flex column-jump-sum, 0.0
+      flex scan-row, 0
+
+      walk test
+        hook test, is-below(scan-row, grid-height)
+        hook hold
+          firm current-sample, height-grid.get(add(multiply(scan-row, grid-width), column-cursor))
+          firm previous-sample, height-grid.get(add(multiply(scan-row, grid-width), previous-column))
+          save column-jump-sum, add(column-jump-sum, absolute(subtract(current-sample, previous-sample)))
+          save scan-row, add(scan-row, 1)
+
+      firm mean-column-jump, divide(column-jump-sum, to-decimal(grid-height))
+
+      case is-same(column-cursor, 0)
+        save horizontal-border-jump, mean-column-jump
+
+      case is-above(column-cursor, 0)
+        horizontal-interior-jumps.push(mean-column-jump)
+
+      save column-cursor, add(column-cursor, 1)
+
+  firm vertical-percentile-99, compute-percentile-99(vertical-interior-jumps)
+  firm horizontal-percentile-99, compute-percentile-99(horizontal-interior-jumps)
+  firm vertical-outlier, divide(vertical-border-jump, maximum-float(vertical-percentile-99, 0.0001))
+  firm horizontal-outlier, divide(horizontal-border-jump, maximum-float(horizontal-percentile-99, 0.0001))
+  firm flat-seam-floor, divide(1.5, 255.0)
+
+  firm vertical-broken, and(is-above(vertical-border-jump, flat-seam-floor), is-above(vertical-outlier, outlier-limit))
+  firm horizontal-broken, and(is-above(horizontal-border-jump, flat-seam-floor), is-above(horizontal-outlier, outlier-limit))
+
+  back
+    make seamless-tile-report
+      bind vertical-border-jump, vertical-border-jump
+      bind horizontal-border-jump, horizontal-border-jump
+      bind vertical-outlier-score, vertical-outlier
+      bind horizontal-outlier-score, horizontal-outlier
+      bind passed, not(or(vertical-broken, horizontal-broken))
+
+# Quantize a height residual around a base elevation into an unsigned sub-byte
+# code of `bit-depth` bits (2..8) with symmetric [-residual-scale, +residual-scale]
+# span and bounded reconstruction error.
+task pack-sub-byte-height-residual
+  take actual-height, like float
+  take base-height, like float
+  take residual-scale, like float
+  take bit-depth, like number
+  like number
+
+  firm clamped-bits
+    fork
+      case is-below(bit-depth, 2)
+        2
+      case is-above(bit-depth, 8)
+        8
+      miss
+        bit-depth
+
+  firm maximum-level, subtract(to-number(power(2.0, to-decimal(clamped-bits))), 1)
+  firm safe-scale, maximum-float(residual-scale, 0.000001)
+  firm normalized
+    clamp-number-float
+      bind value, add(0.5, multiply(0.5, divide(subtract(actual-height, base-height), safe-scale)))
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  back to-number(round(multiply(normalized, to-decimal(maximum-level))))
+
+# Reconstruct a height sample from its sub-byte residual code.
+task unpack-sub-byte-height-residual
+  take quantized-code, like number
+  take base-height, like float
+  take residual-scale, like float
+  take bit-depth, like number
+  like float
+
+  firm clamped-bits
+    fork
+      case is-below(bit-depth, 2)
+        2
+      case is-above(bit-depth, 8)
+        8
+      miss
+        bit-depth
+
+  firm maximum-level, subtract(to-number(power(2.0, to-decimal(clamped-bits))), 1)
+  firm clamped-code
+    fork
+      case is-below(quantized-code, 0)
+        0
+      case is-above(quantized-code, maximum-level)
+        maximum-level
+      miss
+        quantized-code
+
+  firm normalized, divide(to-decimal(clamped-code), to-decimal(maximum-level))
+  firm signed-residual, multiply(subtract(multiply(normalized, 2.0), 1.0), maximum-float(residual-scale, 0.000001))
+
+  back add(base-height, signed-residual)
+
+# Dual-reservoir wetted-surface drainage: fast surface skin film runs off and
+# feeds slower porous substrate retention.
+task step-dual-reservoir-drainage
+  take skin-depth-millimeters, like float
+  take pore-depth-millimeters, like float
+  take pore-capacity-millimeters, like float
+  take conductivity, like float
+  take wetness-fraction, like float
+  take delta-time, like float
+  like drainage-reservoir-state
+
+  firm safe-capacity, maximum-float(pore-capacity-millimeters, 0.001)
+  firm safe-conductivity, maximum-float(conductivity, 0.0)
+  firm safe-wetness
+    clamp-number-float
+      bind value, wetness-fraction
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm safe-delta-time, maximum-float(delta-time, 0.0)
+  firm initial-skin
+    clamp-number-float
+      bind value, skin-depth-millimeters
+      bind lower-bound, 0.0
+      bind upper-bound, 1.25
+
+  firm initial-pore
+    clamp-number-float
+      bind value, pore-depth-millimeters
+      bind lower-bound, 0.0
+      bind upper-bound, safe-capacity
+
+  firm recharged-skin, add(initial-skin, multiply(subtract(1.25, initial-skin), safe-wetness))
+  firm drained-pore, multiply(initial-pore, exponent(divide(subtract(0.0, safe-delta-time), 6.0)))
+  firm available-fraction, maximum-float(subtract(1.0, divide(drained-pore, safe-capacity)), 0.0)
+  firm absorbed, minimum-float(recharged-skin, multiply(multiply(safe-delta-time, safe-conductivity), available-fraction))
+
+  firm updated-pore
+    clamp-number-float
+      bind value, add(drained-pore, absorbed)
+      bind lower-bound, 0.0
+      bind upper-bound, safe-capacity
+
+  firm remaining-skin, maximum-float(subtract(recharged-skin, absorbed), 0.0)
+  firm updated-skin
+    clamp-number-float
+      bind value, multiply(remaining-skin, exponent(multiply(subtract(0.0, safe-delta-time), multiply(subtract(1.0, safe-wetness), 1.68))))
+      bind lower-bound, 0.0
+      bind upper-bound, 1.25
+
+  back
+    make drainage-reservoir-state
+      bind skin-depth-millimeters, updated-skin
+      bind pore-depth-millimeters, updated-pore
+      bind absorbed-millimeters, absorbed
+
+# Compute determinant of a 3x3 matrix stored as 9 row-major floats.
+task determinant-3x3, mark private
+  take entries, like list float
+  like float
+
+  firm entry-00, entries.get(0)
+  firm entry-01, entries.get(1)
+  firm entry-02, entries.get(2)
+  firm entry-10, entries.get(3)
+  firm entry-11, entries.get(4)
+  firm entry-12, entries.get(5)
+  firm entry-20, entries.get(6)
+  firm entry-21, entries.get(7)
+  firm entry-22, entries.get(8)
+
+  back
+    add
+      add
+        multiply(entry-00, subtract(multiply(entry-11, entry-22), multiply(entry-12, entry-21)))
+        multiply(entry-01, subtract(multiply(entry-12, entry-20), multiply(entry-10, entry-22)))
+      multiply(entry-02, subtract(multiply(entry-10, entry-21), multiply(entry-11, entry-20)))
+
+# Multiply two 3x3 row-major matrices stored in 9-element lists.
+task multiply-3x3, mark private
+  take left-matrix, like list float
+  take right-matrix, like list float
+  like list float
+
+  flex product, like list float
+    make list
+
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, 3)
+    hook hold
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, 3)
+        hook hold
+          firm value
+            add
+              add
+                multiply(left-matrix.get(multiply(row, 3)), right-matrix.get(column))
+                multiply(left-matrix.get(add(multiply(row, 3), 1)), right-matrix.get(add(3, column)))
+              multiply(left-matrix.get(add(multiply(row, 3), 2)), right-matrix.get(add(6, column)))
+
+          product.push(value)
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  back product
+
+# One Jacobi rotation zeroing off-diagonal entry (pivot-p, pivot-q) of a 3x3
+# symmetric matrix `matrix` and accumulating eigenvectors into `eigenvectors`.
+task apply-jacobi-rotation-3x3, mark private
+  take matrix, like list float
+  take eigenvectors, like list float
+  take pivot-p, like number
+  take pivot-q, like number
+  like boolean
+
+  firm diagonal-first, matrix.get(add(multiply(pivot-p, 3), pivot-p))
+  firm diagonal-second, matrix.get(add(multiply(pivot-q, 3), pivot-q))
+  firm off-diagonal, matrix.get(add(multiply(pivot-p, 3), pivot-q))
+
+  case is-maximum(absolute(off-diagonal), 0.000000000001)
+    back false
+
+  firm cotangent-double, divide(subtract(diagonal-second, diagonal-first), multiply(2.0, off-diagonal))
+  firm tangent-value
+    fork
+      case is-minimum(cotangent-double, 0.0)
+        divide(1.0, add(cotangent-double, square-root(add(1.0, multiply(cotangent-double, cotangent-double)))))
+      miss
+        divide(-1.0, add(subtract(0.0, cotangent-double), square-root(add(1.0, multiply(cotangent-double, cotangent-double)))))
+
+  firm cosine-value, divide(1.0, square-root(add(1.0, multiply(tangent-value, tangent-value))))
+  firm sine-value, multiply(tangent-value, cosine-value)
+
+  # Update symmetric matrix entries M' = J^T M J.
+  firm third-index, subtract(3, add(pivot-p, pivot-q))
+  firm row-first-third, matrix.get(add(multiply(pivot-p, 3), third-index))
+  firm row-second-third, matrix.get(add(multiply(pivot-q, 3), third-index))
+
+  firm updated-first, subtract(diagonal-first, multiply(tangent-value, off-diagonal))
+  firm updated-second, add(diagonal-second, multiply(tangent-value, off-diagonal))
+  firm updated-first-third, subtract(multiply(cosine-value, row-first-third), multiply(sine-value, row-second-third))
+  firm updated-second-third, add(multiply(sine-value, row-first-third), multiply(cosine-value, row-second-third))
+
+  matrix.set(add(multiply(pivot-p, 3), pivot-p), updated-first)
+  matrix.set(add(multiply(pivot-q, 3), pivot-q), updated-second)
+  matrix.set(add(multiply(pivot-p, 3), pivot-q), 0.0)
+  matrix.set(add(multiply(pivot-q, 3), pivot-p), 0.0)
+  matrix.set(add(multiply(pivot-p, 3), third-index), updated-first-third)
+  matrix.set(add(multiply(third-index, 3), pivot-p), updated-first-third)
+  matrix.set(add(multiply(pivot-q, 3), third-index), updated-second-third)
+  matrix.set(add(multiply(third-index, 3), pivot-q), updated-second-third)
+
+  # Update eigenvector columns V' = V J.
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, 3)
+    hook hold
+      firm vector-first, eigenvectors.get(add(multiply(row, 3), pivot-p))
+      firm vector-second, eigenvectors.get(add(multiply(row, 3), pivot-q))
+      eigenvectors.set(add(multiply(row, 3), pivot-p), subtract(multiply(cosine-value, vector-first), multiply(sine-value, vector-second)))
+      eigenvectors.set(add(multiply(row, 3), pivot-q), add(multiply(sine-value, vector-first), multiply(cosine-value, vector-second)))
+      save row, add(row, 1)
+
+  back true
+
+# Solid-angle cos(latitude) weighted Wahba/Kabsch 360-degree pose calibration
+# solving R = argmin sum_i cos(latitude_i) * ||R * source_i - target_i||^2 via
+# deterministic bounded 3x3 Jacobi polar decomposition with det(R) = +1.
+task solve-weighted-wahba-rotation
+  take source-x, like list float
+  take source-y, like list float
+  take source-z, like list float
+  take target-x, like list float
+  take target-y, like list float
+  take target-z, like list float
+  take latitudes-radians, like list float
+  like rotation-matrix-3x3
+
+  firm point-count, source-x.length
+
+  # Accumulate weighted cross-covariance B = sum w_i * target_i * source_i^T
+  flex covariance, like list float
+    make list
+
+  flex init-index, 0
+
+  walk test
+    hook test, is-below(init-index, 9)
+    hook hold
+      covariance.push(0.0)
+      save init-index, add(init-index, 1)
+
+  flex sample-index, 0
+
+  walk test
+    hook test, is-below(sample-index, point-count)
+    hook hold
+      firm weight, maximum-float(cosine(latitudes-radians.get(sample-index)), 0.0)
+      firm source-point-x, source-x.get(sample-index)
+      firm source-point-y, source-y.get(sample-index)
+      firm source-point-z, source-z.get(sample-index)
+      firm target-point-x, target-x.get(sample-index)
+      firm target-point-y, target-y.get(sample-index)
+      firm target-point-z, target-z.get(sample-index)
+
+      covariance.set(0, add(covariance.get(0), multiply(weight, multiply(target-point-x, source-point-x))))
+      covariance.set(1, add(covariance.get(1), multiply(weight, multiply(target-point-x, source-point-y))))
+      covariance.set(2, add(covariance.get(2), multiply(weight, multiply(target-point-x, source-point-z))))
+      covariance.set(3, add(covariance.get(3), multiply(weight, multiply(target-point-y, source-point-x))))
+      covariance.set(4, add(covariance.get(4), multiply(weight, multiply(target-point-y, source-point-y))))
+      covariance.set(5, add(covariance.get(5), multiply(weight, multiply(target-point-y, source-point-z))))
+      covariance.set(6, add(covariance.get(6), multiply(weight, multiply(target-point-z, source-point-x))))
+      covariance.set(7, add(covariance.get(7), multiply(weight, multiply(target-point-z, source-point-y))))
+      covariance.set(8, add(covariance.get(8), multiply(weight, multiply(target-point-z, source-point-z))))
+
+      save sample-index, add(sample-index, 1)
+
+  # Form symmetric positive-semidefinite Gram matrix G = B^T B
+  flex gram, like list float
+    make list
+
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, 3)
+    hook hold
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, 3)
+        hook hold
+          firm sum-entry
+            add
+              add
+                multiply(covariance.get(row), covariance.get(column))
+                multiply(covariance.get(add(3, row)), covariance.get(add(3, column)))
+              multiply(covariance.get(add(6, row)), covariance.get(add(6, column)))
+
+          gram.push(sum-entry)
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  # Initialize eigenvectors V = I_3
+  flex eigenvectors, like list float
+    make list
+
+  eigenvectors.push(1.0)
+  eigenvectors.push(0.0)
+  eigenvectors.push(0.0)
+  eigenvectors.push(0.0)
+  eigenvectors.push(1.0)
+  eigenvectors.push(0.0)
+  eigenvectors.push(0.0)
+  eigenvectors.push(0.0)
+  eigenvectors.push(1.0)
+
+  # Bounded 18 Jacobi sweeps diagonalize any 3x3 symmetric matrix to machine precision.
+  flex sweep, 0
+
+  walk test
+    hook test, is-below(sweep, 18)
+    hook hold
+      apply-jacobi-rotation-3x3
+        bind matrix, gram
+        bind eigenvectors, eigenvectors
+        bind pivot-p, 0
+        bind pivot-q, 1
+      apply-jacobi-rotation-3x3
+        bind matrix, gram
+        bind eigenvectors, eigenvectors
+        bind pivot-p, 0
+        bind pivot-q, 2
+      apply-jacobi-rotation-3x3
+        bind matrix, gram
+        bind eigenvectors, eigenvectors
+        bind pivot-p, 1
+        bind pivot-q, 2
+      save sweep, add(sweep, 1)
+
+  # Ensure right-handed eigenvector basis V (det(V) = +1)
+  case is-below(determinant-3x3(eigenvectors), 0.0)
+    eigenvectors.set(2, subtract(0.0, eigenvectors.get(2)))
+    eigenvectors.set(5, subtract(0.0, eigenvectors.get(5)))
+    eigenvectors.set(8, subtract(0.0, eigenvectors.get(8)))
+
+  # Compute U = B * V * Sigma^{-1} column by column, orthonormalizing degenerate axes.
+  firm b-times-v, multiply-3x3(covariance, eigenvectors)
+  firm sigma-0, square-root(maximum-float(gram.get(0), 0.0))
+  firm sigma-1, square-root(maximum-float(gram.get(4), 0.0))
+  firm sigma-2, square-root(maximum-float(gram.get(8), 0.0))
+
+  flex u-matrix, like list float
+    make list
+
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, 9)
+    hook hold
+      u-matrix.push(0.0)
+      save fill-index, add(fill-index, 1)
+
+  case is-above(sigma-0, 0.00000001)
+    u-matrix.set(0, divide(b-times-v.get(0), sigma-0))
+    u-matrix.set(3, divide(b-times-v.get(3), sigma-0))
+    u-matrix.set(6, divide(b-times-v.get(6), sigma-0))
+
+  case is-maximum(sigma-0, 0.00000001)
+    u-matrix.set(0, 1.0)
+
+  case is-above(sigma-1, 0.00000001)
+    u-matrix.set(1, divide(b-times-v.get(1), sigma-1))
+    u-matrix.set(4, divide(b-times-v.get(4), sigma-1))
+    u-matrix.set(7, divide(b-times-v.get(7), sigma-1))
+
+  case is-maximum(sigma-1, 0.00000001)
+    u-matrix.set(4, 1.0)
+
+  # Enforce det(U) = +1 via cross product of the first two columns so R = U * V^T
+  # is guaranteed proper orthogonal in SO(3) even if sigma-2 is small or det(B) < 0.
+  firm covariance-determinant, determinant-3x3(covariance)
+  firm third-sign
+    fork
+      case is-below(covariance-determinant, 0.0)
+        -1.0
+      miss
+        1.0
+
+  case is-above(sigma-2, 0.00000001)
+    u-matrix.set(2, multiply(third-sign, divide(b-times-v.get(2), sigma-2)))
+    u-matrix.set(5, multiply(third-sign, divide(b-times-v.get(5), sigma-2)))
+    u-matrix.set(8, multiply(third-sign, divide(b-times-v.get(8), sigma-2)))
+
+  case is-maximum(sigma-2, 0.00000001)
+    u-matrix.set(2, subtract(multiply(u-matrix.get(3), u-matrix.get(7)), multiply(u-matrix.get(6), u-matrix.get(4))))
+    u-matrix.set(5, subtract(multiply(u-matrix.get(6), u-matrix.get(1)), multiply(u-matrix.get(0), u-matrix.get(7))))
+    u-matrix.set(8, subtract(multiply(u-matrix.get(0), u-matrix.get(4)), multiply(u-matrix.get(3), u-matrix.get(1))))
+
+  # Transpose V to V^T
+  flex v-transpose, like list float
+    make list
+
+  v-transpose.push(eigenvectors.get(0))
+  v-transpose.push(eigenvectors.get(3))
+  v-transpose.push(eigenvectors.get(6))
+  v-transpose.push(eigenvectors.get(1))
+  v-transpose.push(eigenvectors.get(4))
+  v-transpose.push(eigenvectors.get(7))
+  v-transpose.push(eigenvectors.get(2))
+  v-transpose.push(eigenvectors.get(5))
+  v-transpose.push(eigenvectors.get(8))
+
+  firm rotation, multiply-3x3(u-matrix, v-transpose)
+  firm final-determinant, determinant-3x3(rotation)
+
+  back
+    make rotation-matrix-3x3
+      bind entry-00, rotation.get(0)
+      bind entry-01, rotation.get(1)
+      bind entry-02, rotation.get(2)
+      bind entry-10, rotation.get(3)
+      bind entry-11, rotation.get(4)
+      bind entry-12, rotation.get(5)
+      bind entry-20, rotation.get(6)
+      bind entry-21, rotation.get(7)
+      bind entry-22, rotation.get(8)
+      bind determinant, final-determinant
+
+# Analytical rotation of real order-1 Spherical Harmonics (Y00, Y1-1 ~ y,
+# Y10 ~ z, Y11 ~ x) under a proper 3x3 rotation matrix R, preserving exact L2 norm.
+task rotate-first-order-spherical-harmonics
+  take harmonics, like spherical-harmonics-order-one
+  take rotation, like rotation-matrix-3x3
+  like spherical-harmonics-order-one
+
+  firm rotated-x
+    add
+      add(multiply(rotation.entry-00, harmonics.band-one-x), multiply(rotation.entry-01, harmonics.band-one-y))
+      multiply(rotation.entry-02, harmonics.band-one-z)
+
+  firm rotated-y
+    add
+      add(multiply(rotation.entry-10, harmonics.band-one-x), multiply(rotation.entry-11, harmonics.band-one-y))
+      multiply(rotation.entry-12, harmonics.band-one-z)
+
+  firm rotated-z
+    add
+      add(multiply(rotation.entry-20, harmonics.band-one-x), multiply(rotation.entry-21, harmonics.band-one-y))
+      multiply(rotation.entry-22, harmonics.band-one-z)
+
+  back
+    make spherical-harmonics-order-one
+      bind band-zero, harmonics.band-zero
+      bind band-one-y, rotated-y
+      bind band-one-z, rotated-z
+      bind band-one-x, rotated-x

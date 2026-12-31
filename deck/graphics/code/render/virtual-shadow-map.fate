@@ -1,0 +1,574 @@
+# Clean-room pure-Fate 16-clip directional toroidal Virtual Shadow Maps
+# planner (`Timberdoodle`, Apache-2.0) spanning `2.0 m` (`clip 0`) to
+# `65,536.0 m` (`clip 15`) at `4096x4096` virtual resolution per clip
+# (`64x64` pages of `64x64` texels) with world-locked page snapping,
+# toroidal wraparound addressing, AABB dirty invalidation, and a strictly
+# `O(N)` bottom-up 6-level dirty-bit Hi-Z OR-pyramid (`64 -> 32 -> 16 ->
+# 8 -> 4 -> 2 -> 1`).
+mark stable
+
+load @fate/base/float
+  find is-finite
+  find logarithm-2
+  find power
+  find round-down
+  find round-up
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Number of nested directional clipmap levels (`clip 0..15`).
+firm vsm-clip-count, 16
+
+# Virtual page grid dimension along each axis per clip (`64x64` pages).
+firm vsm-pages-per-axis, 64
+
+# Total virtual pages per directional clipmap (`4096`).
+firm vsm-pages-per-clip, 4096
+
+# Shadow depth texels along each axis of one virtual page (`64x64`).
+firm vsm-page-texel-size, 64
+
+# Virtual resolution along each axis per clipmap (`4096x4096`).
+firm vsm-virtual-resolution, 4096
+
+# World-space half-width in meters of the finest directional clip (`clip 0`).
+firm vsm-base-clip-half-width-meters, 2.0
+
+# Outer border band fraction (`15%`) used for smooth cross-clip blending.
+firm vsm-clip-border-fraction, 0.15
+
+# Directional clipmap descriptor with world-locked page-boundary anchor
+# and toroidal scroll offset.
+form vsm-clip-descriptor
+  link clip-index, like number
+  link half-width-meters, like float
+  link world-page-size-meters, like float
+  link anchor-world-x, like float
+  link anchor-world-z, like float
+  link scroll-page-x, like number
+  link scroll-page-y, like number
+
+# Toroidal physical page address inside a `64x64` clip page table.
+form vsm-toroidal-coordinate
+  link page-x, like number
+  link page-y, like number
+  link flat-index, like number
+
+# Full 16-clip Virtual Shadow Map page-table state tracking world-locked
+# clip descriptors, frame-required visibility bits, and dirty cache bits.
+form vsm-page-table-state
+  link clip-count, like number
+  link pages-per-axis, like number
+  link clips, like list vsm-clip-descriptor
+  link required-flags, like list boolean
+  link dirty-flags, like list boolean
+  link required-page-count, like number
+  link dirty-page-count, like number
+
+# Single level of the bottom-up dirty-bit Hi-Z OR-pyramid (`64 -> 32 ->
+# 16 -> 8 -> 4 -> 2 -> 1`).
+form vsm-dirty-hiz-level
+  link level-index, like number
+  link width-cells, like number
+  link height-cells, like number
+  link dirty-flags, like list boolean
+  link dirty-count, like number
+
+# Selected directional clip index and smooth border transition fraction
+# for a shading point at a given camera distance.
+form vsm-clip-selection
+  link clip-index, like number
+  link next-clip-index, like number
+  link border-blend-fraction, like float
+  link half-width-meters, like float
+
+task clamp-vsm-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-vsm-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, minimum-value))
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task sanitize-vsm-float, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  back value
+
+task wrap-toroidal-axis, mark private
+  take coordinate, like number
+  like number
+
+  firm remainder, modulo(coordinate, vsm-pages-per-axis)
+  firm shifted, add(remainder, vsm-pages-per-axis)
+
+  back modulo(shifted, vsm-pages-per-axis)
+
+# Compute the exact world-space half-width in meters for a directional
+# VSM clip (`2.0 * 2^clip`, spanning `2.0 m` at `clip 0` to `65,536.0 m`
+# at `clip 15`).
+task compute-vsm-clip-half-width
+  take clip-index, like number
+  like float
+
+  firm safe-clip
+    clamp-vsm-number
+      bind value, clip-index
+      bind minimum-value, 0
+      bind maximum-value, subtract(vsm-clip-count, 1)
+
+  firm exponent, to-decimal(safe-clip)
+
+  back multiply(vsm-base-clip-half-width-meters, power(2.0, exponent))
+
+# Snap a world-space XZ camera anchor onto exact clip page boundaries so
+# shadow texels remain world-locked during camera translation and scroll
+# strictly in whole-page increments.
+task snap-vsm-clip-anchor
+  take world-x, like float
+  take world-z, like float
+  take clip-index, like number
+  like vsm-clip-descriptor
+
+  firm safe-clip
+    clamp-vsm-number
+      bind value, clip-index
+      bind minimum-value, 0
+      bind maximum-value, subtract(vsm-clip-count, 1)
+
+  firm safe-x, sanitize-vsm-float(world-x)
+  firm safe-z, sanitize-vsm-float(world-z)
+  firm half-width-meters, compute-vsm-clip-half-width(safe-clip)
+  firm full-span-meters, multiply(half-width-meters, 2.0)
+  firm world-page-size-meters, divide(full-span-meters, to-decimal(vsm-pages-per-axis))
+
+  firm scroll-page-x, to-number(round-down(divide(safe-x, world-page-size-meters)))
+  firm scroll-page-y, to-number(round-down(divide(safe-z, world-page-size-meters)))
+  firm anchor-world-x, multiply(to-decimal(scroll-page-x), world-page-size-meters)
+  firm anchor-world-z, multiply(to-decimal(scroll-page-y), world-page-size-meters)
+
+  back
+    make vsm-clip-descriptor
+      bind clip-index, safe-clip
+      bind half-width-meters
+      bind world-page-size-meters
+      bind anchor-world-x
+      bind anchor-world-z
+      bind scroll-page-x
+      bind scroll-page-y
+
+# Map a local clip page coordinate and clip scroll offset into its
+# wrapped toroidal physical page coordinate inside `[0, 63] x [0, 63]`.
+task compute-toroidal-page-coord
+  take page-x, like number
+  take page-y, like number
+  take scroll-x, like number
+  take scroll-y, like number
+  like vsm-toroidal-coordinate
+
+  firm wrapped-x, wrap-toroidal-axis(add(page-x, scroll-x))
+  firm wrapped-y, wrap-toroidal-axis(add(page-y, scroll-y))
+  firm flat-index, add(multiply(wrapped-y, vsm-pages-per-axis), wrapped-x)
+
+  back
+    make vsm-toroidal-coordinate
+      bind page-x, wrapped-x
+      bind page-y, wrapped-y
+      bind flat-index
+
+# Construct a fresh 16-clip directional VSM page-table state snapped to
+# `(camera-world-x, camera-world-z)` with all pages initially unrequired
+# and marked dirty for cold-cache rendering.
+task create-vsm-page-table-state
+  take camera-world-x, like float
+  take camera-world-z, like float
+  like vsm-page-table-state
+
+  flex clips, like list vsm-clip-descriptor
+    make list
+
+  firm clip-limit, vsm-clip-count
+  flex clip-cursor, 0
+
+  walk case, is-below(clip-cursor, clip-limit)
+    clips.push
+      snap-vsm-clip-anchor
+        bind world-x, camera-world-x
+        bind world-z, camera-world-z
+        bind clip-index, clip-cursor
+
+    save clip-cursor, add(clip-cursor, 1)
+
+  firm total-pages, multiply(vsm-clip-count, vsm-pages-per-clip)
+
+  flex required-flags, like list boolean
+    make list
+
+  flex dirty-flags, like list boolean
+    make list
+
+  flex page-cursor, 0
+
+  walk case, is-below(page-cursor, total-pages)
+    required-flags.push(false)
+    dirty-flags.push(true)
+    save page-cursor, add(page-cursor, 1)
+
+  back
+    make vsm-page-table-state
+      bind clip-count, vsm-clip-count
+      bind pages-per-axis, vsm-pages-per-axis
+      bind clips
+      bind required-flags
+      bind dirty-flags
+      bind required-page-count, 0
+      bind dirty-page-count, total-pages
+
+# Mark the toroidal virtual shadow page covering `(world-x, world-z)` in
+# `clip-index` as required for the current frame. Points outside the clip
+# extent leave the state unchanged.
+task mark-vsm-required-page
+  take state, like vsm-page-table-state
+  take clip-index, like number
+  take world-x, like float
+  take world-z, like float
+  like vsm-page-table-state
+
+  case or(is-below(clip-index, 0), is-minimum(clip-index, state.clips.length))
+    back state
+
+  firm safe-x, sanitize-vsm-float(world-x)
+  firm safe-z, sanitize-vsm-float(world-z)
+  firm clip, state.clips.get(clip-index)
+  firm origin-x, subtract(clip.anchor-world-x, clip.half-width-meters)
+  firm origin-z, subtract(clip.anchor-world-z, clip.half-width-meters)
+  firm local-x, to-number(round-down(divide(subtract(safe-x, origin-x), clip.world-page-size-meters)))
+  firm local-y, to-number(round-down(divide(subtract(safe-z, origin-z), clip.world-page-size-meters)))
+
+  case
+    or
+      is-below(local-x, 0)
+      is-minimum(local-x, vsm-pages-per-axis)
+      is-below(local-y, 0)
+      is-minimum(local-y, vsm-pages-per-axis)
+
+    back state
+
+  firm toroidal
+    compute-toroidal-page-coord
+      bind page-x, local-x
+      bind page-y, local-y
+      bind scroll-x, clip.scroll-page-x
+      bind scroll-y, clip.scroll-page-y
+
+  firm table-index, add(multiply(clip-index, vsm-pages-per-clip), toroidal.flat-index)
+
+  case or(is-below(table-index, 0), is-minimum(table-index, state.required-flags.length))
+    back state
+
+  flex updated-required-count, state.required-page-count
+
+  case not(state.required-flags.get(table-index))
+    state.required-flags.set(table-index, true)
+    save updated-required-count, add(updated-required-count, 1)
+
+  back
+    make vsm-page-table-state
+      bind clip-count, state.clip-count
+      bind pages-per-axis, state.pages-per-axis
+      bind clips, state.clips
+      bind required-flags, state.required-flags
+      bind dirty-flags, state.dirty-flags
+      bind required-page-count, updated-required-count
+      bind dirty-page-count, state.dirty-page-count
+
+# Mark every toroidal virtual shadow page overlapped by a moving or
+# edited object's world XZ bounding box as dirty in `clip-index` so only
+# affected pages re-render.
+task invalidate-vsm-aabb-pages
+  take state, like vsm-page-table-state
+  take clip-index, like number
+  take minimum-world-x, like float
+  take minimum-world-z, like float
+  take maximum-world-x, like float
+  take maximum-world-z, like float
+  like vsm-page-table-state
+
+  case or(is-below(clip-index, 0), is-minimum(clip-index, state.clips.length))
+    back state
+
+  firm raw-min-x, sanitize-vsm-float(minimum-world-x)
+  firm raw-min-z, sanitize-vsm-float(minimum-world-z)
+  firm raw-max-x, sanitize-vsm-float(maximum-world-x)
+  firm raw-max-z, sanitize-vsm-float(maximum-world-z)
+
+  flex box-min-x, raw-min-x
+  flex box-max-x, raw-max-x
+
+  case is-above(box-min-x, box-max-x)
+    save box-min-x, raw-max-x
+    save box-max-x, raw-min-x
+
+  flex box-min-z, raw-min-z
+  flex box-max-z, raw-max-z
+
+  case is-above(box-min-z, box-max-z)
+    save box-min-z, raw-max-z
+    save box-max-z, raw-min-z
+
+  firm clip, state.clips.get(clip-index)
+  firm origin-x, subtract(clip.anchor-world-x, clip.half-width-meters)
+  firm origin-z, subtract(clip.anchor-world-z, clip.half-width-meters)
+
+  firm start-x-raw, to-number(round-down(divide(subtract(box-min-x, origin-x), clip.world-page-size-meters)))
+  firm end-x-raw, to-number(round-down(divide(subtract(box-max-x, origin-x), clip.world-page-size-meters)))
+  firm start-y-raw, to-number(round-down(divide(subtract(box-min-z, origin-z), clip.world-page-size-meters)))
+  firm end-y-raw, to-number(round-down(divide(subtract(box-max-z, origin-z), clip.world-page-size-meters)))
+
+  case
+    or
+      is-below(end-x-raw, 0)
+      is-minimum(start-x-raw, vsm-pages-per-axis)
+      is-below(end-y-raw, 0)
+      is-minimum(start-y-raw, vsm-pages-per-axis)
+
+    back state
+
+  firm start-x
+    clamp-vsm-number
+      bind value, start-x-raw
+      bind minimum-value, 0
+      bind maximum-value, subtract(vsm-pages-per-axis, 1)
+
+  firm end-x
+    clamp-vsm-number
+      bind value, end-x-raw
+      bind minimum-value, 0
+      bind maximum-value, subtract(vsm-pages-per-axis, 1)
+
+  firm start-y
+    clamp-vsm-number
+      bind value, start-y-raw
+      bind minimum-value, 0
+      bind maximum-value, subtract(vsm-pages-per-axis, 1)
+
+  firm end-y
+    clamp-vsm-number
+      bind value, end-y-raw
+      bind minimum-value, 0
+      bind maximum-value, subtract(vsm-pages-per-axis, 1)
+
+  firm clip-offset, multiply(clip-index, vsm-pages-per-clip)
+  firm row-count, add(subtract(end-y, start-y), 1)
+  firm col-count, add(subtract(end-x, start-x), 1)
+  flex updated-dirty-count, state.dirty-page-count
+  flex row-offset, 0
+
+  walk case, is-below(row-offset, row-count)
+    firm page-y, add(start-y, row-offset)
+    flex col-offset, 0
+
+    walk case, is-below(col-offset, col-count)
+      firm page-x, add(start-x, col-offset)
+      firm toroidal
+        compute-toroidal-page-coord
+          bind page-x, page-x
+          bind page-y, page-y
+          bind scroll-x, clip.scroll-page-x
+          bind scroll-y, clip.scroll-page-y
+
+      firm table-index, add(clip-offset, toroidal.flat-index)
+
+      case and(is-minimum(table-index, 0), is-below(table-index, state.dirty-flags.length))
+        case not(state.dirty-flags.get(table-index))
+          state.dirty-flags.set(table-index, true)
+          save updated-dirty-count, add(updated-dirty-count, 1)
+
+      save col-offset, add(col-offset, 1)
+
+    save row-offset, add(row-offset, 1)
+
+  back
+    make vsm-page-table-state
+      bind clip-count, state.clip-count
+      bind pages-per-axis, state.pages-per-axis
+      bind clips, state.clips
+      bind required-flags, state.required-flags
+      bind dirty-flags, state.dirty-flags
+      bind required-page-count, state.required-page-count
+      bind dirty-page-count, updated-dirty-count
+
+# Build the bottom-up 6-reduction-step dirty-bit Hi-Z OR-pyramid
+# (`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`) for one clip's `64x64` page
+# dirty flags in strictly `O(N)` time (`5,461` total cells across all
+# pyramid levels).
+task build-vsm-dirty-bit-hiz
+  take page-dirty-flags, like list boolean
+  like list vsm-dirty-hiz-level
+
+  flex base-flags, like list boolean
+    make list
+
+  firm base-cell-limit, vsm-pages-per-clip
+  flex base-dirty-count, 0
+  flex cell-index, 0
+
+  walk case, is-below(cell-index, base-cell-limit)
+    flex is-dirty, false
+
+    case is-below(cell-index, page-dirty-flags.length)
+      save is-dirty, page-dirty-flags.get(cell-index)
+
+    base-flags.push(is-dirty)
+
+    case is-dirty
+      save base-dirty-count, add(base-dirty-count, 1)
+
+    save cell-index, add(cell-index, 1)
+
+  flex levels, like list vsm-dirty-hiz-level
+    make list
+
+  levels.push
+    make vsm-dirty-hiz-level
+      bind level-index, 0
+      bind width-cells, vsm-pages-per-axis
+      bind height-cells, vsm-pages-per-axis
+      bind dirty-flags, base-flags
+      bind dirty-count, base-dirty-count
+
+  firm reduction-level-limit, 7
+  flex previous-width, vsm-pages-per-axis
+  flex previous-flags, base-flags
+  flex level-cursor, 1
+
+  walk case, is-below(level-cursor, reduction-level-limit)
+    firm next-width, divide(previous-width, 2)
+
+    flex next-flags, like list boolean
+      make list
+
+    flex next-dirty-count, 0
+    flex next-y, 0
+
+    walk case, is-below(next-y, next-width)
+      firm source-row-0, multiply(multiply(next-y, 2), previous-width)
+      firm source-row-1, multiply(add(multiply(next-y, 2), 1), previous-width)
+      flex next-x, 0
+
+      walk case, is-below(next-x, next-width)
+        firm source-col-0, multiply(next-x, 2)
+        firm source-col-1, add(source-col-0, 1)
+        firm child-00, previous-flags.get(add(source-row-0, source-col-0))
+        firm child-10, previous-flags.get(add(source-row-0, source-col-1))
+        firm child-01, previous-flags.get(add(source-row-1, source-col-0))
+        firm child-11, previous-flags.get(add(source-row-1, source-col-1))
+
+        firm merged-dirty
+          or
+            child-00
+            child-10
+            child-01
+            child-11
+
+        next-flags.push(merged-dirty)
+
+        case merged-dirty
+          save next-dirty-count, add(next-dirty-count, 1)
+
+        save next-x, add(next-x, 1)
+
+      save next-y, add(next-y, 1)
+
+    levels.push
+      make vsm-dirty-hiz-level
+        bind level-index, level-cursor
+        bind width-cells, next-width
+        bind height-cells, next-width
+        bind dirty-flags, next-flags
+        bind dirty-count, next-dirty-count
+
+    save previous-width, next-width
+    save previous-flags, next-flags
+    save level-cursor, add(level-cursor, 1)
+
+  back levels
+
+# Select the finest directional VSM clip (`0..15`) covering a shading
+# point at `distance-meters` together with its smooth outer-border blend
+# fraction into the next coarser clip.
+task select-vsm-clip-for-distance
+  take distance-meters, like float
+  like vsm-clip-selection
+
+  firm safe-distance
+    clamp-vsm-float
+      bind value, distance-meters
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000.0
+
+  firm maximum-clip, subtract(vsm-clip-count, 1)
+  flex clip-index, 0
+
+  case is-above(safe-distance, vsm-base-clip-half-width-meters)
+    firm ratio, divide(safe-distance, vsm-base-clip-half-width-meters)
+    firm raw-clip, to-number(round-up(logarithm-2(ratio)))
+
+    save clip-index
+      clamp-vsm-number
+        bind value, raw-clip
+        bind minimum-value, 0
+        bind maximum-value, maximum-clip
+
+  firm half-width-meters, compute-vsm-clip-half-width(clip-index)
+  flex next-clip-index, add(clip-index, 1)
+
+  case is-above(next-clip-index, maximum-clip)
+    save next-clip-index, maximum-clip
+
+  flex border-blend-fraction, 0.0
+
+  case is-below(clip-index, maximum-clip)
+    firm border-start, multiply(half-width-meters, subtract(1.0, vsm-clip-border-fraction))
+    firm border-width, subtract(half-width-meters, border-start)
+
+    case and(is-above(border-width, 0.0), is-above(safe-distance, border-start))
+      save border-blend-fraction
+        clamp-vsm-float
+          bind value, divide(subtract(safe-distance, border-start), border-width)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+  back
+    make vsm-clip-selection
+      bind clip-index
+      bind next-clip-index
+      bind border-blend-fraction
+      bind half-width-meters

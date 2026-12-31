@@ -1,0 +1,1979 @@
+# Pure-Fate real-time hybrid renderer GPU host state, pipeline setup,
+# and per-frame compute pass orchestration (G-buffer visibility ->
+# ReSTIR DI/GI -> SVGF temporal -> 3x SVGF A-trous -> optional TSR
+# resolve) over the single reusable `gpu-leaf` / `host-leaf` FFI layer.
+# Mirrors `deck/graphics/code/native/rust/src/hybrid_realtime.rs`.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find is-finite
+  find pi
+  find round-down
+  find square-root
+  find tangent
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find ends-with
+
+load @fate/graphics/render/asset-leaf
+  find asset-save-hdr-rgb32f
+  find asset-save-png-rgba8
+
+load @fate/graphics/render/bvh-host
+  find build-bvh-buffers-host
+
+load @fate/graphics/render/camera-math
+  find build-look-at-matrix-rh
+  find build-perspective-matrix-webgpu
+  find compute-camera-basis
+  find multiply-matrix-4
+
+load @fate/graphics/render/gpu-leaf
+  find gpu-begin-encoder
+  find gpu-create-bgl
+  find gpu-create-bind-group
+  find gpu-create-buffer
+  find gpu-create-compute-pipeline
+  find gpu-create-shader
+  find gpu-destroy-handle
+  find gpu-embedded-wgsl
+  find gpu-readback-buffer-f32
+  find gpu-run-compute-pass
+  find gpu-submit-encoder
+  find gpu-write-buffer-f32
+  find gpu-write-buffer-mixed
+  find gpu-write-buffer-u32
+  find push-bg-buffer
+  find push-bgl-storage
+  find push-bgl-uniform
+  find push-compute-bind-group
+  find push-compute-dispatch
+  find push-compute-pipeline
+  find stage-compute
+
+load @fate/graphics/render/host-leaf
+  find host-mkdir-all
+  find host-now-milliseconds
+  find host-print-line
+  find host-write-text
+
+load @fate/graphics/render/hybrid-driver
+  find compute-hybrid-benchmark-camera
+  find summarize-hybrid-benchmark
+
+load @fate/graphics/render/pathtrace-driver
+  find compute-physical-camera-basis
+  find tonemap-and-measure-hdr-buffer
+
+load @fate/graphics/render/reference-lab-host
+  find build-packed-lab-scene-host
+  find packed-physical-scene
+
+load @fate/graphics/render/temporal-upscale-plan
+  find halton-jitter-2d
+  find select-internal-render-dimensions
+
+# Live GPU handle state for the real-time hybrid renderer pipeline.
+form hybrid-realtime-gpu-state
+  link width, like number
+  link height, like number
+  link render-width, like number
+  link render-height, like number
+  link use-tsr, like boolean
+  link gbuffer-bgl, like number
+  link gbuffer-pipe, like number
+  link restir-bgl, like number
+  link restir-pipe, like number
+  link temporal-bgl, like number
+  link temporal-pipe, like number
+  link atrous-bgl, like number
+  link atrous-pipe, like number
+  link tsr-bgl, like number
+  link tsr-pipe, like number
+  link uniform-buf, like number
+  link atrous-u0, like number
+  link atrous-u1, like number
+  link atrous-u2, like number
+  link tsr-u, like number
+  link gbuf-a, like number
+  link gbuf-b, like number
+  link restir-buf, like number
+  link history-a, like number
+  link history-b, like number
+  link moments-a, like number
+  link moments-b, like number
+  link atrous-ping, like number
+  link atrous-pong, like number
+  link tsr-a, like number
+  link tsr-b, like number
+  link ping-toggle, like boolean
+  link prev-vp, like list float
+
+form compute-stage-handles, mark private
+  link bgl, like number
+  link pipe, like number
+
+task maximum-hybrid-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task ceiling-groups-8, mark private
+  take count, like number
+  like number
+
+  case is-maximum(count, 0)
+    back 0
+
+  back divide(add(count, 7), 8)
+
+task build-identity-matrix-4, mark private
+  like list float
+
+  flex matrix, like list float
+    make list
+
+  matrix.push(1.0)
+  matrix.push(0.0)
+  matrix.push(0.0)
+  matrix.push(0.0)
+
+  matrix.push(0.0)
+  matrix.push(1.0)
+  matrix.push(0.0)
+  matrix.push(0.0)
+
+  matrix.push(0.0)
+  matrix.push(0.0)
+  matrix.push(1.0)
+  matrix.push(0.0)
+
+  matrix.push(0.0)
+  matrix.push(0.0)
+  matrix.push(0.0)
+  matrix.push(1.0)
+
+  back matrix
+
+task validate-embedded-shader, mark private
+  take device, like number
+  take shader-stem, like text
+
+  firm shader, gpu-create-shader(device, shader-stem, gpu-embedded-wgsl(shader-stem))
+  gpu-destroy-handle(5, shader)
+
+task create-compute-stage, mark private
+  take device, like number
+  take label, like text
+  take shader-stem, like text
+  take entry-point, like text
+  take entries, like list number
+  like compute-stage-handles
+
+  firm wgsl, gpu-embedded-wgsl(shader-stem)
+  firm shader, gpu-create-shader(device, label, wgsl)
+  firm bgl, gpu-create-bgl(device, label, entries)
+
+  flex layouts, like list number
+    make list
+  layouts.push(bgl)
+
+  firm pipe, gpu-create-compute-pipeline(device, label, layouts, shader, entry-point)
+  gpu-destroy-handle(5, shader)
+
+  back
+    make compute-stage-handles
+      bind bgl
+      bind pipe
+
+task build-buffer-bind-group, mark private
+  take device, like number
+  take label, like text
+  take layout, like number
+  take buffers, like list number
+  like number
+
+  flex entries, like list number
+    make list
+
+  flex index, 0
+  walk case, is-below(index, buffers.length)
+    push-bg-buffer(entries, index, buffers.get(index))
+    save index, add(index, 1)
+
+  back gpu-create-bind-group(device, label, layout, entries)
+
+task dispatch-single-compute-pass, mark private
+  take encoder, like number
+  take label, like text
+  take pipeline, like number
+  take bind-group, like number
+  take workgroups-x, like number
+  take workgroups-y, like number
+
+  flex ops, like list number
+    make list
+
+  push-compute-pipeline(ops, pipeline)
+  push-compute-bind-group(ops, 0, bind-group)
+  push-compute-dispatch(ops, workgroups-x, workgroups-y, 1)
+  gpu-run-compute-pass(encoder, label, ops)
+
+task write-atrous-uniform-buffer, mark private
+  take device, like number
+  take buffer, like number
+  take render-width, like number
+  take render-height, like number
+  take step-size, like number
+  take remodulate-flag, like number
+
+  flex kinds, like list number
+    make list
+  flex floats, like list float
+    make list
+  flex ints, like list number
+    make list
+
+  # AtrousUniforms (32 bytes): 4 u32 + 4 f32
+  kinds.push(1)
+  ints.push(render-width)
+  kinds.push(1)
+  ints.push(render-height)
+  kinds.push(1)
+  ints.push(step-size)
+  kinds.push(1)
+  ints.push(remodulate-flag)
+  kinds.push(0)
+  floats.push(3.5)
+  kinds.push(0)
+  floats.push(64.0)
+  kinds.push(0)
+  floats.push(0.06)
+  kinds.push(0)
+  floats.push(0.0)
+
+  gpu-write-buffer-mixed(device, buffer, 0, kinds, floats, ints)
+
+# Allocate all real-time hybrid compute pipelines, bind group layouts,
+# uniform buffers, and ping-pong G-buffer / ReSTIR / SVGF / TSR storage
+# buffers on a live GPU device handle (`HybridRealtimeRenderer::new`).
+task create-hybrid-realtime-host
+  take device, like number
+  take width, like number
+  take height, like number
+  like hybrid-realtime-gpu-state
+
+  firm safe-width, maximum-hybrid-number(width, 1)
+  firm safe-height, maximum-hybrid-number(height, 1)
+  firm use-tsr, is-above(safe-width, 1280)
+
+  flex render-width, safe-width
+  flex render-height, safe-height
+
+  case use-tsr
+    firm dims
+      select-internal-render-dimensions
+        bind display-width, safe-width
+        bind display-height, safe-height
+        bind resolution-scale, 0.67
+    save render-width, dims.internal-width
+    save render-height, dims.internal-height
+
+  firm render-pixels, multiply(render-width, render-height)
+  flex out-pixels, 1
+  case use-tsr
+    save out-pixels, multiply(safe-width, safe-height)
+
+  # Pre-validate the 6 nextgen compute shader modules on the GPU device.
+  validate-embedded-shader(device, 'meshlet_cull')
+  validate-embedded-shader(device, 'visibility_buffer')
+  validate-embedded-shader(device, 'restir_pt')
+  validate-embedded-shader(device, 'volumetric_fog')
+  validate-embedded-shader(device, 'camera_post')
+  validate-embedded-shader(device, 'tree64_agg')
+
+  firm vis, stage-compute()
+
+  # Stage 1: G-buffer visibility (`cs_gbuffer_visibility`)
+  flex gbuf-entries, like list number
+    make list
+  push-bgl-uniform(gbuf-entries, 0, vis)
+  push-bgl-storage(gbuf-entries, 1, vis, true)
+  push-bgl-storage(gbuf-entries, 2, vis, true)
+  push-bgl-storage(gbuf-entries, 3, vis, true)
+  push-bgl-storage(gbuf-entries, 4, vis, true)
+  push-bgl-storage(gbuf-entries, 5, vis, true)
+  push-bgl-storage(gbuf-entries, 6, vis, false)
+  firm gbuf-stage
+    create-compute-stage
+      bind device
+      bind label, 'rt.gbuffer'
+      bind shader-stem, 'hybrid_gbuffer'
+      bind entry-point, 'cs_gbuffer_visibility'
+      bind entries, gbuf-entries
+
+  # Stage 2: ReSTIR DI/GI (`cs_restir_di_gi`)
+  flex restir-entries, like list number
+    make list
+  push-bgl-uniform(restir-entries, 0, vis)
+  push-bgl-storage(restir-entries, 1, vis, true)
+  push-bgl-storage(restir-entries, 2, vis, true)
+  push-bgl-storage(restir-entries, 3, vis, true)
+  push-bgl-storage(restir-entries, 4, vis, true)
+  push-bgl-storage(restir-entries, 5, vis, true)
+  push-bgl-storage(restir-entries, 6, vis, true)
+  push-bgl-storage(restir-entries, 7, vis, true)
+  push-bgl-storage(restir-entries, 8, vis, false)
+  firm restir-stage
+    create-compute-stage
+      bind device
+      bind label, 'rt.restir'
+      bind shader-stem, 'hybrid_restir'
+      bind entry-point, 'cs_restir_di_gi'
+      bind entries, restir-entries
+
+  # Stage 3: SVGF temporal accumulation (`cs_svgf_temporal`)
+  flex temporal-entries, like list number
+    make list
+  push-bgl-uniform(temporal-entries, 0, vis)
+  push-bgl-storage(temporal-entries, 1, vis, true)
+  push-bgl-storage(temporal-entries, 2, vis, true)
+  push-bgl-storage(temporal-entries, 3, vis, false)
+  push-bgl-storage(temporal-entries, 4, vis, true)
+  push-bgl-storage(temporal-entries, 5, vis, true)
+  push-bgl-storage(temporal-entries, 6, vis, false)
+  push-bgl-storage(temporal-entries, 7, vis, false)
+  firm temporal-stage
+    create-compute-stage
+      bind device
+      bind label, 'rt.svgf_temporal'
+      bind shader-stem, 'hybrid_svgf_temporal'
+      bind entry-point, 'cs_svgf_temporal'
+      bind entries, temporal-entries
+
+  # Stage 4: SVGF A-trous spatial filter (`cs_svgf_atrous`)
+  flex atrous-entries, like list number
+    make list
+  push-bgl-uniform(atrous-entries, 0, vis)
+  push-bgl-storage(atrous-entries, 1, vis, true)
+  push-bgl-storage(atrous-entries, 2, vis, true)
+  push-bgl-storage(atrous-entries, 3, vis, true)
+  push-bgl-storage(atrous-entries, 4, vis, false)
+  firm atrous-stage
+    create-compute-stage
+      bind device
+      bind label, 'rt.svgf_atrous'
+      bind shader-stem, 'hybrid_svgf_atrous'
+      bind entry-point, 'cs_svgf_atrous'
+      bind entries, atrous-entries
+
+  # Stage 5: Temporal super-resolution resolve (`cs_tsr_resolve`)
+  flex tsr-entries, like list number
+    make list
+  push-bgl-uniform(tsr-entries, 0, vis)
+  push-bgl-storage(tsr-entries, 1, vis, true)
+  push-bgl-storage(tsr-entries, 2, vis, true)
+  push-bgl-storage(tsr-entries, 3, vis, true)
+  push-bgl-storage(tsr-entries, 4, vis, true)
+  push-bgl-storage(tsr-entries, 5, vis, false)
+  firm tsr-stage
+    create-compute-stage
+      bind device
+      bind label, 'rt.tsr_resolve'
+      bind shader-stem, 'temporal_upscaler'
+      bind entry-point, 'cs_tsr_resolve'
+      bind entries, tsr-entries
+
+  # Usage bits: UNIFORM (4) | COPY_DST (64) = 68
+  #             STORAGE (8) | COPY_SRC (32) | COPY_DST (64) = 104
+  firm uniform-usage, 68
+  firm storage-usage, 104
+
+  firm uniform-buf, gpu-create-buffer(device, 'rt.uniforms', 224, uniform-usage)
+  firm atrous-u0, gpu-create-buffer(device, 'rt.atrous_u0', 32, uniform-usage)
+  firm atrous-u1, gpu-create-buffer(device, 'rt.atrous_u1', 32, uniform-usage)
+  firm atrous-u2, gpu-create-buffer(device, 'rt.atrous_u2', 32, uniform-usage)
+  firm tsr-u, gpu-create-buffer(device, 'rt.tsr_u', 48, uniform-usage)
+
+  # Write invariant AtrousUniforms once (steps 1, 2, 4; final pass remodulates albedo).
+  write-atrous-uniform-buffer(device, atrous-u0, render-width, render-height, 1, 0)
+  write-atrous-uniform-buffer(device, atrous-u1, render-width, render-height, 2, 0)
+  write-atrous-uniform-buffer(device, atrous-u2, render-width, render-height, 4, 1)
+
+  firm gbuf-bytes, multiply(render-pixels, 64)
+  firm restir-bytes, multiply(render-pixels, 48)
+  firm rgba-bytes, multiply(render-pixels, 16)
+  firm out-bytes, multiply(out-pixels, 16)
+
+  firm gbuf-a, gpu-create-buffer(device, 'rt.gbuf_a', gbuf-bytes, storage-usage)
+  firm gbuf-b, gpu-create-buffer(device, 'rt.gbuf_b', gbuf-bytes, storage-usage)
+  firm restir-buf, gpu-create-buffer(device, 'rt.restir', restir-bytes, storage-usage)
+  firm history-a, gpu-create-buffer(device, 'rt.history_a', rgba-bytes, storage-usage)
+  firm history-b, gpu-create-buffer(device, 'rt.history_b', rgba-bytes, storage-usage)
+  firm moments-a, gpu-create-buffer(device, 'rt.moments_a', rgba-bytes, storage-usage)
+  firm moments-b, gpu-create-buffer(device, 'rt.moments_b', rgba-bytes, storage-usage)
+  firm atrous-ping, gpu-create-buffer(device, 'rt.atrous_ping', rgba-bytes, storage-usage)
+  firm atrous-pong, gpu-create-buffer(device, 'rt.atrous_pong', rgba-bytes, storage-usage)
+  firm tsr-a, gpu-create-buffer(device, 'rt.tsr_a', out-bytes, storage-usage)
+  firm tsr-b, gpu-create-buffer(device, 'rt.tsr_b', out-bytes, storage-usage)
+
+  firm prev-vp, build-identity-matrix-4()
+
+  back
+    make hybrid-realtime-gpu-state
+      bind width, safe-width
+      bind height, safe-height
+      bind render-width
+      bind render-height
+      bind use-tsr
+      bind gbuffer-bgl, gbuf-stage.bgl
+      bind gbuffer-pipe, gbuf-stage.pipe
+      bind restir-bgl, restir-stage.bgl
+      bind restir-pipe, restir-stage.pipe
+      bind temporal-bgl, temporal-stage.bgl
+      bind temporal-pipe, temporal-stage.pipe
+      bind atrous-bgl, atrous-stage.bgl
+      bind atrous-pipe, atrous-stage.pipe
+      bind tsr-bgl, tsr-stage.bgl
+      bind tsr-pipe, tsr-stage.pipe
+      bind uniform-buf
+      bind atrous-u0
+      bind atrous-u1
+      bind atrous-u2
+      bind tsr-u
+      bind gbuf-a
+      bind gbuf-b
+      bind restir-buf
+      bind history-a
+      bind history-b
+      bind moments-a
+      bind moments-b
+      bind atrous-ping
+      bind atrous-pong
+      bind tsr-a
+      bind tsr-b
+      bind ping-toggle, false
+      bind prev-vp
+
+# Return an updated `hybrid-realtime-gpu-state` with `ping-toggle` flipped
+# and `prev-vp` replaced by `curr-vp` after a rendered frame.
+task advance-hybrid-realtime-state
+  take state, like hybrid-realtime-gpu-state
+  take curr-vp, like list float
+  like hybrid-realtime-gpu-state
+
+  flex next-vp, like list float
+    make list
+
+  flex idx, 0
+  walk case, is-below(idx, 16)
+    fork
+      case is-below(idx, curr-vp.length)
+        next-vp.push(curr-vp.get(idx))
+      miss
+        next-vp.push(0.0)
+    save idx, add(idx, 1)
+
+  back
+    make hybrid-realtime-gpu-state
+      bind width, state.width
+      bind height, state.height
+      bind render-width, state.render-width
+      bind render-height, state.render-height
+      bind use-tsr, state.use-tsr
+      bind gbuffer-bgl, state.gbuffer-bgl
+      bind gbuffer-pipe, state.gbuffer-pipe
+      bind restir-bgl, state.restir-bgl
+      bind restir-pipe, state.restir-pipe
+      bind temporal-bgl, state.temporal-bgl
+      bind temporal-pipe, state.temporal-pipe
+      bind atrous-bgl, state.atrous-bgl
+      bind atrous-pipe, state.atrous-pipe
+      bind tsr-bgl, state.tsr-bgl
+      bind tsr-pipe, state.tsr-pipe
+      bind uniform-buf, state.uniform-buf
+      bind atrous-u0, state.atrous-u0
+      bind atrous-u1, state.atrous-u1
+      bind atrous-u2, state.atrous-u2
+      bind tsr-u, state.tsr-u
+      bind gbuf-a, state.gbuf-a
+      bind gbuf-b, state.gbuf-b
+      bind restir-buf, state.restir-buf
+      bind history-a, state.history-a
+      bind history-b, state.history-b
+      bind moments-a, state.moments-a
+      bind moments-b, state.moments-b
+      bind atrous-ping, state.atrous-ping
+      bind atrous-pong, state.atrous-pong
+      bind tsr-a, state.tsr-a
+      bind tsr-b, state.tsr-b
+      bind ping-toggle, not(state.ping-toggle)
+      bind prev-vp, next-vp
+
+# Pack `HybridUniforms` (224 bytes), 3 `AtrousUniforms` (32 bytes), and
+# optional `TsrUniforms` (48 bytes), construct all bind groups, and
+# dispatch G-buffer -> ReSTIR -> SVGF temporal -> 3x A-trous -> TSR on
+# the GPU device (`HybridRealtimeRenderer::render_frame`). Returns wall
+# frame time in milliseconds.
+task dispatch-hybrid-realtime-frame-host
+  take device, like number
+  take state, like hybrid-realtime-gpu-state
+  take bvh-nodes-buf, like number
+  take prim-refs-buf, like number
+  take triangles-buf, like number
+  take analytic-prims-buf, like number
+  take materials-buf, like number
+  take lights-buf, like number
+  take light-count, like number
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take fov-degrees, like float
+  take curr-vp, like list float
+  take is-uniform-furnace, like boolean
+  take sky-r, like float
+  take sky-g, like float
+  take sky-b, like float
+  take ground-r, like float
+  take ground-g, like float
+  take ground-b, like float
+  take sun-dir-x, like float
+  take sun-dir-y, like float
+  take sun-dir-z, like float
+  take sun-color-r, like float
+  take sun-color-g, like float
+  take sun-color-b, like float
+  take sun-angular-radius-deg, like float
+  take exposure, like float
+  take frame-index, like number
+  take reset-history, like boolean
+  like float
+
+  firm basis
+    compute-camera-basis
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind target-x
+      bind target-y
+      bind target-z
+
+  firm half-fov-radians, multiply(fov-degrees, divide(pi(), 360.0))
+  firm tan-fov, tangent(half-fov-radians)
+  firm aspect
+    divide(to-decimal(state.render-width), to-decimal(maximum-hybrid-number(state.render-height, 1)))
+
+  # Normalize sun direction (falling back to zero vector if degenerate).
+  firm sun-len-sq
+    add
+      add(multiply(sun-dir-x, sun-dir-x), multiply(sun-dir-y, sun-dir-y))
+      multiply(sun-dir-z, sun-dir-z)
+  firm sun-len, square-root(sun-len-sq)
+  flex norm-sun-x, 0.0
+  flex norm-sun-y, 0.0
+  flex norm-sun-z, 0.0
+  case is-above(sun-len, 0.000001)
+    firm inv-sun, divide(1.0, sun-len)
+    save norm-sun-x, multiply(sun-dir-x, inv-sun)
+    save norm-sun-y, multiply(sun-dir-y, inv-sun)
+    save norm-sun-z, multiply(sun-dir-z, inv-sun)
+
+  firm sun-sum, add(add(sun-color-r, sun-color-g), sun-color-b)
+  flex sun-enabled, 0.0
+  case and(not(is-uniform-furnace), is-above(sun-sum, 0.0001))
+    save sun-enabled, 1.0
+
+  firm sun-rad-cos, cosine(multiply(sun-angular-radius-deg, divide(pi(), 180.0)))
+
+  # Choose previous view-projection (snap to curr-vp on history reset).
+  flex effective-prev-vp, state.prev-vp
+  case reset-history
+    save effective-prev-vp, curr-vp
+
+  flex reset-flag, 0
+  case reset-history
+    save reset-flag, 1
+
+  flex furnace-flag, 0
+  case is-uniform-furnace
+    save furnace-flag, 1
+
+  # Pack HybridUniforms (224 bytes = 56 32-bit words).
+  flex u-kinds, like list number
+    make list
+  flex u-floats, like list float
+    make list
+  flex u-ints, like list number
+    make list
+
+  # cam_origin_fov [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(origin-x)
+  u-kinds.push(0)
+  u-floats.push(origin-y)
+  u-kinds.push(0)
+  u-floats.push(origin-z)
+  u-kinds.push(0)
+  u-floats.push(tan-fov)
+
+  # cam_forward_aspect [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(basis.forward-x)
+  u-kinds.push(0)
+  u-floats.push(basis.forward-y)
+  u-kinds.push(0)
+  u-floats.push(basis.forward-z)
+  u-kinds.push(0)
+  u-floats.push(aspect)
+
+  # cam_right_pad [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(basis.right-x)
+  u-kinds.push(0)
+  u-floats.push(basis.right-y)
+  u-kinds.push(0)
+  u-floats.push(basis.right-z)
+  u-kinds.push(0)
+  u-floats.push(0.0)
+
+  # cam_up_pad [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(basis.up-x)
+  u-kinds.push(0)
+  u-floats.push(basis.up-y)
+  u-kinds.push(0)
+  u-floats.push(basis.up-z)
+  u-kinds.push(0)
+  u-floats.push(0.0)
+
+  # prev_view_proj [[f32; 4]; 4]
+  flex vp-idx, 0
+  walk case, is-below(vp-idx, 16)
+    u-kinds.push(0)
+    fork
+      case is-below(vp-idx, effective-prev-vp.length)
+        u-floats.push(effective-prev-vp.get(vp-idx))
+      miss
+        u-floats.push(0.0)
+    save vp-idx, add(vp-idx, 1)
+
+  # viewport_frame [u32; 4]
+  u-kinds.push(1)
+  u-ints.push(state.render-width)
+  u-kinds.push(1)
+  u-ints.push(state.render-height)
+  u-kinds.push(1)
+  u-ints.push(frame-index)
+  u-kinds.push(1)
+  u-ints.push(reset-flag)
+
+  # counts_flags [u32; 4]
+  u-kinds.push(1)
+  u-ints.push(light-count)
+  u-kinds.push(1)
+  u-ints.push(furnace-flag)
+  u-kinds.push(1)
+  u-ints.push(0)
+  u-kinds.push(1)
+  u-ints.push(0)
+
+  # sky_color_sun_rad [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(sky-r)
+  u-kinds.push(0)
+  u-floats.push(sky-g)
+  u-kinds.push(0)
+  u-floats.push(sky-b)
+  u-kinds.push(0)
+  u-floats.push(sun-rad-cos)
+
+  # ground_color_pad [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(ground-r)
+  u-kinds.push(0)
+  u-floats.push(ground-g)
+  u-kinds.push(0)
+  u-floats.push(ground-b)
+  u-kinds.push(0)
+  u-floats.push(0.0)
+
+  # sun_dir_enabled [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(norm-sun-x)
+  u-kinds.push(0)
+  u-floats.push(norm-sun-y)
+  u-kinds.push(0)
+  u-floats.push(norm-sun-z)
+  u-kinds.push(0)
+  u-floats.push(sun-enabled)
+
+  # sun_color_exposure [f32; 4]
+  u-kinds.push(0)
+  u-floats.push(sun-color-r)
+  u-kinds.push(0)
+  u-floats.push(sun-color-g)
+  u-kinds.push(0)
+  u-floats.push(sun-color-b)
+  u-kinds.push(0)
+  u-floats.push(exposure)
+
+  gpu-write-buffer-mixed(device, state.uniform-buf, 0, u-kinds, u-floats, u-ints)
+
+  # Select ping-pong buffers for current vs previous frame.
+  flex gbuf-curr, state.gbuf-a
+  flex gbuf-prev, state.gbuf-b
+  flex hist-in, state.history-b
+  flex hist-out, state.history-a
+  flex mom-in, state.moments-b
+  flex mom-out, state.moments-a
+  flex tsr-in, state.tsr-b
+  flex tsr-out, state.tsr-a
+
+  case state.ping-toggle
+    save gbuf-curr, state.gbuf-b
+    save gbuf-prev, state.gbuf-a
+    save hist-in, state.history-a
+    save hist-out, state.history-b
+    save mom-in, state.moments-a
+    save mom-out, state.moments-b
+    save tsr-in, state.tsr-a
+    save tsr-out, state.tsr-b
+
+  # Build G-buffer, ReSTIR, and SVGF temporal bind groups.
+  flex gbuf-list, like list number
+    make list
+  gbuf-list.push(state.uniform-buf)
+  gbuf-list.push(bvh-nodes-buf)
+  gbuf-list.push(prim-refs-buf)
+  gbuf-list.push(triangles-buf)
+  gbuf-list.push(analytic-prims-buf)
+  gbuf-list.push(materials-buf)
+  gbuf-list.push(gbuf-curr)
+  firm gbuf-bg, build-buffer-bind-group(device, 'rt.gbuf_bg', state.gbuffer-bgl, gbuf-list)
+
+  flex restir-list, like list number
+    make list
+  restir-list.push(state.uniform-buf)
+  restir-list.push(bvh-nodes-buf)
+  restir-list.push(prim-refs-buf)
+  restir-list.push(triangles-buf)
+  restir-list.push(analytic-prims-buf)
+  restir-list.push(materials-buf)
+  restir-list.push(lights-buf)
+  restir-list.push(gbuf-curr)
+  restir-list.push(state.restir-buf)
+  firm restir-bg, build-buffer-bind-group(device, 'rt.restir_bg', state.restir-bgl, restir-list)
+
+  flex temporal-list, like list number
+    make list
+  temporal-list.push(state.uniform-buf)
+  temporal-list.push(gbuf-curr)
+  temporal-list.push(gbuf-prev)
+  temporal-list.push(state.restir-buf)
+  temporal-list.push(hist-in)
+  temporal-list.push(mom-in)
+  temporal-list.push(hist-out)
+  temporal-list.push(mom-out)
+  firm temporal-bg, build-buffer-bind-group(device, 'rt.temporal_bg', state.temporal-bgl, temporal-list)
+
+  flex atrous-list-0, like list number
+    make list
+  atrous-list-0.push(state.atrous-u0)
+  atrous-list-0.push(gbuf-curr)
+  atrous-list-0.push(mom-out)
+  atrous-list-0.push(hist-out)
+  atrous-list-0.push(state.atrous-ping)
+  firm atrous-bg-0, build-buffer-bind-group(device, 'rt.atrous_bg_0', state.atrous-bgl, atrous-list-0)
+
+  flex atrous-list-1, like list number
+    make list
+  atrous-list-1.push(state.atrous-u1)
+  atrous-list-1.push(gbuf-curr)
+  atrous-list-1.push(mom-out)
+  atrous-list-1.push(state.atrous-ping)
+  atrous-list-1.push(state.atrous-pong)
+  firm atrous-bg-1, build-buffer-bind-group(device, 'rt.atrous_bg_1', state.atrous-bgl, atrous-list-1)
+
+  flex atrous-list-2, like list number
+    make list
+  atrous-list-2.push(state.atrous-u2)
+  atrous-list-2.push(gbuf-curr)
+  atrous-list-2.push(mom-out)
+  atrous-list-2.push(state.atrous-pong)
+  atrous-list-2.push(state.atrous-ping)
+  firm atrous-bg-2, build-buffer-bind-group(device, 'rt.atrous_bg_2', state.atrous-bgl, atrous-list-2)
+
+  # Optional TSR resolve uniform write and bind group (48 bytes).
+  flex tsr-bg, subtract(0, 1)
+  case state.use-tsr
+    firm jitter, halton-jitter-2d(frame-index, 1.0)
+    flex reset-f, 0.0
+    case reset-history
+      save reset-f, 1.0
+
+    flex tsr-kinds, like list number
+      make list
+    flex tsr-floats, like list float
+      make list
+    flex tsr-ints, like list number
+      make list
+
+    # render_and_output_size [u32; 4]
+    tsr-kinds.push(1)
+    tsr-ints.push(state.render-width)
+    tsr-kinds.push(1)
+    tsr-ints.push(state.render-height)
+    tsr-kinds.push(1)
+    tsr-ints.push(state.width)
+    tsr-kinds.push(1)
+    tsr-ints.push(state.height)
+
+    # jitter_and_blend [f32; 4]
+    tsr-kinds.push(0)
+    tsr-floats.push(jitter.offset-x)
+    tsr-kinds.push(0)
+    tsr-floats.push(jitter.offset-y)
+    tsr-kinds.push(0)
+    tsr-floats.push(0.14)
+    tsr-kinds.push(0)
+    tsr-floats.push(1.35)
+
+    # disocclusion_params [f32; 4]
+    tsr-kinds.push(0)
+    tsr-floats.push(0.08)
+    tsr-kinds.push(0)
+    tsr-floats.push(reset-f)
+    tsr-kinds.push(0)
+    tsr-floats.push(0.0)
+    tsr-kinds.push(0)
+    tsr-floats.push(0.0)
+
+    gpu-write-buffer-mixed(device, state.tsr-u, 0, tsr-kinds, tsr-floats, tsr-ints)
+
+    flex tsr-list, like list number
+      make list
+    tsr-list.push(state.tsr-u)
+    tsr-list.push(state.atrous-ping)
+    tsr-list.push(gbuf-curr)
+    tsr-list.push(tsr-in)
+    tsr-list.push(gbuf-prev)
+    tsr-list.push(tsr-out)
+    save tsr-bg, build-buffer-bind-group(device, 'rt.tsr_bg', state.tsr-bgl, tsr-list)
+
+  # Dispatch all compute passes and time GPU execution to completion.
+  firm wg-x, ceiling-groups-8(state.render-width)
+  firm wg-y, ceiling-groups-8(state.render-height)
+  firm start-ms, host-now-milliseconds()
+
+  firm encoder, gpu-begin-encoder(device, 'rt.frame_passes')
+  dispatch-single-compute-pass(encoder, 'rt.gbuffer_pass', state.gbuffer-pipe, gbuf-bg, wg-x, wg-y)
+  dispatch-single-compute-pass(encoder, 'rt.restir_pass', state.restir-pipe, restir-bg, wg-x, wg-y)
+  dispatch-single-compute-pass(encoder, 'rt.svgf_temporal_pass', state.temporal-pipe, temporal-bg, wg-x, wg-y)
+  dispatch-single-compute-pass(encoder, 'rt.atrous_pass', state.atrous-pipe, atrous-bg-0, wg-x, wg-y)
+  dispatch-single-compute-pass(encoder, 'rt.atrous_pass', state.atrous-pipe, atrous-bg-1, wg-x, wg-y)
+  dispatch-single-compute-pass(encoder, 'rt.atrous_pass', state.atrous-pipe, atrous-bg-2, wg-x, wg-y)
+
+  case is-minimum(tsr-bg, 0)
+    firm out-wg-x, ceiling-groups-8(state.width)
+    firm out-wg-y, ceiling-groups-8(state.height)
+    dispatch-single-compute-pass(encoder, 'rt.tsr_pass', state.tsr-pipe, tsr-bg, out-wg-x, out-wg-y)
+
+  gpu-submit-encoder(device, encoder, true)
+  firm elapsed-ms, subtract(host-now-milliseconds(), start-ms)
+
+  # Release per-frame bind group handles (kind 3 = BindGroup).
+  gpu-destroy-handle(3, gbuf-bg)
+  gpu-destroy-handle(3, restir-bg)
+  gpu-destroy-handle(3, temporal-bg)
+  gpu-destroy-handle(3, atrous-bg-0)
+  gpu-destroy-handle(3, atrous-bg-1)
+  gpu-destroy-handle(3, atrous-bg-2)
+  case is-minimum(tsr-bg, 0)
+    gpu-destroy-handle(3, tsr-bg)
+
+  back elapsed-ms
+
+# Read back the linear RGBA output buffer (`width * height * 4` floats)
+# after calling `advance-hybrid-realtime-state` (`HybridRealtimeRenderer::readback_output_linear`).
+task readback-hybrid-realtime-output-host
+  take device, like number
+  take state, like hybrid-realtime-gpu-state
+  like list float
+
+  flex output-buf, state.atrous-ping
+  case state.use-tsr
+    fork
+      case state.ping-toggle
+        save output-buf, state.tsr-a
+      miss
+        save output-buf, state.tsr-b
+
+  firm float-count, multiply(multiply(state.width, state.height), 4)
+  back gpu-readback-buffer-f32(device, output-buf, float-count)
+
+# Release all GPU pipelines, bind group layouts, and buffers owned by a
+# `hybrid-realtime-gpu-state`.
+task destroy-hybrid-realtime-host
+  take state, like hybrid-realtime-gpu-state
+
+  gpu-destroy-handle(7, state.gbuffer-pipe)
+  gpu-destroy-handle(6, state.gbuffer-bgl)
+  gpu-destroy-handle(7, state.restir-pipe)
+  gpu-destroy-handle(6, state.restir-bgl)
+  gpu-destroy-handle(7, state.temporal-pipe)
+  gpu-destroy-handle(6, state.temporal-bgl)
+  gpu-destroy-handle(7, state.atrous-pipe)
+  gpu-destroy-handle(6, state.atrous-bgl)
+  gpu-destroy-handle(7, state.tsr-pipe)
+  gpu-destroy-handle(6, state.tsr-bgl)
+  gpu-destroy-handle(0, state.uniform-buf)
+  gpu-destroy-handle(0, state.atrous-u0)
+  gpu-destroy-handle(0, state.atrous-u1)
+  gpu-destroy-handle(0, state.atrous-u2)
+  gpu-destroy-handle(0, state.tsr-u)
+  gpu-destroy-handle(0, state.gbuf-a)
+  gpu-destroy-handle(0, state.gbuf-b)
+  gpu-destroy-handle(0, state.restir-buf)
+  gpu-destroy-handle(0, state.history-a)
+  gpu-destroy-handle(0, state.history-b)
+  gpu-destroy-handle(0, state.moments-a)
+  gpu-destroy-handle(0, state.moments-b)
+  gpu-destroy-handle(0, state.atrous-ping)
+  gpu-destroy-handle(0, state.atrous-pong)
+  gpu-destroy-handle(0, state.tsr-a)
+  gpu-destroy-handle(0, state.tsr-b)
+
+# Build the 16-float column-major right-handed view-projection matrix
+# matching `PhysicalCamera::view_projection` in `path_tracer.rs`.
+task build-physical-camera-view-projection
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take up-x, like float
+  take up-y, like float
+  take up-z, like float
+  take fov-degrees, like float
+  take width, like number
+  take height, like number
+  like list float
+
+  firm basis
+    compute-physical-camera-basis
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind target-x
+      bind target-y
+      bind target-z
+      bind up-x
+      bind up-y
+      bind up-z
+      bind fov-degrees
+      bind width
+      bind height
+
+  firm projection
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, fov-degrees
+      bind aspect-ratio, basis.aspect
+      bind near-plane, 0.02
+      bind far-plane, 500.0
+
+  firm view
+    build-look-at-matrix-rh
+      bind eye-x, basis.origin-x
+      bind eye-y, basis.origin-y
+      bind eye-z, basis.origin-z
+      bind target-x, add(basis.origin-x, basis.forward-x)
+      bind target-y, add(basis.origin-y, basis.forward-y)
+      bind target-z, add(basis.origin-z, basis.forward-z)
+      bind up-x, basis.up-x
+      bind up-y, basis.up-y
+      bind up-z, basis.up-z
+
+  back multiply-matrix-4(projection, view)
+
+# Structured real-time hybrid benchmark report matching
+# `RealtimeBenchmarkMetrics` in `hybrid_realtime.rs`.
+form realtime-benchmark-report
+  link scene-name, like text
+  link width, like number
+  link height, like number
+  link target-budget-milliseconds, like float
+  link frame-times-milliseconds, like list float
+  link mean-frame-milliseconds, like float
+  link median-frame-milliseconds, like float
+  link percentile-95-frame-milliseconds, like float
+  link frames-per-second-estimate, like float
+  link meets-60fps-budget, like boolean
+  link reference-samples, like number
+  link rms-versus-reference, like float
+  link psnr-decibels-versus-reference, like float
+  link temporal-flicker, like float
+
+lace quote-hybrid-json
+  mark braces, 2
+  take value, like text
+
+  '"{{value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')}}"'
+
+lace realtime-benchmark-metrics-json-template
+  mark braces, 2
+  take report, like realtime-benchmark-report
+
+  '{\n'
+  '  "scene_name": '
+  lace quote-hybrid-json(report.scene-name)
+  ',\n'
+  '  "width": {{report.width}},\n'
+  '  "height": {{report.height}},\n'
+  '  "target_budget_ms": {{report.target-budget-milliseconds}},\n'
+  '  "frame_times_ms": ['
+  walk report.frame-times-milliseconds
+    take frame-milliseconds
+
+    join ', '
+
+    '{{frame-milliseconds}}'
+  '],\n'
+  '  "mean_frame_ms": {{report.mean-frame-milliseconds}},\n'
+  '  "median_frame_ms": {{report.median-frame-milliseconds}},\n'
+  '  "p95_frame_ms": {{report.percentile-95-frame-milliseconds}},\n'
+  '  "fps_estimate": {{report.frames-per-second-estimate}},\n'
+  '  "meets_60fps_budget": '
+  fork
+    case report.meets-60fps-budget
+      'true'
+    miss
+      'false'
+  ',\n'
+  '  "reference_samples": {{report.reference-samples}},\n'
+  '  "rms_vs_reference": {{report.rms-versus-reference}},\n'
+  '  "psnr_db_vs_reference": {{report.psnr-decibels-versus-reference}},\n'
+  '  "temporal_flicker": {{report.temporal-flicker}}\n'
+  '}\n'
+
+task minimum-hybrid-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task hybrid-join-path, mark private
+  take directory-path, like text
+  take file-name, like text
+  like text
+
+  case is-same(directory-path.length, 0)
+    back file-name
+
+  case ends-with(directory-path, '/')
+    back '{directory-path}{file-name}'
+
+  back '{directory-path}/{file-name}'
+
+task hybrid-float-at-or, mark private
+  take values, like list float
+  take index, like number
+  take fallback, like float
+  like float
+
+  case and(is-minimum(index, 0), is-below(index, values.length))
+    back values.get(index)
+
+  back fallback
+
+task hybrid-number-at-or, mark private
+  take values, like list number
+  take index, like number
+  take fallback, like number
+  like number
+
+  case and(is-minimum(index, 0), is-below(index, values.length))
+    back values.get(index)
+
+  back fallback
+
+task hybrid-merge-sorted-run, mark private
+  take source, like list float
+  take destination, like list float
+  take start, like number
+  take middle, like number
+  take finish, like number
+  like list float
+
+  firm total-items, subtract(finish, start)
+  flex output, destination
+  flex left-index, start
+  flex right-index, middle
+  flex step, 0
+
+  walk case, is-below(step, total-items)
+    fork
+      case is-minimum(left-index, middle)
+        output.push(source.get(right-index))
+        save right-index, add(right-index, 1)
+      case is-minimum(right-index, finish)
+        output.push(source.get(left-index))
+        save left-index, add(left-index, 1)
+      case is-maximum(source.get(left-index), source.get(right-index))
+        output.push(source.get(left-index))
+        save left-index, add(left-index, 1)
+      miss
+        output.push(source.get(right-index))
+        save right-index, add(right-index, 1)
+
+    save step, add(step, 1)
+
+  back output
+
+task hybrid-sort-floats-ascending, mark private
+  take values, like list float
+  like list float
+
+  firm count, values.length
+  flex current, like list float
+    make list
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, count)
+    current.push(values.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  case is-maximum(count, 1)
+    back current
+
+  flex run-width, 1
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, 62)
+    case is-minimum(run-width, count)
+      back current
+
+    flex merged, like list float
+      make list
+    firm span, multiply(run-width, 2)
+    firm run-count, divide(add(count, subtract(span, 1)), span)
+    flex run-index, 0
+
+    walk case, is-below(run-index, run-count)
+      firm start, multiply(run-index, span)
+      firm middle, minimum-hybrid-number(add(start, run-width), count)
+      firm finish, minimum-hybrid-number(add(start, span), count)
+
+      save merged
+        hybrid-merge-sorted-run
+          bind source, current
+          bind destination, merged
+          bind start
+          bind middle
+          bind finish
+
+      save run-index, add(run-index, 1)
+
+    save current, merged
+    save run-width, span
+    save pass-index, add(pass-index, 1)
+
+  back current
+
+task hybrid-create-storage-u32, mark private
+  take device, like number
+  take label, like text
+  take values, like list number
+  take stride-words, like number
+  like number
+
+  firm safe-stride, maximum-hybrid-number(stride-words, 1)
+  flex payload, like list number
+    make list
+
+  fork
+    case is-minimum(values.length, safe-stride)
+      flex copy-index, 0
+
+      walk case, is-below(copy-index, values.length)
+        payload.push(values.get(copy-index))
+        save copy-index, add(copy-index, 1)
+    miss
+      flex pad-index, 0
+
+      walk case, is-below(pad-index, safe-stride)
+        payload.push(0)
+        save pad-index, add(pad-index, 1)
+
+  firm handle, gpu-create-buffer(device, label, multiply(payload.length, 4), 72)
+  gpu-write-buffer-u32(device, handle, 0, payload)
+  back handle
+
+task hybrid-create-storage-f32, mark private
+  take device, like number
+  take label, like text
+  take values, like list float
+  take stride-words, like number
+  like number
+
+  firm safe-stride, maximum-hybrid-number(stride-words, 1)
+  flex payload, like list float
+    make list
+
+  fork
+    case is-minimum(values.length, safe-stride)
+      flex copy-index, 0
+
+      walk case, is-below(copy-index, values.length)
+        payload.push(values.get(copy-index))
+        save copy-index, add(copy-index, 1)
+    miss
+      flex pad-index, 0
+
+      walk case, is-below(pad-index, safe-stride)
+        payload.push(0.0)
+        save pad-index, add(pad-index, 1)
+
+  firm handle, gpu-create-buffer(device, label, multiply(payload.length, 4), 72)
+  gpu-write-buffer-f32(device, handle, 0, payload)
+  back handle
+
+task hybrid-create-storage-mixed, mark private
+  take device, like number
+  take label, like text
+  take element-count, like number
+  take pattern-kinds, like list number
+  take float-values, like list float
+  take int-values, like list number
+  like number
+
+  firm count, maximum-hybrid-number(element-count, 1)
+  firm words-per-item, pattern-kinds.length
+  flex kinds, like list number
+    make list
+  flex packed-floats, like list float
+    make list
+  flex packed-ints, like list number
+    make list
+  flex float-cursor, 0
+  flex int-cursor, 0
+  flex item-index, 0
+
+  walk case, is-below(item-index, count)
+    flex word-index, 0
+
+    walk case, is-below(word-index, words-per-item)
+      firm kind, pattern-kinds.get(word-index)
+      kinds.push(kind)
+
+      fork
+        case is-same(kind, 0)
+          packed-floats.push(hybrid-float-at-or(float-values, float-cursor, 0.0))
+          save float-cursor, add(float-cursor, 1)
+        miss
+          packed-ints.push(hybrid-number-at-or(int-values, int-cursor, 0))
+          save int-cursor, add(int-cursor, 1)
+
+      save word-index, add(word-index, 1)
+
+    save item-index, add(item-index, 1)
+
+  firm byte-size, multiply(multiply(count, words-per-item), 4)
+  firm handle, gpu-create-buffer(device, label, byte-size, 72)
+  gpu-write-buffer-mixed(device, handle, 0, kinds, packed-floats, packed-ints)
+  back handle
+
+task upload-benchmark-scene-buffers, mark private
+  take device, like number
+  take scene, like packed-physical-scene
+  like list number
+
+  firm bvh
+    build-bvh-buffers-host
+      bind triangles-f32, scene.triangles-f32
+      bind triangles-u32, scene.triangles-u32
+      bind analytic-f32, scene.analytic-f32
+      bind analytic-u32, scene.analytic-u32
+
+  firm bvh-pattern, like list number
+    make list
+      0, 0, 0, 1, 0, 0, 0, 1
+
+  firm bvh-handle
+    hybrid-create-storage-mixed
+      bind device
+      bind label, 'rt.bench_bvh'
+      bind element-count, bvh.node-count
+      bind pattern-kinds, bvh-pattern
+      bind float-values, bvh.nodes-f32
+      bind int-values, bvh.nodes-u32
+
+  firm refs-handle
+    hybrid-create-storage-u32(device, 'rt.bench_refs', bvh.prim-refs-u32, 4)
+
+  firm triangle-pattern, like list number
+    make list
+      0, 0, 0, 1, 0, 0, 0, 1
+      0, 0, 0, 0, 0, 0, 0, 0
+      0, 0, 0, 0, 0, 0, 0, 1
+
+  firm triangles-handle
+    hybrid-create-storage-mixed
+      bind device
+      bind label, 'rt.bench_tris'
+      bind element-count, scene.triangle-count
+      bind pattern-kinds, triangle-pattern
+      bind float-values, scene.triangles-f32
+      bind int-values, scene.triangles-u32
+
+  firm analytic-pattern, like list number
+    make list
+      0, 0, 0, 0, 0, 0, 0, 0
+      1, 1, 1, 0
+
+  firm analytics-handle
+    hybrid-create-storage-mixed
+      bind device
+      bind label, 'rt.bench_analytics'
+      bind element-count, scene.analytic-count
+      bind pattern-kinds, analytic-pattern
+      bind float-values, scene.analytic-f32
+      bind int-values, scene.analytic-u32
+
+  firm materials-handle
+    hybrid-create-storage-f32(device, 'rt.bench_mats', scene.materials-f32, 20)
+
+  firm light-pattern, like list number
+    make list
+      0, 0, 0, 1, 0, 0, 0, 0
+      0, 0, 0, 1, 0, 0, 0, 0
+
+  firm lights-handle
+    hybrid-create-storage-mixed
+      bind device
+      bind label, 'rt.bench_lights'
+      bind element-count, scene.light-count
+      bind pattern-kinds, light-pattern
+      bind float-values, scene.lights-f32
+      bind int-values, scene.lights-u32
+
+  firm volume-handle
+    hybrid-create-storage-f32(device, 'rt.bench_vol', scene.volume-voxels, 4)
+
+  flex handles, like list number
+    make list
+  handles.push(bvh-handle)
+  handles.push(refs-handle)
+  handles.push(triangles-handle)
+  handles.push(analytics-handle)
+  handles.push(materials-handle)
+  handles.push(lights-handle)
+  handles.push(volume-handle)
+  back handles
+
+task render-benchmark-reference-linear, mark private
+  take device, like number
+  take scene, like packed-physical-scene
+  take scene-handles, like list number
+  take width, like number
+  take height, like number
+  take samples, like number
+  take maximum-bounces, like number
+  like list float
+
+  firm visibility, stage-compute()
+  flex entries, like list number
+    make list
+  push-bgl-uniform(entries, 0, visibility)
+  push-bgl-storage(entries, 1, visibility, true)
+  push-bgl-storage(entries, 2, visibility, true)
+  push-bgl-storage(entries, 3, visibility, true)
+  push-bgl-storage(entries, 4, visibility, true)
+  push-bgl-storage(entries, 5, visibility, true)
+  push-bgl-storage(entries, 6, visibility, true)
+  push-bgl-storage(entries, 7, visibility, true)
+  push-bgl-storage(entries, 8, visibility, false)
+
+  firm stage
+    create-compute-stage
+      bind device
+      bind label, 'rt.bench_ref'
+      bind shader-stem, 'reference_path_tracer'
+      bind entry-point, 'cs_path_trace'
+      bind entries
+
+  firm uniform-buffer, gpu-create-buffer(device, 'rt.bench_ref_u', 240, 68)
+  firm accum-buffer
+    gpu-create-buffer(device, 'rt.bench_ref_acc', multiply(multiply(width, height), 16), 104)
+
+  flex bg-buffers, like list number
+    make list
+  bg-buffers.push(uniform-buffer)
+  bg-buffers.push(scene-handles.get(0))
+  bg-buffers.push(scene-handles.get(1))
+  bg-buffers.push(scene-handles.get(2))
+  bg-buffers.push(scene-handles.get(3))
+  bg-buffers.push(scene-handles.get(4))
+  bg-buffers.push(scene-handles.get(5))
+  bg-buffers.push(scene-handles.get(6))
+  bg-buffers.push(accum-buffer)
+  firm bind-group, build-buffer-bind-group(device, 'rt.bench_ref_bg', stage.bgl, bg-buffers)
+
+  firm basis
+    compute-physical-camera-basis
+      bind origin-x, scene.camera-origin-x
+      bind origin-y, scene.camera-origin-y
+      bind origin-z, scene.camera-origin-z
+      bind target-x, scene.camera-target-x
+      bind target-y, scene.camera-target-y
+      bind target-z, scene.camera-target-z
+      bind up-x, scene.camera-up-x
+      bind up-y, scene.camera-up-y
+      bind up-z, scene.camera-up-z
+      bind fov-degrees, scene.camera-fov-degrees
+      bind width
+      bind height
+
+  firm sun-length-sq
+    add
+      add(multiply(scene.sun-dir-x, scene.sun-dir-x), multiply(scene.sun-dir-y, scene.sun-dir-y))
+      multiply(scene.sun-dir-z, scene.sun-dir-z)
+  firm sun-length, square-root(sun-length-sq)
+  flex norm-sun-x, 0.0
+  flex norm-sun-y, 0.0
+  flex norm-sun-z, 0.0
+
+  case is-above(sun-length, 0.000001)
+    firm inverse-sun, divide(1.0, sun-length)
+    save norm-sun-x, multiply(scene.sun-dir-x, inverse-sun)
+    save norm-sun-y, multiply(scene.sun-dir-y, inverse-sun)
+    save norm-sun-z, multiply(scene.sun-dir-z, inverse-sun)
+
+  firm sun-sum, add(add(scene.sun-color-r, scene.sun-color-g), scene.sun-color-b)
+  flex sun-enabled, 0.0
+
+  case and(not(scene.is-uniform-furnace), is-above(sun-sum, 0.0001))
+    save sun-enabled, 1.0
+
+  firm sun-radius-cosine, cosine(multiply(scene.sun-angular-radius-deg, divide(pi(), 180.0)))
+  flex firefly-clamp, 24.0
+  flex furnace-flag, 0
+
+  case scene.is-uniform-furnace
+    save firefly-clamp, 0.0
+    save furnace-flag, 1
+
+  firm groups-x, ceiling-groups-8(width)
+  firm groups-y, ceiling-groups-8(height)
+  firm total-samples, maximum-hybrid-number(samples, 1)
+  firm batch-count, divide(add(total-samples, 3), 4)
+  flex batch-index, 0
+
+  walk case, is-below(batch-index, batch-count)
+    firm done-samples, multiply(batch-index, 4)
+    firm remaining, subtract(total-samples, done-samples)
+    firm spp-now, minimum-hybrid-number(remaining, 4)
+    flex reset-flag, 0
+
+    case is-same(batch-index, 0)
+      save reset-flag, 1
+
+    flex u-kinds, like list number
+      make list
+    flex u-floats, like list float
+      make list
+    flex u-ints, like list number
+      make list
+
+    flex cam-word, 0
+    walk case, is-below(cam-word, 16)
+      u-kinds.push(0)
+      save cam-word, add(cam-word, 1)
+
+    u-floats.push(basis.origin-x)
+    u-floats.push(basis.origin-y)
+    u-floats.push(basis.origin-z)
+    u-floats.push(basis.tan-half-fov)
+    u-floats.push(basis.forward-x)
+    u-floats.push(basis.forward-y)
+    u-floats.push(basis.forward-z)
+    u-floats.push(basis.aspect)
+    u-floats.push(basis.right-x)
+    u-floats.push(basis.right-y)
+    u-floats.push(basis.right-z)
+    u-floats.push(scene.camera-aperture)
+    u-floats.push(basis.up-x)
+    u-floats.push(basis.up-y)
+    u-floats.push(basis.up-z)
+    u-floats.push(scene.camera-focus-distance)
+
+    flex meta-word, 0
+    walk case, is-below(meta-word, 12)
+      u-kinds.push(1)
+      save meta-word, add(meta-word, 1)
+
+    u-ints.push(width)
+    u-ints.push(height)
+    u-ints.push(done-samples)
+    u-ints.push(spp-now)
+    u-ints.push(0)
+    u-ints.push(0)
+    u-ints.push(width)
+    u-ints.push(height)
+    u-ints.push(scene.light-count)
+    u-ints.push(maximum-bounces)
+    u-ints.push(furnace-flag)
+    u-ints.push(reset-flag)
+
+    flex env-word, 0
+    walk case, is-below(env-word, 24)
+      u-kinds.push(0)
+      save env-word, add(env-word, 1)
+
+    u-floats.push(scene.sky-r)
+    u-floats.push(scene.sky-g)
+    u-floats.push(scene.sky-b)
+    u-floats.push(sun-radius-cosine)
+    u-floats.push(scene.ground-r)
+    u-floats.push(scene.ground-g)
+    u-floats.push(scene.ground-b)
+    u-floats.push(firefly-clamp)
+    u-floats.push(norm-sun-x)
+    u-floats.push(norm-sun-y)
+    u-floats.push(norm-sun-z)
+    u-floats.push(sun-enabled)
+    u-floats.push(scene.sun-color-r)
+    u-floats.push(scene.sun-color-g)
+    u-floats.push(scene.sun-color-b)
+    u-floats.push(scene.exposure)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+
+    u-kinds.push(1)
+    u-kinds.push(1)
+    u-kinds.push(1)
+    u-kinds.push(1)
+    u-ints.push(1)
+    u-ints.push(1)
+    u-ints.push(1)
+    u-ints.push(0)
+
+    u-kinds.push(0)
+    u-kinds.push(0)
+    u-kinds.push(0)
+    u-kinds.push(0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+    u-floats.push(0.0)
+
+    gpu-write-buffer-mixed(device, uniform-buffer, 0, u-kinds, u-floats, u-ints)
+
+    firm encoder, gpu-begin-encoder(device, 'rt.bench_ref_enc')
+    dispatch-single-compute-pass(encoder, 'rt.bench_ref_pass', stage.pipe, bind-group, groups-x, groups-y)
+    gpu-submit-encoder(device, encoder, true)
+    save batch-index, add(batch-index, 1)
+
+  firm pixel-count, multiply(width, height)
+  firm raw, gpu-readback-buffer-f32(device, accum-buffer, multiply(pixel-count, 4))
+
+  gpu-destroy-handle(3, bind-group)
+  gpu-destroy-handle(0, accum-buffer)
+  gpu-destroy-handle(0, uniform-buffer)
+  gpu-destroy-handle(7, stage.pipe)
+  gpu-destroy-handle(6, stage.bgl)
+
+  flex normalized, like list float
+    make list
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+    firm red, hybrid-float-at-or(raw, offset, 0.0)
+    firm green, hybrid-float-at-or(raw, add(offset, 1), 0.0)
+    firm blue, hybrid-float-at-or(raw, add(offset, 2), 0.0)
+    firm weight, hybrid-float-at-or(raw, add(offset, 3), 0.0)
+    flex scale, 1.0
+
+    case is-above(weight, 0.0)
+      save scale, divide(1.0, weight)
+
+    normalized.push(multiply(red, scale))
+    normalized.push(multiply(green, scale))
+    normalized.push(multiply(blue, scale))
+    normalized.push(1.0)
+    save pixel-index, add(pixel-index, 1)
+
+  back normalized
+
+task save-benchmark-hdr-and-png, mark private
+  take hdr-path, like text
+  take png-path, like text
+  take linear-rgba, like list float
+  take width, like number
+  take height, like number
+  take exposure, like float
+
+  firm pixel-count, multiply(width, height)
+  flex rgb-floats, like list float
+    make list
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+    firm red, hybrid-float-at-or(linear-rgba, offset, 0.0)
+    firm green, hybrid-float-at-or(linear-rgba, add(offset, 1), 0.0)
+    firm blue, hybrid-float-at-or(linear-rgba, add(offset, 2), 0.0)
+
+    fork
+      case and(is-finite(red), is-finite(green), is-finite(blue))
+        flex clamped-red, red
+        flex clamped-green, green
+        flex clamped-blue, blue
+
+        case is-below(clamped-red, 0.0)
+          save clamped-red, 0.0
+        case is-below(clamped-green, 0.0)
+          save clamped-green, 0.0
+        case is-below(clamped-blue, 0.0)
+          save clamped-blue, 0.0
+
+        rgb-floats.push(clamped-red)
+        rgb-floats.push(clamped-green)
+        rgb-floats.push(clamped-blue)
+      miss
+        rgb-floats.push(0.0)
+        rgb-floats.push(0.0)
+        rgb-floats.push(0.0)
+
+    save pixel-index, add(pixel-index, 1)
+
+  asset-save-hdr-rgb32f(hdr-path, width, height, rgb-floats)
+
+  firm metrics
+    tonemap-and-measure-hdr-buffer
+      bind linear-rgba
+      bind width
+      bind height
+      bind exposure
+
+  asset-save-png-rgba8(png-path, width, height, metrics.rgba8-bytes)
+
+# Run the complete real-time hybrid renderer benchmark purely in `.fate`,
+# replacing `hybrid_realtime.rs::run_realtime_benchmark`. Renders 128-spp
+# Cornell Box reference ground truth, times `frame-count` (default 10)
+# real-time frames plus 5 pan frames, computes p50/p95/mean ms + FPS +
+# RMS/PSNR/flicker, writes PNG/HDR and `realtime-metrics.json` via
+# declarative `lace`, and returns `''` on success or an error message.
+task run-realtime-benchmark-host
+  # roam-reason: executes GPU benchmark dispatches and writes PNG/HDR/JSON artifacts
+  mark roam
+  take device, like number
+  take output-directory, like text
+  take width, like number
+  take height, like number
+  take frame-count, like number
+  like text
+
+  host-mkdir-all(output-directory)
+
+  firm safe-width, maximum-hybrid-number(width, 16)
+  firm safe-height, maximum-hybrid-number(height, 16)
+  flex timed-frames, frame-count
+
+  case is-maximum(timed-frames, 0)
+    save timed-frames, 10
+
+  firm scene, build-packed-lab-scene-host('cornell-box')
+
+  case is-above(scene.error-message.length, 0)
+    back scene.error-message
+
+  firm scene-handles, upload-benchmark-scene-buffers(device, scene)
+  firm reference-samples, 128
+
+  firm reference-linear
+    render-benchmark-reference-linear
+      bind device
+      bind scene
+      bind scene-handles
+      bind width, safe-width
+      bind height, safe-height
+      bind samples, reference-samples
+      bind maximum-bounces, 10
+
+  save-benchmark-hdr-and-png
+    bind hdr-path, hybrid-join-path(output-directory, 'reference-ground-truth.hdr')
+    bind png-path, hybrid-join-path(output-directory, 'reference-ground-truth.png')
+    bind linear-rgba, reference-linear
+    bind width, safe-width
+    bind height, safe-height
+    bind exposure, scene.exposure
+
+  flex state, create-hybrid-realtime-host(device, safe-width, safe-height)
+  firm static-vp
+    build-physical-camera-view-projection
+      bind origin-x, scene.camera-origin-x
+      bind origin-y, scene.camera-origin-y
+      bind origin-z, scene.camera-origin-z
+      bind target-x, scene.camera-target-x
+      bind target-y, scene.camera-target-y
+      bind target-z, scene.camera-target-z
+      bind up-x, scene.camera-up-x
+      bind up-y, scene.camera-up-y
+      bind up-z, scene.camera-up-z
+      bind fov-degrees, scene.camera-fov-degrees
+      bind width, state.render-width
+      bind height, state.render-height
+
+  # Warmup frame 0 with history reset.
+  dispatch-hybrid-realtime-frame-host
+    bind device
+    bind state
+    bind bvh-nodes-buf, scene-handles.get(0)
+    bind prim-refs-buf, scene-handles.get(1)
+    bind triangles-buf, scene-handles.get(2)
+    bind analytic-prims-buf, scene-handles.get(3)
+    bind materials-buf, scene-handles.get(4)
+    bind lights-buf, scene-handles.get(5)
+    bind light-count, scene.light-count
+    bind origin-x, scene.camera-origin-x
+    bind origin-y, scene.camera-origin-y
+    bind origin-z, scene.camera-origin-z
+    bind target-x, scene.camera-target-x
+    bind target-y, scene.camera-target-y
+    bind target-z, scene.camera-target-z
+    bind fov-degrees, scene.camera-fov-degrees
+    bind curr-vp, static-vp
+    bind is-uniform-furnace, scene.is-uniform-furnace
+    bind sky-r, scene.sky-r
+    bind sky-g, scene.sky-g
+    bind sky-b, scene.sky-b
+    bind ground-r, scene.ground-r
+    bind ground-g, scene.ground-g
+    bind ground-b, scene.ground-b
+    bind sun-dir-x, scene.sun-dir-x
+    bind sun-dir-y, scene.sun-dir-y
+    bind sun-dir-z, scene.sun-dir-z
+    bind sun-color-r, scene.sun-color-r
+    bind sun-color-g, scene.sun-color-g
+    bind sun-color-b, scene.sun-color-b
+    bind sun-angular-radius-deg, scene.sun-angular-radius-deg
+    bind exposure, scene.exposure
+    bind frame-index, 0
+    bind reset-history, true
+
+  save state, advance-hybrid-realtime-state(state, static-vp)
+
+  flex frame-times-milliseconds, like list float
+    make list
+  flex frame-step, 1
+
+  walk case, is-maximum(frame-step, timed-frames)
+    firm frame-milliseconds
+      dispatch-hybrid-realtime-frame-host
+        bind device
+        bind state
+        bind bvh-nodes-buf, scene-handles.get(0)
+        bind prim-refs-buf, scene-handles.get(1)
+        bind triangles-buf, scene-handles.get(2)
+        bind analytic-prims-buf, scene-handles.get(3)
+        bind materials-buf, scene-handles.get(4)
+        bind lights-buf, scene-handles.get(5)
+        bind light-count, scene.light-count
+        bind origin-x, scene.camera-origin-x
+        bind origin-y, scene.camera-origin-y
+        bind origin-z, scene.camera-origin-z
+        bind target-x, scene.camera-target-x
+        bind target-y, scene.camera-target-y
+        bind target-z, scene.camera-target-z
+        bind fov-degrees, scene.camera-fov-degrees
+        bind curr-vp, static-vp
+        bind is-uniform-furnace, scene.is-uniform-furnace
+        bind sky-r, scene.sky-r
+        bind sky-g, scene.sky-g
+        bind sky-b, scene.sky-b
+        bind ground-r, scene.ground-r
+        bind ground-g, scene.ground-g
+        bind ground-b, scene.ground-b
+        bind sun-dir-x, scene.sun-dir-x
+        bind sun-dir-y, scene.sun-dir-y
+        bind sun-dir-z, scene.sun-dir-z
+        bind sun-color-r, scene.sun-color-r
+        bind sun-color-g, scene.sun-color-g
+        bind sun-color-b, scene.sun-color-b
+        bind sun-angular-radius-deg, scene.sun-angular-radius-deg
+        bind exposure, scene.exposure
+        bind frame-index, frame-step
+        bind reset-history, false
+
+    frame-times-milliseconds.push(frame-milliseconds)
+    save state, advance-hybrid-realtime-state(state, static-vp)
+    save frame-step, add(frame-step, 1)
+
+  firm realtime-linear, readback-hybrid-realtime-output-host(device, state)
+
+  # 5-frame camera pan pass for temporal flicker evaluation.
+  flex pan-frame-1, realtime-linear
+  flex pan-frame-2, realtime-linear
+  flex pan-frame-3, realtime-linear
+  flex pan-index, 0
+
+  walk case, is-below(pan-index, 5)
+    firm pan-step
+      compute-hybrid-benchmark-camera
+        bind base-origin-x, scene.camera-origin-x
+        bind base-origin-y, scene.camera-origin-y
+        bind base-origin-z, scene.camera-origin-z
+        bind base-target-x, scene.camera-target-x
+        bind base-target-y, scene.camera-target-y
+        bind base-target-z, scene.camera-target-z
+        bind frame-index, pan-index
+        bind total-frames, 5
+
+    firm pan-vp
+      build-physical-camera-view-projection
+        bind origin-x, pan-step.camera-origin-x
+        bind origin-y, pan-step.camera-origin-y
+        bind origin-z, pan-step.camera-origin-z
+        bind target-x, pan-step.camera-target-x
+        bind target-y, pan-step.camera-target-y
+        bind target-z, pan-step.camera-target-z
+        bind up-x, scene.camera-up-x
+        bind up-y, scene.camera-up-y
+        bind up-z, scene.camera-up-z
+        bind fov-degrees, scene.camera-fov-degrees
+        bind width, state.render-width
+        bind height, state.render-height
+
+    dispatch-hybrid-realtime-frame-host
+      bind device
+      bind state
+      bind bvh-nodes-buf, scene-handles.get(0)
+      bind prim-refs-buf, scene-handles.get(1)
+      bind triangles-buf, scene-handles.get(2)
+      bind analytic-prims-buf, scene-handles.get(3)
+      bind materials-buf, scene-handles.get(4)
+      bind lights-buf, scene-handles.get(5)
+      bind light-count, scene.light-count
+      bind origin-x, pan-step.camera-origin-x
+      bind origin-y, pan-step.camera-origin-y
+      bind origin-z, pan-step.camera-origin-z
+      bind target-x, pan-step.camera-target-x
+      bind target-y, pan-step.camera-target-y
+      bind target-z, pan-step.camera-target-z
+      bind fov-degrees, scene.camera-fov-degrees
+      bind curr-vp, pan-vp
+      bind is-uniform-furnace, scene.is-uniform-furnace
+      bind sky-r, scene.sky-r
+      bind sky-g, scene.sky-g
+      bind sky-b, scene.sky-b
+      bind ground-r, scene.ground-r
+      bind ground-g, scene.ground-g
+      bind ground-b, scene.ground-b
+      bind sun-dir-x, scene.sun-dir-x
+      bind sun-dir-y, scene.sun-dir-y
+      bind sun-dir-z, scene.sun-dir-z
+      bind sun-color-r, scene.sun-color-r
+      bind sun-color-g, scene.sun-color-g
+      bind sun-color-b, scene.sun-color-b
+      bind sun-angular-radius-deg, scene.sun-angular-radius-deg
+      bind exposure, scene.exposure
+      bind frame-index, pan-step.frame-index
+      bind reset-history, pan-step.reset-history
+
+    save state, advance-hybrid-realtime-state(state, pan-vp)
+
+    case is-same(pan-index, 1)
+      save pan-frame-1, readback-hybrid-realtime-output-host(device, state)
+    case is-same(pan-index, 2)
+      save pan-frame-2, readback-hybrid-realtime-output-host(device, state)
+    case is-same(pan-index, 3)
+      save pan-frame-3, readback-hybrid-realtime-output-host(device, state)
+
+    save pan-index, add(pan-index, 1)
+
+  firm summary
+    summarize-hybrid-benchmark
+      bind frame-times-milliseconds
+      bind reference-rgba, reference-linear
+      bind realtime-rgba, realtime-linear
+      bind previous-rgba, pan-frame-1
+      bind current-rgba, pan-frame-2
+      bind next-rgba, pan-frame-3
+      bind width, safe-width
+      bind height, safe-height
+
+  firm sorted-times, hybrid-sort-floats-ascending(frame-times-milliseconds)
+  firm raw-p95-index
+    to-number(round-down(multiply(to-decimal(sorted-times.length), 0.95)))
+  firm clamped-p95-index
+    minimum-hybrid-number(maximum-hybrid-number(raw-p95-index, 0), maximum-hybrid-number(subtract(sorted-times.length, 1), 0))
+  firm percentile-95-frame-milliseconds
+    hybrid-float-at-or(sorted-times, clamped-p95-index, summary.median-milliseconds)
+
+  save-benchmark-hdr-and-png
+    bind hdr-path, hybrid-join-path(output-directory, 'realtime-frame-10.hdr')
+    bind png-path, hybrid-join-path(output-directory, 'realtime-frame-10.png')
+    bind linear-rgba, realtime-linear
+    bind width, safe-width
+    bind height, safe-height
+    bind exposure, scene.exposure
+
+  firm report
+    make realtime-benchmark-report
+      bind scene-name, scene.scene-name
+      bind width, safe-width
+      bind height, safe-height
+      bind target-budget-milliseconds, 16.67
+      bind frame-times-milliseconds
+      bind mean-frame-milliseconds, summary.mean-milliseconds
+      bind median-frame-milliseconds, summary.median-milliseconds
+      bind percentile-95-frame-milliseconds
+      bind frames-per-second-estimate, summary.frames-per-second
+      bind meets-60fps-budget, summary.passed-60fps
+      bind reference-samples
+      bind rms-versus-reference, summary.rms-error
+      bind psnr-decibels-versus-reference, summary.psnr-decibels
+      bind temporal-flicker, summary.temporal-flicker
+
+  firm metrics-path, hybrid-join-path(output-directory, 'realtime-metrics.json')
+  firm json-body, lace realtime-benchmark-metrics-json-template(report)
+  host-write-text(metrics-path, json-body)
+
+  host-print-line
+    bind message
+      'benchmark-realtime {safe-width}x{safe-height} | median={report.median-frame-milliseconds} ms ({report.frames-per-second-estimate} FPS) | p95={report.percentile-95-frame-milliseconds} ms | RMS={report.rms-versus-reference} | PSNR={report.psnr-decibels-versus-reference} dB | flicker={report.temporal-flicker} -> {metrics-path}'
+
+  destroy-hybrid-realtime-host(state)
+
+  flex destroy-index, 0
+  walk case, is-below(destroy-index, scene-handles.length)
+    gpu-destroy-handle(0, scene-handles.get(destroy-index))
+    save destroy-index, add(destroy-index, 1)
+
+  back ''

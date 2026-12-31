@@ -1,0 +1,1083 @@
+# Clean-room pure-Fate spectral caustics, MDL multi-scatter BSDF, hair OIT,
+# and Cosserat rod module:
+# 1) MDL-style 3D `(cos_theta, roughness, eta)` multi-scattering GGX
+#    directional albedo and white-furnace energy compensation (`MDL-SDK`, BSD-3);
+# 2) Energy-conserving Fresnel coated layered BSDF combiner and spectral Airy
+#    thin-film interference phase (`MDL-SDK`, BSD-3);
+# 3) Single-scatter angle-difference Specular Manifold Sampling (SMS) 2D
+#    spherical Newton step and unbiased Bernoulli inverse-probability `1/p`
+#    estimator (`specular-manifold-sampling`, BSD-3);
+# 4) `TressFX` ShortCut 3-depth OIT compositor and `0.71 px` analytical
+#    subpixel strand ribbon anti-aliasing coverage (`TressFX`, MIT);
+# 5) Paper-only Kugelstadt & Schomer (2016) Cosserat rod discrete Darboux
+#    bend-twist strain with quaternion double-cover sign alignment.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-tangent-of
+  find cosine
+  find is-finite
+  find pi
+  find power
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+# Multi-scattering GGX directional albedo and white-furnace energy compensation.
+form multiscatter-energy-compensation
+  link directional-albedo, like float
+  link hemispherical-albedo, like float
+  link average-fresnel, like float
+  link energy-compensation-scale, like float
+  link multiple-scatter-lobe, like float
+  link white-furnace-sum, like float
+
+# Energy-conserving Fresnel clearcoat over diffuse/glossy substrate weights.
+form fresnel-coated-layer-result
+  link coat-fresnel-out, like float
+  link coat-fresnel-in, like float
+  link substrate-transmittance, like float
+  link effective-coat-weight, like float
+  link effective-substrate-weight, like float
+  link total-energy-bound, like float
+
+# Spectral Airy thin-film interference phase and RGB reflectance triplet.
+form thin-film-interference-result
+  link optical-path-difference-nanometers, like float
+  link phase-shift-green-radians, like float
+  link reflectance-red, like float
+  link reflectance-green, like float
+  link reflectance-blue, like float
+  link mean-reflectance, like float
+
+# Single damped Newton-Raphson step on the 2D spherical angle-difference SMS
+# caustic manifold.
+form sms-newton-step-result
+  link residual-u, like float
+  link residual-v, like float
+  link residual-norm, like float
+  link step-u, like float
+  link step-v, like float
+  link updated-x, like float
+  link updated-y, like float
+  link updated-z, like float
+  link converged, like boolean
+  link valid-jacobian, like boolean
+
+# Unbiased Bernoulli geometric-trial inverse-probability `1/p` estimate for SMS.
+form sms-unbiased-estimate
+  link inverse-probability-weight, like float
+  link trials-executed, like number
+  link matched-solution, like boolean
+  link variance-bound, like float
+
+# Fixed 3-depth front-to-back ShortCut OIT pixel accumulator with overflow
+# transmittance tracking.
+form shortcut-oit-pixel
+  link depth-0, like float
+  link color-0-red, like float
+  link color-0-green, like float
+  link color-0-blue, like float
+  link alpha-0, like float
+  link depth-1, like float
+  link color-1-red, like float
+  link color-1-green, like float
+  link color-1-blue, like float
+  link alpha-1, like float
+  link depth-2, like float
+  link color-2-red, like float
+  link color-2-green, like float
+  link color-2-blue, like float
+  link alpha-2, like float
+  link overflow-transmittance, like float
+
+# Final front-to-back resolved ShortCut OIT color and total transmittance.
+form shortcut-oit-resolved-color
+  link red, like float
+  link green, like float
+  link blue, like float
+  link total-transmittance, like float
+  link total-opacity, like float
+
+# Analytical 0.71 px Nyquist subpixel strand ribbon anti-aliasing coverage.
+form strand-aa-coverage-result
+  link projected-pixel-width, like float
+  link expanded-pixel-width, like float
+  link fade-alpha, like float
+  link effective-coverage, like float
+
+# Discrete Cosserat rod Darboux vector, sign-aligned bend-twist residual, and
+# elastic strain energy (Kugelstadt & Schomer 2016).
+form cosserat-darboux-strain
+  link darboux-x, like float
+  link darboux-y, like float
+  link darboux-z, like float
+  link residual-x, like float
+  link residual-y, like float
+  link residual-z, like float
+  link strain-energy, like float
+  link sign-flipped, like boolean
+
+firm epsilon-bsdf, 0.000000001
+firm strand-nyquist-pixel-floor, 0.71
+firm wavelength-red-nanometers, 650.0
+firm wavelength-green-nanometers, 532.0
+firm wavelength-blue-nanometers, 460.0
+
+task clamp-bsdf-float, mark private
+  take value, like float
+  take lower-bound, like float
+  take upper-bound, like float
+  like float
+
+  case not(is-finite(value))
+    back lower-bound
+
+  case is-below(value, lower-bound)
+    back lower-bound
+
+  case is-above(value, upper-bound)
+    back upper-bound
+
+  back value
+
+task maximum-bsdf-float, mark private
+  take first-value, like float
+  take second-value, like float
+  like float
+
+  case is-above(first-value, second-value)
+    back first-value
+
+  back second-value
+
+task sanitize-bsdf-float, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  back value
+
+task dielectric-fresnel-exact, mark private
+  take cosine-incident, like float
+  take eta-ratio, like float
+  like float
+
+  firm cos-i
+    clamp-bsdf-float
+      bind value, absolute(cosine-incident)
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm safe-eta, maximum-bsdf-float(sanitize-bsdf-float(eta-ratio), 0.1)
+  firm inv-eta, divide(1.0, safe-eta)
+  firm sin2-t, multiply(multiply(inv-eta, inv-eta), maximum-bsdf-float(subtract(1.0, multiply(cos-i, cos-i)), 0.0))
+
+  case is-minimum(sin2-t, 1.0)
+    back 1.0
+
+  firm cos-t, square-root(maximum-bsdf-float(subtract(1.0, sin2-t), 0.0))
+  firm rs, divide(subtract(cos-i, multiply(safe-eta, cos-t)), maximum-bsdf-float(add(cos-i, multiply(safe-eta, cos-t)), epsilon-bsdf))
+  firm rp, divide(subtract(multiply(safe-eta, cos-i), cos-t), maximum-bsdf-float(add(multiply(safe-eta, cos-i), cos-t), epsilon-bsdf))
+
+  back
+    clamp-bsdf-float
+      bind value, multiply(0.5, add(multiply(rs, rs), multiply(rp, rp)))
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+task ggx-directional-albedo-fit, mark private
+  take cos-theta, like float
+  take alpha, like float
+  like float
+
+  firm mu
+    clamp-bsdf-float
+      bind value, cos-theta
+      bind lower-bound, 0.001
+      bind upper-bound, 1.0
+
+  firm safe-alpha
+    clamp-bsdf-float
+      bind value, alpha
+      bind lower-bound, 0.001
+      bind upper-bound, 1.0
+
+  # Smooth monotonic GGX single-scatter directional albedo approximation
+  # matching E(mu, 0) -> 1 and monotonic energy loss with increasing alpha
+  # and grazing angle (1 - mu).
+  firm grazing, subtract(1.0, mu)
+  firm alpha-sqrt, square-root(safe-alpha)
+  firm loss-normal, multiply(0.32, multiply(safe-alpha, alpha-sqrt))
+  firm loss-grazing, multiply(0.56, multiply(safe-alpha, power(grazing, 1.65)))
+  firm total-loss, add(loss-normal, loss-grazing)
+
+  back
+    clamp-bsdf-float
+      bind value, subtract(1.0, total-loss)
+      bind lower-bound, 0.05
+      bind upper-bound, 1.0
+
+task dielectric-average-fresnel, mark private
+  take eta, like float
+  like float
+
+  firm safe-eta, maximum-bsdf-float(sanitize-bsdf-float(eta), 0.2)
+
+  case is-minimum(safe-eta, 1.0)
+    back
+      clamp-bsdf-float
+        bind value, divide(subtract(safe-eta, 1.0), add(4.08567, multiply(1.00071, safe-eta)))
+        bind lower-bound, 0.0
+        bind upper-bound, 1.0
+
+  firm inv-eta, divide(1.0, safe-eta)
+  firm exterior-avg, divide(subtract(inv-eta, 1.0), add(4.08567, multiply(1.00071, inv-eta)))
+  firm interior-avg, subtract(1.0, multiply(multiply(safe-eta, safe-eta), subtract(1.0, exterior-avg)))
+
+  back
+    clamp-bsdf-float
+      bind value, interior-avg
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+# Evaluate MDL-style 3D `(cos_theta, roughness, eta)` multi-scattering GGX
+# directional albedo, hemispherical albedo, average Fresnel, and Kulla-Conty /
+# Turquin energy compensation guaranteeing white-furnace energy conservation.
+task evaluate-multiscatter-energy-compensation
+  take cos-theta, like float
+  take roughness, like float
+  take refractive-index-eta, like float
+  take base-reflectivity-f0, like float
+  like multiscatter-energy-compensation
+
+  firm safe-mu
+    clamp-bsdf-float
+      bind value, cos-theta
+      bind lower-bound, 0.001
+      bind upper-bound, 1.0
+
+  firm safe-roughness
+    clamp-bsdf-float
+      bind value, roughness
+      bind lower-bound, 0.001
+      bind upper-bound, 1.0
+
+  firm alpha, multiply(safe-roughness, safe-roughness)
+  firm directional-e, ggx-directional-albedo-fit(safe-mu, alpha)
+
+  # 8-point midpoint quadrature for E_avg = 2 * integral_0^1 E(mu, alpha) * mu d(mu).
+  flex integral-sum, 0.0
+  flex sample-index, 0
+
+  walk test
+    hook test, is-below(sample-index, 8)
+    hook hold
+      firm sample-mu, divide(add(to-decimal(sample-index), 0.5), 8.0)
+      firm sample-e, ggx-directional-albedo-fit(sample-mu, alpha)
+      save integral-sum, add(integral-sum, multiply(sample-e, sample-mu))
+      save sample-index, add(sample-index, 1)
+
+  firm hemispherical-e
+    clamp-bsdf-float
+      bind value, multiply(0.25, integral-sum)
+      bind lower-bound, 0.05
+      bind upper-bound, 0.999999
+
+  firm safe-f0
+    clamp-bsdf-float
+      bind value, base-reflectivity-f0
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm schlick-f-avg, add(0.0476190476, multiply(0.9523809524, safe-f0))
+  firm dielectric-f-avg, dielectric-average-fresnel(refractive-index-eta)
+  firm average-fresnel
+    fork
+      case is-above(safe-f0, 0.0)
+        schlick-f-avg
+      miss
+        dielectric-f-avg
+
+  firm missing-energy, subtract(1.0, directional-e)
+  firm compensation-scale, add(1.0, multiply(safe-f0, divide(missing-energy, maximum-bsdf-float(directional-e, 0.05))))
+  firm f-ms-denominator
+    maximum-bsdf-float(subtract(1.0, multiply(average-fresnel, subtract(1.0, hemispherical-e))), epsilon-bsdf)
+
+  firm f-ms-factor, divide(multiply(average-fresnel, average-fresnel), f-ms-denominator)
+  firm multiple-scatter-lobe
+    multiply(multiply(missing-energy, f-ms-factor), divide(hemispherical-e, maximum-bsdf-float(subtract(1.0, hemispherical-e), epsilon-bsdf)))
+
+  # Exact Kulla-Conty multi-scatter energy factor:
+  #   f_add = F_avg^2 * E_avg / (1 - F_avg * (1 - E_avg))
+  # At F0 = 1.0 (white furnace), f_add = E_avg / E_avg = 1.0, so
+  #   F_avg * E(mu) + (1 - E(mu)) * f_add == 1.0 for every (mu, roughness).
+  firm f-add, multiply(f-ms-factor, hemispherical-e)
+  firm white-furnace-sum
+    add(multiply(average-fresnel, directional-e), multiply(missing-energy, f-add))
+
+  back
+    make multiscatter-energy-compensation
+      bind directional-albedo, directional-e
+      bind hemispherical-albedo, hemispherical-e
+      bind average-fresnel, average-fresnel
+      bind energy-compensation-scale, compensation-scale
+      bind multiple-scatter-lobe, multiple-scatter-lobe
+      bind white-furnace-sum, white-furnace-sum
+
+# Evaluate an energy-conserving Fresnel clearcoat layered over a base substrate
+# with symmetric directional transmittance `(1 - w*F_o) * (1 - w*F_i)`.
+task evaluate-fresnel-coated-layer
+  take cos-theta-out, like float
+  take cos-theta-in, like float
+  take coat-ior, like float
+  take coat-weight, like float
+  take substrate-albedo, like float
+  like fresnel-coated-layer-result
+
+  firm safe-weight
+    clamp-bsdf-float
+      bind value, coat-weight
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm safe-albedo
+    clamp-bsdf-float
+      bind value, substrate-albedo
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm fresnel-out, dielectric-fresnel-exact(cos-theta-out, coat-ior)
+  firm fresnel-in, dielectric-fresnel-exact(cos-theta-in, coat-ior)
+  firm effective-coat, multiply(safe-weight, fresnel-out)
+  firm transmittance, multiply(subtract(1.0, multiply(safe-weight, fresnel-out)), subtract(1.0, multiply(safe-weight, fresnel-in)))
+  firm effective-substrate, subtract(1.0, effective-coat)
+  firm total-energy, add(effective-coat, multiply(effective-substrate, safe-albedo))
+
+  back
+    make fresnel-coated-layer-result
+      bind coat-fresnel-out, fresnel-out
+      bind coat-fresnel-in, fresnel-in
+      bind substrate-transmittance, transmittance
+      bind effective-coat-weight, effective-coat
+      bind effective-substrate-weight, effective-substrate
+      bind total-energy-bound, total-energy
+
+task airy-wavelength-reflectance, mark private
+  take r01-s, like float
+  take r01-p, like float
+  take r12-s, like float
+  take r12-p, like float
+  take opd-nanometers, like float
+  take wavelength-nanometers, like float
+  like float
+
+  firm phase, divide(multiply(multiply(2.0, pi()), opd-nanometers), maximum-bsdf-float(wavelength-nanometers, 100.0))
+  firm cos-phase, cosine(phase)
+
+  firm r01-s2, multiply(r01-s, r01-s)
+  firm r12-s2, multiply(r12-s, r12-s)
+  firm cross-s, multiply(2.0, multiply(multiply(r01-s, r12-s), cos-phase))
+  firm rs-total
+    divide(add(add(r01-s2, r12-s2), cross-s), maximum-bsdf-float(add(add(1.0, multiply(r01-s2, r12-s2)), cross-s), epsilon-bsdf))
+
+  firm r01-p2, multiply(r01-p, r01-p)
+  firm r12-p2, multiply(r12-p, r12-p)
+  firm cross-p, multiply(2.0, multiply(multiply(r01-p, r12-p), cos-phase))
+  firm rp-total
+    divide(add(add(r01-p2, r12-p2), cross-p), maximum-bsdf-float(add(add(1.0, multiply(r01-p2, r12-p2)), cross-p), epsilon-bsdf))
+
+  back
+    clamp-bsdf-float
+      bind value, multiply(0.5, add(rs-total, rp-total))
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+# Evaluate exact two-interface Airy spectral thin-film interference phase and
+# RGB reflectance across red (650 nm), green (532 nm), and blue (460 nm).
+task evaluate-thin-film-interference-phase
+  take cos-theta-incident, like float
+  take film-thickness-nanometers, like float
+  take film-ior, like float
+  take substrate-ior, like float
+  take incident-ior, like float
+  like thin-film-interference-result
+
+  firm n0, maximum-bsdf-float(sanitize-bsdf-float(incident-ior), 1.0)
+  firm n1, maximum-bsdf-float(sanitize-bsdf-float(film-ior), 1.0)
+  firm n2, maximum-bsdf-float(sanitize-bsdf-float(substrate-ior), 1.0)
+  firm thickness, maximum-bsdf-float(sanitize-bsdf-float(film-thickness-nanometers), 0.0)
+
+  firm cos-0
+    clamp-bsdf-float
+      bind value, absolute(cos-theta-incident)
+      bind lower-bound, 0.001
+      bind upper-bound, 1.0
+
+  firm sin2-0, maximum-bsdf-float(subtract(1.0, multiply(cos-0, cos-0)), 0.0)
+  firm ratio-01, divide(n0, n1)
+  firm sin2-1, clamp-bsdf-float(multiply(multiply(ratio-01, ratio-01), sin2-0), 0.0, 0.999999)
+  firm cos-1, square-root(maximum-bsdf-float(subtract(1.0, sin2-1), epsilon-bsdf))
+
+  firm ratio-12, divide(n1, n2)
+  firm sin2-2, clamp-bsdf-float(multiply(multiply(ratio-12, ratio-12), sin2-1), 0.0, 0.999999)
+  firm cos-2, square-root(maximum-bsdf-float(subtract(1.0, sin2-2), epsilon-bsdf))
+
+  # Signed Fresnel amplitude reflection coefficients carry exact pi phase flips.
+  firm r01-s, divide(subtract(multiply(n0, cos-0), multiply(n1, cos-1)), maximum-bsdf-float(add(multiply(n0, cos-0), multiply(n1, cos-1)), epsilon-bsdf))
+  firm r01-p, divide(subtract(multiply(n1, cos-0), multiply(n0, cos-1)), maximum-bsdf-float(add(multiply(n1, cos-0), multiply(n0, cos-1)), epsilon-bsdf))
+  firm r12-s, divide(subtract(multiply(n1, cos-1), multiply(n2, cos-2)), maximum-bsdf-float(add(multiply(n1, cos-1), multiply(n2, cos-2)), epsilon-bsdf))
+  firm r12-p, divide(subtract(multiply(n2, cos-1), multiply(n1, cos-2)), maximum-bsdf-float(add(multiply(n2, cos-1), multiply(n1, cos-2)), epsilon-bsdf))
+
+  firm opd, multiply(2.0, multiply(multiply(n1, thickness), cos-1))
+  firm green-phase, divide(multiply(multiply(2.0, pi()), opd), wavelength-green-nanometers)
+
+  firm red-r
+    airy-wavelength-reflectance
+      bind r01-s, r01-s
+      bind r01-p, r01-p
+      bind r12-s, r12-s
+      bind r12-p, r12-p
+      bind opd-nanometers, opd
+      bind wavelength-nanometers, wavelength-red-nanometers
+
+  firm green-r
+    airy-wavelength-reflectance
+      bind r01-s, r01-s
+      bind r01-p, r01-p
+      bind r12-s, r12-s
+      bind r12-p, r12-p
+      bind opd-nanometers, opd
+      bind wavelength-nanometers, wavelength-green-nanometers
+
+  firm blue-r
+    airy-wavelength-reflectance
+      bind r01-s, r01-s
+      bind r01-p, r01-p
+      bind r12-s, r12-s
+      bind r12-p, r12-p
+      bind opd-nanometers, opd
+      bind wavelength-nanometers, wavelength-blue-nanometers
+
+  back
+    make thin-film-interference-result
+      bind optical-path-difference-nanometers, opd
+      bind phase-shift-green-radians, green-phase
+      bind reflectance-red, red-r
+      bind reflectance-green, green-r
+      bind reflectance-blue, blue-r
+      bind mean-reflectance, divide(add(add(red-r, green-r), blue-r), 3.0)
+
+task evaluate-sms-angle-residual-pair, mark private
+  take px, like float
+  take py, like float
+  take pz, like float
+  take sx, like float
+  take sy, like float
+  take sz, like float
+  take tx, like float
+  take ty, like float
+  take tz, like float
+  take nx, like float
+  take ny, like float
+  take nz, like float
+  take receiver-x, like float
+  take receiver-y, like float
+  take receiver-z, like float
+  take light-x, like float
+  take light-y, like float
+  take light-z, like float
+  take eta, like float
+  like list float
+
+  firm wix-raw, subtract(receiver-x, px)
+  firm wiy-raw, subtract(receiver-y, py)
+  firm wiz-raw, subtract(receiver-z, pz)
+  firm wi-len, maximum-bsdf-float(square-root(add(add(multiply(wix-raw, wix-raw), multiply(wiy-raw, wiy-raw)), multiply(wiz-raw, wiz-raw))), epsilon-bsdf)
+  firm wix, divide(wix-raw, wi-len)
+  firm wiy, divide(wiy-raw, wi-len)
+  firm wiz, divide(wiz-raw, wi-len)
+
+  firm wox-raw, subtract(light-x, px)
+  firm woy-raw, subtract(light-y, py)
+  firm woz-raw, subtract(light-z, pz)
+  firm wo-len, maximum-bsdf-float(square-root(add(add(multiply(wox-raw, wox-raw), multiply(woy-raw, woy-raw)), multiply(woz-raw, woz-raw))), epsilon-bsdf)
+  firm wox, divide(wox-raw, wo-len)
+  firm woy, divide(woy-raw, wo-len)
+  firm woz, divide(woz-raw, wo-len)
+
+  firm is-reflection, is-below(absolute(subtract(eta, 1.0)), 0.0001)
+
+  flex hx-raw, add(wix, multiply(eta, wox))
+  flex hy-raw, add(wiy, multiply(eta, woy))
+  flex hz-raw, add(wiz, multiply(eta, woz))
+
+  case not(is-reflection)
+    save hx-raw, subtract(0.0, hx-raw)
+    save hy-raw, subtract(0.0, hy-raw)
+    save hz-raw, subtract(0.0, hz-raw)
+
+  firm h-len, maximum-bsdf-float(square-root(add(add(multiply(hx-raw, hx-raw), multiply(hy-raw, hy-raw)), multiply(hz-raw, hz-raw))), epsilon-bsdf)
+  flex hx, divide(hx-raw, h-len)
+  flex hy, divide(hy-raw, h-len)
+  flex hz, divide(hz-raw, h-len)
+
+  firm dot-hn, add(add(multiply(hx, nx), multiply(hy, ny)), multiply(hz, nz))
+
+  case is-below(dot-hn, 0.0)
+    save hx, subtract(0.0, hx)
+    save hy, subtract(0.0, hy)
+    save hz, subtract(0.0, hz)
+
+  firm hs, add(add(multiply(hx, sx), multiply(hy, sy)), multiply(hz, sz))
+  firm ht, add(add(multiply(hx, tx), multiply(hy, ty)), multiply(hz, tz))
+  firm hn, maximum-bsdf-float(absolute(dot-hn), epsilon-bsdf)
+
+  firm angle-u, arc-tangent-of(hs, hn)
+  firm angle-v, arc-tangent-of(ht, hn)
+
+  flex pair, like list float
+    make list
+
+  pair.push(angle-u)
+  pair.push(angle-v)
+
+  back pair
+
+# Single-scatter 2D spherical angle-difference Specular Manifold Sampling (SMS)
+# damped Newton update (Zeltner et al. 2020, BSD-3).
+task solve-sms-caustic-newton-step
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  take tangent-u-x, like float
+  take tangent-u-y, like float
+  take tangent-u-z, like float
+  take tangent-v-x, like float
+  take tangent-v-y, like float
+  take tangent-v-z, like float
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  take receiver-x, like float
+  take receiver-y, like float
+  take receiver-z, like float
+  take light-x, like float
+  take light-y, like float
+  take light-z, like float
+  take relative-ior-eta, like float
+  take damping-beta, like float
+  take tolerance, like float
+  like sms-newton-step-result
+
+  firm n-len, maximum-bsdf-float(square-root(add(add(multiply(normal-x, normal-x), multiply(normal-y, normal-y)), multiply(normal-z, normal-z))), epsilon-bsdf)
+  firm nx, divide(normal-x, n-len)
+  firm ny, divide(normal-y, n-len)
+  firm nz, divide(normal-z, n-len)
+
+  # Build orthonormal local shading frame (s, t, n) from tangent-u.
+  firm dot-un, add(add(multiply(tangent-u-x, nx), multiply(tangent-u-y, ny)), multiply(tangent-u-z, nz))
+  firm sx-raw, subtract(tangent-u-x, multiply(dot-un, nx))
+  firm sy-raw, subtract(tangent-u-y, multiply(dot-un, ny))
+  firm sz-raw, subtract(tangent-u-z, multiply(dot-un, nz))
+  firm s-len, maximum-bsdf-float(square-root(add(add(multiply(sx-raw, sx-raw), multiply(sy-raw, sy-raw)), multiply(sz-raw, sz-raw))), epsilon-bsdf)
+  firm sx, divide(sx-raw, s-len)
+  firm sy, divide(sy-raw, s-len)
+  firm sz, divide(sz-raw, s-len)
+
+  firm tx, subtract(multiply(ny, sz), multiply(nz, sy))
+  firm ty, subtract(multiply(nz, sx), multiply(nx, sz))
+  firm tz, subtract(multiply(nx, sy), multiply(ny, sx))
+
+  firm safe-eta, maximum-bsdf-float(sanitize-bsdf-float(relative-ior-eta), 0.2)
+
+  firm center-residual
+    evaluate-sms-angle-residual-pair
+      bind px, point-x
+      bind py, point-y
+      bind pz, point-z
+      bind sx, sx
+      bind sy, sy
+      bind sz, sz
+      bind tx, tx
+      bind ty, ty
+      bind tz, tz
+      bind nx, nx
+      bind ny, ny
+      bind nz, nz
+      bind receiver-x, receiver-x
+      bind receiver-y, receiver-y
+      bind receiver-z, receiver-z
+      bind light-x, light-x
+      bind light-y, light-y
+      bind light-z, light-z
+      bind eta, safe-eta
+
+  firm cu, center-residual.get(0)
+  firm cv, center-residual.get(1)
+  firm residual-norm, square-root(add(multiply(cu, cu), multiply(cv, cv)))
+  firm safe-tolerance, maximum-bsdf-float(sanitize-bsdf-float(tolerance), 0.000001)
+
+  case is-maximum(residual-norm, safe-tolerance)
+    back
+      make sms-newton-step-result
+        bind residual-u, cu
+        bind residual-v, cv
+        bind residual-norm, residual-norm
+        bind step-u, 0.0
+        bind step-v, 0.0
+        bind updated-x, point-x
+        bind updated-y, point-y
+        bind updated-z, point-z
+        bind converged, true
+        bind valid-jacobian, true
+
+  firm finite-step, 0.0001
+
+  firm shifted-u
+    evaluate-sms-angle-residual-pair
+      bind px, add(point-x, multiply(finite-step, tangent-u-x))
+      bind py, add(point-y, multiply(finite-step, tangent-u-y))
+      bind pz, add(point-z, multiply(finite-step, tangent-u-z))
+      bind sx, sx
+      bind sy, sy
+      bind sz, sz
+      bind tx, tx
+      bind ty, ty
+      bind tz, tz
+      bind nx, nx
+      bind ny, ny
+      bind nz, nz
+      bind receiver-x, receiver-x
+      bind receiver-y, receiver-y
+      bind receiver-z, receiver-z
+      bind light-x, light-x
+      bind light-y, light-y
+      bind light-z, light-z
+      bind eta, safe-eta
+
+  firm shifted-v
+    evaluate-sms-angle-residual-pair
+      bind px, add(point-x, multiply(finite-step, tangent-v-x))
+      bind py, add(point-y, multiply(finite-step, tangent-v-y))
+      bind pz, add(point-z, multiply(finite-step, tangent-v-z))
+      bind sx, sx
+      bind sy, sy
+      bind sz, sz
+      bind tx, tx
+      bind ty, ty
+      bind tz, tz
+      bind nx, nx
+      bind ny, ny
+      bind nz, nz
+      bind receiver-x, receiver-x
+      bind receiver-y, receiver-y
+      bind receiver-z, receiver-z
+      bind light-x, light-x
+      bind light-y, light-y
+      bind light-z, light-z
+      bind eta, safe-eta
+
+  firm j00, divide(subtract(shifted-u.get(0), cu), finite-step)
+  firm j10, divide(subtract(shifted-u.get(1), cv), finite-step)
+  firm j01, divide(subtract(shifted-v.get(0), cu), finite-step)
+  firm j11, divide(subtract(shifted-v.get(1), cv), finite-step)
+
+  firm determinant, subtract(multiply(j00, j11), multiply(j01, j10))
+
+  case is-maximum(absolute(determinant), epsilon-bsdf)
+    back
+      make sms-newton-step-result
+        bind residual-u, cu
+        bind residual-v, cv
+        bind residual-norm, residual-norm
+        bind step-u, 0.0
+        bind step-v, 0.0
+        bind updated-x, point-x
+        bind updated-y, point-y
+        bind updated-z, point-z
+        bind converged, false
+        bind valid-jacobian, false
+
+  firm safe-beta
+    clamp-bsdf-float
+      bind value, damping-beta
+      bind lower-bound, 0.05
+      bind upper-bound, 1.0
+
+  firm step-u, multiply(subtract(0.0, safe-beta), divide(subtract(multiply(j11, cu), multiply(j01, cv)), determinant))
+  firm step-v, multiply(subtract(0.0, safe-beta), divide(subtract(multiply(j00, cv), multiply(j10, cu)), determinant))
+
+  firm next-x, add(add(point-x, multiply(step-u, tangent-u-x)), multiply(step-v, tangent-v-x))
+  firm next-y, add(add(point-y, multiply(step-u, tangent-u-y)), multiply(step-v, tangent-v-y))
+  firm next-z, add(add(point-z, multiply(step-u, tangent-u-z)), multiply(step-v, tangent-v-z))
+
+  back
+    make sms-newton-step-result
+      bind residual-u, cu
+      bind residual-v, cv
+      bind residual-norm, residual-norm
+      bind step-u, step-u
+      bind step-v, step-v
+      bind updated-x, next-x
+      bind updated-y, next-y
+      bind updated-z, next-z
+      bind converged, false
+      bind valid-jacobian, true
+
+# Unbiased Bernoulli inverse-probability `1/p` estimator for Specular Manifold
+# Sampling: runs geometric trials until the target solution is rediscovered,
+# yielding `E[K] = 1/p` without biasing specular caustic brightness.
+task estimate-sms-unbiased-weight
+  take trial-matched-flags, like list boolean
+  take maximum-trials, like number
+  like sms-unbiased-estimate
+
+  flex cap, maximum-trials
+
+  case is-below(cap, 1)
+    save cap, 1
+
+  case is-above(cap, trial-matched-flags.length)
+    save cap, trial-matched-flags.length
+
+  flex index, 0
+  flex trials-used, 0
+  flex matched, false
+
+  walk test
+    hook test, and(is-below(index, cap), not(matched))
+    hook hold
+      save trials-used, add(trials-used, 1)
+
+      case trial-matched-flags.get(index)
+        save matched, true
+
+      save index, add(index, 1)
+
+  firm weight, to-decimal(maximum-trials)
+  flex estimated-weight, to-decimal(trials-used)
+
+  case is-same(trials-used, 0)
+    save estimated-weight, 1.0
+
+  firm implied-probability, divide(1.0, maximum-bsdf-float(estimated-weight, 1.0))
+  firm variance-bound
+    divide(subtract(1.0, implied-probability), maximum-bsdf-float(multiply(implied-probability, implied-probability), epsilon-bsdf))
+
+  # Reference cap cleanly keeps maximum-trials respected.
+  firm clamped-weight
+    clamp-bsdf-float
+      bind value, estimated-weight
+      bind lower-bound, 1.0
+      bind upper-bound, maximum-bsdf-float(weight, 1.0)
+
+  back
+    make sms-unbiased-estimate
+      bind inverse-probability-weight, clamped-weight
+      bind trials-executed, trials-used
+      bind matched-solution, matched
+      bind variance-bound, variance-bound
+
+# Insert one translucent strand fragment into a TressFX ShortCut 3-depth OIT
+# pixel buffer in O(1), keeping the 3 nearest layers sorted front-to-back and
+# folding any evicted 4th layer into `overflow-transmittance`.
+task shortcut-oit-insert-depth
+  take pixel, like shortcut-oit-pixel
+  take fragment-depth, like float
+  take red, like float
+  take green, like float
+  take blue, like float
+  take alpha, like float
+  like shortcut-oit-pixel
+
+  firm safe-depth, sanitize-bsdf-float(fragment-depth)
+  firm safe-alpha
+    clamp-bsdf-float
+      bind value, alpha
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm safe-red, maximum-bsdf-float(sanitize-bsdf-float(red), 0.0)
+  firm safe-green, maximum-bsdf-float(sanitize-bsdf-float(green), 0.0)
+  firm safe-blue, maximum-bsdf-float(sanitize-bsdf-float(blue), 0.0)
+
+  case is-below(safe-depth, pixel.depth-0)
+    firm next-overflow, multiply(pixel.overflow-transmittance, subtract(1.0, pixel.alpha-2))
+
+    back
+      make shortcut-oit-pixel
+        bind depth-0, safe-depth
+        bind color-0-red, safe-red
+        bind color-0-green, safe-green
+        bind color-0-blue, safe-blue
+        bind alpha-0, safe-alpha
+        bind depth-1, pixel.depth-0
+        bind color-1-red, pixel.color-0-red
+        bind color-1-green, pixel.color-0-green
+        bind color-1-blue, pixel.color-0-blue
+        bind alpha-1, pixel.alpha-0
+        bind depth-2, pixel.depth-1
+        bind color-2-red, pixel.color-1-red
+        bind color-2-green, pixel.color-1-green
+        bind color-2-blue, pixel.color-1-blue
+        bind alpha-2, pixel.alpha-1
+        bind overflow-transmittance, next-overflow
+
+  case is-below(safe-depth, pixel.depth-1)
+    firm next-overflow, multiply(pixel.overflow-transmittance, subtract(1.0, pixel.alpha-2))
+
+    back
+      make shortcut-oit-pixel
+        bind depth-0, pixel.depth-0
+        bind color-0-red, pixel.color-0-red
+        bind color-0-green, pixel.color-0-green
+        bind color-0-blue, pixel.color-0-blue
+        bind alpha-0, pixel.alpha-0
+        bind depth-1, safe-depth
+        bind color-1-red, safe-red
+        bind color-1-green, safe-green
+        bind color-1-blue, safe-blue
+        bind alpha-1, safe-alpha
+        bind depth-2, pixel.depth-1
+        bind color-2-red, pixel.color-1-red
+        bind color-2-green, pixel.color-1-green
+        bind color-2-blue, pixel.color-1-blue
+        bind alpha-2, pixel.alpha-1
+        bind overflow-transmittance, next-overflow
+
+  case is-below(safe-depth, pixel.depth-2)
+    firm next-overflow, multiply(pixel.overflow-transmittance, subtract(1.0, pixel.alpha-2))
+
+    back
+      make shortcut-oit-pixel
+        bind depth-0, pixel.depth-0
+        bind color-0-red, pixel.color-0-red
+        bind color-0-green, pixel.color-0-green
+        bind color-0-blue, pixel.color-0-blue
+        bind alpha-0, pixel.alpha-0
+        bind depth-1, pixel.depth-1
+        bind color-1-red, pixel.color-1-red
+        bind color-1-green, pixel.color-1-green
+        bind color-1-blue, pixel.color-1-blue
+        bind alpha-1, pixel.alpha-1
+        bind depth-2, safe-depth
+        bind color-2-red, safe-red
+        bind color-2-green, safe-green
+        bind color-2-blue, safe-blue
+        bind alpha-2, safe-alpha
+        bind overflow-transmittance, next-overflow
+
+  firm folded-overflow, multiply(pixel.overflow-transmittance, subtract(1.0, safe-alpha))
+
+  back
+    make shortcut-oit-pixel
+      bind depth-0, pixel.depth-0
+      bind color-0-red, pixel.color-0-red
+      bind color-0-green, pixel.color-0-green
+      bind color-0-blue, pixel.color-0-blue
+      bind alpha-0, pixel.alpha-0
+      bind depth-1, pixel.depth-1
+      bind color-1-red, pixel.color-1-red
+      bind color-1-green, pixel.color-1-green
+      bind color-1-blue, pixel.color-1-blue
+      bind alpha-1, pixel.alpha-1
+      bind depth-2, pixel.depth-2
+      bind color-2-red, pixel.color-2-red
+      bind color-2-green, pixel.color-2-green
+      bind color-2-blue, pixel.color-2-blue
+      bind alpha-2, pixel.alpha-2
+      bind overflow-transmittance, folded-overflow
+
+# Front-to-back Porter-Duff resolve of a TressFX ShortCut 3-depth OIT pixel
+# over an opaque background color with overflow transmittance attenuation.
+task shortcut-oit-resolve
+  take pixel, like shortcut-oit-pixel
+  take background-red, like float
+  take background-green, like float
+  take background-blue, like float
+  like shortcut-oit-resolved-color
+
+  firm a0, clamp-bsdf-float(pixel.alpha-0, 0.0, 1.0)
+  firm a1, clamp-bsdf-float(pixel.alpha-1, 0.0, 1.0)
+  firm a2, clamp-bsdf-float(pixel.alpha-2, 0.0, 1.0)
+  firm overflow-t, clamp-bsdf-float(pixel.overflow-transmittance, 0.0, 1.0)
+
+  firm t0, 1.0
+  firm t1, subtract(1.0, a0)
+  firm t2, multiply(t1, subtract(1.0, a1))
+  firm t3, multiply(t2, subtract(1.0, a2))
+  firm total-transmittance, multiply(t3, overflow-t)
+
+  firm w0, multiply(t0, a0)
+  firm w1, multiply(t1, a1)
+  firm w2, multiply(t2, a2)
+
+  firm resolved-red
+    add
+      add(add(multiply(w0, pixel.color-0-red), multiply(w1, pixel.color-1-red)), multiply(w2, pixel.color-2-red))
+      multiply(total-transmittance, background-red)
+
+  firm resolved-green
+    add
+      add(add(multiply(w0, pixel.color-0-green), multiply(w1, pixel.color-1-green)), multiply(w2, pixel.color-2-green))
+      multiply(total-transmittance, background-green)
+
+  firm resolved-blue
+    add
+      add(add(multiply(w0, pixel.color-0-blue), multiply(w1, pixel.color-1-blue)), multiply(w2, pixel.color-2-blue))
+      multiply(total-transmittance, background-blue)
+
+  back
+    make shortcut-oit-resolved-color
+      bind red, resolved-red
+      bind green, resolved-green
+      bind blue, resolved-blue
+      bind total-transmittance, total-transmittance
+      bind total-opacity, subtract(1.0, total-transmittance)
+
+# Compute analytical subpixel strand ribbon anti-aliasing coverage with the
+# `0.71 px` pixel-diagonal Nyquist minimum width floor (`TressFX`, MIT).
+task compute-strand-ribbon-aa-coverage
+  take strand-world-diameter, like float
+  take camera-distance, like float
+  take viewport-height-pixels, like float
+  take tangent-half-fov-y, like float
+  take offset-from-center-pixels, like float
+  like strand-aa-coverage-result
+
+  firm safe-diameter, maximum-bsdf-float(sanitize-bsdf-float(strand-world-diameter), 0.0)
+  firm safe-distance, maximum-bsdf-float(sanitize-bsdf-float(camera-distance), 0.001)
+  firm safe-height, maximum-bsdf-float(sanitize-bsdf-float(viewport-height-pixels), 1.0)
+  firm safe-tan, maximum-bsdf-float(sanitize-bsdf-float(tangent-half-fov-y), 0.01)
+
+  firm projected-width
+    divide(multiply(safe-diameter, safe-height), multiply(2.0, multiply(safe-distance, safe-tan)))
+
+  firm expanded-width, maximum-bsdf-float(projected-width, strand-nyquist-pixel-floor)
+  firm fade-alpha
+    clamp-bsdf-float
+      bind value, divide(projected-width, expanded-width)
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  firm half-width, multiply(0.5, expanded-width)
+  firm edge-distance, subtract(half-width, absolute(sanitize-bsdf-float(offset-from-center-pixels)))
+  firm geometric-coverage
+    clamp-bsdf-float
+      bind value, add(0.5, divide(edge-distance, strand-nyquist-pixel-floor))
+      bind lower-bound, 0.0
+      bind upper-bound, 1.0
+
+  back
+    make strand-aa-coverage-result
+      bind projected-pixel-width, projected-width
+      bind expanded-pixel-width, expanded-width
+      bind fade-alpha, fade-alpha
+      bind effective-coverage, multiply(geometric-coverage, fade-alpha)
+
+# Paper-only Kugelstadt & Schomer (2016) discrete Cosserat rod Darboux vector
+# and double-cover sign-aligned bend-twist strain energy between two adjacent
+# material frame orientation quaternions `(w, x, y, z)`.
+task evaluate-cosserat-bend-twist-strain
+  take first-w, like float
+  take first-x, like float
+  take first-y, like float
+  take first-z, like float
+  take second-w, like float
+  take second-x, like float
+  take second-y, like float
+  take second-z, like float
+  take rest-length, like float
+  take rest-darboux-x, like float
+  take rest-darboux-y, like float
+  take rest-darboux-z, like float
+  take bending-stiffness, like float
+  take twisting-stiffness, like float
+  like cosserat-darboux-strain
+
+  firm len-1
+    maximum-bsdf-float
+      square-root(add(add(multiply(first-w, first-w), multiply(first-x, first-x)), add(multiply(first-y, first-y), multiply(first-z, first-z))))
+      epsilon-bsdf
+
+  firm q1w, divide(first-w, len-1)
+  firm q1x, divide(first-x, len-1)
+  firm q1y, divide(first-y, len-1)
+  firm q1z, divide(first-z, len-1)
+
+  firm len-2
+    maximum-bsdf-float
+      square-root(add(add(multiply(second-w, second-w), multiply(second-x, second-x)), add(multiply(second-y, second-y), multiply(second-z, second-z))))
+      epsilon-bsdf
+
+  firm q2w, divide(second-w, len-2)
+  firm q2x, divide(second-x, len-2)
+  firm q2y, divide(second-y, len-2)
+  firm q2z, divide(second-z, len-2)
+
+  # Im(conj(q1) * q2) where conj(q1) = (q1w, -q1x, -q1y, -q1z).
+  firm rel-x
+    subtract(add(subtract(multiply(q1w, q2x), multiply(q1x, q2w)), multiply(q1z, q2y)), multiply(q1y, q2z))
+
+  firm rel-y
+    subtract(add(subtract(multiply(q1w, q2y), multiply(q1y, q2w)), multiply(q1x, q2z)), multiply(q1z, q2x))
+
+  firm rel-z
+    subtract(add(subtract(multiply(q1w, q2z), multiply(q1z, q2w)), multiply(q1y, q2x)), multiply(q1x, q2y))
+
+  firm safe-length, maximum-bsdf-float(sanitize-bsdf-float(rest-length), 0.0001)
+  firm scale, divide(2.0, safe-length)
+  firm raw-dx, multiply(scale, rel-x)
+  firm raw-dy, multiply(scale, rel-y)
+  firm raw-dz, multiply(scale, rel-z)
+
+  firm plus-rx, subtract(raw-dx, rest-darboux-x)
+  firm plus-ry, subtract(raw-dy, rest-darboux-y)
+  firm plus-rz, subtract(raw-dz, rest-darboux-z)
+  firm plus-norm2, add(add(multiply(plus-rx, plus-rx), multiply(plus-ry, plus-ry)), multiply(plus-rz, plus-rz))
+
+  firm minus-rx, subtract(subtract(0.0, raw-dx), rest-darboux-x)
+  firm minus-ry, subtract(subtract(0.0, raw-dy), rest-darboux-y)
+  firm minus-rz, subtract(subtract(0.0, raw-dz), rest-darboux-z)
+  firm minus-norm2, add(add(multiply(minus-rx, minus-rx), multiply(minus-ry, minus-ry)), multiply(minus-rz, minus-rz))
+
+  firm flip-sign, is-below(minus-norm2, plus-norm2)
+
+  flex aligned-dx, raw-dx
+  flex aligned-dy, raw-dy
+  flex aligned-dz, raw-dz
+  flex residual-x, plus-rx
+  flex residual-y, plus-ry
+  flex residual-z, plus-rz
+
+  case flip-sign
+    save aligned-dx, subtract(0.0, raw-dx)
+    save aligned-dy, subtract(0.0, raw-dy)
+    save aligned-dz, subtract(0.0, raw-dz)
+    save residual-x, minus-rx
+    save residual-y, minus-ry
+    save residual-z, minus-rz
+
+  firm safe-bend, maximum-bsdf-float(sanitize-bsdf-float(bending-stiffness), 0.0)
+  firm safe-twist, maximum-bsdf-float(sanitize-bsdf-float(twisting-stiffness), 0.0)
+  firm bend-term, multiply(safe-bend, add(multiply(residual-x, residual-x), multiply(residual-y, residual-y)))
+  firm twist-term, multiply(safe-twist, multiply(residual-z, residual-z))
+  firm strain-energy, multiply(0.5, multiply(safe-length, add(bend-term, twist-term)))
+
+  back
+    make cosserat-darboux-strain
+      bind darboux-x, aligned-dx
+      bind darboux-y, aligned-dy
+      bind darboux-z, aligned-dz
+      bind residual-x, residual-x
+      bind residual-y, residual-y
+      bind residual-z, residual-z
+      bind strain-energy, strain-energy
+      bind sign-flipped, flip-sign

@@ -1,0 +1,2039 @@
+# Pure-Fate GPU path-tracer host orchestration over the reusable
+# bottom-leaf `gpu-leaf`, `host-leaf`, `asset-leaf`, and `oidn-host`
+# FFI bridges. Owns compute pipeline creation for
+# `reference_path_tracer`, `world_path_tracer`, `pick_probe`, and
+# `visibility_id`, scene buffer packing and upload, 240-byte
+# `PathTracerUniforms` packing and progressive sample dispatch, and
+# OIDN/bilateral denoised HDR + AgX/ACEScg tonemapped PNG export.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find is-finite
+  find pi
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find ends-with
+  find last-index-of
+  find rune-count
+  find rune-slice
+  find starts-with
+  find strip-prefix
+
+load @fate/graphics/render/asset-leaf
+  find asset-save-hdr-rgb32f
+  find asset-save-png-rgba8
+
+load @fate/graphics/render/bvh-host
+  find build-bvh-buffers-host
+  find verify-bvh-oracle-host
+
+load @fate/graphics/render/gpu-leaf
+  find gpu-begin-encoder
+  find gpu-copy-buffer
+  find gpu-create-bgl
+  find gpu-create-bind-group
+  find gpu-create-buffer
+  find gpu-create-compute-pipeline
+  find gpu-create-shader
+  find gpu-destroy-handle
+  find gpu-embedded-wgsl
+  find gpu-readback-buffer-f32
+  find gpu-run-compute-pass
+  find gpu-submit-encoder
+  find gpu-write-buffer-f32
+  find gpu-write-buffer-mixed
+  find gpu-write-buffer-u32
+  find push-bg-buffer
+  find push-bgl-sampler
+  find push-bgl-storage
+  find push-bgl-texture
+  find push-bgl-uniform
+  find push-compute-bind-group
+  find push-compute-dispatch
+  find push-compute-pipeline
+  find stage-compute
+
+load @fate/graphics/render/hdr-denoise
+  find denoise-hdr-buffer
+
+load @fate/graphics/render/host-leaf
+  find host-env-var
+  find host-mkdir-all
+  find host-now-milliseconds
+  find host-print-line
+  find host-write-text
+
+load @fate/graphics/render/hybrid-realtime-host
+  find advance-hybrid-realtime-state
+  find build-physical-camera-view-projection
+  find create-hybrid-realtime-host
+  find destroy-hybrid-realtime-host
+  find dispatch-hybrid-realtime-frame-host
+  find readback-hybrid-realtime-output-host
+
+load @fate/graphics/render/oidn-host
+  find denoise-rgb-oidn-host
+
+load @fate/graphics/render/oidn-policy
+  find pack-rgba-for-oidn
+  find unpack-oidn-rgb-with-alpha
+
+load @fate/graphics/render/pathtrace-driver
+  find compute-physical-camera-basis
+  find tonemap-and-measure-hdr-buffer
+
+load @fate/graphics/render/physical-scene-loader-host
+  find load-physical-scene-json-host
+
+load @fate/graphics/render/reference-lab-host
+  find build-packed-lab-scene-host
+  find list-reference-lab-scenes-host
+  find packed-physical-scene
+  find recommended-lab-bounces-host
+
+# GPU compute shaders, bind-group layouts, compute pipelines, and
+# scratch uniform/pick buffers for the unified path tracer.
+form path-tracer-gpu-engine
+  link reference-shader, like number
+  link reference-bind-group-layout, like number
+  link reference-pipeline, like number
+  link world-shader, like number
+  link world-bind-group-layout, like number
+  link world-pipeline, like number
+  link pick-shader, like number
+  link pick-bind-group-layout, like number
+  link pick-pipeline, like number
+  link visibility-shader, like number
+  link visibility-bind-group-layout, like number
+  link visibility-pipeline, like number
+  link uniform-buffer, like number
+  link pick-output-buffer, like number
+  link pick-readback-buffer, like number
+
+# Buffer usage flag combinations matching `gpu_leaf::create_buffer`.
+firm buffer-usage-uniform-write, 68
+firm buffer-usage-storage-write, 72
+firm buffer-usage-storage-copy-source, 40
+firm buffer-usage-storage-accum, 104
+firm buffer-usage-readback, 192
+
+task minimum-host-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-host-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task ceil-divide-eight, mark private
+  take count, like number
+  like number
+
+  firm safe-count, maximum-host-number(count, 1)
+  back divide(add(safe-count, 7), 8)
+
+task float-at-or, mark private
+  take values, like list float
+  take index, like number
+  take fallback, like float
+  like float
+
+  case and(is-minimum(index, 0), is-below(index, values.length))
+    back values.get(index)
+
+  back fallback
+
+task number-at-or, mark private
+  take values, like list number
+  take index, like number
+  take fallback, like number
+  like number
+
+  case and(is-minimum(index, 0), is-below(index, values.length))
+    back values.get(index)
+
+  back fallback
+
+task create-storage-buffer-u32-nonempty, mark private
+  take device, like number
+  take label, like text
+  take values, like list number
+  take stride-words, like number
+  like number
+
+  firm safe-stride, maximum-host-number(stride-words, 1)
+  flex payload, like list number
+    make list
+
+  fork
+    case is-minimum(values.length, safe-stride)
+      flex copy-index, 0
+
+      walk case, is-below(copy-index, values.length)
+        payload.push(values.get(copy-index))
+        save copy-index, add(copy-index, 1)
+    miss
+      flex pad-index, 0
+
+      walk case, is-below(pad-index, safe-stride)
+        payload.push(0)
+        save pad-index, add(pad-index, 1)
+
+  firm byte-size, multiply(payload.length, 4)
+  firm handle
+    gpu-create-buffer
+      bind device
+      bind label
+      bind byte-size
+      bind usage-bits, buffer-usage-storage-write
+
+  gpu-write-buffer-u32(device, handle, 0, payload)
+  back handle
+
+task create-storage-buffer-f32-nonempty, mark private
+  take device, like number
+  take label, like text
+  take values, like list float
+  take stride-words, like number
+  like number
+
+  firm safe-stride, maximum-host-number(stride-words, 1)
+  flex payload, like list float
+    make list
+
+  fork
+    case is-minimum(values.length, safe-stride)
+      flex copy-index, 0
+
+      walk case, is-below(copy-index, values.length)
+        payload.push(values.get(copy-index))
+        save copy-index, add(copy-index, 1)
+    miss
+      flex pad-index, 0
+
+      walk case, is-below(pad-index, safe-stride)
+        payload.push(0.0)
+        save pad-index, add(pad-index, 1)
+
+  firm byte-size, multiply(payload.length, 4)
+  firm handle
+    gpu-create-buffer
+      bind device
+      bind label
+      bind byte-size
+      bind usage-bits, buffer-usage-storage-write
+
+  gpu-write-buffer-f32(device, handle, 0, payload)
+  back handle
+
+task create-storage-buffer-mixed-nonempty, mark private
+  take device, like number
+  take label, like text
+  take element-count, like number
+  take pattern-kinds, like list number
+  take float-values, like list float
+  take int-values, like list number
+  like number
+
+  firm count, maximum-host-number(element-count, 1)
+  firm words-per-item, pattern-kinds.length
+  firm total-words, multiply(count, words-per-item)
+
+  flex kinds, like list number
+    make list
+
+  flex packed-floats, like list float
+    make list
+
+  flex packed-ints, like list number
+    make list
+
+  flex float-cursor, 0
+  flex int-cursor, 0
+  flex item-index, 0
+
+  walk case, is-below(item-index, count)
+    flex word-index, 0
+
+    walk case, is-below(word-index, words-per-item)
+      firm kind, pattern-kinds.get(word-index)
+      kinds.push(kind)
+
+      fork
+        case is-same(kind, 0)
+          packed-floats.push(float-at-or(float-values, float-cursor, 0.0))
+          save float-cursor, add(float-cursor, 1)
+        miss
+          packed-ints.push(number-at-or(int-values, int-cursor, 0))
+          save int-cursor, add(int-cursor, 1)
+
+      save word-index, add(word-index, 1)
+
+    save item-index, add(item-index, 1)
+
+  firm byte-size, multiply(total-words, 4)
+  firm handle
+    gpu-create-buffer
+      bind device
+      bind label
+      bind byte-size
+      bind usage-bits, buffer-usage-storage-write
+
+  gpu-write-buffer-mixed
+    bind device
+    bind buffer, handle
+    bind byte-offset, 0
+    bind kinds
+    bind floats, packed-floats
+    bind ints, packed-ints
+
+  back handle
+
+task write-path-tracer-uniforms, mark private
+  take device, like number
+  take uniform-buffer, like number
+  take camera-floats, like list float
+  take environment-floats, like list float
+  take volume-floats, like list float
+  take volume-dims, like list number
+  take width, like number
+  take height, like number
+  take sample-offset, like number
+  take samples-this-dispatch, like number
+  take region-min-x, like number
+  take region-min-y, like number
+  take region-max-x, like number
+  take region-max-y, like number
+  take light-count, like number
+  take max-bounces, like number
+  take environment-flags, like number
+  take reset-accum, like number
+
+  # 240 bytes = 60 x 32-bit words (44 f32 + 16 u32):
+  #   0..15  cam_origin_fov, cam_forward_aspect, cam_right_aperture, cam_up_focus (16 f32)
+  #   16..27 viewport_samples, region_bounds, counts_flags (12 u32)
+  #   28..51 sky, ground, sun_dir, sun_color, vol_min, vol_max (24 f32)
+  #   52..55 vol_dims_pad (4 u32)
+  #   56..59 vol_albedo_emit (4 f32)
+  flex kinds, like list number
+    make list
+
+  flex floats, like list float
+    make list
+
+  flex ints, like list number
+    make list
+
+  flex cam-index, 0
+
+  walk case, is-below(cam-index, 16)
+    kinds.push(0)
+    floats.push(float-at-or(camera-floats, cam-index, 0.0))
+    save cam-index, add(cam-index, 1)
+
+  flex meta-index, 0
+
+  walk case, is-below(meta-index, 12)
+    kinds.push(1)
+    save meta-index, add(meta-index, 1)
+
+  ints.push(width)
+  ints.push(height)
+  ints.push(sample-offset)
+  ints.push(samples-this-dispatch)
+  ints.push(region-min-x)
+  ints.push(region-min-y)
+  ints.push(region-max-x)
+  ints.push(region-max-y)
+  ints.push(light-count)
+  ints.push(max-bounces)
+  ints.push(environment-flags)
+  ints.push(reset-accum)
+
+  flex env-index, 0
+
+  walk case, is-below(env-index, 16)
+    kinds.push(0)
+    floats.push(float-at-or(environment-floats, env-index, 0.0))
+    save env-index, add(env-index, 1)
+
+  flex vol-head-index, 0
+
+  walk case, is-below(vol-head-index, 8)
+    kinds.push(0)
+    floats.push(float-at-or(volume-floats, vol-head-index, 0.0))
+    save vol-head-index, add(vol-head-index, 1)
+
+  kinds.push(1)
+  kinds.push(1)
+  kinds.push(1)
+  kinds.push(1)
+  ints.push(number-at-or(volume-dims, 0, 1))
+  ints.push(number-at-or(volume-dims, 1, 1))
+  ints.push(number-at-or(volume-dims, 2, 1))
+  ints.push(number-at-or(volume-dims, 3, 0))
+
+  flex vol-tail-index, 8
+
+  walk case, is-below(vol-tail-index, 12)
+    kinds.push(0)
+    floats.push(float-at-or(volume-floats, vol-tail-index, 0.0))
+    save vol-tail-index, add(vol-tail-index, 1)
+
+  gpu-write-buffer-mixed
+    bind device
+    bind buffer, uniform-buffer
+    bind byte-offset, 0
+    bind kinds
+    bind floats
+    bind ints
+
+# Create all four path-tracer compute pipelines (`reference_path_tracer`,
+# `world_path_tracer`, `pick_probe`, `visibility_id`) and scratch GPU
+# buffers on a live GPU device handle.
+task create-path-tracer-engine-host
+  take device, like number
+  like path-tracer-gpu-engine
+
+  firm visibility, stage-compute()
+
+  # 1. Reference path tracer (`reference_path_tracer` / `cs_path_trace`).
+  firm reference-wgsl, gpu-embedded-wgsl('reference_path_tracer')
+  firm reference-shader, gpu-create-shader(device, 'pt.megakernel_wgsl', reference-wgsl)
+
+  flex reference-entries, like list number
+    make list
+
+  push-bgl-uniform(reference-entries, 0, visibility)
+  push-bgl-storage(reference-entries, 1, visibility, true)
+  push-bgl-storage(reference-entries, 2, visibility, true)
+  push-bgl-storage(reference-entries, 3, visibility, true)
+  push-bgl-storage(reference-entries, 4, visibility, true)
+  push-bgl-storage(reference-entries, 5, visibility, true)
+  push-bgl-storage(reference-entries, 6, visibility, true)
+  push-bgl-storage(reference-entries, 7, visibility, true)
+  push-bgl-storage(reference-entries, 8, visibility, false)
+
+  firm reference-bind-group-layout, gpu-create-bgl(device, 'pt.bgl', reference-entries)
+
+  flex reference-layouts, like list number
+    make list
+
+  reference-layouts.push(reference-bind-group-layout)
+
+  firm reference-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'pt.compute_pipeline'
+      bind layouts, reference-layouts
+      bind shader, reference-shader
+      bind entry-point, 'cs_path_trace'
+
+  # 2. World path tracer (`world_path_tracer` / `cs_world_path_trace`).
+  firm world-wgsl, gpu-embedded-wgsl('world_path_tracer')
+  firm world-shader, gpu-create-shader(device, 'wpt.wgsl', world-wgsl)
+
+  flex world-entries, like list number
+    make list
+
+  push-bgl-uniform(world-entries, 0, visibility)
+  push-bgl-storage(world-entries, 1, visibility, true)
+  push-bgl-storage(world-entries, 2, visibility, true)
+  push-bgl-storage(world-entries, 3, visibility, true)
+  push-bgl-storage(world-entries, 4, visibility, true)
+  push-bgl-storage(world-entries, 5, visibility, true)
+  push-bgl-storage(world-entries, 6, visibility, true)
+  push-bgl-storage(world-entries, 7, visibility, false)
+  push-bgl-texture(world-entries, 8, visibility, 0, 1)
+  push-bgl-texture(world-entries, 9, visibility, 0, 1)
+  push-bgl-texture(world-entries, 10, visibility, 0, 0)
+  push-bgl-texture(world-entries, 11, visibility, 0, 0)
+  push-bgl-texture(world-entries, 12, visibility, 0, 0)
+  push-bgl-sampler(world-entries, 13, visibility, 0)
+  push-bgl-sampler(world-entries, 14, visibility, 0)
+
+  firm world-bind-group-layout, gpu-create-bgl(device, 'wpt.bgl', world-entries)
+
+  flex world-layouts, like list number
+    make list
+
+  world-layouts.push(world-bind-group-layout)
+
+  firm world-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'wpt.pipe'
+      bind layouts, world-layouts
+      bind shader, world-shader
+      bind entry-point, 'cs_world_path_trace'
+
+  # 3. Single-pixel ray pick probe (`pick_probe` / `csPickProbe`).
+  firm pick-wgsl, gpu-embedded-wgsl('pick_probe')
+  firm pick-shader, gpu-create-shader(device, 'pt.pick_probe_wgsl', pick-wgsl)
+
+  flex pick-entries, like list number
+    make list
+
+  push-bgl-uniform(pick-entries, 0, visibility)
+  push-bgl-storage(pick-entries, 1, visibility, true)
+  push-bgl-storage(pick-entries, 2, visibility, true)
+  push-bgl-storage(pick-entries, 3, visibility, true)
+  push-bgl-storage(pick-entries, 4, visibility, true)
+  push-bgl-storage(pick-entries, 5, visibility, true)
+  push-bgl-storage(pick-entries, 6, visibility, false)
+
+  firm pick-bind-group-layout, gpu-create-bgl(device, 'pt.pick_bgl', pick-entries)
+
+  flex pick-layouts, like list number
+    make list
+
+  pick-layouts.push(pick-bind-group-layout)
+
+  firm pick-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'pt.pick_compute_pipeline'
+      bind layouts, pick-layouts
+      bind shader, pick-shader
+      bind entry-point, 'csPickProbe'
+
+  # 4. Object-ID visibility buffer pass (`visibility_id` / `csVisibilityId`).
+  firm visibility-wgsl, gpu-embedded-wgsl('visibility_id')
+  firm visibility-shader, gpu-create-shader(device, 'pt.visibility_id_wgsl', visibility-wgsl)
+
+  flex visibility-entries, like list number
+    make list
+
+  push-bgl-uniform(visibility-entries, 0, visibility)
+  push-bgl-storage(visibility-entries, 1, visibility, true)
+  push-bgl-storage(visibility-entries, 2, visibility, true)
+  push-bgl-storage(visibility-entries, 3, visibility, true)
+  push-bgl-storage(visibility-entries, 4, visibility, true)
+  push-bgl-storage(visibility-entries, 5, visibility, true)
+  push-bgl-storage(visibility-entries, 6, visibility, false)
+
+  firm visibility-bind-group-layout, gpu-create-bgl(device, 'pt.visibility_bgl', visibility-entries)
+
+  flex visibility-layouts, like list number
+    make list
+
+  visibility-layouts.push(visibility-bind-group-layout)
+
+  firm visibility-pipeline
+    gpu-create-compute-pipeline
+      bind device
+      bind label, 'pt.visibility_compute_pipeline'
+      bind layouts, visibility-layouts
+      bind shader, visibility-shader
+      bind entry-point, 'csVisibilityId'
+
+  firm uniform-buffer
+    gpu-create-buffer
+      bind device
+      bind label, 'pt.uniforms'
+      bind byte-size, 240
+      bind usage-bits, buffer-usage-uniform-write
+
+  firm pick-output-buffer
+    gpu-create-buffer
+      bind device
+      bind label, 'pt.pick_output'
+      bind byte-size, 64
+      bind usage-bits, buffer-usage-storage-copy-source
+
+  firm pick-readback-buffer
+    gpu-create-buffer
+      bind device
+      bind label, 'pt.pick_readback'
+      bind byte-size, 64
+      bind usage-bits, buffer-usage-readback
+
+  back
+    make path-tracer-gpu-engine
+      bind reference-shader
+      bind reference-bind-group-layout
+      bind reference-pipeline
+      bind world-shader
+      bind world-bind-group-layout
+      bind world-pipeline
+      bind pick-shader
+      bind pick-bind-group-layout
+      bind pick-pipeline
+      bind visibility-shader
+      bind visibility-bind-group-layout
+      bind visibility-pipeline
+      bind uniform-buffer
+      bind pick-output-buffer
+      bind pick-readback-buffer
+
+# Allocate a `width * height * 16` byte linear RGBA32F accumulation buffer.
+task create-path-tracer-accum-buffer-host
+  take device, like number
+  take width, like number
+  take height, like number
+  like number
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm byte-size, multiply(multiply(safe-width, safe-height), 16)
+
+  back
+    gpu-create-buffer
+      bind device
+      bind label, 'pt.accum_buffer'
+      bind byte-size
+      bind usage-bits, buffer-usage-storage-accum
+
+# Upload packed BVH nodes, primitive references, triangles, analytic
+# primitives, materials, emissive area lights, and volume voxels to GPU
+# storage buffers. Returns 7 buffer handles:
+# `[bvh, refs, tris, analytics, mats, lights, volume]`.
+task upload-path-tracer-scene-buffers-host
+  take device, like number
+  take bvh-nodes-f32, like list float
+  take bvh-nodes-u32, like list number
+  take prim-refs-u32, like list number
+  take tri-f32, like list float
+  take tri-u32, like list number
+  take analytic-f32, like list float
+  take analytic-u32, like list number
+  take mat-f32, like list float
+  take light-f32, like list float
+  take light-u32, like list number
+  take vol-voxels, like list float
+  like list number
+
+  # 1. `GpuBvhNode` (32 bytes = 8 words: 3 f32, 1 u32, 3 f32, 1 u32).
+  firm bvh-pattern, like list number
+    make list
+      0, 0, 0, 1, 0, 0, 0, 1
+
+  firm bvh-count
+    minimum-host-number(divide(bvh-nodes-f32.length, 6), divide(bvh-nodes-u32.length, 2))
+
+  firm bvh-handle
+    create-storage-buffer-mixed-nonempty
+      bind device
+      bind label, 'pt.bvh_nodes'
+      bind element-count, bvh-count
+      bind pattern-kinds, bvh-pattern
+      bind float-values, bvh-nodes-f32
+      bind int-values, bvh-nodes-u32
+
+  # 2. `GpuPrimitiveRef` (16 bytes = 4 u32).
+  firm refs-handle
+    create-storage-buffer-u32-nonempty
+      bind device
+      bind label, 'pt.prim_refs'
+      bind values, prim-refs-u32
+      bind stride-words, 4
+
+  # 3. `GpuTriangle` (96 bytes = 24 words: 21 f32 + 3 u32).
+  firm tri-pattern, like list number
+    make list
+      0, 0, 0, 1, 0, 0, 0, 1
+      0, 0, 0, 0, 0, 0, 0, 0
+      0, 0, 0, 0, 0, 0, 0, 1
+
+  firm tri-count
+    minimum-host-number(divide(tri-f32.length, 21), divide(tri-u32.length, 3))
+
+  firm tris-handle
+    create-storage-buffer-mixed-nonempty
+      bind device
+      bind label, 'pt.triangles'
+      bind element-count, tri-count
+      bind pattern-kinds, tri-pattern
+      bind float-values, tri-f32
+      bind int-values, tri-u32
+
+  # 4. `GpuAnalyticPrim` (48 bytes = 12 words: 9 f32 + 3 u32).
+  firm analytic-pattern, like list number
+    make list
+      0, 0, 0, 0, 0, 0, 0, 0
+      1, 1, 1, 0
+
+  firm analytic-count
+    minimum-host-number(divide(analytic-f32.length, 9), divide(analytic-u32.length, 3))
+
+  firm analytics-handle
+    create-storage-buffer-mixed-nonempty
+      bind device
+      bind label, 'pt.analytic_prims'
+      bind element-count, analytic-count
+      bind pattern-kinds, analytic-pattern
+      bind float-values, analytic-f32
+      bind int-values, analytic-u32
+
+  # 5. `GpuMaterial` (80 bytes = 20 f32).
+  firm mats-handle
+    create-storage-buffer-f32-nonempty
+      bind device
+      bind label, 'pt.materials'
+      bind values, mat-f32
+      bind stride-words, 20
+
+  # 6. `GpuEmissiveLight` (64 bytes = 16 words: 14 f32 + 2 u32).
+  firm light-pattern, like list number
+    make list
+      0, 0, 0, 1, 0, 0, 0, 0
+      0, 0, 0, 1, 0, 0, 0, 0
+
+  firm light-count
+    minimum-host-number(divide(light-f32.length, 14), divide(light-u32.length, 2))
+
+  firm lights-handle
+    create-storage-buffer-mixed-nonempty
+      bind device
+      bind label, 'pt.emissive_lights'
+      bind element-count, light-count
+      bind pattern-kinds, light-pattern
+      bind float-values, light-f32
+      bind int-values, light-u32
+
+  # 7. `VolumeGridData::voxels` (16 bytes = 4 f32 per voxel).
+  firm volume-handle
+    create-storage-buffer-f32-nonempty
+      bind device
+      bind label, 'pt.volume_voxels'
+      bind values, vol-voxels
+      bind stride-words, 4
+
+  flex handles, like list number
+    make list
+
+  handles.push(bvh-handle)
+  handles.push(refs-handle)
+  handles.push(tris-handle)
+  handles.push(analytics-handle)
+  handles.push(mats-handle)
+  handles.push(lights-handle)
+  handles.push(volume-handle)
+
+  back handles
+
+# Pack the 240-byte `PathTracerUniforms` via `gpu-write-buffer-mixed` and
+# dispatch progressive path-tracing batches (up to 4 spp per submit) via
+# `gpu-run-compute-pass` + `gpu-submit-encoder`. Returns elapsed GPU time in ms.
+task dispatch-path-tracer-pass-host
+  take device, like number
+  take engine, like path-tracer-gpu-engine
+  take scene-buffers, like list number
+  take accum-buffer, like number
+  take camera-floats, like list float
+  take environment-floats, like list float
+  take volume-floats, like list float
+  take volume-dims, like list number
+  take width, like number
+  take height, like number
+  take samples, like number
+  take max-bounces, like number
+  take light-count, like number
+  take environment-flags, like number
+  take region-min-x, like number
+  take region-min-y, like number
+  take region-max-x, like number
+  take region-max-y, like number
+  take reset-region, like boolean
+  like float
+
+  case is-below(scene-buffers.length, 7)
+    back 0.0
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm rx0, minimum-host-number(maximum-host-number(region-min-x, 0), safe-width)
+  firm ry0, minimum-host-number(maximum-host-number(region-min-y, 0), safe-height)
+  firm rx1, maximum-host-number(minimum-host-number(region-max-x, safe-width), rx0)
+  firm ry1, maximum-host-number(minimum-host-number(region-max-y, safe-height), ry0)
+  firm dispatch-width, subtract(rx1, rx0)
+  firm dispatch-height, subtract(ry1, ry0)
+
+  case or(is-maximum(dispatch-width, 0), is-maximum(dispatch-height, 0))
+    back 0.0
+
+  flex bind-entries, like list number
+    make list
+
+  push-bg-buffer(bind-entries, 0, engine.uniform-buffer)
+  push-bg-buffer(bind-entries, 1, scene-buffers.get(0))
+  push-bg-buffer(bind-entries, 2, scene-buffers.get(1))
+  push-bg-buffer(bind-entries, 3, scene-buffers.get(2))
+  push-bg-buffer(bind-entries, 4, scene-buffers.get(3))
+  push-bg-buffer(bind-entries, 5, scene-buffers.get(4))
+  push-bg-buffer(bind-entries, 6, scene-buffers.get(5))
+  push-bg-buffer(bind-entries, 7, scene-buffers.get(6))
+  push-bg-buffer(bind-entries, 8, accum-buffer)
+
+  firm bind-group
+    gpu-create-bind-group
+      bind device
+      bind label, 'pt.bind_group'
+      bind layout, engine.reference-bind-group-layout
+      bind entries, bind-entries
+
+  firm groups-x, ceil-divide-eight(dispatch-width)
+  firm groups-y, ceil-divide-eight(dispatch-height)
+  firm total-samples, maximum-host-number(samples, 1)
+  firm batch-count, divide(add(total-samples, 3), 4)
+  firm start-ms, host-now-milliseconds()
+  flex batch-index, 0
+
+  walk case, is-below(batch-index, batch-count)
+    firm done-samples, multiply(batch-index, 4)
+    firm remaining, subtract(total-samples, done-samples)
+    firm spp-now, minimum-host-number(remaining, 4)
+
+    flex reset-flag, 0
+
+    case and(reset-region, is-same(batch-index, 0))
+      save reset-flag, 1
+
+    write-path-tracer-uniforms
+      bind device
+      bind uniform-buffer, engine.uniform-buffer
+      bind camera-floats
+      bind environment-floats
+      bind volume-floats
+      bind volume-dims
+      bind width, safe-width
+      bind height, safe-height
+      bind sample-offset, done-samples
+      bind samples-this-dispatch, spp-now
+      bind region-min-x, rx0
+      bind region-min-y, ry0
+      bind region-max-x, rx1
+      bind region-max-y, ry1
+      bind light-count
+      bind max-bounces
+      bind environment-flags
+      bind reset-accum, reset-flag
+
+    firm encoder, gpu-begin-encoder(device, 'pt.dispatch_encoder')
+
+    flex compute-ops, like list number
+      make list
+
+    push-compute-pipeline(compute-ops, engine.reference-pipeline)
+    push-compute-bind-group(compute-ops, 0, bind-group)
+    push-compute-dispatch(compute-ops, groups-x, groups-y, 1)
+
+    gpu-run-compute-pass(encoder, 'pt.compute_pass', compute-ops)
+    gpu-submit-encoder(device, encoder, true)
+
+    save batch-index, add(batch-index, 1)
+
+  gpu-destroy-handle(3, bind-group)
+  firm end-ms, host-now-milliseconds()
+  back subtract(end-ms, start-ms)
+
+# Read back the linear RGBA32F accumulation buffer and normalize RGB by
+# accumulated sample count `alpha` when `alpha > 0.0`.
+task readback-path-tracer-accum-host
+  take device, like number
+  take accum-buffer, like number
+  take width, like number
+  take height, like number
+  like list float
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm pixel-count, multiply(safe-width, safe-height)
+  firm float-count, multiply(pixel-count, 4)
+  firm raw, gpu-readback-buffer-f32(device, accum-buffer, float-count)
+
+  flex normalized, like list float
+    make list
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+    firm red, float-at-or(raw, offset, 0.0)
+    firm green, float-at-or(raw, add(offset, 1), 0.0)
+    firm blue, float-at-or(raw, add(offset, 2), 0.0)
+    firm weight, float-at-or(raw, add(offset, 3), 0.0)
+
+    flex scale, 1.0
+
+    case is-above(weight, 0.0)
+      save scale, divide(1.0, weight)
+
+    normalized.push(multiply(red, scale))
+    normalized.push(multiply(green, scale))
+    normalized.push(multiply(blue, scale))
+    normalized.push(1.0)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back normalized
+
+# Dispatch the single-pixel GPU `pick_probe` compute shader and return the
+# 16 raw f32 probe scalars `[wx, wy, wz, dist, nx, ny, nz, prim, mat,
+# rough, metal, direct, keyx, keyy, keyz, sky]`.
+task dispatch-pick-probe-host
+  take device, like number
+  take engine, like path-tracer-gpu-engine
+  take scene-buffers, like list number
+  take camera-floats, like list float
+  take environment-floats, like list float
+  take width, like number
+  take height, like number
+  take pixel-x, like number
+  take pixel-y, like number
+  take light-count, like number
+  take environment-flags, like number
+  like list float
+
+  flex empty-probe, like list float
+    make list
+
+  case is-below(scene-buffers.length, 5)
+    back empty-probe
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm clamped-x, minimum-host-number(maximum-host-number(pixel-x, 0), subtract(safe-width, 1))
+  firm clamped-y, minimum-host-number(maximum-host-number(pixel-y, 0), subtract(safe-height, 1))
+
+  flex zero-volume-floats, like list float
+    make list
+
+  flex zero-volume-dims, like list number
+    make list
+
+  zero-volume-dims.push(1)
+  zero-volume-dims.push(1)
+  zero-volume-dims.push(1)
+  zero-volume-dims.push(0)
+
+  write-path-tracer-uniforms
+    bind device
+    bind uniform-buffer, engine.uniform-buffer
+    bind camera-floats
+    bind environment-floats
+    bind volume-floats, zero-volume-floats
+    bind volume-dims, zero-volume-dims
+    bind width, safe-width
+    bind height, safe-height
+    bind sample-offset, 0
+    bind samples-this-dispatch, 1
+    bind region-min-x, clamped-x
+    bind region-min-y, clamped-y
+    bind region-max-x, add(clamped-x, 1)
+    bind region-max-y, add(clamped-y, 1)
+    bind light-count
+    bind max-bounces, 1
+    bind environment-flags
+    bind reset-accum, 0
+
+  flex bind-entries, like list number
+    make list
+
+  push-bg-buffer(bind-entries, 0, engine.uniform-buffer)
+  push-bg-buffer(bind-entries, 1, scene-buffers.get(0))
+  push-bg-buffer(bind-entries, 2, scene-buffers.get(1))
+  push-bg-buffer(bind-entries, 3, scene-buffers.get(2))
+  push-bg-buffer(bind-entries, 4, scene-buffers.get(3))
+  push-bg-buffer(bind-entries, 5, scene-buffers.get(4))
+  push-bg-buffer(bind-entries, 6, engine.pick-output-buffer)
+
+  firm bind-group
+    gpu-create-bind-group
+      bind device
+      bind label, 'pt.pick_bg'
+      bind layout, engine.pick-bind-group-layout
+      bind entries, bind-entries
+
+  firm encoder, gpu-begin-encoder(device, 'pt.pick_encoder')
+
+  flex compute-ops, like list number
+    make list
+
+  push-compute-pipeline(compute-ops, engine.pick-pipeline)
+  push-compute-bind-group(compute-ops, 0, bind-group)
+  push-compute-dispatch(compute-ops, 1, 1, 1)
+
+  gpu-run-compute-pass(encoder, 'pt.pick_pass', compute-ops)
+  gpu-copy-buffer(encoder, engine.pick-output-buffer, 0, engine.pick-readback-buffer, 0, 64)
+  gpu-submit-encoder(device, encoder, true)
+
+  firm raw, gpu-readback-buffer-f32(device, engine.pick-output-buffer, 16)
+  gpu-destroy-handle(3, bind-group)
+
+  back raw
+
+# Dispatch the GPU `visibility_id` compute shader and return decoded
+# per-pixel integer object IDs (`0` = background/sky).
+task dispatch-visibility-id-host
+  take device, like number
+  take engine, like path-tracer-gpu-engine
+  take scene-buffers, like list number
+  take camera-floats, like list float
+  take environment-floats, like list float
+  take width, like number
+  take height, like number
+  take light-count, like number
+  take environment-flags, like number
+  like list number
+
+  flex ids, like list number
+    make list
+
+  case is-below(scene-buffers.length, 5)
+    back ids
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm pixel-count, multiply(safe-width, safe-height)
+  firm byte-size, multiply(pixel-count, 4)
+
+  flex zero-volume-floats, like list float
+    make list
+
+  flex zero-volume-dims, like list number
+    make list
+
+  zero-volume-dims.push(1)
+  zero-volume-dims.push(1)
+  zero-volume-dims.push(1)
+  zero-volume-dims.push(0)
+
+  write-path-tracer-uniforms
+    bind device
+    bind uniform-buffer, engine.uniform-buffer
+    bind camera-floats
+    bind environment-floats
+    bind volume-floats, zero-volume-floats
+    bind volume-dims, zero-volume-dims
+    bind width, safe-width
+    bind height, safe-height
+    bind sample-offset, 0
+    bind samples-this-dispatch, 1
+    bind region-min-x, 0
+    bind region-min-y, 0
+    bind region-max-x, safe-width
+    bind region-max-y, safe-height
+    bind light-count
+    bind max-bounces, 1
+    bind environment-flags
+    bind reset-accum, 0
+
+  firm output-buffer
+    gpu-create-buffer
+      bind device
+      bind label, 'pt.visibility_ids_output'
+      bind byte-size
+      bind usage-bits, buffer-usage-storage-copy-source
+
+  flex bind-entries, like list number
+    make list
+
+  push-bg-buffer(bind-entries, 0, engine.uniform-buffer)
+  push-bg-buffer(bind-entries, 1, scene-buffers.get(0))
+  push-bg-buffer(bind-entries, 2, scene-buffers.get(1))
+  push-bg-buffer(bind-entries, 3, scene-buffers.get(2))
+  push-bg-buffer(bind-entries, 4, scene-buffers.get(3))
+  push-bg-buffer(bind-entries, 5, scene-buffers.get(4))
+  push-bg-buffer(bind-entries, 6, output-buffer)
+
+  firm bind-group
+    gpu-create-bind-group
+      bind device
+      bind label, 'pt.visibility_bg'
+      bind layout, engine.visibility-bind-group-layout
+      bind entries, bind-entries
+
+  firm encoder, gpu-begin-encoder(device, 'pt.visibility_encoder')
+
+  flex compute-ops, like list number
+    make list
+
+  push-compute-pipeline(compute-ops, engine.visibility-pipeline)
+  push-compute-bind-group(compute-ops, 0, bind-group)
+  push-compute-dispatch(compute-ops, ceil-divide-eight(safe-width), ceil-divide-eight(safe-height), 1)
+
+  gpu-run-compute-pass(encoder, 'pt.visibility_pass', compute-ops)
+  gpu-submit-encoder(device, encoder, true)
+
+  firm raw-floats, gpu-readback-buffer-f32(device, output-buffer, pixel-count)
+  gpu-destroy-handle(3, bind-group)
+  gpu-destroy-handle(0, output-buffer)
+
+  # Subnormal f32 bit patterns for u32 IDs in `0..8388607` equal `id * 2^-149`.
+  # Rescaling by `2^75 * 2^74` in IEEE-754 f64 recovers the exact integer ID.
+  firm scale-a, 37778931862957161709568.0
+  firm scale-b, 18889465931478580854784.0
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm raw-val, float-at-or(raw-floats, pixel-index, 0.0)
+    flex decoded, 0
+
+    case and(is-finite(raw-val), is-above(raw-val, 0.0))
+      firm scaled, multiply(multiply(raw-val, scale-a), scale-b)
+      case is-below(scaled, 8388608.0)
+        save decoded, to-number(round-down(add(scaled, 0.5)))
+
+    ids.push(decoded)
+    save pixel-index, add(pixel-index, 1)
+
+  back ids
+
+# Denoise a linear RGBA radiance buffer with OIDN 2.x (falling back to the
+# pure-Fate 5x5 star-preserving bilateral filter when OIDN is unavailable),
+# write Radiance `.hdr` RGB32F, tone-map with AgX/ACEScg + sRGB OETF, and
+# write RGBA8 `.png`.
+task save-hdr-and-tonemapped-png-host
+  # roam-reason: invokes host OIDN denoiser and filesystem HDR/PNG writers over finite pixel loops
+  mark roam
+  take hdr-path, like text
+  take png-path, like text
+  take width, like number
+  take height, like number
+  take radiance-rgba, like list float
+  take exposure, like float
+  take denoise-enabled, like boolean
+  like boolean
+
+  firm safe-width, maximum-host-number(width, 0)
+  firm safe-height, maximum-host-number(height, 0)
+  firm pixel-count, multiply(safe-width, safe-height)
+  firm expected-rgb, multiply(pixel-count, 3)
+
+  case or(is-maximum(pixel-count, 0), is-below(radiance-rgba.length, multiply(pixel-count, 4)))
+    back false
+
+  firm packed, pack-rgba-for-oidn(radiance-rgba, safe-width, safe-height)
+  firm packed-rgb-count, packed.rgb-floats.length
+
+  flex clean-rgb, like list float
+    make list
+
+  flex channel-index, 0
+
+  walk case, is-below(channel-index, packed-rgb-count)
+    firm sample, packed.rgb-floats.get(channel-index)
+
+    fork
+      case and(is-finite(sample), is-above(sample, 0.0))
+        clean-rgb.push(sample)
+      miss
+        clean-rgb.push(0.0)
+
+    save channel-index, add(channel-index, 1)
+
+  flex final-rgb, clean-rgb
+
+  case denoise-enabled
+    firm env-override, host-env-var('CLUESURF_OIDN_LIB')
+    firm oidn-out
+      denoise-rgb-oidn-host
+        bind env-override
+        bind linear-rgb, clean-rgb
+        bind width, safe-width
+        bind height, safe-height
+        bind hdr, true
+
+    fork
+      case is-minimum(oidn-out.length, expected-rgb)
+        save final-rgb, oidn-out
+      miss
+        save final-rgb, denoise-hdr-buffer(clean-rgb, safe-width, safe-height)
+
+  flex hdr-saved, true
+
+  case is-above(hdr-path.length, 0)
+    save hdr-saved, asset-save-hdr-rgb32f(hdr-path, safe-width, safe-height, final-rgb)
+
+  firm final-rgba, unpack-oidn-rgb-with-alpha(final-rgb, packed.alpha-floats)
+
+  firm metrics
+    tonemap-and-measure-hdr-buffer
+      bind linear-rgba, final-rgba
+      bind width, safe-width
+      bind height, safe-height
+      bind exposure
+
+  flex png-saved, true
+
+  case is-above(png-path.length, 0)
+    save png-saved, asset-save-png-rgba8(png-path, safe-width, safe-height, metrics.rgba8-bytes)
+
+  back and(hdr-saved, png-saved)
+
+# Release all GPU shaders, bind group layouts, pipelines, and scratch
+# buffers owned by a `path-tracer-gpu-engine`.
+task destroy-path-tracer-engine-host
+  take engine, like path-tracer-gpu-engine
+
+  gpu-destroy-handle(7, engine.reference-pipeline)
+  gpu-destroy-handle(6, engine.reference-bind-group-layout)
+  gpu-destroy-handle(5, engine.reference-shader)
+  gpu-destroy-handle(7, engine.world-pipeline)
+  gpu-destroy-handle(6, engine.world-bind-group-layout)
+  gpu-destroy-handle(5, engine.world-shader)
+  gpu-destroy-handle(7, engine.pick-pipeline)
+  gpu-destroy-handle(6, engine.pick-bind-group-layout)
+  gpu-destroy-handle(5, engine.pick-shader)
+  gpu-destroy-handle(7, engine.visibility-pipeline)
+  gpu-destroy-handle(6, engine.visibility-bind-group-layout)
+  gpu-destroy-handle(5, engine.visibility-shader)
+  gpu-destroy-handle(0, engine.uniform-buffer)
+  gpu-destroy-handle(0, engine.pick-output-buffer)
+  gpu-destroy-handle(0, engine.pick-readback-buffer)
+
+# GPU buffer handles and primitive counts produced by uploading a
+# `packed-physical-scene`, replacing `GpuSceneBuffers` in
+# `path_tracer.rs:230-289`.
+form uploaded-physical-scene-buffers
+  link handles, like list number
+  link bvh-node-count, like number
+  link light-count, like number
+  link triangle-count, like number
+  link analytic-primitive-count, like number
+
+# Build the SAH BVH for a `packed-physical-scene` and upload all 7 GPU
+# storage buffers (`bvh, refs, tris, analytics, mats, lights, volume`)
+# via `bvh-host` and `gpu-leaf`.
+task upload-packed-physical-scene-host
+  take device, like number
+  take scene, like packed-physical-scene
+  like uploaded-physical-scene-buffers
+
+  firm bvh
+    build-bvh-buffers-host
+      bind triangles-f32, scene.triangles-f32
+      bind triangles-u32, scene.triangles-u32
+      bind analytic-f32, scene.analytic-f32
+      bind analytic-u32, scene.analytic-u32
+
+  firm handles
+    upload-path-tracer-scene-buffers-host
+      bind device
+      bind bvh-nodes-f32, bvh.nodes-f32
+      bind bvh-nodes-u32, bvh.nodes-u32
+      bind prim-refs-u32, bvh.prim-refs-u32
+      bind tri-f32, scene.triangles-f32
+      bind tri-u32, scene.triangles-u32
+      bind analytic-f32, scene.analytic-f32
+      bind analytic-u32, scene.analytic-u32
+      bind mat-f32, scene.materials-f32
+      bind light-f32, scene.lights-f32
+      bind light-u32, scene.lights-u32
+      bind vol-voxels, scene.volume-voxels
+
+  back
+    make uploaded-physical-scene-buffers
+      bind handles
+      bind bvh-node-count, bvh.node-count
+      bind light-count, scene.light-count
+      bind triangle-count, scene.triangle-count
+      bind analytic-primitive-count, scene.analytic-count
+
+# Release all 7 GPU storage buffers owned by an
+# `uploaded-physical-scene-buffers` value.
+task destroy-uploaded-scene-buffers-host
+  take uploaded, like uploaded-physical-scene-buffers
+
+  flex index, 0
+
+  walk case, is-below(index, uploaded.handles.length)
+    gpu-destroy-handle(0, uploaded.handles.get(index))
+    save index, add(index, 1)
+
+# Per-scene path-tracing render metrics matching `RenderMetrics` in
+# `path_tracer.rs:302-318`.
+form render-metrics-report
+  link scene-name, like text
+  link mode, like text
+  link width, like number
+  link height, like number
+  link samples, like number
+  link gpu-time-milliseconds, like float
+  link mean-luminance, like float
+  link maximum-luminance, like float
+  link minimum-luminance, like float
+  link maximum-absolute-error-from-one, like float
+  link nan-or-infinite-pixels, like number
+  link energy-conservation-passed, like boolean
+  link bvh-node-count, like number
+  link triangle-count, like number
+  link analytic-primitive-count, like number
+
+# Aggregated reference laboratory report matching `LabSummaryReport`
+# in `path_tracer.rs:954-964`.
+form lab-summary-report
+  link width, like number
+  link height, like number
+  link samples, like number
+  link spectral, like boolean
+  link bvh-verification-matched, like number
+  link bvh-verification-mismatched, like number
+  link white-furnace-energy-passed, like boolean
+  link scenes, like list render-metrics-report
+
+form packed-scene-uniforms, mark private
+  link camera-floats, like list float
+  link environment-floats, like list float
+  link volume-floats, like list float
+  link volume-dimensions, like list number
+
+lace quote-path-tracer-json
+  mark braces, 2
+  take value, like text
+
+  '"{{value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')}}"'
+
+lace render-metrics-json-template
+  mark braces, 2
+  take metrics, like render-metrics-report
+
+  '{\n'
+  '  "scene_name": '
+  lace quote-path-tracer-json(metrics.scene-name)
+  ',\n'
+  '  "mode": '
+  lace quote-path-tracer-json(metrics.mode)
+  ',\n'
+  '  "width": {{metrics.width}},\n'
+  '  "height": {{metrics.height}},\n'
+  '  "samples": {{metrics.samples}},\n'
+  '  "gpu_time_ms": {{metrics.gpu-time-milliseconds}},\n'
+  '  "mean_luminance": {{metrics.mean-luminance}},\n'
+  '  "max_luminance": {{metrics.maximum-luminance}},\n'
+  '  "min_luminance": {{metrics.minimum-luminance}},\n'
+  '  "max_abs_error_from_one": {{metrics.maximum-absolute-error-from-one}},\n'
+  '  "nan_or_inf_pixels": {{metrics.nan-or-infinite-pixels}},\n'
+  '  "energy_conservation_passed": '
+  fork
+    case metrics.energy-conservation-passed
+      'true'
+    miss
+      'false'
+  ',\n'
+  '  "bvh_nodes": {{metrics.bvh-node-count}},\n'
+  '  "triangles": {{metrics.triangle-count}},\n'
+  '  "analytic_prims": {{metrics.analytic-primitive-count}}\n'
+  '}'
+
+lace lab-summary-report-json-template
+  mark braces, 2
+  take report, like lab-summary-report
+
+  '{\n'
+  '  "width": {{report.width}},\n'
+  '  "height": {{report.height}},\n'
+  '  "samples": {{report.samples}},\n'
+  '  "spectral": '
+  fork
+    case report.spectral
+      'true'
+    miss
+      'false'
+  ',\n'
+  '  "bvh_cpu_verification_matched": {{report.bvh-verification-matched}},\n'
+  '  "bvh_cpu_verification_mismatched": {{report.bvh-verification-mismatched}},\n'
+  '  "white_furnace_energy_passed": '
+  fork
+    case report.white-furnace-energy-passed
+      'true'
+    miss
+      'false'
+  ',\n'
+  '  "scenes": [\n'
+  walk report.scenes
+    take scene-metrics
+
+    join ',\n'
+
+    lace render-metrics-json-template(scene-metrics)
+  '\n  ]\n}\n'
+
+task join-host-path, mark private
+  take directory-path, like text
+  take file-name, like text
+  like text
+
+  case is-same(directory-path.length, 0)
+    back file-name
+
+  case ends-with(directory-path, '/')
+    back '{directory-path}{file-name}'
+
+  back '{directory-path}/{file-name}'
+
+task parent-directory-of, mark private
+  take file-path, like text
+  like text
+
+  firm last-slash, last-index-of(file-path, '/')
+
+  case is-above(last-slash, 0)
+    back rune-slice(file-path, 0, last-slash)
+
+  back ''
+
+task replace-file-extension, mark private
+  take file-path, like text
+  take new-extension, like text
+  like text
+
+  firm last-slash, last-index-of(file-path, '/')
+  firm last-dot, last-index-of(file-path, '.')
+
+  case and(is-above(last-dot, 0), is-above(last-dot, last-slash))
+    firm stem, rune-slice(file-path, 0, last-dot)
+    back '{stem}.{new-extension}'
+
+  back '{file-path}.{new-extension}'
+
+task pack-physical-scene-uniforms, mark private
+  take scene, like packed-physical-scene
+  take width, like number
+  take height, like number
+  like packed-scene-uniforms
+
+  firm basis
+    compute-physical-camera-basis
+      bind origin-x, scene.camera-origin-x
+      bind origin-y, scene.camera-origin-y
+      bind origin-z, scene.camera-origin-z
+      bind target-x, scene.camera-target-x
+      bind target-y, scene.camera-target-y
+      bind target-z, scene.camera-target-z
+      bind up-x, scene.camera-up-x
+      bind up-y, scene.camera-up-y
+      bind up-z, scene.camera-up-z
+      bind fov-degrees, scene.camera-fov-degrees
+      bind width
+      bind height
+
+  flex camera-floats, like list float
+    make list
+  camera-floats.push(basis.origin-x)
+  camera-floats.push(basis.origin-y)
+  camera-floats.push(basis.origin-z)
+  camera-floats.push(basis.tan-half-fov)
+  camera-floats.push(basis.forward-x)
+  camera-floats.push(basis.forward-y)
+  camera-floats.push(basis.forward-z)
+  camera-floats.push(basis.aspect)
+  camera-floats.push(basis.right-x)
+  camera-floats.push(basis.right-y)
+  camera-floats.push(basis.right-z)
+  camera-floats.push(scene.camera-aperture)
+  camera-floats.push(basis.up-x)
+  camera-floats.push(basis.up-y)
+  camera-floats.push(basis.up-z)
+  camera-floats.push(scene.camera-focus-distance)
+
+  firm sun-length-sq
+    add
+      add(multiply(scene.sun-dir-x, scene.sun-dir-x), multiply(scene.sun-dir-y, scene.sun-dir-y))
+      multiply(scene.sun-dir-z, scene.sun-dir-z)
+  firm sun-length, square-root(sun-length-sq)
+  flex normalized-sun-x, 0.0
+  flex normalized-sun-y, 0.0
+  flex normalized-sun-z, 0.0
+
+  case is-above(sun-length, 0.000001)
+    firm inverse-sun, divide(1.0, sun-length)
+    save normalized-sun-x, multiply(scene.sun-dir-x, inverse-sun)
+    save normalized-sun-y, multiply(scene.sun-dir-y, inverse-sun)
+    save normalized-sun-z, multiply(scene.sun-dir-z, inverse-sun)
+
+  firm sun-sum, add(add(scene.sun-color-r, scene.sun-color-g), scene.sun-color-b)
+  flex sun-enabled, 0.0
+
+  case and(not(scene.is-uniform-furnace), is-above(sun-sum, 0.0001))
+    save sun-enabled, 1.0
+
+  firm sun-radius-cosine
+    cosine(multiply(scene.sun-angular-radius-deg, divide(pi(), 180.0)))
+  flex firefly-clamp, 24.0
+
+  case scene.is-uniform-furnace
+    save firefly-clamp, 0.0
+
+  flex environment-floats, like list float
+    make list
+  environment-floats.push(scene.sky-r)
+  environment-floats.push(scene.sky-g)
+  environment-floats.push(scene.sky-b)
+  environment-floats.push(sun-radius-cosine)
+  environment-floats.push(scene.ground-r)
+  environment-floats.push(scene.ground-g)
+  environment-floats.push(scene.ground-b)
+  environment-floats.push(firefly-clamp)
+  environment-floats.push(normalized-sun-x)
+  environment-floats.push(normalized-sun-y)
+  environment-floats.push(normalized-sun-z)
+  environment-floats.push(sun-enabled)
+  environment-floats.push(scene.sun-color-r)
+  environment-floats.push(scene.sun-color-g)
+  environment-floats.push(scene.sun-color-b)
+  environment-floats.push(scene.exposure)
+
+  flex volume-floats, like list float
+    make list
+  flex volume-dimensions, like list number
+    make list
+
+  fork
+    case scene.has-volume
+      volume-floats.push(scene.volume-bounds-min-x)
+      volume-floats.push(scene.volume-bounds-min-y)
+      volume-floats.push(scene.volume-bounds-min-z)
+      volume-floats.push(scene.volume-majorant)
+      volume-floats.push(scene.volume-bounds-max-x)
+      volume-floats.push(scene.volume-bounds-max-y)
+      volume-floats.push(scene.volume-bounds-max-z)
+      volume-floats.push(scene.volume-phase-g)
+      volume-floats.push(scene.volume-albedo-r)
+      volume-floats.push(scene.volume-albedo-g)
+      volume-floats.push(scene.volume-albedo-b)
+      volume-floats.push(scene.volume-emission-scale)
+      volume-dimensions.push(scene.volume-dim-x)
+      volume-dimensions.push(scene.volume-dim-y)
+      volume-dimensions.push(scene.volume-dim-z)
+      volume-dimensions.push(1)
+    miss
+      flex zero-index, 0
+
+      walk case, is-below(zero-index, 12)
+        volume-floats.push(0.0)
+        save zero-index, add(zero-index, 1)
+
+      volume-dimensions.push(1)
+      volume-dimensions.push(1)
+      volume-dimensions.push(1)
+      volume-dimensions.push(0)
+
+  back
+    make packed-scene-uniforms
+      bind camera-floats
+      bind environment-floats
+      bind volume-floats
+      bind volume-dimensions
+
+# Save linear RGBA radiance as Radiance `.hdr` + AgX/ACEScg tonemapped
+# `.png` (with optional OIDN/bilateral denoising) and return the
+# complete `render-metrics-report` matching `path_tracer.rs:415-450`.
+task save-hdr-png-and-measure-host
+  # roam-reason: creates parent directories, optionally invokes OIDN, and writes HDR/PNG artifacts
+  mark roam
+  take hdr-path, like text
+  take png-path, like text
+  take width, like number
+  take height, like number
+  take radiance-rgba, like list float
+  take exposure, like float
+  take denoise-enabled, like boolean
+  take scene-name, like text
+  take mode, like text
+  take samples, like number
+  take gpu-time-milliseconds, like float
+  take bvh-node-count, like number
+  take triangle-count, like number
+  take analytic-primitive-count, like number
+  like render-metrics-report
+
+  firm hdr-parent, parent-directory-of(hdr-path)
+  case is-above(hdr-parent.length, 0)
+    host-mkdir-all(hdr-parent)
+
+  firm png-parent, parent-directory-of(png-path)
+  case is-above(png-parent.length, 0)
+    host-mkdir-all(png-parent)
+
+  firm safe-width, maximum-host-number(width, 0)
+  firm safe-height, maximum-host-number(height, 0)
+  firm pixel-count, multiply(safe-width, safe-height)
+  firm expected-rgb, multiply(pixel-count, 3)
+
+  firm packed, pack-rgba-for-oidn(radiance-rgba, safe-width, safe-height)
+  firm packed-rgb-count, packed.rgb-floats.length
+  flex clean-rgb, like list float
+    make list
+  flex channel-index, 0
+
+  walk case, is-below(channel-index, packed-rgb-count)
+    firm sample, packed.rgb-floats.get(channel-index)
+
+    fork
+      case and(is-finite(sample), is-above(sample, 0.0))
+        clean-rgb.push(sample)
+      miss
+        clean-rgb.push(0.0)
+
+    save channel-index, add(channel-index, 1)
+
+  flex final-rgb, clean-rgb
+
+  case denoise-enabled
+    firm env-override, host-env-var('CLUESURF_OIDN_LIB')
+    firm oidn-out
+      denoise-rgb-oidn-host
+        bind env-override
+        bind linear-rgb, clean-rgb
+        bind width, safe-width
+        bind height, safe-height
+        bind hdr, true
+
+    fork
+      case is-minimum(oidn-out.length, expected-rgb)
+        save final-rgb, oidn-out
+      miss
+        save final-rgb, denoise-hdr-buffer(clean-rgb, safe-width, safe-height)
+
+  case is-above(hdr-path.length, 0)
+    asset-save-hdr-rgb32f(hdr-path, safe-width, safe-height, final-rgb)
+
+  flex measured-rgba, radiance-rgba
+
+  case denoise-enabled
+    save measured-rgba, unpack-oidn-rgb-with-alpha(final-rgb, packed.alpha-floats)
+
+  firm metrics
+    tonemap-and-measure-hdr-buffer
+      bind linear-rgba, measured-rgba
+      bind width, safe-width
+      bind height, safe-height
+      bind exposure
+
+  case is-above(png-path.length, 0)
+    asset-save-png-rgba8(png-path, safe-width, safe-height, metrics.rgba8-bytes)
+
+  back
+    make render-metrics-report
+      bind scene-name
+      bind mode
+      bind width, safe-width
+      bind height, safe-height
+      bind samples
+      bind gpu-time-milliseconds
+      bind mean-luminance, metrics.mean-luminance
+      bind maximum-luminance, metrics.max-luminance
+      bind minimum-luminance, metrics.min-luminance
+      bind maximum-absolute-error-from-one, metrics.max-abs-error-from-one
+      bind nan-or-infinite-pixels, metrics.nan-or-inf-pixels
+      bind energy-conservation-passed, metrics.energy-conservation-passed
+      bind bvh-node-count
+      bind triangle-count
+      bind analytic-primitive-count
+
+# Run the automated 20-scene Visual Laboratory calibration suite with
+# optional scene filter and spectral transport flag, replacing
+# `path_tracer.rs::run_reference_lab`. Returns `''` on success or a
+# non-empty error message.
+task run-reference-lab-filtered-host
+  # roam-reason: executes GPU reference path tracing across lab scenes and writes PNG/HDR/JSON artifacts
+  mark roam
+  take device, like number
+  take output-directory, like text
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  take max-bounces, like number
+  take scene-filter, like list text
+  take spectral, like boolean
+  like text
+
+  host-mkdir-all(output-directory)
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm safe-samples, maximum-host-number(samples-per-pixel, 1)
+  firm engine, create-path-tracer-engine-host(device)
+  firm accum-buffer, create-path-tracer-accum-buffer-host(device, safe-width, safe-height)
+
+  flex selected-names, scene-filter
+
+  case is-same(selected-names.length, 0)
+    save selected-names, list-reference-lab-scenes-host()
+
+  firm bvh-oracle, verify-bvh-oracle-host(64)
+
+  flex results, like list render-metrics-report
+    make list
+  flex white-furnace-passed, false
+  flex mode-label, 'reference'
+
+  case spectral
+    save mode-label, 'reference-spectral'
+
+  flex scene-index, 0
+
+  walk case, is-below(scene-index, selected-names.length)
+    firm slug, selected-names.get(scene-index)
+    firm scene, build-packed-lab-scene-host(slug)
+
+    case is-above(scene.error-message.length, 0)
+      gpu-destroy-handle(0, accum-buffer)
+      destroy-path-tracer-engine-host(engine)
+      back scene.error-message
+
+    flex effective-bounces, recommended-lab-bounces-host(scene.scene-name)
+
+    case is-above(max-bounces, 0)
+      save effective-bounces, max-bounces
+
+    firm uploaded, upload-packed-physical-scene-host(device, scene)
+    firm packed-uniforms, pack-physical-scene-uniforms(scene, safe-width, safe-height)
+
+    flex environment-flags, 0
+    case scene.is-uniform-furnace
+      save environment-flags, add(environment-flags, 1)
+    case spectral
+      save environment-flags, add(environment-flags, 2)
+
+    firm gpu-milliseconds
+      dispatch-path-tracer-pass-host
+        bind device
+        bind engine
+        bind scene-buffers, uploaded.handles
+        bind accum-buffer
+        bind camera-floats, packed-uniforms.camera-floats
+        bind environment-floats, packed-uniforms.environment-floats
+        bind volume-floats, packed-uniforms.volume-floats
+        bind volume-dims, packed-uniforms.volume-dimensions
+        bind width, safe-width
+        bind height, safe-height
+        bind samples, safe-samples
+        bind max-bounces, effective-bounces
+        bind light-count, uploaded.light-count
+        bind environment-flags
+        bind region-min-x, 0
+        bind region-min-y, 0
+        bind region-max-x, safe-width
+        bind region-max-y, safe-height
+        bind reset-region, true
+
+    firm hdr-linear, readback-path-tracer-accum-host(device, accum-buffer, safe-width, safe-height)
+    firm png-path, join-host-path(output-directory, '{scene.scene-name}.png')
+    firm hdr-path, join-host-path(output-directory, '{scene.scene-name}.hdr')
+
+    firm metrics
+      save-hdr-png-and-measure-host
+        bind hdr-path
+        bind png-path
+        bind width, safe-width
+        bind height, safe-height
+        bind radiance-rgba, hdr-linear
+        bind exposure, scene.exposure
+        bind denoise-enabled, false
+        bind scene-name, scene.scene-name
+        bind mode, mode-label
+        bind samples, safe-samples
+        bind gpu-time-milliseconds, gpu-milliseconds
+        bind bvh-node-count, uploaded.bvh-node-count
+        bind triangle-count, uploaded.triangle-count
+        bind analytic-primitive-count, uploaded.analytic-primitive-count
+
+    case is-same(scene.scene-name, 'white-furnace')
+      save white-furnace-passed, metrics.energy-conservation-passed
+
+    host-print-line
+      bind message
+        'reference-lab {scene.scene-name} | {metrics.gpu-time-milliseconds} ms | mean_luma={metrics.mean-luminance} | max_err_1={metrics.maximum-absolute-error-from-one} | nan={metrics.nan-or-infinite-pixels} | -> {png-path}'
+
+    results.push(metrics)
+    destroy-uploaded-scene-buffers-host(uploaded)
+    save scene-index, add(scene-index, 1)
+
+  firm summary-report
+    make lab-summary-report
+      bind width, safe-width
+      bind height, safe-height
+      bind samples, safe-samples
+      bind spectral
+      bind bvh-verification-matched, bvh-oracle.matched-count
+      bind bvh-verification-mismatched, bvh-oracle.mismatched-count
+      bind white-furnace-energy-passed, white-furnace-passed
+      bind scenes, results
+
+  firm report-path, join-host-path(output-directory, 'lab-metrics.json')
+  firm report-json, lace lab-summary-report-json-template(summary-report)
+  host-write-text(report-path, report-json)
+
+  firm total-oracle-rays, add(bvh-oracle.matched-count, bvh-oracle.mismatched-count)
+  host-print-line
+    bind message
+      'reference-lab summary written to {report-path} (scenes={selected-names.length}, spectral={spectral}, white_furnace_passed={white-furnace-passed}, bvh_oracle={bvh-oracle.matched-count}/{total-oracle-rays})'
+
+  gpu-destroy-handle(0, accum-buffer)
+  destroy-path-tracer-engine-host(engine)
+  back ''
+
+# Run all 20 canonical Visual Laboratory scenes with default RGB
+# transport. Pass `max-bounces = 0` to use each scene's recommended
+# bounce depth. Returns `''` on success or a non-empty error message.
+task run-reference-lab-host
+  # roam-reason: delegates to `run-reference-lab-filtered-host` over GPU and filesystem I/O
+  mark roam
+  take device, like number
+  take output-directory, like text
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  take max-bounces, like number
+  like text
+
+  firm empty-filter, like list text
+    make list
+
+  back
+    run-reference-lab-filtered-host
+      bind device
+      bind output-directory
+      bind width
+      bind height
+      bind samples-per-pixel
+      bind max-bounces
+      bind scene-filter, empty-filter
+      bind spectral, false
+
+# Load a PhysicalScene JSON file or `preset:<slug>`, route `realtime`
+# mode to `hybrid-realtime-host` or path trace via `path-tracer-host`,
+# write PNG + HDR + `*.metrics.json` via declarative `lace`, and return
+# `''` on success or an error message. Replaces
+# `path_tracer.rs::render_scene_file`.
+task render-scene-file-spectral-host
+  # roam-reason: loads scene JSON or preset, dispatches GPU rendering, and writes PNG/HDR/JSON artifacts
+  mark roam
+  take device, like number
+  take scene-path, like text
+  take output-path, like text
+  take mode, like text
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  take spectral, like boolean
+  like text
+
+  flex scene
+    build-packed-lab-scene-host('cornell-box')
+
+  fork
+    case starts-with(scene-path, 'preset:')
+      firm preset-name, strip-prefix(scene-path, 'preset:')
+      save scene, build-packed-lab-scene-host(preset-name)
+    miss
+      save scene, load-physical-scene-json-host(scene-path)
+
+  case is-above(scene.error-message.length, 0)
+    back scene.error-message
+
+  firm safe-width, maximum-host-number(width, 1)
+  firm safe-height, maximum-host-number(height, 1)
+  firm safe-samples, maximum-host-number(samples-per-pixel, 1)
+  firm hdr-path, replace-file-extension(output-path, 'hdr')
+  firm metrics-path, replace-file-extension(output-path, 'metrics.json')
+  firm uploaded, upload-packed-physical-scene-host(device, scene)
+
+  case is-same(mode, 'realtime')
+    flex state, create-hybrid-realtime-host(device, safe-width, safe-height)
+    firm camera-vp
+      build-physical-camera-view-projection
+        bind origin-x, scene.camera-origin-x
+        bind origin-y, scene.camera-origin-y
+        bind origin-z, scene.camera-origin-z
+        bind target-x, scene.camera-target-x
+        bind target-y, scene.camera-target-y
+        bind target-z, scene.camera-target-z
+        bind up-x, scene.camera-up-x
+        bind up-y, scene.camera-up-y
+        bind up-z, scene.camera-up-z
+        bind fov-degrees, scene.camera-fov-degrees
+        bind width, state.render-width
+        bind height, state.render-height
+
+    flex last-milliseconds, 0.0
+    flex frame-index, 0
+
+    walk case, is-below(frame-index, 6)
+      save last-milliseconds
+        dispatch-hybrid-realtime-frame-host
+          bind device
+          bind state
+          bind bvh-nodes-buf, uploaded.handles.get(0)
+          bind prim-refs-buf, uploaded.handles.get(1)
+          bind triangles-buf, uploaded.handles.get(2)
+          bind analytic-prims-buf, uploaded.handles.get(3)
+          bind materials-buf, uploaded.handles.get(4)
+          bind lights-buf, uploaded.handles.get(5)
+          bind light-count, uploaded.light-count
+          bind origin-x, scene.camera-origin-x
+          bind origin-y, scene.camera-origin-y
+          bind origin-z, scene.camera-origin-z
+          bind target-x, scene.camera-target-x
+          bind target-y, scene.camera-target-y
+          bind target-z, scene.camera-target-z
+          bind fov-degrees, scene.camera-fov-degrees
+          bind curr-vp, camera-vp
+          bind is-uniform-furnace, scene.is-uniform-furnace
+          bind sky-r, scene.sky-r
+          bind sky-g, scene.sky-g
+          bind sky-b, scene.sky-b
+          bind ground-r, scene.ground-r
+          bind ground-g, scene.ground-g
+          bind ground-b, scene.ground-b
+          bind sun-dir-x, scene.sun-dir-x
+          bind sun-dir-y, scene.sun-dir-y
+          bind sun-dir-z, scene.sun-dir-z
+          bind sun-color-r, scene.sun-color-r
+          bind sun-color-g, scene.sun-color-g
+          bind sun-color-b, scene.sun-color-b
+          bind sun-angular-radius-deg, scene.sun-angular-radius-deg
+          bind exposure, scene.exposure
+          bind frame-index
+          bind reset-history, is-same(frame-index, 0)
+
+      save state, advance-hybrid-realtime-state(state, camera-vp)
+      save frame-index, add(frame-index, 1)
+
+    firm realtime-linear, readback-hybrid-realtime-output-host(device, state)
+    firm realtime-metrics
+      save-hdr-png-and-measure-host
+        bind hdr-path
+        bind png-path, output-path
+        bind width, safe-width
+        bind height, safe-height
+        bind radiance-rgba, realtime-linear
+        bind exposure, scene.exposure
+        bind denoise-enabled, false
+        bind scene-name, scene.scene-name
+        bind mode, 'realtime'
+        bind samples, 1
+        bind gpu-time-milliseconds, last-milliseconds
+        bind bvh-node-count, uploaded.bvh-node-count
+        bind triangle-count, uploaded.triangle-count
+        bind analytic-primitive-count, uploaded.analytic-primitive-count
+
+    firm realtime-json, lace render-metrics-json-template(realtime-metrics)
+    host-write-text(metrics-path, realtime-json)
+    host-print-line('render-scene [realtime] {scene.scene-name} | {last-milliseconds} ms -> {output-path}')
+    destroy-hybrid-realtime-host(state)
+    destroy-uploaded-scene-buffers-host(uploaded)
+    back ''
+
+  flex effective-samples, safe-samples
+  flex effective-bounces, 10
+
+  case is-same(mode, 'cinema')
+    save effective-samples, maximum-host-number(safe-samples, 128)
+    save effective-bounces, 12
+
+  firm effective-spectral, or(spectral, is-same(mode, 'spectral'))
+  firm engine, create-path-tracer-engine-host(device)
+  firm accum-buffer, create-path-tracer-accum-buffer-host(device, safe-width, safe-height)
+  firm packed-uniforms, pack-physical-scene-uniforms(scene, safe-width, safe-height)
+
+  flex environment-flags, 0
+  case scene.is-uniform-furnace
+    save environment-flags, add(environment-flags, 1)
+  case effective-spectral
+    save environment-flags, add(environment-flags, 2)
+
+  firm gpu-milliseconds
+    dispatch-path-tracer-pass-host
+      bind device
+      bind engine
+      bind scene-buffers, uploaded.handles
+      bind accum-buffer
+      bind camera-floats, packed-uniforms.camera-floats
+      bind environment-floats, packed-uniforms.environment-floats
+      bind volume-floats, packed-uniforms.volume-floats
+      bind volume-dims, packed-uniforms.volume-dimensions
+      bind width, safe-width
+      bind height, safe-height
+      bind samples, effective-samples
+      bind max-bounces, effective-bounces
+      bind light-count, uploaded.light-count
+      bind environment-flags
+      bind region-min-x, 0
+      bind region-min-y, 0
+      bind region-max-x, safe-width
+      bind region-max-y, safe-height
+      bind reset-region, true
+
+  firm hdr-linear, readback-path-tracer-accum-host(device, accum-buffer, safe-width, safe-height)
+  flex reported-mode, mode
+
+  case effective-spectral
+    save reported-mode, 'reference-spectral'
+
+  firm metrics
+    save-hdr-png-and-measure-host
+      bind hdr-path
+      bind png-path, output-path
+      bind width, safe-width
+      bind height, safe-height
+      bind radiance-rgba, hdr-linear
+      bind exposure, scene.exposure
+      bind denoise-enabled, false
+      bind scene-name, scene.scene-name
+      bind mode, reported-mode
+      bind samples, effective-samples
+      bind gpu-time-milliseconds, gpu-milliseconds
+      bind bvh-node-count, uploaded.bvh-node-count
+      bind triangle-count, uploaded.triangle-count
+      bind analytic-primitive-count, uploaded.analytic-primitive-count
+
+  firm metrics-json, lace render-metrics-json-template(metrics)
+  host-write-text(metrics-path, metrics-json)
+  host-print-line
+    bind message
+      'render-scene [{mode}] {scene.scene-name} ({effective-samples} spp, spectral={effective-spectral}) | {gpu-milliseconds} ms -> {output-path}'
+
+  gpu-destroy-handle(0, accum-buffer)
+  destroy-path-tracer-engine-host(engine)
+  destroy-uploaded-scene-buffers-host(uploaded)
+  back ''
+
+# Render a PhysicalScene JSON file or `preset:<slug>` in `reference`,
+# `cinema`, `spectral`, or `realtime` mode. Returns `''` on success or
+# a non-empty error message.
+task render-scene-file-host
+  # roam-reason: delegates to `render-scene-file-spectral-host` over GPU and filesystem I/O
+  mark roam
+  take device, like number
+  take scene-path, like text
+  take output-path, like text
+  take mode, like text
+  take width, like number
+  take height, like number
+  take samples-per-pixel, like number
+  like text
+
+  back
+    render-scene-file-spectral-host
+      bind device
+      bind scene-path
+      bind output-path
+      bind mode
+      bind width
+      bind height
+      bind samples-per-pixel
+      bind spectral, false

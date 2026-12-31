@@ -1,0 +1,433 @@
+# Clean-room pure-Fate Sparse 3D HEALPix Radiance Cascades and
+# 12-cascade world-space irradiance cache (`ircache`) module
+# synthesizing equal-area spherical direction subdivision
+# (`12 * 4^k`), non-overlapping exponential ray intervals,
+# deterministic 64-bit spatial probe hashing, clipmapped
+# `2 cm -> ~41 m` irradiance voxel selection with half-cell
+# normal leak offset, and exact Beer-Lambert cascade merging.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find multiply-32
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find is-finite
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Resolved non-overlapping ray interval and HEALPix directional
+# resolution for one Sparse 3D Radiance Cascade level.
+form radiance-cascade-level
+  link cascade-index, like number
+  link direction-count, like number
+  link interval-start-meters, like float
+  link interval-end-meters, like float
+  link interval-length-meters, like float
+  link probe-spacing-meters, like float
+
+# Resolved 12-cascade clipmapped world-space irradiance cache
+# cell (`2 cm -> ~41 m`) with half-cell normal leak bias and
+# deterministic spatial hash.
+form ircache-cascade-cell
+  link cascade-index, like number
+  link voxel-size-meters, like float
+  link half-cell-normal-offset-meters, like float
+  link cell-x, like number
+  link cell-y, like number
+  link cell-z, like number
+  link spatial-hash, like number
+
+# One equal-area HEALPix unit sphere direction and its solid
+# angle weight for a given cascade level.
+form healpix-direction
+  link direction-index, like number
+  link cascade-index, like number
+  link direction-x, like float
+  link direction-y, like float
+  link direction-z, like float
+  link solid-angle-steradians, like float
+
+firm ircache-cascade-count, 12
+firm ircache-half-grid-extent-voxels, 16.0
+firm default-ircache-voxel-meters, 0.02
+firm default-cascade-interval-meters, 0.5
+
+task clamp-cascade-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-cascade-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case not(is-finite(value))
+    back minimum-value
+
+  case is-below(value, minimum-value)
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task maximum-cascade-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task sanitize-positive-float, mark private
+  take value, like float
+  take fallback, like float
+  like float
+
+  case or(not(is-finite(value)), is-maximum(value, 0.0))
+    back fallback
+
+  back value
+
+task sanitize-non-negative-float, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+task avalanche-lane-32, mark private
+  take state, like number
+  like number
+
+  firm masked-0, bitwise-and(state, 4294967295)
+  firm mixed-1, bitwise-exclusive-or(masked-0, unsigned-shift-right(masked-0, 16))
+  firm mixed-2, bitwise-and(multiply-32(mixed-1, 2246822519), 4294967295)
+  firm mixed-3, bitwise-exclusive-or(mixed-2, unsigned-shift-right(mixed-2, 13))
+  firm mixed-4, bitwise-and(multiply-32(mixed-3, 3266489917), 4294967295)
+  firm mixed-5, bitwise-exclusive-or(mixed-4, unsigned-shift-right(mixed-4, 16))
+
+  back bitwise-and(mixed-5, 4294967295)
+
+# Return the exact equal-area HEALPix directional resolution
+# `12 * 4^k` for `cascade-index` clamped to `[0, 12]`.
+task compute-healpix-direction-count
+  take cascade-index, like number
+  like number
+
+  firm clamped-index
+    clamp-cascade-number
+      bind value, cascade-index
+      bind minimum-value, 0
+      bind maximum-value, 12
+
+  back shift-left(12, multiply(clamped-index, 2))
+
+# Compute the exact non-overlapping exponential ray interval
+# `[t_min, t_max]` and directional count for `cascade-index`,
+# where `t_min(k) = base * (4^k - 1) / 3` and
+# `t_max(k) = base * (4^(k + 1) - 1) / 3` so adjacent cascades
+# meet seamlessly with zero gaps and zero double-counting.
+task compute-radiance-cascade-interval
+  take cascade-index, like number
+  take base-interval-meters, like float
+  like radiance-cascade-level
+
+  firm clamped-index
+    clamp-cascade-number
+      bind value, cascade-index
+      bind minimum-value, 0
+      bind maximum-value, 11
+
+  firm safe-base
+    sanitize-positive-float
+      bind value, base-interval-meters
+      bind fallback, default-cascade-interval-meters
+
+  firm direction-count, compute-healpix-direction-count(clamped-index)
+  firm power-start, power(4.0, to-decimal(clamped-index))
+  firm power-end, multiply(power-start, 4.0)
+  firm interval-start-meters, divide(multiply(safe-base, subtract(power-start, 1.0)), 3.0)
+  firm interval-end-meters, divide(multiply(safe-base, subtract(power-end, 1.0)), 3.0)
+  firm interval-length-meters, subtract(interval-end-meters, interval-start-meters)
+  firm probe-spacing-meters, multiply(safe-base, power(2.0, to-decimal(clamped-index)))
+
+  back
+    make radiance-cascade-level
+      bind cascade-index, clamped-index
+      bind direction-count
+      bind interval-start-meters
+      bind interval-end-meters
+      bind interval-length-meters
+      bind probe-spacing-meters
+
+# Compute a deterministic, backend-identical 64-bit-safe spatial
+# hash (packed into 53 exact unsigned bits) for a sparse 3D
+# radiance cascade probe `(cell-x, cell-y, cell-z, cascade-index)`.
+task hash-sparse-cascade-probe
+  take cell-x, like number
+  take cell-y, like number
+  take cell-z, like number
+  take cascade-index, like number
+  like number
+
+  firm ux, bitwise-and(cell-x, 4294967295)
+  firm uy, bitwise-and(cell-y, 4294967295)
+  firm uz, bitwise-and(cell-z, 4294967295)
+  firm uc, bitwise-and(cascade-index, 4294967295)
+
+  firm lo-seed-0, bitwise-exclusive-or(multiply-32(ux, 73856093), multiply-32(uy, 19349663))
+  firm lo-seed-1, bitwise-exclusive-or(lo-seed-0, multiply-32(uz, 83492791))
+  firm lo-seed-2, bitwise-exclusive-or(lo-seed-1, multiply-32(add(uc, 1), 2654435761))
+  firm low-32, avalanche-lane-32(lo-seed-2)
+
+  firm hi-seed-0, bitwise-exclusive-or(multiply-32(uz, 1597334677), multiply-32(ux, 3812015801))
+  firm hi-seed-1, bitwise-exclusive-or(hi-seed-0, multiply-32(uy, 2798796415))
+  firm hi-seed-2, bitwise-exclusive-or(hi-seed-1, bitwise-exclusive-or(low-32, multiply-32(add(uc, 7), 2246822519)))
+  firm high-21, bitwise-and(avalanche-lane-32(hi-seed-2), 2097151)
+
+  back bitwise-or(shift-left(high-21, 32), low-32)
+
+# Select the finest valid cascade in `[0, 11]` of a 12-cascade
+# clipmapped world-space irradiance cache (`2 cm -> ~41 m` for
+# `base-voxel-meters = 0.02`, 32-voxel clipmap cube per cascade),
+# returning the quantized cell coordinates, half-cell normal leak
+# bias (`0.5 * voxel-size`), and deterministic spatial hash.
+task select-ircache-cascade-for-offset
+  take dx, like float
+  take dy, like float
+  take dz, like float
+  take base-voxel-meters, like float
+  like ircache-cascade-cell
+
+  firm safe-base
+    sanitize-positive-float
+      bind value, base-voxel-meters
+      bind fallback, default-ircache-voxel-meters
+
+  flex safe-dx, 0.0
+
+  case is-finite(dx)
+    save safe-dx, dx
+
+  flex safe-dy, 0.0
+
+  case is-finite(dy)
+    save safe-dy, dy
+
+  flex safe-dz, 0.0
+
+  case is-finite(dz)
+    save safe-dz, dz
+
+  firm dominant-offset
+    maximum-cascade-float
+      bind left, absolute(safe-dx)
+      bind right, maximum-cascade-float(absolute(safe-dy), absolute(safe-dz))
+
+  firm cascade-limit, 12
+  flex selected-cascade, subtract(cascade-limit, 1)
+  flex selected-voxel-size, multiply(safe-base, power(2.0, to-decimal(selected-cascade)))
+  flex found, false
+  flex candidate-cascade, 0
+
+  walk case, is-below(candidate-cascade, cascade-limit)
+    case not(found)
+      firm candidate-voxel, multiply(safe-base, power(2.0, to-decimal(candidate-cascade)))
+      firm cascade-half-extent, multiply(ircache-half-grid-extent-voxels, candidate-voxel)
+
+      case is-below(dominant-offset, cascade-half-extent)
+        save selected-cascade, candidate-cascade
+        save selected-voxel-size, candidate-voxel
+        save found, true
+
+    save candidate-cascade, add(candidate-cascade, 1)
+
+  firm half-cell-normal-offset-meters, multiply(0.5, selected-voxel-size)
+  firm cell-x, to-number(round-down(divide(safe-dx, selected-voxel-size)))
+  firm cell-y, to-number(round-down(divide(safe-dy, selected-voxel-size)))
+  firm cell-z, to-number(round-down(divide(safe-dz, selected-voxel-size)))
+
+  firm spatial-hash
+    hash-sparse-cascade-probe
+      bind cell-x
+      bind cell-y
+      bind cell-z
+      bind cascade-index, selected-cascade
+
+  back
+    make ircache-cascade-cell
+      bind cascade-index, selected-cascade
+      bind voxel-size-meters, selected-voxel-size
+      bind half-cell-normal-offset-meters
+      bind cell-x
+      bind cell-y
+      bind cell-z
+      bind spatial-hash
+
+# Exact Beer-Lambert transmittance cascade merge:
+# `L_merged = L_near + clamp(T_near, 0, 1) * L_far`.
+task merge-radiance-cascade-intervals
+  take near-radiance, like float
+  take near-transmittance, like float
+  take far-radiance, like float
+  like float
+
+  firm safe-near, sanitize-non-negative-float(near-radiance)
+  firm safe-far, sanitize-non-negative-float(far-radiance)
+
+  firm safe-transmittance
+    clamp-cascade-float
+      bind value, near-transmittance
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back add(safe-near, multiply(safe-transmittance, safe-far))
+
+# Exact Beer-Lambert RGB cascade merge returning `[r, g, b]`.
+task merge-radiance-cascade-rgb
+  take near-red, like float
+  take near-green, like float
+  take near-blue, like float
+  take near-transmittance, like float
+  take far-red, like float
+  take far-green, like float
+  take far-blue, like float
+  like list float
+
+  flex merged, like list float
+    make list
+
+  merged.push
+    merge-radiance-cascade-intervals
+      bind near-radiance, near-red
+      bind near-transmittance
+      bind far-radiance, far-red
+
+  merged.push
+    merge-radiance-cascade-intervals
+      bind near-radiance, near-green
+      bind near-transmittance
+      bind far-radiance, far-green
+
+  merged.push
+    merge-radiance-cascade-intervals
+      bind near-radiance, near-blue
+      bind near-transmittance
+      bind far-radiance, far-blue
+
+  back merged
+
+# Offset a world-space shading position along its unit surface
+# normal by half an `ircache` voxel to prevent light leaks across
+# thin geometry and shadow boundaries.
+task apply-ircache-half-cell-normal-offset
+  take position-x, like float
+  take position-y, like float
+  take position-z, like float
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  take voxel-size-meters, like float
+  like list float
+
+  firm safe-voxel
+    sanitize-positive-float
+      bind value, voxel-size-meters
+      bind fallback, default-ircache-voxel-meters
+
+  firm bias, multiply(0.5, safe-voxel)
+  firm length-squared
+    add
+      add(multiply(normal-x, normal-x), multiply(normal-y, normal-y))
+      multiply(normal-z, normal-z)
+
+  flex unit-x, 0.0
+  flex unit-y, 1.0
+  flex unit-z, 0.0
+
+  case and(is-finite(length-squared), is-above(length-squared, 0.000001))
+    firm inv-length, divide(1.0, square-root(length-squared))
+    save unit-x, multiply(normal-x, inv-length)
+    save unit-y, multiply(normal-y, inv-length)
+    save unit-z, multiply(normal-z, inv-length)
+
+  flex biased, like list float
+    make list
+
+  biased.push(add(position-x, multiply(unit-x, bias)))
+  biased.push(add(position-y, multiply(unit-y, bias)))
+  biased.push(add(position-z, multiply(unit-z, bias)))
+  back biased
+
+# Evaluate one deterministic equal-area spherical direction for
+# `direction-index` within the `12 * 4^k` HEALPix direction grid
+# of `cascade-index`, returning its unit vector and solid angle.
+task evaluate-healpix-direction
+  take cascade-index, like number
+  take direction-index, like number
+  like healpix-direction
+
+  firm clamped-cascade
+    clamp-cascade-number
+      bind value, cascade-index
+      bind minimum-value, 0
+      bind maximum-value, 12
+
+  firm total-directions, compute-healpix-direction-count(clamped-cascade)
+  firm clamped-dir
+    clamp-cascade-number
+      bind value, direction-index
+      bind minimum-value, 0
+      bind maximum-value, subtract(total-directions, 1)
+
+  firm count-float, to-decimal(total-directions)
+  firm index-float, add(to-decimal(clamped-dir), 0.5)
+  firm cos-theta, subtract(1.0, divide(multiply(2.0, index-float), count-float))
+  firm sin-theta, square-root(maximum-cascade-float(subtract(1.0, multiply(cos-theta, cos-theta)), 0.0))
+  firm golden-angle, 2.399963229728653
+  firm azimuth, multiply(to-decimal(clamped-dir), golden-angle)
+  firm direction-x, multiply(sin-theta, cosine(azimuth))
+  firm direction-y, cos-theta
+  firm direction-z, multiply(sin-theta, sine(azimuth))
+  firm solid-angle-steradians, divide(multiply(4.0, pi()), count-float)
+
+  back
+    make healpix-direction
+      bind direction-index, clamped-dir
+      bind cascade-index, clamped-cascade
+      bind direction-x
+      bind direction-y
+      bind direction-z
+      bind solid-angle-steradians

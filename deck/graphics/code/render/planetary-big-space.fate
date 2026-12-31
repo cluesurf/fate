@@ -1,0 +1,671 @@
+# Clean-room pure-Fate planetary arbitrary-scale coordinate system,
+# local WGS84 curvature Taylor frame with analytic horizon culling,
+# and hierarchical OME-Zarr / DirectStorage GDeflate shard addressing.
+#
+# Supports continuous `12,742 km -> 10 um` spatial addressing with
+# zero single-precision camera jitter by separating 64-bit integer
+# cell indices from local floating-point offsets and subtracting cell
+# indices in exact integer arithmetic prior to GPU single-precision
+# narrowing.
+#
+# Clean-room algorithms derived from permissively licensed references:
+# - `big_space` (MIT/Apache-2.0): nested integer-cell + local-offset
+#   coordinate frames with hysteresis cell recentering;
+# - `planetary_terrain_renderer` (MIT): 2nd-order local Taylor sphere
+#   curvature frame and analytic horizon visibility culling;
+# - `tensorstore` / `ome-zarr-py` (Apache-2.0/BSD-3): half-texel
+#   physical pyramid alignment `s / 2 - s0 / 2` and shard indexing;
+# - `DirectStorage` GDeflate (Apache-2.0): 32-lane 64 KiB compressed
+#   block tile dispatch planning.
+#
+# Imports strictly `@fate/base/*` so `world-engine-export.fate`
+# compiles directly into native Rust with zero cross-deck dependencies.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-cosine
+  find cosine
+  find is-finite
+  find logarithm-2
+  find power
+  find round
+  find round-down
+  find round-up
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+# WGS84 ellipsoid and mean Earth sphere constants (meters).
+firm wgs84-equatorial-radius-meters, 6378137.0
+firm wgs84-polar-radius-meters, 6356752.314245
+firm wgs84-mean-radius-meters, 6371008.8
+firm wgs84-eccentricity-squared, 0.0066943799901413165
+
+# Continuous planetary-to-microscale bounds (12,742 km down to 10 um).
+firm minimum-cell-size-meters, 0.00001
+firm maximum-cell-size-meters, 12742000.0
+firm default-hysteresis-fraction, 0.55
+firm minimum-hysteresis-fraction, 0.5
+firm maximum-hysteresis-fraction, 0.95
+
+# Single-precision IEEE-754 mantissa unit-in-the-last-place (`2^-23`).
+firm single-precision-ulp-factor, 0.00000011920928955078125
+firm default-precision-budget-meters, 0.00001
+
+# Multiscale pyramid and DirectStorage GDeflate constants.
+firm maximum-zarr-scale-level, 15
+firm gdeflate-warp-lane-count, 32
+firm gdeflate-tile-bytes, 65536
+
+# Arbitrary-scale coordinate frame pairing 64-bit integer cell indices
+# with a local floating-point offset inside the cell.
+form big-space-coordinate
+  link cell-x, like number
+  link cell-y, like number
+  link cell-z, like number
+  link local-x, like float
+  link local-y, like float
+  link local-z, like float
+  link cell-size-meters, like float
+
+# Exact camera-relative offset computed in 64-bit integer + double
+# precision prior to narrowing to GPU single precision.
+form camera-relative-offset
+  link offset-x, like float
+  link offset-y, like float
+  link offset-z, like float
+  link distance-meters, like float
+  link precision-ulp-meters, like float
+  link within-single-precision-budget, like boolean
+
+# Local 2nd-order Taylor approximation of planetary curvature at a
+# surface patch tangent frame, with 4th-order residual tracking.
+form planetary-taylor-frame
+  link radius-meters, like float
+  link altitude-meters, like float
+  link horizontal-distance-meters, like float
+  link radial-drop-meters, like float
+  link fourth-order-correction-meters, like float
+  link local-slope-radians, like float
+  link normal-tilt-x, like float
+  link normal-tilt-y, like float
+  link normal-tilt-z, like float
+  link horizon-distance-meters, like float
+  link taylor-error-meters, like float
+
+# Hierarchical multiscale OME-Zarr shard and chunk coordinate plan
+# paired with DirectStorage GDeflate 32-lane GPU decompression tiles.
+form multiscale-zarr-shard-address
+  link scale-level, like number
+  link texel-size-meters, like float
+  link half-texel-offset-meters, like float
+  link aligned-world-x, like float
+  link aligned-world-y, like float
+  link aligned-world-z, like float
+  link chunk-x, like number
+  link chunk-y, like number
+  link chunk-z, like number
+  link shard-x, like number
+  link shard-y, like number
+  link shard-z, like number
+  link local-chunk-in-shard-x, like number
+  link local-chunk-in-shard-y, like number
+  link local-chunk-in-shard-z, like number
+  link gdeflate-lane-count, like number
+  link gdeflate-tile-size-bytes, like number
+  link gdeflate-tile-count, like number
+  link uncompressed-chunk-bytes, like number
+  link estimated-compressed-bytes, like number
+  link warp-dispatch-count, like number
+
+task clamp-planetary-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case not(is-finite(value))
+    back minimum-value
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-planetary-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task sanitize-cell-size, mark private
+  take cell-size-meters, like float
+  like float
+
+  case or(not(is-finite(cell-size-meters)), is-maximum(cell-size-meters, 0.0))
+    back 1.0
+
+  back
+    clamp-planetary-float
+      bind value, cell-size-meters
+      bind minimum-value, minimum-cell-size-meters
+      bind maximum-value, maximum-cell-size-meters
+
+task sanitize-finite-coordinate, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  back value
+
+task positive-modulo-number, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  case is-maximum(divisor, 0)
+    back 0
+
+  firm remainder, modulo(dividend, divisor)
+
+  case is-below(remainder, 0)
+    back add(remainder, divisor)
+
+  back remainder
+
+task floor-divide-number, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  case is-maximum(divisor, 0)
+    back 0
+
+  firm ratio, divide(to-decimal(dividend), to-decimal(divisor))
+
+  back to-number(round-down(ratio))
+
+# Normalize a `big-space-coordinate` using hysteresis recentering.
+# Cell migration only triggers when `|local| > cell-size * hysteresis`,
+# preventing boundary thrashing when an object oscillates near a cell
+# face while preserving exact world position across shifts.
+task normalize-big-space-coordinate
+  take coordinate, like big-space-coordinate
+  take hysteresis-fraction, like float
+  like big-space-coordinate
+
+  firm safe-cell-size, sanitize-cell-size(coordinate.cell-size-meters)
+
+  flex safe-hysteresis, hysteresis-fraction
+
+  case not(is-finite(safe-hysteresis))
+    save safe-hysteresis, default-hysteresis-fraction
+
+  save safe-hysteresis
+    clamp-planetary-float
+      bind value, safe-hysteresis
+      bind minimum-value, minimum-hysteresis-fraction
+      bind maximum-value, maximum-hysteresis-fraction
+
+  firm threshold, multiply(safe-cell-size, safe-hysteresis)
+
+  flex cell-x, coordinate.cell-x
+  flex cell-y, coordinate.cell-y
+  flex cell-z, coordinate.cell-z
+  flex local-x, sanitize-finite-coordinate(coordinate.local-x)
+  flex local-y, sanitize-finite-coordinate(coordinate.local-y)
+  flex local-z, sanitize-finite-coordinate(coordinate.local-z)
+
+  case is-above(absolute(local-x), threshold)
+    firm shift-x, to-number(round(divide(local-x, safe-cell-size)))
+    save cell-x, add(cell-x, shift-x)
+    save local-x, subtract(local-x, multiply(to-decimal(shift-x), safe-cell-size))
+
+  case is-above(absolute(local-y), threshold)
+    firm shift-y, to-number(round(divide(local-y, safe-cell-size)))
+    save cell-y, add(cell-y, shift-y)
+    save local-y, subtract(local-y, multiply(to-decimal(shift-y), safe-cell-size))
+
+  case is-above(absolute(local-z), threshold)
+    firm shift-z, to-number(round(divide(local-z, safe-cell-size)))
+    save cell-z, add(cell-z, shift-z)
+    save local-z, subtract(local-z, multiply(to-decimal(shift-z), safe-cell-size))
+
+  back
+    make big-space-coordinate
+      bind cell-x
+      bind cell-y
+      bind cell-z
+      bind local-x
+      bind local-y
+      bind local-z
+      bind cell-size-meters, safe-cell-size
+
+# Advance a `big-space-coordinate` by a local meter displacement and
+# apply hysteresis cell recentering.
+task advance-big-space-coordinate
+  take coordinate, like big-space-coordinate
+  take delta-x, like float
+  take delta-y, like float
+  take delta-z, like float
+  take hysteresis-fraction, like float
+  like big-space-coordinate
+
+  firm moved
+    make big-space-coordinate
+      bind cell-x, coordinate.cell-x
+      bind cell-y, coordinate.cell-y
+      bind cell-z, coordinate.cell-z
+      bind local-x, add(sanitize-finite-coordinate(coordinate.local-x), sanitize-finite-coordinate(delta-x))
+      bind local-y, add(sanitize-finite-coordinate(coordinate.local-y), sanitize-finite-coordinate(delta-y))
+      bind local-z, add(sanitize-finite-coordinate(coordinate.local-z), sanitize-finite-coordinate(delta-z))
+      bind cell-size-meters, sanitize-cell-size(coordinate.cell-size-meters)
+
+  back
+    normalize-big-space-coordinate
+      bind coordinate, moved
+      bind hysteresis-fraction
+
+# Compute exact camera-relative position by subtracting integer cell
+# indices first and folding local offsets in 64-bit floating-point
+# arithmetic prior to narrowing to GPU single precision.
+task compute-camera-relative-position
+  take target-coordinate, like big-space-coordinate
+  take camera-coordinate, like big-space-coordinate
+  like camera-relative-offset
+
+  firm target-size, sanitize-cell-size(target-coordinate.cell-size-meters)
+  firm camera-size, sanitize-cell-size(camera-coordinate.cell-size-meters)
+
+  firm target-local-x, sanitize-finite-coordinate(target-coordinate.local-x)
+  firm target-local-y, sanitize-finite-coordinate(target-coordinate.local-y)
+  firm target-local-z, sanitize-finite-coordinate(target-coordinate.local-z)
+  firm camera-local-x, sanitize-finite-coordinate(camera-coordinate.local-x)
+  firm camera-local-y, sanitize-finite-coordinate(camera-coordinate.local-y)
+  firm camera-local-z, sanitize-finite-coordinate(camera-coordinate.local-z)
+
+  flex offset-x, 0.0
+  flex offset-y, 0.0
+  flex offset-z, 0.0
+
+  case is-below(absolute(subtract(target-size, camera-size)), 0.000000000001)
+    firm delta-cell-x, subtract(target-coordinate.cell-x, camera-coordinate.cell-x)
+    firm delta-cell-y, subtract(target-coordinate.cell-y, camera-coordinate.cell-y)
+    firm delta-cell-z, subtract(target-coordinate.cell-z, camera-coordinate.cell-z)
+
+    save offset-x, add(multiply(to-decimal(delta-cell-x), camera-size), subtract(target-local-x, camera-local-x))
+    save offset-y, add(multiply(to-decimal(delta-cell-y), camera-size), subtract(target-local-y, camera-local-y))
+    save offset-z, add(multiply(to-decimal(delta-cell-z), camera-size), subtract(target-local-z, camera-local-z))
+
+  case is-minimum(absolute(subtract(target-size, camera-size)), 0.000000000001)
+    firm cell-world-x
+      subtract
+        multiply(to-decimal(target-coordinate.cell-x), target-size)
+        multiply(to-decimal(camera-coordinate.cell-x), camera-size)
+    firm cell-world-y
+      subtract
+        multiply(to-decimal(target-coordinate.cell-y), target-size)
+        multiply(to-decimal(camera-coordinate.cell-y), camera-size)
+    firm cell-world-z
+      subtract
+        multiply(to-decimal(target-coordinate.cell-z), target-size)
+        multiply(to-decimal(camera-coordinate.cell-z), camera-size)
+
+    save offset-x, add(cell-world-x, subtract(target-local-x, camera-local-x))
+    save offset-y, add(cell-world-y, subtract(target-local-y, camera-local-y))
+    save offset-z, add(cell-world-z, subtract(target-local-z, camera-local-z))
+
+  firm distance-squared
+    add
+      add(multiply(offset-x, offset-x), multiply(offset-y, offset-y))
+      multiply(offset-z, offset-z)
+
+  firm distance-meters, square-root(distance-squared)
+  firm precision-ulp-meters, multiply(distance-meters, single-precision-ulp-factor)
+  firm within-single-precision-budget, is-maximum(precision-ulp-meters, default-precision-budget-meters)
+
+  back
+    make camera-relative-offset
+      bind offset-x
+      bind offset-y
+      bind offset-z
+      bind distance-meters
+      bind precision-ulp-meters
+      bind within-single-precision-budget
+
+# Compute the local WGS84 Gaussian radius of curvature `sqrt(M * N)`
+# at geodetic latitude `latitude-radians` for accurate ellipsoid
+# curvature and horizon culling.
+task compute-wgs84-local-radius
+  take latitude-radians, like float
+  like float
+
+  case not(is-finite(latitude-radians))
+    back wgs84-mean-radius-meters
+
+  firm sine-latitude, sine(latitude-radians)
+  firm sine-squared, multiply(sine-latitude, sine-latitude)
+  firm denominator, subtract(1.0, multiply(wgs84-eccentricity-squared, sine-squared))
+  firm safe-denominator
+    clamp-planetary-float
+      bind value, denominator
+      bind minimum-value, 0.5
+      bind maximum-value, 1.0
+
+  firm prime-vertical, divide(wgs84-equatorial-radius-meters, square-root(safe-denominator))
+  firm meridional
+    divide
+      multiply(wgs84-equatorial-radius-meters, subtract(1.0, wgs84-eccentricity-squared))
+      power(safe-denominator, 1.5)
+
+  back square-root(multiply(prime-vertical, meridional))
+
+# Evaluate a 2nd-order local Taylor curvature frame on the WGS84
+# reference sphere (`R = 6,371,008.8 m` when `planet-radius-meters <= 0`)
+# at horizontal tangent displacement `(east-meters, north-meters)`.
+# Computes exact sagitta drop `-d^2 / (2 R)`, 4th-order residual
+# `-d^4 / (8 R^3)`, local slope `-d / R`, tilted surface normal, and
+# analytic distance to the planetary horizon.
+task evaluate-planetary-taylor-frame
+  take east-meters, like float
+  take north-meters, like float
+  take altitude-meters, like float
+  take planet-radius-meters, like float
+  like planetary-taylor-frame
+
+  flex safe-radius, planet-radius-meters
+
+  case or(not(is-finite(safe-radius)), is-maximum(safe-radius, 0.0))
+    save safe-radius, wgs84-mean-radius-meters
+
+  firm safe-east, sanitize-finite-coordinate(east-meters)
+  firm safe-north, sanitize-finite-coordinate(north-meters)
+
+  flex safe-altitude, sanitize-finite-coordinate(altitude-meters)
+
+  case is-below(safe-altitude, 0.0)
+    save safe-altitude, 0.0
+
+  firm distance-squared, add(multiply(safe-east, safe-east), multiply(safe-north, safe-north))
+  firm horizontal-distance-meters, square-root(distance-squared)
+  firm effective-radius, add(safe-radius, safe-altitude)
+
+  firm radial-drop-meters
+    subtract(0.0, divide(distance-squared, multiply(2.0, effective-radius)))
+
+  firm distance-fourth, multiply(distance-squared, distance-squared)
+  firm radius-cubed, multiply(multiply(effective-radius, effective-radius), effective-radius)
+
+  firm fourth-order-correction-meters
+    subtract(0.0, divide(distance-fourth, multiply(8.0, radius-cubed)))
+
+  firm local-slope-radians, subtract(0.0, divide(horizontal-distance-meters, effective-radius))
+
+  flex exact-drop, radial-drop-meters
+
+  case is-below(horizontal-distance-meters, effective-radius)
+    firm chord-radicand
+      subtract(multiply(effective-radius, effective-radius), distance-squared)
+    save exact-drop, subtract(square-root(chord-radicand), effective-radius)
+
+  firm taylor-error-meters, absolute(subtract(exact-drop, radial-drop-meters))
+
+  firm tangent-angle
+    clamp-planetary-float
+      bind value, divide(horizontal-distance-meters, effective-radius)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.5707963267948966
+
+  firm sine-angle, sine(tangent-angle)
+  firm cosine-angle, cosine(tangent-angle)
+
+  flex normal-tilt-x, 0.0
+  flex normal-tilt-y, cosine-angle
+  flex normal-tilt-z, 0.0
+
+  case is-above(horizontal-distance-meters, 0.000000001)
+    save normal-tilt-x, multiply(divide(safe-east, horizontal-distance-meters), sine-angle)
+    save normal-tilt-z, multiply(divide(safe-north, horizontal-distance-meters), sine-angle)
+
+  firm horizon-radicand
+    add(multiply(multiply(2.0, safe-radius), safe-altitude), multiply(safe-altitude, safe-altitude))
+  firm horizon-distance-meters, square-root(horizon-radicand)
+
+  back
+    make planetary-taylor-frame
+      bind radius-meters, safe-radius
+      bind altitude-meters, safe-altitude
+      bind horizontal-distance-meters
+      bind radial-drop-meters
+      bind fourth-order-correction-meters
+      bind local-slope-radians
+      bind normal-tilt-x
+      bind normal-tilt-y
+      bind normal-tilt-z
+      bind horizon-distance-meters
+      bind taylor-error-meters
+
+# Analytic planetary horizon culling test (`planetary_terrain_renderer`
+# MIT). Returns `true` when the target plus its bounding sphere lies
+# strictly past the mutual geometric horizon tangent arc on the
+# reference sphere/ellipsoid of radius `planet-radius-meters`.
+task is-beyond-planetary-horizon
+  take camera-altitude-meters, like float
+  take target-altitude-meters, like float
+  take ground-arc-distance-meters, like float
+  take bounding-sphere-radius-meters, like float
+  take planet-radius-meters, like float
+  like boolean
+
+  flex safe-radius, planet-radius-meters
+
+  case or(not(is-finite(safe-radius)), is-maximum(safe-radius, 0.0))
+    save safe-radius, wgs84-mean-radius-meters
+
+  firm safe-distance, sanitize-finite-coordinate(ground-arc-distance-meters)
+
+  case is-maximum(safe-distance, 0.0)
+    back false
+
+  flex safe-camera-altitude, sanitize-finite-coordinate(camera-altitude-meters)
+
+  case is-below(safe-camera-altitude, 0.0)
+    save safe-camera-altitude, 0.0
+
+  flex safe-target-top
+    add
+      sanitize-finite-coordinate(target-altitude-meters)
+      sanitize-finite-coordinate(bounding-sphere-radius-meters)
+
+  case is-below(safe-target-top, 0.0)
+    save safe-target-top, 0.0
+
+  firm camera-ratio
+    clamp-planetary-float
+      bind value, divide(safe-radius, add(safe-radius, safe-camera-altitude))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm target-ratio
+    clamp-planetary-float
+      bind value, divide(safe-radius, add(safe-radius, safe-target-top))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm visible-arc-radians, add(arc-cosine(camera-ratio), arc-cosine(target-ratio))
+  firm maximum-visible-arc-meters, multiply(safe-radius, visible-arc-radians)
+
+  back is-above(safe-distance, maximum-visible-arc-meters)
+
+# Select the finest multiscale pyramid level in `0..15` whose physical
+# texel footprint matches the projected pixel size at `distance-meters`.
+task select-multiscale-scale-level
+  take distance-meters, like float
+  take pixel-angular-radians, like float
+  take base-texel-size-meters, like float
+  like number
+
+  firm safe-base, sanitize-cell-size(base-texel-size-meters)
+  firm safe-distance, sanitize-finite-coordinate(distance-meters)
+  firm safe-angle, sanitize-finite-coordinate(pixel-angular-radians)
+
+  case or(is-maximum(safe-distance, 0.0), is-maximum(safe-angle, 0.0))
+    back 0
+
+  firm footprint-meters, multiply(safe-distance, safe-angle)
+
+  case is-maximum(footprint-meters, safe-base)
+    back 0
+
+  firm raw-level, to-number(round-down(logarithm-2(divide(footprint-meters, safe-base))))
+
+  back
+    clamp-planetary-number
+      bind value, raw-level
+      bind minimum-value, 0
+      bind maximum-value, maximum-zarr-scale-level
+
+# Address a hierarchical multiscale OME-Zarr shard and chunk with
+# exact half-texel physical alignment `s / 2 - s0 / 2` and a
+# DirectStorage GDeflate 32-lane compressed block tile plan.
+task address-multiscale-zarr-shard
+  take coordinate, like big-space-coordinate
+  take scale-level, like number
+  take base-texel-size-meters, like float
+  take chunk-edge-texels, like number
+  take shard-edge-chunks, like number
+  take bytes-per-texel, like number
+  take expected-compression-ratio, like float
+  like multiscale-zarr-shard-address
+
+  firm clamped-level
+    clamp-planetary-number
+      bind value, scale-level
+      bind minimum-value, 0
+      bind maximum-value, maximum-zarr-scale-level
+
+  firm safe-base-texel, sanitize-cell-size(base-texel-size-meters)
+  firm texel-size-meters, multiply(safe-base-texel, power(2.0, to-decimal(clamped-level)))
+  firm half-texel-offset-meters, multiply(0.5, subtract(texel-size-meters, safe-base-texel))
+
+  firm safe-chunk-edge
+    clamp-planetary-number
+      bind value, chunk-edge-texels
+      bind minimum-value, 8
+      bind maximum-value, 256
+
+  firm safe-shard-edge
+    clamp-planetary-number
+      bind value, shard-edge-chunks
+      bind minimum-value, 1
+      bind maximum-value, 32
+
+  firm safe-bytes-per-texel
+    clamp-planetary-number
+      bind value, bytes-per-texel
+      bind minimum-value, 1
+      bind maximum-value, 32
+
+  firm safe-cell-size, sanitize-cell-size(coordinate.cell-size-meters)
+
+  firm world-x
+    add
+      multiply(to-decimal(coordinate.cell-x), safe-cell-size)
+      sanitize-finite-coordinate(coordinate.local-x)
+  firm world-y
+    add
+      multiply(to-decimal(coordinate.cell-y), safe-cell-size)
+      sanitize-finite-coordinate(coordinate.local-y)
+  firm world-z
+    add
+      multiply(to-decimal(coordinate.cell-z), safe-cell-size)
+      sanitize-finite-coordinate(coordinate.local-z)
+
+  firm aligned-world-x, subtract(world-x, half-texel-offset-meters)
+  firm aligned-world-y, subtract(world-y, half-texel-offset-meters)
+  firm aligned-world-z, subtract(world-z, half-texel-offset-meters)
+
+  firm chunk-span-meters, multiply(texel-size-meters, to-decimal(safe-chunk-edge))
+  firm chunk-x, to-number(round-down(divide(aligned-world-x, chunk-span-meters)))
+  firm chunk-y, to-number(round-down(divide(aligned-world-y, chunk-span-meters)))
+  firm chunk-z, to-number(round-down(divide(aligned-world-z, chunk-span-meters)))
+
+  firm shard-x
+    floor-divide-number
+      bind dividend, chunk-x
+      bind divisor, safe-shard-edge
+  firm shard-y
+    floor-divide-number
+      bind dividend, chunk-y
+      bind divisor, safe-shard-edge
+  firm shard-z
+    floor-divide-number
+      bind dividend, chunk-z
+      bind divisor, safe-shard-edge
+
+  firm local-chunk-in-shard-x
+    positive-modulo-number
+      bind dividend, chunk-x
+      bind divisor, safe-shard-edge
+  firm local-chunk-in-shard-y
+    positive-modulo-number
+      bind dividend, chunk-y
+      bind divisor, safe-shard-edge
+  firm local-chunk-in-shard-z
+    positive-modulo-number
+      bind dividend, chunk-z
+      bind divisor, safe-shard-edge
+
+  firm texel-count, multiply(multiply(safe-chunk-edge, safe-chunk-edge), safe-chunk-edge)
+  firm uncompressed-chunk-bytes, multiply(texel-count, safe-bytes-per-texel)
+
+  firm gdeflate-tile-count
+    to-number(round-up(divide(to-decimal(uncompressed-chunk-bytes), to-decimal(gdeflate-tile-bytes))))
+
+  firm clamped-ratio
+    clamp-planetary-float
+      bind value, expected-compression-ratio
+      bind minimum-value, 0.05
+      bind maximum-value, 1.0
+
+  firm estimated-compressed-bytes
+    to-number(round-up(multiply(to-decimal(uncompressed-chunk-bytes), clamped-ratio)))
+
+  firm warp-dispatch-count
+    to-number(round-up(divide(to-decimal(gdeflate-tile-count), to-decimal(gdeflate-warp-lane-count))))
+
+  back
+    make multiscale-zarr-shard-address
+      bind scale-level, clamped-level
+      bind texel-size-meters
+      bind half-texel-offset-meters
+      bind aligned-world-x
+      bind aligned-world-y
+      bind aligned-world-z
+      bind chunk-x
+      bind chunk-y
+      bind chunk-z
+      bind shard-x
+      bind shard-y
+      bind shard-z
+      bind local-chunk-in-shard-x
+      bind local-chunk-in-shard-y
+      bind local-chunk-in-shard-z
+      bind gdeflate-lane-count, gdeflate-warp-lane-count
+      bind gdeflate-tile-size-bytes, gdeflate-tile-bytes
+      bind gdeflate-tile-count
+      bind uncompressed-chunk-bytes
+      bind estimated-compressed-bytes
+      bind warp-dispatch-count
