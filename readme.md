@@ -375,7 +375,7 @@ All language surfaces share one indentation parser, formatter, linter, type chec
 
 ## Verification trust model
 
-Fate keeps proof search completely outside the trusted computing base. Search procedures (linear arithmetic, Omega splits, polynomial ring and Horner normalization, sum-of-squares, Sturm, and CAD) emit certificates that replay independently in exact arbitrary-precision `big-integer` arithmetic inside an isolated certificate checker (`deck/compiler/code/check/cert-tcb.fate`) with zero floating-point rounding.
+Following the LCF design used by Lean and Rocq, Fate keeps proof search outside the trusted computing base so a bug in a solver or tactic can never forge a false proof. Search procedures (linear arithmetic, Omega splits, polynomial ring and Horner normalization, sum-of-squares, Sturm, and CAD) emit certificates that replay independently in exact arbitrary-precision `big-integer` arithmetic inside an isolated certificate checker (`deck/compiler/code/check/cert-tcb.fate`) with zero floating-point rounding.
 
 - Pure kernel proofs and `.tproof-min` bundles are dual-checked by a small SHA-256-sealed micro-kernel (`deck/proof/code/kernel/`, pinned by `KERNEL.lock`) and an independent zero-dependency Rust verifier (`deck/verify-rust/`).
 - Optional Lean 4 export (`fate prove --lean`) re-checks pure kernel claims and discharged theorems in Lean 4 and fails closed on `sorryAx`, `Classical.choice`, `propext`, or custom axioms.
