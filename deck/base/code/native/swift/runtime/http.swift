@@ -86,8 +86,8 @@ enum http {
         let p = host.split(separator: ".", omittingEmptySubsequences: false)
         return p.count == 4 && p.allSatisfy({ !$0.isEmpty && !($0.count > 1 && $0.hasPrefix("0")) && UInt8($0) != nil }) && UInt8(p[0]) == 127
     }
-
-    static func validateAndPin(_ rawUrl: String, allowLoopback: Bool) -> Result<(URL, String, String, String), String> {
+    enum PinResult { case success((URL, String, String, String)); case failure(String) }
+    static func validateAndPin(_ rawUrl: String, allowLoopback: Bool) -> PinResult {
         let cleaned = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !cleaned.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
             return .failure("SSRF blocked: URL is empty or contains control characters")

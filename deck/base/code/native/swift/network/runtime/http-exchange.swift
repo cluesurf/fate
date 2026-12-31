@@ -61,8 +61,8 @@ private enum HttpExchangePinGuard {
     let p = host.split(separator: ".", omittingEmptySubsequences: false)
     return p.count == 4 && p.allSatisfy({ !$0.isEmpty && !($0.count > 1 && $0.hasPrefix("0")) && UInt8($0) != nil }) && UInt8(p[0]) == 127
   }
-
-  static func validateAndPin(_ rawUrl: String, allowLoopback: Bool) -> Result<(URL, String, String, String), String> {
+  enum PinResult { case success((URL, String, String, String)); case failure(String) }
+  static func validateAndPin(_ rawUrl: String, allowLoopback: Bool) -> PinResult {
     let cleaned = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleaned.isEmpty, !cleaned.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
       return .failure("SSRF blocked: URL is empty or contains control characters")
@@ -549,8 +549,8 @@ enum httpExchange {
     let allowLoopback = URL(string: url)?.host.map(HttpExchangePinGuard.isExplicitLoopback) ?? false
     return await requestPinned(method, url, body, header, timeout, allowLoopback)
   }
-
-  private static func openPinnedAttempt(_ method: String, _ url: String, _ body: Data, _ header: SeedMap<String, String>, _ timeout: Int, _ follow: Bool, _ allowLoopback: Bool) async -> Result<(HTTPURLResponse, HttpExchangeHeld), [String]> {
+  private enum OpenResult { case success((HTTPURLResponse, HttpExchangeHeld)); case failure([String]) }
+  private static func openPinnedAttempt(_ method: String, _ url: String, _ body: Data, _ header: SeedMap<String, String>, _ timeout: Int, _ follow: Bool, _ allowLoopback: Bool) async -> OpenResult {
     let deadline = HttpDeadline(timeout)
     var curUrl = url; var curMethod = method.uppercased(); var curBody = body; var outgoing = header.data
     for hop in 0...10 {

@@ -1,36 +1,27 @@
-// File metadata for the swift target, over POSIX `stat` / `lstat` handed back to the waiting task (`aio.handBack`,
-// decision 001; the module that docks this docks `aio` too). It builds the emitted `FileMetadata` record directly
-// (the shim is prepended to the module that declares it, so the type is in scope), which is what keeps one stat from
-// becoming seven. Reached only through the public file/metadata API.
+// POSIX stat shim returning self-contained StatRawMetadata.
 import Foundation
 
+struct StatRawMetadata: Sendable {
+  let size: Int; let kind: String; let made: Int; let changed: Int; let opened: Int; let mode: Int; let link: Bool
+}
+
 enum stat {
-  // milliseconds since the epoch, the unit every backend's metadata reports
-  private static func moment(_ time: timespec) -> Int {
-    time.tv_sec * 1000 + time.tv_nsec / 1_000_000
-  }
+  private static func moment(_ time: timespec) -> Int { time.tv_sec * 1000 + time.tv_nsec / 1_000_000 }
+  static func metaRead(_ path: String, _ follow: Bool) async -> StatRawMetadata { await aio.handBack { metaOf(path, follow) } }
+  static func metaSize(_ raw: StatRawMetadata) -> Int { raw.size }
+  static func metaKind(_ raw: StatRawMetadata) -> String { raw.kind }
+  static func metaMade(_ raw: StatRawMetadata) -> Int { raw.made }
+  static func metaChanged(_ raw: StatRawMetadata) -> Int { raw.changed }
+  static func metaOpened(_ raw: StatRawMetadata) -> Int { raw.opened }
+  static func metaMode(_ raw: StatRawMetadata) -> Int { raw.mode }
+  static func metaLink(_ raw: StatRawMetadata) -> Bool { raw.link }
 
-  static func metaRead(_ path: String, _ follow: Bool) async -> FileMetadata {
-    await aio.handBack { metaOf(path, follow) }
-  }
-
-  private static func metaOf(_ path: String, _ follow: Bool) -> FileMetadata {
+  private static func metaOf(_ path: String, _ follow: Bool) -> StatRawMetadata {
     var info = Foundation.stat()
     let found = follow ? Foundation.fstatat(AT_FDCWD, path, &info, 0) : Foundation.fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW)
-
-    // a missing path reads as the zero record rather than throwing: the public API is total
     guard found == 0 else {
-      return FileMetadata(
-        size: 0,
-        kind: "other",
-        made: 0,
-        changed: 0,
-        opened: 0,
-        mode: 0,
-        link: false
-      )
+      return StatRawMetadata(size: 0, kind: "other", made: 0, changed: 0, opened: 0, mode: 0, link: false)
     }
-
     let type = info.st_mode & S_IFMT
     let kind: String
     switch type {
@@ -39,23 +30,14 @@ enum stat {
     case S_IFREG: kind = "file"
     default: kind = "other"
     }
-
-    // the last status change stands for `made`, as it did over NIOFileSystem, which surfaced no birth time: the
-    // same answer on Linux, whose `stat` has none
     #if canImport(Darwin)
       let (made, changed, opened) = (info.st_ctimespec, info.st_mtimespec, info.st_atimespec)
     #else
       let (made, changed, opened) = (info.st_ctim, info.st_mtim, info.st_atim)
     #endif
-
-    return FileMetadata(
-      size: Int(info.st_size),
-      kind: kind,
-      made: moment(made),
-      changed: moment(changed),
-      opened: moment(opened),
-      mode: Int(info.st_mode & 0o7777),
-      link: type == S_IFLNK
+    return StatRawMetadata(
+      size: Int(info.st_size), kind: kind, made: moment(made), changed: moment(changed),
+      opened: moment(opened), mode: Int(info.st_mode & 0o7777), link: type == S_IFLNK
     )
   }
 }

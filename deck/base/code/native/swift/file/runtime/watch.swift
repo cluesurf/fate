@@ -114,9 +114,9 @@ enum watchFile {
     #if os(Linux)
       openInotify(watcher)
     #else
-      var facts = stat()
+      var facts = Foundation.stat()
 
-      if stat(path, &facts) == 0 && (facts.st_mode & S_IFMT) == S_IFDIR {
+      if Foundation.stat(path, &facts) == 0 && (facts.st_mode & S_IFMT) == S_IFDIR {
         #if os(macOS)
           openStream(watcher)
         #else
@@ -369,7 +369,7 @@ enum watchFile {
 
       for name in names.sorted() {
         let at = folder + "/" + name
-        var facts = stat()
+        var facts = Foundation.stat()
 
         if lstat(at, &facts) == 0 && (facts.st_mode & S_IFMT) == S_IFDIR {
           addFolder(watcher, at, false)
