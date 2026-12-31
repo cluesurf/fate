@@ -747,7 +747,6 @@ pub mod vello_leaf {
     use peniko::{Blob, Color, Fill, FontData};
     use skrifa::raw::FileRef;
     use skrifa::MetadataProvider;
-    use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex, OnceLock};
     use vello::{AaConfig, AaSupport, Glyph, RenderParams, Renderer, RendererOptions, Scene};
 
@@ -769,7 +768,7 @@ pub mod vello_leaf {
     }
 
     pub fn init_overlay(dev: i64, font_path: String) -> i64 {
-        let opt = RendererOptions { use_cpu: false, antialiasing_support: AaSupport::area_only(), num_init_threads: NonZeroUsize::new(1), pipeline_cache: None };
+        let opt = RendererOptions { use_cpu: false, antialiasing_support: AaSupport::area_only(), num_init_threads: None, pipeline_cache: None };
         let Some(Ok(renderer)) = gpu_leaf::with_device(dev, |d| Renderer::new(d, opt)) else { return -1; };
         let font = std::fs::read(&font_path).ok().map(|b| FontData::new(Blob::new(Arc::new(b)), 0));
         slots().lock().unwrap().push(Slot { renderer, scene: Scene::new(), font })
