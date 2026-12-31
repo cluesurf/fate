@@ -158,7 +158,9 @@ mod job {
         }
     }
 
-    pub fn spawn(work: Rc<dyn Fn() -> Pin<Box<dyn Future<Output = Rc<dyn Any>>>>>) -> SeedJob {
+    pub type WorkFactory = Rc<dyn Fn() -> Pin<Box<dyn Future<Output = Rc<dyn Any>>>>>;
+
+    pub fn spawn(work: WorkFactory) -> SeedJob {
         let job = SeedJob(Rc::new(RefCell::new(Job {
             state: "running",
             result: None,
@@ -338,9 +340,19 @@ mod job {
         job.0.borrow().state.to_string()
     }
 
-    pub fn result<R: Clone + 'static>(job: SeedJob) -> R {
+    pub fn try_result<R: Clone + 'static>(job: SeedJob) -> Option<R> {
         let boxed = job.0.borrow().result.clone().unwrap_or_else(|| Rc::new(()));
-        boxed.downcast_ref::<R>().or_else(|| (&boxed as &dyn Any).downcast_ref::<R>()).cloned().unwrap_or_else(|| panic!("job result type mismatch"))
+        boxed
+            .downcast_ref::<R>()
+            .or_else(|| (&boxed as &dyn Any).downcast_ref::<R>())
+            .cloned()
+    }
+
+    pub fn result<R: Clone + 'static>(job: SeedJob) -> R {
+        match try_result::<R>(job) {
+            Some(value) => value,
+            None => super::__fate_unhandled(super::fate_defect("job result type mismatch")),
+        }
     }
 
     // Re-raises a failed job's typed exception unchanged via native/rust/job.fate.

@@ -57,6 +57,8 @@ mod system_ipc {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let enable: libc::c_int = 1;
+            // SAFETY: `stream` is a live `UnixStream` owning its fd, and `&enable` points to a
+            // valid `libc::c_int` whose size matches `size_of::<libc::c_int>()`.
             unsafe {
                 libc::setsockopt(
                     stream.as_raw_fd(),
@@ -147,6 +149,8 @@ mod system_ipc {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `&mut poll_entry` points to 1 valid `libc::pollfd` matching `nfds = 1`, and
+            // `listener` stays alive via `Arc` for the entire `poll` call.
             let ready = unsafe {
                 libc::poll(&mut poll_entry, 1, clamp_poll_timeout(timeout_milliseconds))
             };
@@ -218,6 +222,8 @@ mod system_ipc {
             let flags = send_flags();
             let mut written: usize = 0;
             while written < raw.len() {
+                // SAFETY: `written < raw.len()` holds by loop invariant, so `raw.as_ptr().add(written)`
+                // is in-bounds for `raw.len() - written` readable bytes; `stream` holds `descriptor` open.
                 let count = unsafe {
                     libc::send(
                         descriptor,
@@ -270,6 +276,8 @@ mod system_ipc {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `&mut poll_entry` points to 1 valid `libc::pollfd` matching `nfds = 1`, and
+            // `stream` stays alive via `Arc` for the entire `poll` call.
             let ready = unsafe {
                 libc::poll(&mut poll_entry, 1, clamp_poll_timeout(timeout_milliseconds))
             };
@@ -278,6 +286,8 @@ mod system_ipc {
             }
             let capped_bytes = (maximum_bytes as usize).min(MAX_IPC_READ_BYTES);
             let mut buffer = vec![0u8; capped_bytes];
+            // SAFETY: `buffer` is an initialized writable allocation of `buffer.len()` bytes
+            // (`<= MAX_IPC_READ_BYTES`) and `stream` holds `descriptor` open across `recv`.
             let count = unsafe {
                 libc::recv(
                     descriptor,
@@ -433,6 +443,8 @@ mod system_ipc {
         impl Drop for OwnedPipeHandle {
             fn drop(&mut self) {
                 if self.raw != INVALID_HANDLE_VALUE && self.raw != 0 {
+                    // SAFETY: `self.raw` is a valid non-null Win32 handle exclusively owned by
+                    // `OwnedPipeHandle` and closed exactly once on drop.
                     unsafe {
                         if self.is_server_side {
                             DisconnectNamedPipe(self.raw);
@@ -454,6 +466,8 @@ mod system_ipc {
                     let handle = *guard;
                     *guard = INVALID_HANDLE_VALUE;
                     if handle != INVALID_HANDLE_VALUE && handle != 0 {
+                        // SAFETY: `handle` was atomically detached under `self.pending` lock and
+                        // verified valid (`!= INVALID_HANDLE_VALUE && != 0`) before closing once.
                         unsafe {
                             CloseHandle(handle);
                         }
@@ -487,6 +501,9 @@ mod system_ipc {
         }
 
         fn create_pipe_instance(wide_path: &[u16], first_instance: bool) -> isize {
+            if wide_path.last() != Some(&0) {
+                return INVALID_HANDLE_VALUE;
+            }
             let open_mode = if first_instance {
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
             } else {
@@ -496,6 +513,8 @@ mod system_ipc {
                 | PIPE_READMODE_BYTE
                 | PIPE_NOWAIT
                 | PIPE_REJECT_REMOTE_CLIENTS;
+            // SAFETY: `wide_path` is verified NUL-terminated UTF-16 above and `lp_security_attributes`
+            // is null (default process security descriptor).
             unsafe {
                 CreateNamedPipeW(
                     wide_path.as_ptr(),
@@ -558,11 +577,16 @@ mod system_ipc {
                             return 0i64;
                         }
                     }
+                    // SAFETY: `*pending` was checked valid (`!= INVALID_HANDLE_VALUE && != 0`)
+                    // under `server.pending` lock, and `lp_overlapped` is null for non-overlapped I/O.
                     let ok = unsafe { ConnectNamedPipe(*pending, std::ptr::null_mut()) };
+                    // SAFETY: `GetLastError` reads only thread-local Win32 error state.
                     let err = if ok != 0 { 0 } else { unsafe { GetLastError() } };
                     if ok != 0 || err == ERROR_PIPE_CONNECTED {
                         let accepted = *pending;
                         let blocking_mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+                        // SAFETY: `accepted` is a valid connected pipe handle and `&blocking_mode`
+                        // points to a valid `u32` on the stack; unused optional pointers are null.
                         unsafe {
                             SetNamedPipeHandleState(
                                 accepted,
@@ -607,6 +631,8 @@ mod system_ipc {
             let wait_ms = timeout_milliseconds.clamp(1, u32::MAX as i64) as u32;
             let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
             loop {
+                // SAFETY: `wide_path` is NUL-terminated UTF-16 from `encode_local_pipe_path` and
+                // `lp_security_attributes` is null.
                 let handle = unsafe {
                     CreateFileW(
                         wide_path.as_ptr(),
@@ -630,6 +656,7 @@ mod system_ipc {
                     }
                     return 0i64;
                 }
+                // SAFETY: `GetLastError` reads only thread-local Win32 error state.
                 let err = unsafe { GetLastError() };
                 if err != ERROR_PIPE_BUSY || Instant::now() >= deadline {
                     return 0i64;
@@ -638,6 +665,7 @@ mod system_ipc {
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .min(u32::MAX as u128) as u32;
+                // SAFETY: `wide_path` is NUL-terminated UTF-16 alive for the duration of the call.
                 let waited = unsafe { WaitNamedPipeW(wide_path.as_ptr(), remaining.max(1)) };
                 if waited == 0 {
                     std::thread::sleep(Duration::from_millis(5));
@@ -660,6 +688,9 @@ mod system_ipc {
             while written < raw.len() {
                 let remaining = (raw.len() - written).min(u32::MAX as usize) as u32;
                 let mut step: u32 = 0;
+                // SAFETY: `written < raw.len()` and `remaining <= raw.len() - written`, so
+                // `raw.as_ptr().add(written)` is valid for `remaining` readable bytes; `&mut step`
+                // is a valid writable `u32` and `handle` stays alive via `Arc`.
                 let ok = unsafe {
                     WriteFile(
                         handle.raw,
@@ -674,6 +705,7 @@ mod system_ipc {
                 }
                 written += step as usize;
             }
+            // SAFETY: `handle.raw` is a valid open pipe handle kept alive by `Arc`.
             unsafe {
                 FlushFileBuffers(handle.raw);
             }
@@ -702,6 +734,8 @@ mod system_ipc {
             };
             loop {
                 let mut available: u32 = 0;
+                // SAFETY: `handle.raw` is a valid open pipe handle kept alive by `Arc`;
+                // `&mut available` is a valid writable `u32` and all unused output pointers are null.
                 let ok = unsafe {
                     PeekNamedPipe(
                         handle.raw,
@@ -721,6 +755,8 @@ mod system_ipc {
                         .min(available as usize);
                     let mut buffer = vec![0u8; capped];
                     let mut got: u32 = 0;
+                    // SAFETY: `buffer` has length `capped <= MAX_IPC_READ_BYTES <= u32::MAX` valid
+                    // writable bytes, `&mut got` is a valid writable `u32`, and `handle` stays alive.
                     let read_ok = unsafe {
                         ReadFile(
                             handle.raw,

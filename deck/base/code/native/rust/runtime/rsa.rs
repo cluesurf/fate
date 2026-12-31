@@ -26,39 +26,61 @@ mod rsa {
 
     impl ::rsa::rand_core::TryCryptoRng for OsRng {}
 
-    pub fn generate_private_pem(modulus_bits: i64) -> String {
+    pub fn is_error<T>(outcome: Result<T, String>) -> bool {
+        outcome.is_err()
+    }
+
+    pub fn error_message<T>(outcome: Result<T, String>) -> String {
+        outcome.err().unwrap_or_default()
+    }
+
+    pub fn unwrap_bytes(outcome: Result<Vec<u8>, String>) -> Vec<u8> {
+        outcome.unwrap_or_default()
+    }
+
+    pub fn unwrap_text(outcome: Result<String, String>) -> String {
+        outcome.unwrap_or_default()
+    }
+
+    pub fn generate_private_pem(modulus_bits: i64) -> Result<String, String> {
         use ::rsa::pkcs8::EncodePrivateKey;
-        assert!(modulus_bits >= 2048, "RSA modulus must be at least 2048 bits");
+        if !(2048..=8192).contains(&modulus_bits) {
+            return Err("RSA modulus must be between 2048 and 8192 bits".to_string());
+        }
         let private = ::rsa::PrivateKey::new(&mut OsRng, modulus_bits as usize)
-            .expect("failed to generate RSA keypair");
+            .map_err(|_| "failed to generate RSA keypair".to_string())?;
         private
             .to_pkcs8_pem(::rsa::pkcs8::LineEnding::LF)
             .map(|pem| pem.to_string())
-            .expect("RSA PKCS#8 encode failed")
+            .map_err(|_| "RSA PKCS#8 encode failed".to_string())
     }
 
-    pub fn derive_public_pem(private_key_pem: String) -> String {
+    pub fn derive_public_pem(private_key_pem: String) -> Result<String, String> {
         use ::rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
         let private = ::rsa::PrivateKey::from_pkcs8_pem(&private_key_pem)
-            .expect("invalid RSA private key PEM");
+            .map_err(|_| "invalid RSA private key PEM".to_string())?;
         let public = private.to_public_key();
         public
             .to_public_key_pem(::rsa::pkcs8::LineEnding::LF)
-            .expect("RSA SPKI encode failed")
+            .map_err(|_| "RSA SPKI encode failed".to_string())
     }
 
-    pub fn sign_bytes(private_key_pem: String, message: Vec<u8>, padding_name: String) -> Vec<u8> {
+    pub fn sign_bytes(
+        private_key_pem: String,
+        message: Vec<u8>,
+        padding_name: String,
+    ) -> Result<Vec<u8>, String> {
         use ::rsa::pkcs8::DecodePrivateKey;
         let private = ::rsa::PrivateKey::from_pkcs8_pem(&private_key_pem)
-            .expect("invalid RSA private key PEM");
+            .map_err(|_| "invalid RSA private key PEM".to_string())?;
         if padding_name == "pkcs1" {
             private
                 .pkcs1v15_sign::<::rsa::sha2::Sha256>(&message)
-                .expect("RSA PKCS#1 signing failed")
+                .map_err(|_| "RSA PKCS#1 signing failed".to_string())
         } else {
             private
                 .pss_sign::<::rsa::sha2::Sha256>(&message)
-                .expect("RSA PSS signing failed")
+                .map_err(|_| "RSA PSS signing failed".to_string())
         }
     }
 
@@ -84,33 +106,41 @@ mod rsa {
         }
     }
 
-    pub fn encrypt_bytes(public_key_pem: String, plaintext: Vec<u8>, padding_name: String) -> Vec<u8> {
+    pub fn encrypt_bytes(
+        public_key_pem: String,
+        plaintext: Vec<u8>,
+        padding_name: String,
+    ) -> Result<Vec<u8>, String> {
         use ::rsa::pkcs8::DecodePublicKey;
         let public = ::rsa::PublicKey::from_public_key_pem(&public_key_pem)
-            .expect("invalid RSA public key PEM");
+            .map_err(|_| "invalid RSA public key PEM".to_string())?;
         if padding_name == "pkcs1" {
             public
                 .pkcs1v15_encrypt(&plaintext)
-                .expect("RSA PKCS#1 encryption failed")
+                .map_err(|_| "RSA PKCS#1 encryption failed".to_string())
         } else {
             public
                 .oaep_encrypt::<::rsa::sha2::Sha256>(&plaintext)
-                .expect("RSA OAEP encryption failed")
+                .map_err(|_| "RSA OAEP encryption failed".to_string())
         }
     }
 
-    pub fn decrypt_bytes(private_key_pem: String, ciphertext: Vec<u8>, padding_name: String) -> Vec<u8> {
+    pub fn decrypt_bytes(
+        private_key_pem: String,
+        ciphertext: Vec<u8>,
+        padding_name: String,
+    ) -> Result<Vec<u8>, String> {
         use ::rsa::pkcs8::DecodePrivateKey;
         let private = ::rsa::PrivateKey::from_pkcs8_pem(&private_key_pem)
-            .expect("invalid RSA private key PEM");
+            .map_err(|_| "invalid RSA private key PEM".to_string())?;
         if padding_name == "pkcs1" {
             private
                 .pkcs1v15_decrypt(&ciphertext)
-                .expect("RSA PKCS#1 decryption failed")
+                .map_err(|_| "RSA PKCS#1 decryption failed".to_string())
         } else {
             private
                 .oaep_decrypt::<::rsa::sha2::Sha256>(&ciphertext)
-                .expect("RSA OAEP decryption failed")
+                .map_err(|_| "RSA OAEP decryption failed".to_string())
         }
     }
 }

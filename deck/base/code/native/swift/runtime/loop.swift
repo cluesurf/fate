@@ -39,6 +39,7 @@ import Foundation
 
 // the program's one thread: the jobs enqueued on it run there one at a time, in the order they were enqueued, and it
 // sleeps while none is. It is started on first use and never ends: the program ends when its entry does
+// SAFETY-SENDABLE: queue, head, and waiting are exclusively read and mutated under ready (NSCondition).
 @available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
 final class TermLoopThread: TaskExecutor, @unchecked Sendable {
   private let ready = NSCondition()
@@ -95,11 +96,13 @@ final class TermLoopThread: TaskExecutor, @unchecked Sendable {
 actor TermLegacyLoopActor {
   static let shared = TermLegacyLoopActor()
 
+  // SAFETY-SENDABLE: immutable let-only box transferring a non-Sendable closure exclusively onto the serial TermLegacyLoopActor.
   private final class CallBox<T>: @unchecked Sendable {
     let run: () async throws -> T
     init(_ run: @escaping () async throws -> T) { self.run = run }
   }
 
+  // SAFETY-SENDABLE: immutable let-only box returning a single-owner Result<T, Error> from TermLegacyLoopActor.
   private final class ResultBox<T>: @unchecked Sendable {
     let outcome: Result<T, Error>
     init(_ outcome: Result<T, Error>) { self.outcome = outcome }

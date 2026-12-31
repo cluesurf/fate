@@ -5,6 +5,7 @@ import Darwin
 import Glibc
 #endif
 
+// SAFETY-SENDABLE: NSObject delegate subclass; maxBytes is immutable and response, body, excessBytes, and cont are synchronized by lock (NSLock).
 private final class HttpNoAutoRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let maxBytes: Int
@@ -17,12 +18,15 @@ private final class HttpNoAutoRedirectDelegate: NSObject, URLSessionDataDelegate
         await withCheckedContinuation { c in lock.lock(); cont = c; lock.unlock(); task.resume() }
     }
     func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest: URLRequest) async -> URLRequest? { nil }
-    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive r: URLResponse) async -> URLSession.ResponseDisposition {
-        lock.lock(); response = r as? HTTPURLResponse
+    private func recordResponse(_ r: URLResponse) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        response = r as? HTTPURLResponse
         let over = r.expectedContentLength > Int64(maxBytes)
         if over { excessBytes = Int(r.expectedContentLength) }
-        lock.unlock()
-        return over ? .cancel : .allow
+        return over
+    }
+    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive r: URLResponse) async -> URLSession.ResponseDisposition {
+        recordResponse(r) ? .cancel : .allow
     }
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()

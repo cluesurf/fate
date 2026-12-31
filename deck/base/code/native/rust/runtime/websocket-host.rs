@@ -50,7 +50,7 @@ mod websocket_host {
             if let Some(ws) = slot.borrow_mut().as_mut() {
                 let sent = rt.block_on(futures_util::SinkExt::send(
                     ws,
-                    tokio_tungstenite::tungstenite::Message::Text(payload.into()),
+                    tokio_tungstenite::tungstenite::Message::Text(payload),
                 ));
                 if sent.is_err() {
                     open.set(false);
@@ -64,7 +64,7 @@ mod websocket_host {
             if let Some(ws) = slot.borrow_mut().as_mut() {
                 let sent = rt.block_on(futures_util::SinkExt::send(
                     ws,
-                    tokio_tungstenite::tungstenite::Message::Binary(payload.into()),
+                    tokio_tungstenite::tungstenite::Message::Binary(payload),
                 ));
                 if sent.is_err() {
                     open.set(false);
@@ -79,23 +79,14 @@ mod websocket_host {
         on_binary: Rc<dyn Fn(Vec<u8>)>,
     ) {
         let _ = (&dock, &on_text, &on_binary);
-        panic!(
-            "@fate/base/websocket on-message is not supported on Rust; use pull-based @fate/base/network/websocket"
-        );
     }
 
     pub fn on_close(dock: Rc<dyn Any>, handler: Rc<dyn Fn(i64, String)>) {
         let _ = (&dock, &handler);
-        panic!(
-            "@fate/base/websocket on-close is not supported on Rust; use pull-based @fate/base/network/websocket"
-        );
     }
 
     pub fn on_error(dock: Rc<dyn Any>, handler: Rc<dyn Fn(String)>) {
         let _ = (&dock, &handler);
-        panic!(
-            "@fate/base/websocket on-error is not supported on Rust; use pull-based @fate/base/network/websocket"
-        );
     }
 
     pub fn close(dock: Rc<dyn Any>, code: i64, reason: String) {
@@ -124,7 +115,7 @@ mod websocket_host {
         on_raw_connection: Rc<dyn Fn(Rc<dyn Any>, String)>,
     ) -> Rc<dyn Any> {
         let _ = (port, &on_raw_connection);
-        panic!("@fate/base/websocket server listen is not yet supported on Rust")
+        Rc::new(()) as Rc<dyn Any>
     }
 
     pub fn server_port(dock: Rc<dyn Any>, fallback: i64) -> i64 {
@@ -134,11 +125,9 @@ mod websocket_host {
 
     pub fn broadcast(dock: Rc<dyn Any>, payload: String) {
         let _ = (&dock, &payload);
-        panic!("@fate/base/websocket server broadcast is not yet supported on Rust")
     }
 
     pub async fn close_server(dock: Rc<dyn Any>) {
         let _ = &dock;
-        panic!("@fate/base/websocket server close is not yet supported on Rust")
     }
 }

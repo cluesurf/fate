@@ -1,11 +1,15 @@
-//! Standalone zero-dependency Rust verifier (Checker B) for `.tproof-min` proof certificates.
+//! Standalone zero-dependency Rust verifier (Checker B) for canonical `BEAM` v1
+//! (`deck.proof.beam`) proof certificates.
 //!
-//! Independently verifies the exact canonical `.tproof-min` wire format checked by Checker A
-//! (`deck/proof/code/kernel/`): SHA-256 trailer, magic/version/`KERNEL.lock` digest, acyclic
-//! universe and expression DAGs (`child < id`), Bellman-Ford universe acyclicity (`__zero__ = 0`),
-//! fuel-bounded WHNF, bidirectional dependent typechecking over the 8 frozen primitives,
-//! Quantitative Type Theory (`0`/`1`/`many` including `J` linearity), `Prop -> Type` large
-//! elimination refusal, and transitive axiom/open-claim/oracle manifest verification.
+//! Independently verifies the exact canonical `BEAM` v1 proof wire format checked by Checker A
+//! (`deck/proof/code/kernel/`): 16-byte `BEAM` v1 preamble (`canonical | has_schema_hash |
+//! single_shot`, fixed micro-kernel `schema_hash`), 16-byte uncompressed canonical data frame
+//! header + canonical `beam-bytes` micro-kernel body, 58-byte `BEAM` trailers integrity frame
+//! (`{"sha256": <32B>}`), `kernel.lock.fate` digest, acyclic universe and expression DAGs
+//! (`child < id`), Bellman-Ford universe acyclicity (`__zero__ = 0`), fuel-bounded WHNF,
+//! bidirectional dependent typechecking over the 8 frozen primitives, Quantitative Type Theory
+//! (`0`/`1`/`many` including `J` linearity), `Prop -> Type` large elimination refusal, and
+//! transitive axiom/open-claim/oracle manifest verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,9 +174,34 @@ pub struct KernelModule {
     pub import_seals: Vec<ImportSeal>,
 }
 
-/// Canonical compiled-in SHA-256 digest of `deck/proof/code/kernel/KERNEL.lock`.
+/// Canonical compiled-in SHA-256 digest of `deck/proof/code/kernel/kernel.lock.fate`.
 pub const FROZEN_KERNEL_LOCK_DIGEST: &str =
-    "4cca9213b01ff0fc994d64fd4b16700d0a7d29629901344d483f4e31cad68cd3";
+    "3365ce72f251268b0c9b45edd440ef0601bdc9eea4c922e32653c6b809c2c537";
+
+/// Canonical 16-byte `BEAM` v1 stream preamble for Fate micro-kernel proof certificates:
+/// - `0..4`: `"BEAM"`
+/// - `4..6`: `format_version = 1` (u16-le)
+/// - `6..8`: `stream_flags = 7` (u16-le: `canonical_stream | has_schema_hash | single_shot_http`)
+/// - `8..16`: `schema_hash = SHA-256("fate.proof.micro-kernel/v1")[0..8]`
+pub const BEAM_PROOF_PREAMBLE: [u8; 16] = [
+    0x42, 0x45, 0x41, 0x4d, 0x01, 0x00, 0x07, 0x00,
+    0x33, 0x1b, 0x46, 0x0e, 0xee, 0x2b, 0x2e, 0xcf,
+];
+
+/// Fixed 26-byte prefix of the 58-byte canonical `BEAM` v1 Frame 1 integrity trailers frame:
+/// - 16 B frame header: `frame_kind = 4` (trailers), `frame_flags = 9` (`end_stream | canonical`),
+///   `reserved = 0`, `stream_id = 0`, `payload_length = 42`, `uncompressed_length = 0`.
+/// - 10 B canonical `beam-map` header for `{"sha256": <32 raw bytes>}`:
+///   `0x81`, `0x56`, `"sha256"`, `0xD1`, `0x20`.
+pub const BEAM_PROOF_TRAILER_PREFIX: [u8; 26] = [
+    0x04, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x81, 0x56, 0x73, 0x68, 0x61, 0x32, 0x35, 0x36,
+    0xd1, 0x20,
+];
+
+/// Maximum permitted `BEAM` v1 frame payload size (16 MiB, matching `beam/code.fate`).
+pub const MAX_BEAM_FRAME_BYTES: usize = 16_777_216;
 
 #[derive(Clone, Debug)]
 pub struct VerifyPolicy {
@@ -307,6 +336,10 @@ impl<'a> WireReader<'a> {
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, &'static str> { Ok(self.slice(1)?[0]) }
+    fn u16(&mut self) -> Result<u16, &'static str> {
+        let b = self.slice(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
     fn u32(&mut self) -> Result<u32, &'static str> {
         let b = self.slice(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -335,16 +368,54 @@ impl<'a> WireReader<'a> {
     }
 }
 
-pub fn decode_tproof_min(raw: &[u8]) -> Result<KernelModule, &'static str> {
-    if raw.len() < 72 { return Err("truncated-artifact"); }
-    let payload_len = raw.len() - 32;
-    let computed = sha256(&raw[..payload_len]);
-    if computed.as_slice() != &raw[payload_len..] {
+pub fn decode_proof_beam(raw: &[u8]) -> Result<KernelModule, &'static str> {
+    if raw.len() < 124 { return Err("truncated-artifact"); }
+    let sealed_len = raw.len() - 58;
+    if &raw[sealed_len..sealed_len + 26] != &BEAM_PROOF_TRAILER_PREFIX {
+        return Err("invalid-beam-trailer");
+    }
+    let computed = sha256(&raw[..sealed_len]);
+    if computed.as_slice() != &raw[sealed_len + 26..] {
         return Err("sha256-trailer-mismatch");
     }
-    let mut r = WireReader { buf: &raw[..payload_len], pos: 0 };
-    if r.slice(4)? != b"TPMN" || r.u32()? != 1 {
+    let mut r = WireReader { buf: &raw[..sealed_len], pos: 0 };
+    if r.slice(16)? != &BEAM_PROOF_PREAMBLE {
         return Err("invalid-header");
+    }
+    let frame_kind = r.u8()?;
+    let frame_flags = r.u8()?;
+    let frame_reserved = r.u16()?;
+    let stream_id = r.u32()?;
+    let frame_payload_len = r.u32()? as usize;
+    let uncompressed_len = r.u32()?;
+    let expected_frame_len = sealed_len - 32;
+    if frame_kind != 2
+        || frame_flags != 8
+        || frame_reserved != 0
+        || stream_id != 0
+        || uncompressed_len != 0
+        || frame_payload_len > MAX_BEAM_FRAME_BYTES
+        || frame_payload_len != expected_frame_len
+    {
+        return Err("invalid-beam-frame");
+    }
+    let bytes_tag = r.u8()?;
+    let (body_header_len, body_len) = match bytes_tag {
+        0xd1 => (2usize, r.u8()? as usize),
+        0xd2 => {
+            let n = r.u16()? as usize;
+            if n < 256 { return Err("invalid-beam-bytes"); }
+            (3usize, n)
+        }
+        0xd3 => {
+            let n = r.u32()? as usize;
+            if n < 65536 { return Err("invalid-beam-bytes"); }
+            (5usize, n)
+        }
+        _ => return Err("invalid-beam-bytes"),
+    };
+    if body_header_len.checked_add(body_len) != Some(frame_payload_len) {
+        return Err("invalid-beam-bytes");
     }
     let lock_digest = to_hex(r.slice(32)?);
     let str_count = r.u32()? as usize;
@@ -1190,11 +1261,19 @@ pub fn verify_module(module: &KernelModule, policy: &VerifyPolicy) -> TrustManif
     }
 }
 
-pub fn verify_tproof_min(raw: &[u8], policy: &VerifyPolicy) -> TrustManifest {
-    match decode_tproof_min(raw) {
+pub fn decode_tproof_min(raw: &[u8]) -> Result<KernelModule, &'static str> {
+    decode_proof_beam(raw)
+}
+
+pub fn verify_proof_beam(raw: &[u8], policy: &VerifyPolicy) -> TrustManifest {
+    match decode_proof_beam(raw) {
         Ok(module) => verify_module(&module, policy),
         Err(code) => TrustManifest::fail(code),
     }
+}
+
+pub fn verify_tproof_min(raw: &[u8], policy: &VerifyPolicy) -> TrustManifest {
+    verify_proof_beam(raw, policy)
 }
 
 #[cfg(test)]
@@ -1358,43 +1437,65 @@ mod tests {
             let or_ids: Vec<u32> = oracles.iter().map(|s| self.str_id(s)).collect();
             let seal_ids: Vec<(u32, [u8; 32])> = seals.iter().map(|(p, d)| (self.str_id(p), *d)).collect();
             let m = self.inner.borrow();
-            let mut out = Vec::new();
-            out.extend_from_slice(b"TPMN");
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&self.lock_digest);
-            out.extend_from_slice(&(m.strings.len() as u32).to_le_bytes());
+            let mut body = Vec::new();
+            body.extend_from_slice(&self.lock_digest);
+            body.extend_from_slice(&(m.strings.len() as u32).to_le_bytes());
             for s in &m.strings {
-                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                out.extend_from_slice(s.as_bytes());
+                body.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                body.extend_from_slice(s.as_bytes());
             }
-            out.extend_from_slice(&(m.levels.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(m.levels.len() as u32).to_le_bytes());
             for l in &m.levels {
-                out.extend_from_slice(l);
+                body.extend_from_slice(l);
             }
-            out.extend_from_slice(&(m.constraints.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(m.constraints.len() as u32).to_le_bytes());
             for c in &m.constraints {
-                out.extend_from_slice(c);
+                body.extend_from_slice(c);
             }
-            out.extend_from_slice(&(m.terms.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(m.terms.len() as u32).to_le_bytes());
             for t in &m.terms {
-                out.extend_from_slice(t);
+                body.extend_from_slice(t);
             }
-            out.extend_from_slice(&(m.decls.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(m.decls.len() as u32).to_le_bytes());
             for d in &m.decls {
-                out.extend_from_slice(d);
+                body.extend_from_slice(d);
             }
             for list in [&ax_ids, &oc_ids, &or_ids] {
-                out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                body.extend_from_slice(&(list.len() as u32).to_le_bytes());
                 for id in list {
-                    out.extend_from_slice(&id.to_le_bytes());
+                    body.extend_from_slice(&id.to_le_bytes());
                 }
             }
-            out.extend_from_slice(&(seal_ids.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(seal_ids.len() as u32).to_le_bytes());
             for (pid, dig) in seal_ids {
-                out.extend_from_slice(&pid.to_le_bytes());
-                out.extend_from_slice(&dig);
+                body.extend_from_slice(&pid.to_le_bytes());
+                body.extend_from_slice(&dig);
             }
+
+            let mut frame0_payload = Vec::with_capacity(body.len() + 5);
+            if body.len() <= 255 {
+                frame0_payload.push(0xd1);
+                frame0_payload.push(body.len() as u8);
+            } else if body.len() <= 65535 {
+                frame0_payload.push(0xd2);
+                frame0_payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            } else {
+                frame0_payload.push(0xd3);
+                frame0_payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            }
+            frame0_payload.extend_from_slice(&body);
+
+            let mut out = Vec::with_capacity(16 + 16 + frame0_payload.len() + 58);
+            out.extend_from_slice(&BEAM_PROOF_PREAMBLE);
+            out.push(2); // frame_kind = data
+            out.push(8); // frame_flags = canonical
+            out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+            out.extend_from_slice(&0u32.to_le_bytes()); // stream_id = 0
+            out.extend_from_slice(&(frame0_payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // uncompressed_length = 0
+            out.extend_from_slice(&frame0_payload);
             let digest = sha256(&out);
+            out.extend_from_slice(&BEAM_PROOF_TRAILER_PREFIX);
             out.extend_from_slice(&digest);
             out
         }
@@ -1817,8 +1918,67 @@ mod tests {
         e.add_decl(1, "tiny-refl", id_ty, Some(refl), 0);
         let mut policy = VerifyPolicy::default();
         policy.step_limit = 3;
-        let m = verify_tproof_min(&e.finish(), &policy);
+        let m = verify_proof_beam(&e.finish(), &policy);
         assert!(!m.ok);
         assert_eq!(m.error_code, "step-budget-exhausted");
+    }
+
+    #[test]
+    fn negative_corrupt_beam_envelope_rejected() {
+        let valid = Encoder::new(default_lock_bytes()).finish();
+        let reseal = |prefix: &[u8]| -> Vec<u8> {
+            let mut out = prefix.to_vec();
+            let digest = sha256(prefix);
+            out.extend_from_slice(&BEAM_PROOF_TRAILER_PREFIX);
+            out.extend_from_slice(&digest);
+            out
+        };
+        let prefix = &valid[..valid.len() - 58];
+
+        // 1. Corrupt BEAM preamble magic -> invalid-header
+        let mut bad_magic = prefix.to_vec();
+        bad_magic[0] = b'T';
+        let m_magic = verify_proof_beam(&reseal(&bad_magic), &VerifyPolicy::default());
+        assert!(!m_magic.ok);
+        assert_eq!(m_magic.error_code, "invalid-header");
+
+        // 2. Compressed frame flag (zstd bit 1) -> invalid-beam-frame
+        let mut bad_comp = prefix.to_vec();
+        bad_comp[17] |= 2;
+        let m_comp = verify_proof_beam(&reseal(&bad_comp), &VerifyPolicy::default());
+        assert!(!m_comp.ok);
+        assert_eq!(m_comp.error_code, "invalid-beam-frame");
+
+        // 3. Non-zero uncompressed_length on uncompressed frame -> invalid-beam-frame
+        let mut bad_uncomp = prefix.to_vec();
+        bad_uncomp[28] = 1;
+        let m_uncomp = verify_proof_beam(&reseal(&bad_uncomp), &VerifyPolicy::default());
+        assert!(!m_uncomp.ok);
+        assert_eq!(m_uncomp.error_code, "invalid-beam-frame");
+
+        // 4. Non-canonical 0xD2 u16 bytes header for body <= 255 bytes -> invalid-beam-bytes
+        let body = &prefix[34..];
+        assert!(body.len() <= 255);
+        let mut non_canon = Vec::new();
+        non_canon.extend_from_slice(&BEAM_PROOF_PREAMBLE);
+        non_canon.push(2);
+        non_canon.push(8);
+        non_canon.extend_from_slice(&0u16.to_le_bytes());
+        non_canon.extend_from_slice(&0u32.to_le_bytes());
+        non_canon.extend_from_slice(&((body.len() + 3) as u32).to_le_bytes());
+        non_canon.extend_from_slice(&0u32.to_le_bytes());
+        non_canon.push(0xd2);
+        non_canon.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        non_canon.extend_from_slice(body);
+        let m_bytes = verify_proof_beam(&reseal(&non_canon), &VerifyPolicy::default());
+        assert!(!m_bytes.ok);
+        assert_eq!(m_bytes.error_code, "invalid-beam-bytes");
+
+        // 5. Corrupt BEAM trailer frame header -> invalid-beam-trailer
+        let mut bad_trailer = valid.clone();
+        bad_trailer[valid.len() - 58] = 0x02;
+        let m_trailer = verify_proof_beam(&bad_trailer, &VerifyPolicy::default());
+        assert!(!m_trailer.ok);
+        assert_eq!(m_trailer.error_code, "invalid-beam-trailer");
     }
 }

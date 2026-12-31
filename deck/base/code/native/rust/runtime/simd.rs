@@ -19,29 +19,23 @@ mod simd {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SimdU8x16(pub [u8; 16]);
 
+    // Compile-time proofs that every SIMD carrier is exactly 16 bytes wide and 16-byte aligned,
+    // satisfying all NEON 128-bit and SSE2 aligned load/store preconditions.
+    const _: [(); 16] = [(); std::mem::size_of::<SimdF32x4>()];
+    const _: [(); 16] = [(); std::mem::align_of::<SimdF32x4>()];
+    const _: [(); 16] = [(); std::mem::size_of::<SimdF64x2>()];
+    const _: [(); 16] = [(); std::mem::align_of::<SimdF64x2>()];
+    const _: [(); 16] = [(); std::mem::size_of::<SimdI32x4>()];
+    const _: [(); 16] = [(); std::mem::align_of::<SimdI32x4>()];
+    const _: [(); 16] = [(); std::mem::size_of::<SimdU8x16>()];
+    const _: [(); 16] = [(); std::mem::align_of::<SimdU8x16>()];
+
     // ---- f32x4 ----
 
     #[inline(always)]
     pub fn f32x4_splat(value: f64) -> SimdF32x4 {
         let lane = value as f32;
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let mut out = SimdF32x4([0.0; 4]);
-            vst1q_f32(out.0.as_mut_ptr(), vdupq_n_f32(lane));
-            out
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut out = SimdF32x4([0.0; 4]);
-            _mm_store_ps(out.0.as_mut_ptr(), _mm_set1_ps(lane));
-            out
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            SimdF32x4([lane, lane, lane, lane])
-        }
+        SimdF32x4([lane, lane, lane, lane])
     }
 
     #[inline(always)]
@@ -69,6 +63,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_add(left: SimdF32x4, right: SimdF32x4) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF32x4` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -78,6 +73,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is baseline on x86_64; `SimdF32x4` is 16-byte aligned with 4 valid `f32` lanes for `_mm_load_ps`/`_mm_store_ps`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -100,6 +96,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_subtract(left: SimdF32x4, right: SimdF32x4) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF32x4` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -109,6 +106,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is baseline on x86_64; `SimdF32x4` is 16-byte aligned with 4 valid `f32` lanes for `_mm_load_ps`/`_mm_store_ps`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -131,6 +129,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_multiply(left: SimdF32x4, right: SimdF32x4) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF32x4` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -140,6 +139,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is baseline on x86_64; `SimdF32x4` is 16-byte aligned with 4 valid `f32` lanes for `_mm_load_ps`/`_mm_store_ps`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -162,6 +162,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_divide(left: SimdF32x4, right: SimdF32x4) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF32x4` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -171,6 +172,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is baseline on x86_64; `SimdF32x4` is 16-byte aligned with 4 valid `f32` lanes for `_mm_load_ps`/`_mm_store_ps`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -197,6 +199,7 @@ mod simd {
         addend: SimdF32x4,
     ) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON FMA (`vfmaq_f32`) is baseline on aarch64; all three `SimdF32x4` operands are 16-byte aligned with 4 `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -207,6 +210,7 @@ mod simd {
             out
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+        // SAFETY: `target_feature = "fma"` is statically enabled on x86_64; all `SimdF32x4` operands are 16-byte aligned with 4 `f32` lanes.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -217,6 +221,7 @@ mod simd {
             out
         }
         #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+        // SAFETY: SSE is baseline on x86_64; all `SimdF32x4` operands are 16-byte aligned with 4 `f32` lanes.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -240,6 +245,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_minimum(left: SimdF32x4, right: SimdF32x4) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF32x4` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -249,6 +255,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is baseline on x86_64; `SimdF32x4` is 16-byte aligned with 4 valid `f32` lanes for `_mm_load_ps`/`_mm_store_ps`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -271,6 +278,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_maximum(left: SimdF32x4, right: SimdF32x4) -> SimdF32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF32x4` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -280,6 +288,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is baseline on x86_64; `SimdF32x4` is 16-byte aligned with 4 valid `f32` lanes for `_mm_load_ps`/`_mm_store_ps`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF32x4([0.0; 4]);
@@ -302,6 +311,7 @@ mod simd {
     #[inline(always)]
     pub fn f32x4_horizontal_sum(vector: SimdF32x4) -> f64 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `vector` is `#[repr(C, align(16))]` with 4 valid `f32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let a = vld1q_f32(vector.0.as_ptr());
@@ -355,24 +365,7 @@ mod simd {
 
     #[inline(always)]
     pub fn f64x2_splat(value: f64) -> SimdF64x2 {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let mut out = SimdF64x2([0.0; 2]);
-            vst1q_f64(out.0.as_mut_ptr(), vdupq_n_f64(value));
-            out
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut out = SimdF64x2([0.0; 2]);
-            _mm_store_pd(out.0.as_mut_ptr(), _mm_set1_pd(value));
-            out
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            SimdF64x2([value, value])
-        }
+        SimdF64x2([value, value])
     }
 
     #[inline(always)]
@@ -400,6 +393,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_add(left: SimdF64x2, right: SimdF64x2) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF64x2` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -409,6 +403,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdF64x2` is 16-byte aligned with 2 valid `f64` lanes for `_mm_load_pd`/`_mm_store_pd`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -426,6 +421,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_subtract(left: SimdF64x2, right: SimdF64x2) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF64x2` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -435,6 +431,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdF64x2` is 16-byte aligned with 2 valid `f64` lanes for `_mm_load_pd`/`_mm_store_pd`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -452,6 +449,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_multiply(left: SimdF64x2, right: SimdF64x2) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF64x2` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -461,6 +459,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdF64x2` is 16-byte aligned with 2 valid `f64` lanes for `_mm_load_pd`/`_mm_store_pd`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -478,6 +477,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_divide(left: SimdF64x2, right: SimdF64x2) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF64x2` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -487,6 +487,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdF64x2` is 16-byte aligned with 2 valid `f64` lanes for `_mm_load_pd`/`_mm_store_pd`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -508,6 +509,7 @@ mod simd {
         addend: SimdF64x2,
     ) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON FMA (`vfmaq_f64`) is baseline on aarch64; all three `SimdF64x2` operands are 16-byte aligned with 2 `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -518,6 +520,7 @@ mod simd {
             out
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+        // SAFETY: `target_feature = "fma"` is statically enabled on x86_64; all `SimdF64x2` operands are 16-byte aligned with 2 `f64` lanes.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -528,6 +531,7 @@ mod simd {
             out
         }
         #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+        // SAFETY: SSE2 is baseline on x86_64; all `SimdF64x2` operands are 16-byte aligned with 2 `f64` lanes.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -549,6 +553,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_minimum(left: SimdF64x2, right: SimdF64x2) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF64x2` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -558,6 +563,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdF64x2` is 16-byte aligned with 2 valid `f64` lanes for `_mm_load_pd`/`_mm_store_pd`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -575,6 +581,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_maximum(left: SimdF64x2, right: SimdF64x2) -> SimdF64x2 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdF64x2` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -584,6 +591,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdF64x2` is 16-byte aligned with 2 valid `f64` lanes for `_mm_load_pd`/`_mm_store_pd`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdF64x2([0.0; 2]);
@@ -601,6 +609,7 @@ mod simd {
     #[inline(always)]
     pub fn f64x2_horizontal_sum(vector: SimdF64x2) -> f64 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `vector` is `#[repr(C, align(16))]` with 2 valid `f64` lanes.
         unsafe {
             use std::arch::aarch64::*;
             vaddvq_f64(vld1q_f64(vector.0.as_ptr()))
@@ -657,24 +666,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_splat(value: i64) -> SimdI32x4 {
         let lane = value as i32;
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let mut out = SimdI32x4([0; 4]);
-            vst1q_s32(out.0.as_mut_ptr(), vdupq_n_s32(lane));
-            out
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut out = SimdI32x4([0; 4]);
-            _mm_store_si128(out.0.as_mut_ptr() as *mut __m128i, _mm_set1_epi32(lane));
-            out
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            SimdI32x4([lane, lane, lane, lane])
-        }
+        SimdI32x4([lane, lane, lane, lane])
     }
 
     #[inline(always)]
@@ -702,6 +694,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_add(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -711,6 +704,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdI32x4` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -733,6 +727,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_subtract(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -742,6 +737,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdI32x4` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -764,6 +760,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_multiply(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -786,8 +783,8 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_divide(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         let mut out = [0i32; 4];
-        for i in 0..4 {
-            out[i] = if right.0[i] == 0 {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = if right.0[i] == 0 {
                 0
             } else {
                 left.0[i].wrapping_div(right.0[i])
@@ -803,6 +800,7 @@ mod simd {
         addend: SimdI32x4,
     ) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; all three `SimdI32x4` operands are 16-byte aligned with 4 `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -826,6 +824,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_minimum(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -848,6 +847,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_maximum(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -870,6 +870,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_horizontal_sum(vector: SimdI32x4) -> i64 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `vector` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             vaddvq_s32(vld1q_s32(vector.0.as_ptr())) as i64
@@ -891,6 +892,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_bit_and(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -900,6 +902,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdI32x4` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -922,6 +925,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_bit_or(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -931,6 +935,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdI32x4` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -953,6 +958,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_bit_xor(left: SimdI32x4, right: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdI32x4` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -962,6 +968,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdI32x4` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -984,6 +991,7 @@ mod simd {
     #[inline(always)]
     pub fn i32x4_bit_not(vector: SimdI32x4) -> SimdI32x4 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `vector` is `#[repr(C, align(16))]` with 4 valid `i32` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdI32x4([0; 4]);
@@ -1035,24 +1043,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_splat(value: i64) -> SimdU8x16 {
         let lane = (value & 255) as u8;
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let mut out = SimdU8x16([0; 16]);
-            vst1q_u8(out.0.as_mut_ptr(), vdupq_n_u8(lane));
-            out
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut out = SimdU8x16([0; 16]);
-            _mm_store_si128(out.0.as_mut_ptr() as *mut __m128i, _mm_set1_epi8(lane as i8));
-            out
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            SimdU8x16([lane; 16])
-        }
+        SimdU8x16([lane; 16])
     }
 
     #[inline(always)]
@@ -1097,6 +1088,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_add(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1106,6 +1098,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1127,6 +1120,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_subtract(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1136,6 +1130,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1157,6 +1152,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_multiply(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1178,6 +1174,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_minimum(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1187,6 +1184,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1208,6 +1206,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_maximum(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1217,6 +1216,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1247,6 +1247,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_bit_and(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1256,6 +1257,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1277,6 +1279,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_bit_or(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1286,6 +1289,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1307,6 +1311,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_bit_xor(left: SimdU8x16, right: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `SimdU8x16` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1316,6 +1321,7 @@ mod simd {
             out
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`/`_mm_store_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1337,6 +1343,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_bit_not(vector: SimdU8x16) -> SimdU8x16 {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; `vector` is `#[repr(C, align(16))]` with 16 valid `u8` lanes.
         unsafe {
             use std::arch::aarch64::*;
             let mut out = SimdU8x16([0; 16]);
@@ -1357,6 +1364,7 @@ mod simd {
     #[inline(always)]
     pub fn u8x16_equal_mask(left: SimdU8x16, right: SimdU8x16) -> i64 {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is baseline on x86_64; `SimdU8x16` is 16-byte aligned and 16 bytes wide for `_mm_load_si128`.
         unsafe {
             use std::arch::x86_64::*;
             let a = _mm_load_si128(left.0.as_ptr() as *const __m128i);

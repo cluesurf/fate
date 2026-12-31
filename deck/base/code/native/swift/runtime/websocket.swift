@@ -3,7 +3,7 @@
 // closed handle. receive returns the seed `message` form. Reached only through the public WebSocket API.
 import Foundation
 
-final class SeedWebSocketHandle: @unchecked Sendable {
+final class SeedWebSocketHandle: Sendable {
     let task: URLSessionWebSocketTask?
     init(_ task: URLSessionWebSocketTask?) {
         self.task = task

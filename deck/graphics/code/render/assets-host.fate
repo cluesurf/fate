@@ -1031,8 +1031,37 @@ task upload-meshlets-for-primitive, mark private
 
   back upload-packed-meshlets(device, packed)
 
+# Shared cross-asset GPU texture-view cache keyed by `"{gltf-path}#{cache-slot}"`
+# so multiple manifest entries sharing a glTF model upload its 2K texture
+# pyramid + GPU mipmaps only ONCE at startup.
+form gltf-texture-cache-host, mark shared
+  link keys, like list text
+  link views, like list number
+
+task make-gltf-texture-cache-host
+  like gltf-texture-cache-host
+  flex keys, like list text
+    make list
+  flex views, like list number
+    make list
+  back
+    make gltf-texture-cache-host
+      bind keys
+      bind views
+
+task find-cached-gltf-texture-view, mark private
+  take cache, like gltf-texture-cache-host
+  take cache-key, like text
+  like number
+  flex scan-index, 0
+  walk case, is-below(scan-index, cache.keys.length)
+    case is-same(cache.keys.get(scan-index), cache-key)
+      back cache.views.get(scan-index)
+    save scan-index, add(scan-index, 1)
+  back -1
+
 # Load a glTF 2.0 file via `asset-leaf`, classify and upload all
-# materials with cached mipmapped textures, compute missing
+# materials with cross-asset cached mipmapped textures, compute missing
 # tangents, build meshlets and 5-tier LOD index ranges, and upload
 # interleaved 12-float vertex buffers and u32 index buffers.
 task load-gltf-asset-host
@@ -1041,6 +1070,23 @@ task load-gltf-asset-host
   take defaults, like default-texture-handles
   take gltf-path, like text
   take mesh-filter, like list number
+  like loaded-gltf-asset-handles
+  back
+    load-gltf-asset-cached-host
+      bind device, device
+      bind material-bgl, material-bgl
+      bind defaults, defaults
+      bind gltf-path, gltf-path
+      bind mesh-filter, mesh-filter
+      bind shared-cache, make-gltf-texture-cache-host()
+
+task load-gltf-asset-cached-host
+  take device, like number
+  take material-bgl, like number
+  take defaults, like default-texture-handles
+  take gltf-path, like text
+  take mesh-filter, like list number
+  take shared-cache, like gltf-texture-cache-host
   like loaded-gltf-asset-handles
 
   flex primitives, like list gpu-mesh-primitive-handle
@@ -1157,38 +1203,47 @@ task load-gltf-asset-host
             save pad-index, add(pad-index, 1)
 
         firm cached-view, cache-views.get(cache-slot)
+        firm shared-key, '{gltf-path}#{cache-slot}'
 
         fork
           case is-minimum(cached-view, 0)
             save resolved-slot-view, cached-view
           miss
-            firm image-dims, asset-gltf-image-size(gltf-handle, image-index)
+            firm cross-asset-view, find-cached-gltf-texture-view(shared-cache, shared-key)
+            fork
+              case is-minimum(cross-asset-view, 0)
+                cache-views.set(cache-slot, cross-asset-view)
+                save resolved-slot-view, cross-asset-view
+              miss
+                firm image-dims, asset-gltf-image-size(gltf-handle, image-index)
 
-            case is-minimum(image-dims.length, 2)
-              firm image-width, image-dims.get(0)
-              firm image-height, image-dims.get(1)
+                case is-minimum(image-dims.length, 2)
+                  firm image-width, image-dims.get(0)
+                  firm image-height, image-dims.get(1)
 
-              case and(is-above(image-width, 0), is-above(image-height, 0))
-                firm texture-handle
-                  upload-gltf-image-gpu-mipmapped-host
-                    bind device, device
-                    bind defaults, defaults
-                    bind label, '{material-name}.tex_{image-index}'
-                    bind gltf-handle, gltf-handle
-                    bind image-index, image-index
-                    bind width, image-width
-                    bind height, image-height
-                    bind is-srgb, slot-is-srgb
-                    bind is-normal, slot-is-normal
-                    bind is-alpha-masked, slot-is-alpha-masked
+                  case and(is-above(image-width, 0), is-above(image-height, 0))
+                    firm texture-handle
+                      upload-gltf-image-gpu-mipmapped-host
+                        bind device, device
+                        bind defaults, defaults
+                        bind label, '{material-name}.tex_{image-index}'
+                        bind gltf-handle, gltf-handle
+                        bind image-index, image-index
+                        bind width, image-width
+                        bind height, image-height
+                        bind is-srgb, slot-is-srgb
+                        bind is-normal, slot-is-normal
+                        bind is-alpha-masked, slot-is-alpha-masked
 
-                owned-textures.push(texture-handle)
+                    owned-textures.push(texture-handle)
 
-                firm new-view
-                  gpu-create-view(texture-handle, -1, 0, 0, 0, 0, 0)
+                    firm new-view
+                      gpu-create-view(texture-handle, -1, 0, 0, 0, 0, 0)
 
-                cache-views.set(cache-slot, new-view)
-                save resolved-slot-view, new-view
+                    cache-views.set(cache-slot, new-view)
+                    shared-cache.keys.push(shared-key)
+                    shared-cache.views.push(new-view)
+                    save resolved-slot-view, new-view
 
       slot-views.push(resolved-slot-view)
       save tex-slot, add(tex-slot, 1)
@@ -1397,6 +1452,7 @@ task load-gltf-asset-host
 
             save indices, generated-indices
 
+          firm is-masked, materials.get(prim-material-index).is-alpha-masked
           firm expected-tangent-floats, multiply(vertex-count, 4)
           flex tangents, like list float
             make list
@@ -1405,7 +1461,9 @@ task load-gltf-asset-host
             save tangents
               asset-gltf-prim-tangents(gltf-handle, mesh-index, primitive-index)
 
-          case is-below(tangents.length, expected-tangent-floats)
+          # Alpha-masked foliage uses dedicated `fsFoliage` (geometric normals only,
+          # zero normal-map tangent basis), saving ~3.5-4.0 s of startup tangent math!
+          case and(not(is-masked), is-below(tangents.length, expected-tangent-floats))
             save tangents
               compute-mesh-tangents
                 bind positions, positions
@@ -1471,7 +1529,6 @@ task load-gltf-asset-host
               save overall-min-y, min-y
               save has-any-vertex, true
 
-          firm is-masked, materials.get(prim-material-index).is-alpha-masked
           firm lod0-count, indices.length
 
           flex all-indices, like list number
@@ -1510,18 +1567,19 @@ task load-gltf-asset-host
             flex slot, 0
 
             walk case, is-below(slot, 3)
-              firm decimated
-                build-lod-triangle-indices(indices, 1, denominators.get(slot))
-              firm lod-offset, all-indices.length
-              firm lod-count, decimated.length
-              flex di, 0
-
-              walk case, is-below(di, lod-count)
-                all-indices.push(decimated.get(di))
-                save di, add(di, 1)
-
-              lod-offsets.set(add(slot, 1), lod-offset)
-              lod-counts.set(add(slot, 1), lod-count)
+              firm denom, denominators.get(slot)
+              case is-above(denom, 1)
+                firm lod-offset, all-indices.length
+                flex tri-index, 0
+                walk case, is-below(tri-index, triangle-count)
+                  firm idx-base, multiply(tri-index, 3)
+                  all-indices.push(indices.get(idx-base))
+                  all-indices.push(indices.get(add(idx-base, 1)))
+                  all-indices.push(indices.get(add(idx-base, 2)))
+                  save tri-index, add(tri-index, denom)
+                firm lod-count, subtract(all-indices.length, lod-offset)
+                lod-offsets.set(add(slot, 1), lod-offset)
+                lod-counts.set(add(slot, 1), lod-count)
               save slot, add(slot, 1)
 
             lod-offsets.set(4, lod-offsets.get(3))

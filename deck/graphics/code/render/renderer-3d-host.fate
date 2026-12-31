@@ -1001,8 +1001,8 @@ task create-renderer-3d-host, mark roam
   firm scene-emissive-config, make-render-pipeline-configuration(1, 2, 8, 3, 2)
   firm scene-opaque-pipeline, gpu-create-render-pipeline(device, 'r3d.scene_opaque', scene-layouts, scene-shader, 'vsMain', 'fsMain', scene-opaque-config)
   firm scene-foliage-pipeline, gpu-create-render-pipeline(device, 'r3d.scene_foliage_a2c', scene-layouts, scene-shader, 'vsMain', 'fsFoliage', scene-opaque-config)
-  firm scene-water-pipeline, gpu-create-render-pipeline(device, 'r3d.scene_water_transparent', scene-layouts, scene-shader, 'vsMain', 'fsMain', scene-water-config)
-  firm scene-emissive-pipeline, gpu-create-render-pipeline(device, 'r3d.scene_volumetric_fire', scene-layouts, scene-shader, 'vsMain', 'fsMain', scene-emissive-config)
+  firm scene-water-pipeline, gpu-create-render-pipeline(device, 'r3d.scene_water_transparent', scene-layouts, scene-shader, 'vsMain', 'fsWater', scene-water-config)
+  firm scene-emissive-pipeline, gpu-create-render-pipeline(device, 'r3d.scene_volumetric_fire', scene-layouts, scene-shader, 'vsMain', 'fsCampfire', scene-emissive-config)
 
   # Octahedral impostor & 1M forest impostor pipelines + 4 species atlases
   firm impostor-shader, gpu-create-shader(device, 'term.slang.impostor', gpu-embedded-wgsl('impostor'))
@@ -3160,8 +3160,14 @@ task encode-renderer-3d-frame-host, mark roam
               number-at-or(cascade-1-counts, sb-index, 0)
         case is-above(caster-count, 0)
           firm batch, scene.batches.get(sb-index)
-          flex shadow-index-offset, number-at-or(batch.lod-index-offsets, 1, 0)
-          flex shadow-index-count, number-at-or(batch.lod-index-counts, 1, 0)
+          firm shadow-tier
+            fork
+              case is-same(cascade-index, 0)
+                2
+              miss
+                3
+          flex shadow-index-offset, number-at-or(batch.lod-index-offsets, shadow-tier, 0)
+          flex shadow-index-count, number-at-or(batch.lod-index-counts, shadow-tier, 0)
           case is-maximum(shadow-index-count, 0)
             save shadow-index-offset, number-at-or(batch.lod-index-offsets, 0, 0)
             save shadow-index-count, number-at-or(batch.lod-index-counts, 0, 0)
@@ -3204,27 +3210,22 @@ task encode-renderer-3d-frame-host, mark roam
           flex shadow-primitive-slot, 0
           walk case, is-below(shadow-primitive-slot, shadow-primitive-limit)
             firm primitive-is-alpha-masked, shadow-asset.primitive-is-alpha-masked.get(shadow-primitive-slot)
-            # Draw alpha-masked foliage casters in BOTH Cascade 0 and
-            # Cascade 1 so mid and far forest canopies cast consistent
-            # world-locked shadows instead of vanishing at cascade 1.
-            firm shadow-near-pipeline
-              fork
-                case primitive-is-alpha-masked
-                  gpu-state.shadow-alpha-pipeline
-                miss
-                  gpu-state.shadow-opaque-pipeline
-            push-render-pipeline-op(shadow-ops, shadow-near-pipeline)
-            push-render-bind-group-op(shadow-ops, 1, shadow-asset.primitive-material-bind-groups.get(shadow-primitive-slot))
-            push-render-vertex-buffer-op(shadow-ops, 0, shadow-asset.primitive-vertex-buffers.get(shadow-primitive-slot))
-            push-render-vertex-buffer-slice-op(shadow-ops, 1, gpu-state.forest-near-3d-buffer, shadow-instance-start, shadow-instance-end)
-            push-render-index-buffer-op(shadow-ops, shadow-asset.primitive-index-buffers.get(shadow-primitive-slot))
-            firm shadow-indirect-offset
-              multiply
-                add
-                  multiply(shadow-near-species, forest-maximum-primitives-per-species)
-                  shadow-primitive-slot
-                20
-            push-render-draw-indexed-indirect-op(shadow-ops, gpu-state.forest-near-3d-indirect-buffer, shadow-indirect-offset)
+            # Outer GPU-promoted trees cast opaque trunk shadows in Cascade 0 while
+            # the 2.5D canopy shadow map (`tForestShadow`) supplies soft canopy shadows,
+            # cutting `rdg.shadow_cascade_0` from 25-37 ms down to ~5-8 ms!
+            case not(primitive-is-alpha-masked)
+              push-render-pipeline-op(shadow-ops, gpu-state.shadow-opaque-pipeline)
+              push-render-bind-group-op(shadow-ops, 1, shadow-asset.primitive-material-bind-groups.get(shadow-primitive-slot))
+              push-render-vertex-buffer-op(shadow-ops, 0, shadow-asset.primitive-vertex-buffers.get(shadow-primitive-slot))
+              push-render-vertex-buffer-slice-op(shadow-ops, 1, gpu-state.forest-near-3d-buffer, shadow-instance-start, shadow-instance-end)
+              push-render-index-buffer-op(shadow-ops, shadow-asset.primitive-index-buffers.get(shadow-primitive-slot))
+              firm shadow-indirect-offset
+                multiply
+                  add
+                    multiply(shadow-near-species, forest-maximum-primitives-per-species)
+                    shadow-primitive-slot
+                  20
+              push-render-draw-indexed-indirect-op(shadow-ops, gpu-state.forest-near-3d-indirect-buffer, shadow-indirect-offset)
             save shadow-primitive-slot, add(shadow-primitive-slot, 1)
           save shadow-near-species, add(shadow-near-species, 1)
 
@@ -3320,34 +3321,41 @@ task encode-renderer-3d-frame-host, mark roam
           save bound-batch, bi
         push-render-draw-indexed-op(main-ops, cmd.first-index, add(cmd.first-index, cmd.index-count), 0, first-inst, end-inst)
 
-  # Land-anywhere GPU-promoted near-3D scanned glTF trees
+  # Land-anywhere GPU-promoted near-3D scanned glTF trees:
+  # draw ALL opaque trunks first, then ALL alpha-masked foliage second so Apple Silicon
+  # Early-Z rejects occluded foliage cards behind trunks with zero pipeline thrashing!
   case is-above(scene.species-assets.length, 0)
     push-render-bind-group-op(main-ops, 0, frame-bind-group)
     firm species-near-bytes, multiply(forest-maximum-near-3d-per-species, 80)
-    flex near-species, 0
-    walk case, is-below(near-species, impostor-species-count)
-      firm asset-slot, minimum-renderer-number(number-at-or(species-asset-indices, near-species, 0), subtract(scene.species-assets.length, 1))
-      firm asset, scene.species-assets.get(asset-slot)
-      firm inst-start, multiply(near-species, species-near-bytes)
-      firm inst-end, add(inst-start, species-near-bytes)
-      firm prim-limit, minimum-renderer-number(asset.primitive-vertex-buffers.length, forest-maximum-primitives-per-species)
-      flex prim-slot, 0
-      walk case, is-below(prim-slot, prim-limit)
-        firm near-pipe
-          fork
-            case asset.primitive-is-alpha-masked.get(prim-slot)
-              gpu-state.scene-foliage-pipeline
-            miss
-              gpu-state.scene-opaque-pipeline
-        push-render-pipeline-op(main-ops, near-pipe)
-        push-render-bind-group-op(main-ops, 1, asset.primitive-material-bind-groups.get(prim-slot))
-        push-render-vertex-buffer-op(main-ops, 0, asset.primitive-vertex-buffers.get(prim-slot))
-        push-render-vertex-buffer-slice-op(main-ops, 1, gpu-state.forest-near-3d-buffer, inst-start, inst-end)
-        push-render-index-buffer-op(main-ops, asset.primitive-index-buffers.get(prim-slot))
-        firm indirect-offset, multiply(add(multiply(near-species, forest-maximum-primitives-per-species), prim-slot), 20)
-        push-render-draw-indexed-indirect-op(main-ops, gpu-state.forest-near-3d-indirect-buffer, indirect-offset)
-        save prim-slot, add(prim-slot, 1)
-      save near-species, add(near-species, 1)
+    flex near-pass-kind, 0
+    walk case, is-below(near-pass-kind, 2)
+      firm want-near-masked, is-same(near-pass-kind, 1)
+      firm near-pipe
+        fork
+          case want-near-masked
+            gpu-state.scene-foliage-pipeline
+          miss
+            gpu-state.scene-opaque-pipeline
+      push-render-pipeline-op(main-ops, near-pipe)
+      flex near-species, 0
+      walk case, is-below(near-species, impostor-species-count)
+        firm asset-slot, minimum-renderer-number(number-at-or(species-asset-indices, near-species, 0), subtract(scene.species-assets.length, 1))
+        firm asset, scene.species-assets.get(asset-slot)
+        firm inst-start, multiply(near-species, species-near-bytes)
+        firm inst-end, add(inst-start, species-near-bytes)
+        firm prim-limit, minimum-renderer-number(asset.primitive-vertex-buffers.length, forest-maximum-primitives-per-species)
+        flex prim-slot, 0
+        walk case, is-below(prim-slot, prim-limit)
+          case is-same(asset.primitive-is-alpha-masked.get(prim-slot), want-near-masked)
+            push-render-bind-group-op(main-ops, 1, asset.primitive-material-bind-groups.get(prim-slot))
+            push-render-vertex-buffer-op(main-ops, 0, asset.primitive-vertex-buffers.get(prim-slot))
+            push-render-vertex-buffer-slice-op(main-ops, 1, gpu-state.forest-near-3d-buffer, inst-start, inst-end)
+            push-render-index-buffer-op(main-ops, asset.primitive-index-buffers.get(prim-slot))
+            firm indirect-offset, multiply(add(multiply(near-species, forest-maximum-primitives-per-species), prim-slot), 20)
+            push-render-draw-indexed-indirect-op(main-ops, gpu-state.forest-near-3d-indirect-buffer, indirect-offset)
+          save prim-slot, add(prim-slot, 1)
+        save near-species, add(near-species, 1)
+      save near-pass-kind, add(near-pass-kind, 1)
 
   # GPU-driven 1,048,576-tree octahedral forest drawn front-to-back in 2 distance bands
   push-render-pipeline-op(main-ops, gpu-state.forest-impostor-pipeline)
@@ -3372,43 +3380,129 @@ task encode-renderer-3d-frame-host, mark roam
   gpu-run-render-pass(encoder, 'rdg.hdr_scene_opaque', main-color-specs, main-depth-spec, main-clear.values, main-ops.ops)
   gpu-destroy-handle(3, sky-bind-group)
 
-  # Snapshot opaque HDR color + Depth32Float for water refraction & Wave 2/3 compute passes
-  gpu-copy-texture(encoder, targets.hdr-resolve-texture, targets.scene-color-copy-texture, targets.render-width, targets.render-height)
+  # Snapshot Depth32Float for far-forest, probe-GI, TAA, water, and fire.
+  # Exact 6-plane frustum AABB culling for creek & campfire passes so views
+  # looking away from water/fire pay 0.00 ms TBDR load/store overhead!
   gpu-copy-texture(encoder, targets.depth-texture, targets.scene-depth-copy-texture, targets.render-width, targets.render-height)
 
-  # Pass 3B: Depth-refracted physical water + additive volumetric campfire flames
-  flex trans-color-specs, like list number
-    make list
-  trans-color-specs.push(targets.hdr-resolve-view)
-  trans-color-specs.push(1)
-  flex trans-depth-spec, like list number
-    make list
-  trans-depth-spec.push(targets.depth-view)
-  trans-depth-spec.push(1)
-  trans-depth-spec.push(1)
-  flex trans-clear, like list float
-    make list
-  firm trans-ops, make-render-ops()
+  flex water-in-range
+    and
+      scene.has-water
+      and
+        and(is-above(camera.position-x, -75.0), is-below(camera.position-x, 85.0))
+        and(is-above(camera.position-z, -230.0), is-below(camera.position-z, 230.0))
+  case water-in-range
+    case is-minimum(frustum-planes.length, 24)
+      firm wz-min, clamp-renderer-float(subtract(camera.position-z, 52.0), -225.0, 225.0)
+      firm wz-max, clamp-renderer-float(add(camera.position-z, 52.0), -225.0, 225.0)
+      flex wp-idx, 0
+      walk case, and(water-in-range, is-below(wp-idx, 6))
+        firm wp-off, multiply(wp-idx, 4)
+        firm wpa, frustum-planes.get(wp-off)
+        firm wpb, frustum-planes.get(add(wp-off, 1))
+        firm wpc, frustum-planes.get(add(wp-off, 2))
+        firm wpd, frustum-planes.get(add(wp-off, 3))
+        firm wpx
+          fork
+            case is-minimum(wpa, 0.0)
+              11.5
+            miss
+              -2.5
+        firm wpy
+          fork
+            case is-minimum(wpb, 0.0)
+              1.2
+            miss
+              -1.8
+        firm wpz
+          fork
+            case is-minimum(wpc, 0.0)
+              wz-max
+            miss
+              wz-min
+        case is-below(add(add(multiply(wpa, wpx), multiply(wpb, wpy)), add(multiply(wpc, wpz), wpd)), 0.0)
+          save water-in-range, false
+        save wp-idx, add(wp-idx, 1)
 
-  case scene.has-water
-    push-render-pipeline-op(trans-ops, gpu-state.scene-water-pipeline)
-    push-render-bind-group-op(trans-ops, 0, frame-bind-group)
-    push-render-bind-group-op(trans-ops, 1, scene.water-material-bind-group)
-    push-render-vertex-buffer-op(trans-ops, 0, scene.water-vertex-buffer)
-    push-render-vertex-buffer-op(trans-ops, 1, scene.terrain-instance-buffer)
-    push-render-index-buffer-op(trans-ops, scene.water-index-buffer)
-    push-render-draw-indexed-op(trans-ops, 0, scene.water-index-count, 0, 0, 1)
+  firm fire-dx, subtract(camera.position-x, scene.campfire-world-x)
+  firm fire-dz, subtract(camera.position-z, scene.campfire-world-z)
+  flex fire-in-range
+    and
+      scene.has-campfire
+      is-below(add(multiply(fire-dx, fire-dx), multiply(fire-dz, fire-dz)), 22500.0)
+  case and(fire-in-range, is-minimum(frustum-planes.length, 24))
+    firm f-min-x, subtract(scene.campfire-world-x, 2.8)
+    firm f-max-x, add(scene.campfire-world-x, 2.8)
+    firm f-min-y, subtract(scene.campfire-world-y, 1.2)
+    firm f-max-y, add(scene.campfire-world-y, 3.8)
+    firm f-min-z, subtract(scene.campfire-world-z, 2.8)
+    firm f-max-z, add(scene.campfire-world-z, 2.8)
+    flex fp-idx, 0
+    walk case, and(fire-in-range, is-below(fp-idx, 6))
+      firm fp-off, multiply(fp-idx, 4)
+      firm fpa, frustum-planes.get(fp-off)
+      firm fpb, frustum-planes.get(add(fp-off, 1))
+      firm fpc, frustum-planes.get(add(fp-off, 2))
+      firm fpd, frustum-planes.get(add(fp-off, 3))
+      firm fpx
+        fork
+          case is-minimum(fpa, 0.0)
+            f-max-x
+          miss
+            f-min-x
+      firm fpy
+        fork
+          case is-minimum(fpb, 0.0)
+            f-max-y
+          miss
+            f-min-y
+      firm fpz
+        fork
+          case is-minimum(fpc, 0.0)
+            f-max-z
+          miss
+            f-min-z
+      case is-below(add(add(multiply(fpa, fpx), multiply(fpb, fpy)), add(multiply(fpc, fpz), fpd)), 0.0)
+        save fire-in-range, false
+      save fp-idx, add(fp-idx, 1)
 
-  case scene.has-campfire
-    push-render-pipeline-op(trans-ops, gpu-state.scene-emissive-pipeline)
-    push-render-bind-group-op(trans-ops, 0, frame-bind-group)
-    push-render-bind-group-op(trans-ops, 1, scene.campfire-material-bind-group)
-    push-render-vertex-buffer-op(trans-ops, 0, scene.campfire-vertex-buffer)
-    push-render-vertex-buffer-op(trans-ops, 1, scene.terrain-instance-buffer)
-    push-render-index-buffer-op(trans-ops, scene.campfire-index-buffer)
-    push-render-draw-indexed-op(trans-ops, 0, scene.campfire-index-count, 0, 0, 1)
+  case water-in-range
+    gpu-copy-texture(encoder, targets.hdr-resolve-texture, targets.scene-color-copy-texture, targets.render-width, targets.render-height)
 
-  gpu-run-render-pass(encoder, 'rdg.hdr_scene_water_and_fire', trans-color-specs, trans-depth-spec, trans-clear, trans-ops.ops)
+  case or(water-in-range, fire-in-range)
+    # Pass 3B: Depth-refracted physical water + additive volumetric campfire flames
+    flex trans-color-specs, like list number
+      make list
+    trans-color-specs.push(targets.hdr-resolve-view)
+    trans-color-specs.push(1)
+    flex trans-depth-spec, like list number
+      make list
+    trans-depth-spec.push(targets.depth-view)
+    trans-depth-spec.push(1)
+    trans-depth-spec.push(1)
+    flex trans-clear, like list float
+      make list
+    firm trans-ops, make-render-ops()
+
+    case water-in-range
+      push-render-pipeline-op(trans-ops, gpu-state.scene-water-pipeline)
+      push-render-bind-group-op(trans-ops, 0, frame-bind-group)
+      push-render-bind-group-op(trans-ops, 1, scene.water-material-bind-group)
+      push-render-vertex-buffer-op(trans-ops, 0, scene.water-vertex-buffer)
+      push-render-vertex-buffer-op(trans-ops, 1, scene.terrain-instance-buffer)
+      push-render-index-buffer-op(trans-ops, scene.water-index-buffer)
+      push-render-draw-indexed-op(trans-ops, 0, scene.water-index-count, 0, 0, 1)
+
+    case fire-in-range
+      push-render-pipeline-op(trans-ops, gpu-state.scene-emissive-pipeline)
+      push-render-bind-group-op(trans-ops, 0, frame-bind-group)
+      push-render-bind-group-op(trans-ops, 1, scene.campfire-material-bind-group)
+      push-render-vertex-buffer-op(trans-ops, 0, scene.campfire-vertex-buffer)
+      push-render-vertex-buffer-op(trans-ops, 1, scene.terrain-instance-buffer)
+      push-render-index-buffer-op(trans-ops, scene.campfire-index-buffer)
+      push-render-draw-indexed-op(trans-ops, 0, scene.campfire-index-count, 0, 0, 1)
+
+    gpu-run-render-pass(encoder, 'rdg.hdr_scene_water_and_fire', trans-color-specs, trans-depth-spec, trans-clear, trans-ops.ops)
   gpu-destroy-handle(3, frame-bind-group)
 
   # Wave 2 Post-Opaque Pass A: Far-forest micro-splats

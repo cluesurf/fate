@@ -1,6 +1,6 @@
-# Frozen 8-primitive micro-kernel facade and canonical `.tproof-min` binary verifier.
+# Frozen 8-primitive micro-kernel facade and canonical `BEAM` v1 (`deck.proof.beam`) verifier.
 # Imports ONLY @fate/base/{bytes,cryptography/digest,hash,list}.
-# kernel-audit: graduate frozen 8-primitive micro-kernel wire decoder and verifier
+# kernel-audit: migrate canonical proof certificate envelope to standard BEAM v1 (deck.proof.beam)
 
 load @fate/base/bytes
   find byte-at-or
@@ -87,6 +87,14 @@ form wire-reader, mark private
         bind value, self.buffer
         bind index, offset
         bind fallback, 0
+
+  task u16
+    take self
+    like number
+
+    firm b0, self.u8()
+    firm b1, self.u8()
+    back add(b0, multiply(b1, 256))
 
   task u32
     take self
@@ -177,32 +185,79 @@ form wire-reader, mark private
       save cursor, add(cursor, 1)
     back items
 
-task decode-tproof-min
+# Canonical BEAM v1 proof certificate envelope:
+#   - 16 B preamble: 'BEAM', version=1 (u16-le), stream_flags=7 (canonical|has_schema_hash|single_shot),
+#     schema_hash = SHA-256("fate.proof.micro-kernel/v1")[0..8] = 331b460eee2b2ecf.
+#   - 16 B Frame 0 header: frame_kind=2 (data), frame_flags=8 (canonical), reserved=0, stream_id=0,
+#     payload_length (u32-le), uncompressed_length=0 (u32-le).
+#   - Frame 0 payload: canonical `beam-bytes` (0xD1 u8 / 0xD2 u16-le / 0xD3 u32-le) holding micro-kernel body.
+#   - 58 B Frame 1 trailers: frame_kind=4 (trailers), frame_flags=9 (end_stream|canonical), payload_length=42,
+#     canonical 1-entry beam-map {"sha256": <32-byte SHA-256 over preamble + Frame 0>}.
+task decode-proof-beam
   take raw-bytes, like bytes
   take environment, like kernel-environment
   like kernel-module
 
   firm module, make kernel-module
   firm total-length, bytes-length(raw-bytes)
-  case is-below(total-length, 72)
+  case is-below(total-length, 124)
     environment.fail('truncated-artifact')
     back module
-  firm payload-length, subtract(total-length, 32)
+  firm sealed-length, subtract(total-length, 58)
   firm reader
     make wire-reader
       bind buffer, raw-bytes
       bind position, 0
       bind limit, total-length
       bind environment
-  firm payload-bytes, reader.slice(payload-length)
-  firm trailer-bytes, reader.slice(32)
-  case is-different(digest-sha256-bytes-text(payload-bytes), bytes-to-hex(trailer-bytes))
+  firm sealed-bytes, reader.slice(sealed-length)
+  firm trailer-prefix, reader.slice(26)
+  firm trailer-digest, reader.slice(32)
+  case is-different(bytes-to-hex(trailer-prefix), '04090000000000002a000000000000008156736861323536d120')
+    environment.fail('invalid-beam-trailer')
+    back module
+  case is-different(digest-sha256-bytes-text(sealed-bytes), bytes-to-hex(trailer-digest))
     environment.fail('sha256-trailer-mismatch')
     back module
   save reader.position, 0
-  save reader.limit, payload-length
-  case is-different(bytes-to-hex(reader.slice(8)), '54504d4e01000000')
+  save reader.limit, sealed-length
+  case is-different(bytes-to-hex(reader.slice(16)), '4245414d01000700331b460eee2b2ecf')
     environment.fail('invalid-header')
+    back module
+  firm frame-kind, reader.u8()
+  firm frame-flags, reader.u8()
+  firm frame-reserved, reader.u16()
+  firm stream-identifier, reader.u32()
+  firm frame-payload-length, reader.u32()
+  firm uncompressed-length, reader.u32()
+  firm expected-frame-length, subtract(sealed-length, 32)
+  case or(is-different(frame-kind, 2), is-different(frame-flags, 8), is-different(frame-reserved, 0), is-different(stream-identifier, 0), is-different(uncompressed-length, 0), is-above(frame-payload-length, 16777216), is-different(frame-payload-length, expected-frame-length))
+    environment.fail('invalid-beam-frame')
+    back module
+  firm bytes-tag, reader.u8()
+  flex body-length, 0
+  flex body-header-length, 0
+  fork
+    case is-same(bytes-tag, 209)
+      save body-length, reader.u8()
+      save body-header-length, 2
+    case is-same(bytes-tag, 210)
+      save body-length, reader.u16()
+      save body-header-length, 3
+      case is-below(body-length, 256)
+        environment.fail('invalid-beam-bytes')
+        back module
+    case is-same(bytes-tag, 211)
+      save body-length, reader.u32()
+      save body-header-length, 5
+      case is-below(body-length, 65536)
+        environment.fail('invalid-beam-bytes')
+        back module
+    miss
+      environment.fail('invalid-beam-bytes')
+      back module
+  case or(is-present(environment.error-code), is-different(add(body-header-length, body-length), frame-payload-length))
+    environment.fail('invalid-beam-bytes')
     back module
   save module.lock-digest, bytes-to-hex(reader.slice(32))
 
@@ -381,15 +436,29 @@ task verify-module
       bind import-seals, module.import-seals
       bind verified-count
 
-task verify-tproof-min
+task decode-tproof-min
+  take raw-bytes, like bytes
+  take environment, like kernel-environment
+  like kernel-module
+
+  back decode-proof-beam(raw-bytes, environment)
+
+task verify-proof-beam
   take raw-bytes, like bytes
   take policy, like verify-policy
   like trust-manifest
 
   firm environment, make kernel-environment
-  firm module, decode-tproof-min(raw-bytes, environment)
+  firm module, decode-proof-beam(raw-bytes, environment)
   case is-present(environment.error-code)
     back
       make trust-manifest
         bind error-code, environment.error-code
   back verify-module(module, policy)
+
+task verify-tproof-min
+  take raw-bytes, like bytes
+  take policy, like verify-policy
+  like trust-manifest
+
+  back verify-proof-beam(raw-bytes, policy)

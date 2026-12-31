@@ -4,11 +4,13 @@
 // or close arrives.
 import Foundation
 
+// SAFETY-SENDABLE: immutable let-only delivery payload; value ownership transfers across SeedChannel lock handoff.
 struct SeedDelivery: @unchecked Sendable {
     let ok: Bool
     let value: Any?
 }
 
+// SAFETY-SENDABLE: buffer, bufferHead, waiting, waitHead, and closed are exclusively accessed under state (NSLock).
 final class SeedChannel: @unchecked Sendable {
     private let state = NSLock()
     private var buffer: [Any?] = []

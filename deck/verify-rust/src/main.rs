@@ -1,11 +1,12 @@
 //! Standalone CLI binary (`fate-verify-min`) for Checker B.
-//! Reads canonical `.tproof-min` bytes from a file, `--stdin`, or `--stdin-hex`,
-//! verifies them with zero Fate compiler codegen, and emits a deterministic trust manifest.
+//! Reads canonical `BEAM` v1 (`deck.proof.beam`) bytes from a file, `--stdin`,
+//! `--stdin-hex`, or `--batch-cases` (newline-delimited cases), verifies them
+//! with zero Fate compiler codegen, and emits deterministic trust manifests.
 
-use fate_verify_min::{from_hex, sha256, to_hex, verify_tproof_min, VerifyPolicy};
+use fate_verify_min::{from_hex, sha256, to_hex, verify_proof_beam, VerifyPolicy};
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::process;
 
 fn main() {
@@ -14,6 +15,7 @@ fn main() {
     let mut format = String::from("json");
     let mut use_stdin = false;
     let mut use_stdin_hex = false;
+    let mut use_batch_cases = false;
     let mut input_path: Option<String> = None;
 
     let mut i = 0usize;
@@ -21,6 +23,7 @@ fn main() {
         match args[i].as_str() {
             "--stdin" => use_stdin = true,
             "--stdin-hex" => use_stdin_hex = true,
+            "--batch-cases" => use_batch_cases = true,
             "--allow-all-axioms" => policy.enforce_pure_constructive = false,
             "--expected-lock-hash" => {
                 i += 1;
@@ -119,6 +122,55 @@ fn main() {
         i += 1;
     }
 
+    if use_batch_cases {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(error) => {
+                    eprintln!("failed to read batch line: {error}");
+                    process::exit(2);
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut case_policy = policy.clone();
+            let parts: Vec<&str> = trimmed.split('|').collect();
+            let hex_payload = if parts.len() == 5 {
+                if let Ok(limit) = parts[0].trim().parse::<usize>() {
+                    case_policy.step_limit = limit;
+                }
+                case_policy.enforce_pure_constructive = parts[1].trim() != "0";
+                case_policy.allowed_axioms.clear();
+                for ax in parts[2].split(',') {
+                    let clean = ax.trim();
+                    if !clean.is_empty() {
+                        case_policy.allowed_axioms.insert(clean.to_string());
+                    }
+                }
+                let lock_str = parts[3].trim().to_lowercase();
+                if !lock_str.is_empty() {
+                    case_policy.expected_lock_digest = lock_str;
+                }
+                parts[4].trim()
+            } else {
+                trimmed
+            };
+            match from_hex(hex_payload) {
+                Ok(bytes) => {
+                    let manifest = verify_proof_beam(&bytes, &case_policy);
+                    println!("{}", manifest.to_json());
+                }
+                Err(code) => {
+                    println!("{{\"ok\":false,\"axioms\":[],\"open_claims\":[],\"oracles\":[],\"import_seals\":[],\"verified_count\":0,\"error_code\":\"{code}\",\"error_message\":\"Invalid hex input\"}}");
+                }
+            }
+        }
+        process::exit(0);
+    }
+
     let raw_bytes: Vec<u8> = if use_stdin_hex {
         let mut hex = String::new();
         if let Err(error) = io::stdin().read_to_string(&mut hex) {
@@ -148,11 +200,11 @@ fn main() {
             }
         }
     } else {
-        eprintln!("usage: fate-verify-min [--stdin | --stdin-hex | <file>] [--expected-lock-hash <hex>] [--lock-file <path>] [--expected-import-seal <module=hex>] [--allow-axiom <name>] [--allow-all-axioms] [--step-limit <n>] [--format json|text]");
+        eprintln!("usage: fate-verify-min [--stdin | --stdin-hex | --batch-cases | <file>] [--expected-lock-hash <hex>] [--lock-file <path>] [--expected-import-seal <module=hex>] [--allow-axiom <name>] [--allow-all-axioms] [--step-limit <n>] [--format json|text]");
         process::exit(2);
     };
 
-    let manifest = verify_tproof_min(&raw_bytes, &policy);
+    let manifest = verify_proof_beam(&raw_bytes, &policy);
     if format == "text" {
         print!("{}", manifest.to_text());
     } else {

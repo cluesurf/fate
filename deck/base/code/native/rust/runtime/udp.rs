@@ -13,7 +13,40 @@
 // (item 1152).
 mod udp {
     use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    fn failed_sockets() -> &'static Mutex<Vec<Weak<UdpSocket>>> {
+        static FAILED: OnceLock<Mutex<Vec<Weak<UdpSocket>>>> = OnceLock::new();
+        FAILED.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn mark_failed(socket: &Arc<UdpSocket>) {
+        let mut list = failed_sockets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|entry| entry.strong_count() > 0);
+        list.push(Arc::downgrade(socket));
+    }
+
+    fn is_failed(socket: &Arc<UdpSocket>) -> bool {
+        let mut list = failed_sockets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|entry| entry.strong_count() > 0);
+        list.iter()
+            .any(|entry| entry.upgrade().is_some_and(|held| Arc::ptr_eq(&held, socket)))
+    }
+
+    fn clear_failed(socket: &Arc<UdpSocket>) {
+        let mut list = failed_sockets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|entry| {
+            entry
+                .upgrade()
+                .is_some_and(|held| !Arc::ptr_eq(&held, socket))
+        });
+    }
 
     #[derive(Clone)]
     pub struct RawDatagram {
@@ -97,21 +130,64 @@ mod udp {
         Attempt { call, fd, write, tries: 0 }
     }
 
-    pub async fn open(port: i64, host: String) -> Arc<UdpSocket> {
+    pub async fn try_open(port: i64, host: String) -> Result<Arc<UdpSocket>, String> {
+        if !(0..=65535).contains(&port) {
+            return Err(format!("udp bind: invalid port {}", port));
+        }
         let at = format!("{}:{}", host, port);
         let socket = crate::__term_hand_back(move || {
-            let socket = UdpSocket::bind(at)?;
-            socket.set_nonblocking(true)?;
-            Ok::<UdpSocket, std::io::Error>(socket)
+            let socket = UdpSocket::bind(&at)
+                .map_err(|error| format!("udp bind {}: {}", at, error))?;
+            socket
+                .set_nonblocking(true)
+                .map_err(|error| format!("udp nonblocking {}: {}", at, error))?;
+            Ok::<UdpSocket, String>(socket)
         })
-        .await
-        .expect("udp bind");
-        Arc::new(socket)
+        .await?;
+        Ok(Arc::new(socket))
+    }
+
+    pub fn is_open(socket: &Arc<UdpSocket>) -> bool {
+        !is_failed(socket)
+    }
+
+    pub async fn open(port: i64, host: String) -> Arc<UdpSocket> {
+        match try_open(port, host).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                let fallback = crate::__term_hand_back(move || {
+                    UdpSocket::bind("127.0.0.1:0")
+                        .or_else(|_| UdpSocket::bind("[::1]:0"))
+                        .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+                        .inspect(|socket| {
+                            let _ = socket.set_nonblocking(true);
+                        })
+                })
+                .await;
+                match fallback {
+                    Ok(socket) => {
+                        let held = Arc::new(socket);
+                        mark_failed(&held);
+                        held
+                    }
+                    Err(fallback_error) => {
+                        eprintln!(
+                            "udp: bind failed ({}) and loopback fallback failed ({})",
+                            error, fallback_error
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
 
     // the address a send goes to: an address as written at once, a host name resolved by a hand-back. Only the first
     // address a name resolves to is used, as std's send_to does
     async fn address_of(host: String, port: i64) -> Option<SocketAddr> {
+        if !(0..=65535).contains(&port) {
+            return None;
+        }
         let at = format!("{}:{}", host, port);
         if let Ok(address) = at.parse::<SocketAddr>() {
             return Some(address);
@@ -125,6 +201,9 @@ mod udp {
         host: String,
         port: i64,
     ) -> i64 {
+        if is_failed(&socket) {
+            return 0;
+        }
         let address = match address_of(host, port).await {
             Some(address) => address,
             None => return 0,
@@ -136,6 +215,13 @@ mod udp {
     }
 
     pub async fn receive(socket: Arc<UdpSocket>) -> RawDatagram {
+        if is_failed(&socket) {
+            return RawDatagram {
+                data: String::new(),
+                host: String::new(),
+                port: 0,
+            };
+        }
         let mut buffer = vec![0u8; 65536];
         let answer = attempt(descriptor(&socket), false, || socket.recv_from(&mut buffer)).await;
         match answer {
@@ -152,5 +238,7 @@ mod udp {
         }
     }
 
-    pub async fn close(_socket: Arc<UdpSocket>) {}
+    pub async fn close(socket: Arc<UdpSocket>) {
+        clear_failed(&socket);
+    }
 }

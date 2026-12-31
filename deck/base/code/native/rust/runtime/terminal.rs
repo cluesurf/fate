@@ -29,7 +29,14 @@ mod terminal {
 
     #[cfg(unix)]
     fn read_window_size() -> Option<(i64, i64)> {
-        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `TIOCGWINSZ` on stdout fd `1` writes into a single valid aligned `libc::winsize`
+        // pointer; `&mut size` points to our initialized stack struct.
         if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut size) } == 0 {
             Some((size.ws_col as i64, size.ws_row as i64))
         } else {

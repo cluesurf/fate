@@ -4,24 +4,36 @@ mod float64 {
         value.to_be_bytes().to_vec()
     }
 
-    pub fn from_bytes(value: impl AsRef<[u8]>) -> f64 {
+    pub fn try_from_bytes(value: impl AsRef<[u8]>) -> Result<f64, String> {
         let slice = value.as_ref();
-        let array: [u8; 8] = slice[0..8]
-            .try_into()
-            .expect("float64::from_bytes requires at least 8 bytes");
-        f64::from_be_bytes(array)
+        let Some(head) = slice.get(0..8) else {
+            return Err("float64::from_bytes requires at least 8 bytes".to_string());
+        };
+        let mut array = [0u8; 8];
+        array.copy_from_slice(head);
+        Ok(f64::from_be_bytes(array))
+    }
+
+    pub fn from_bytes(value: impl AsRef<[u8]>) -> f64 {
+        try_from_bytes(value).unwrap_or(f64::NAN)
     }
 
     pub fn to_single_bytes(value: f64) -> Vec<u8> {
         (value as f32).to_be_bytes().to_vec()
     }
 
-    pub fn from_single_bytes(value: impl AsRef<[u8]>) -> f64 {
+    pub fn try_from_single_bytes(value: impl AsRef<[u8]>) -> Result<f64, String> {
         let slice = value.as_ref();
-        let array: [u8; 4] = slice[0..4]
-            .try_into()
-            .expect("float64::from_single_bytes requires at least 4 bytes");
-        f32::from_be_bytes(array) as f64
+        let Some(head) = slice.get(0..4) else {
+            return Err("float64::from_single_bytes requires at least 4 bytes".to_string());
+        };
+        let mut array = [0u8; 4];
+        array.copy_from_slice(head);
+        Ok(f32::from_be_bytes(array) as f64)
+    }
+
+    pub fn from_single_bytes(value: impl AsRef<[u8]>) -> f64 {
+        try_from_single_bytes(value).unwrap_or(f64::NAN)
     }
 
     pub fn fits_single(value: f64) -> bool {

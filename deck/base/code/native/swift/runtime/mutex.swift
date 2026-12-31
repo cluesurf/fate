@@ -11,6 +11,7 @@
 // nothing will ever unlock stops the program, as on Rust and Kotlin.
 import Foundation
 
+// SAFETY-SENDABLE: held, waiting, and waitHead are exclusively read and mutated under state (NSLock).
 final class SeedMutex: @unchecked Sendable {
     private let state = NSLock()
     private var held = false

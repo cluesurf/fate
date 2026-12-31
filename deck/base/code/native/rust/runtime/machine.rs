@@ -41,6 +41,8 @@ mod machine {
             }
             // 256 holds any host name: POSIX caps it at HOST_NAME_MAX, 255 on macOS and 64 on Linux
             let mut buffer = [0u8; 256];
+            // SAFETY: `buffer` is a valid writable 256-byte array and `buffer.len()` matches its
+            // exact capacity; the scan below stops at the first NUL or `buffer.len()`.
             if unsafe { gethostname(buffer.as_mut_ptr(), buffer.len()) } != 0 {
                 return String::new();
             }
@@ -62,6 +64,7 @@ mod machine {
                 fn getloadavg(loads: *mut f64, count: i32) -> i32;
             }
             let mut loads = [0f64; 3];
+            // SAFETY: `loads` is a valid writable `[f64; 3]` buffer matching `count = 3`.
             if unsafe { getloadavg(loads.as_mut_ptr(), 3) } < 1 {
                 return 0.0;
             }
@@ -168,11 +171,18 @@ mod machine {
         }
         let key = std::ffi::CString::new(name).ok()?;
         let mut length: usize = 0;
+        // SAFETY: `key` is a valid NUL-terminated C string; `old` and `new` are null with
+        // `new_length = 0`, and `&mut length` is a valid writable `usize` for the size query.
         let asked = unsafe { sysctlbyname(key.as_ptr(), std::ptr::null_mut(), &mut length, std::ptr::null_mut(), 0) };
         if asked != 0 {
             return None;
         }
+        if length == 0 {
+            return Some(Vec::new());
+        }
         let mut buffer = vec![0u8; length];
+        // SAFETY: `key` is a valid NUL-terminated C string; `buffer` holds `length` valid writable
+        // bytes and `&mut length` passes that exact capacity into `sysctlbyname`.
         let read = unsafe { sysctlbyname(key.as_ptr(), buffer.as_mut_ptr(), &mut length, std::ptr::null_mut(), 0) };
         if read != 0 {
             return None;

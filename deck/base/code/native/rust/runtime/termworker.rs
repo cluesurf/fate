@@ -48,7 +48,7 @@ mod termworker {
     pub fn start(entry: String) -> SeedWorker {
         let (inbox, inbox_read) = mpsc::channel::<Inbox>();
         let (outbox_write, outbox) = mpsc::channel::<String>();
-        let thread = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("term-worker {}", entry))
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
@@ -59,14 +59,20 @@ mod termworker {
                 // the outbox closes here, after the entry's last message
                 OWN.with(|own| *own.borrow_mut() = None);
                 form
-            })
-            .expect("defect: a worker thread could not be started");
+            });
+        let (thread, outcome) = match spawned {
+            Ok(handle) => (Some(handle), None),
+            Err(error) => (
+                None,
+                Some(format!("outage: worker thread could not be started ({})", error)),
+            ),
+        };
         SeedWorker(Rc::new(Held {
             inbox,
             outbox: Arc::new(Mutex::new(outbox)),
             taken: RefCell::new(None),
-            thread: RefCell::new(Some(thread)),
-            outcome: RefCell::new(None),
+            thread: RefCell::new(thread),
+            outcome: RefCell::new(outcome),
         }))
     }
 

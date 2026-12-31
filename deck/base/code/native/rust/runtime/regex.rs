@@ -71,18 +71,34 @@ mod regex {
             return out;
         }
         if let Some(caps) = engine.captures_at(&text, byte) {
-            let start = caps.get(0).unwrap().start();
-            let base = from + text[byte..start].chars().count() as i64;
-            out.reserve(caps.len() * 2);
-            for group in caps.iter() {
-                match group {
-                    Some(m) => {
-                        out.push(base + text[start..m.start()].chars().count() as i64);
-                        out.push(base + text[start..m.end()].chars().count() as i64);
-                    }
-                    None => {
-                        out.push(-1);
-                        out.push(-1);
+            if let Some(whole) = caps.get(0) {
+                let start = whole.start();
+                let base = from
+                    + text
+                        .get(byte..start)
+                        .map(|slice| slice.chars().count() as i64)
+                        .unwrap_or(0);
+                out.reserve(caps.len() * 2);
+                for group in caps.iter() {
+                    match group {
+                        Some(m) => {
+                            let group_start = base
+                                + text
+                                    .get(start..m.start())
+                                    .map(|slice| slice.chars().count() as i64)
+                                    .unwrap_or(0);
+                            let group_end = base
+                                + text
+                                    .get(start..m.end())
+                                    .map(|slice| slice.chars().count() as i64)
+                                    .unwrap_or(0);
+                            out.push(group_start);
+                            out.push(group_end);
+                        }
+                        None => {
+                            out.push(-1);
+                            out.push(-1);
+                        }
                     }
                 }
             }
@@ -111,16 +127,32 @@ mod regex {
                 Some(caps) => caps,
                 None => break,
             };
-            let whole = caps.get(0).expect("group 0 is the match");
-            let start_point = cursor_point + text[cursor_byte..whole.start()].chars().count() as i64;
+            let Some(whole) = caps.get(0) else {
+                break;
+            };
+            let start_point = cursor_point
+                + text
+                    .get(cursor_byte..whole.start())
+                    .map(|slice| slice.chars().count() as i64)
+                    .unwrap_or(0);
             cursor_byte = whole.start();
             cursor_point = start_point;
             out[0] = (caps.len() * 2) as i64;
             for group in caps.iter() {
                 match group {
                     Some(m) => {
-                        out.push(start_point + text[whole.start()..m.start()].chars().count() as i64);
-                        out.push(start_point + text[whole.start()..m.end()].chars().count() as i64);
+                        let group_start = start_point
+                            + text
+                                .get(whole.start()..m.start())
+                                .map(|slice| slice.chars().count() as i64)
+                                .unwrap_or(0);
+                        let group_end = start_point
+                            + text
+                                .get(whole.start()..m.end())
+                                .map(|slice| slice.chars().count() as i64)
+                                .unwrap_or(0);
+                        out.push(group_start);
+                        out.push(group_end);
                     }
                     None => {
                         out.push(-1);
@@ -131,7 +163,7 @@ mod regex {
             if whole.end() > whole.start() {
                 byte = whole.end();
             } else {
-                match text[whole.end()..].chars().next() {
+                match text.get(whole.end()..).and_then(|slice| slice.chars().next()) {
                     Some(c) => byte = whole.end() + c.len_utf8(),
                     None => break,
                 }

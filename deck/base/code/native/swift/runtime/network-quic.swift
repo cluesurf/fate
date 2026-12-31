@@ -7,12 +7,20 @@ import Foundation
 import Network
 #endif
 
-struct SeedQuicFailure {
+struct SeedQuicFailure: Sendable {
     let message: String
 }
 
+// SAFETY-SENDABLE: NSObject delegate subclass; storedProtocolName is exclusively read and mutated under lock (NSLock).
 final class SeedQuicMetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    var protocolName: String = "unknown"
+    private let lock = NSLock()
+    private var storedProtocolName: String = "unknown"
+
+    var protocolName: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedProtocolName
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -20,7 +28,30 @@ final class SeedQuicMetricsCollector: NSObject, URLSessionTaskDelegate, @uncheck
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         if let name = metrics.transactionMetrics.last?.networkProtocolName, !name.isEmpty {
-            protocolName = name
+            lock.lock()
+            storedProtocolName = name
+            lock.unlock()
+        }
+    }
+}
+
+// SAFETY-SENDABLE: settled and continuation are exclusively accessed under lock (NSLock) to resume the connection once.
+private final class SeedQuicConnectOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var settled = false
+    private let continuation: CheckedContinuation<Any, Never>
+
+    init(_ continuation: CheckedContinuation<Any, Never>) {
+        self.continuation = continuation
+    }
+
+    func finish(_ outcome: Any) {
+        lock.lock()
+        let first = !settled
+        settled = true
+        lock.unlock()
+        if first {
+            continuation.resume(returning: outcome)
         }
     }
 }
@@ -89,26 +120,16 @@ enum networkQuic {
             let queue = DispatchQueue(label: "term.quic.connection")
             let timeoutNs = UInt64(max(100, timeoutMilliseconds)) * 1_000_000
             return await withCheckedContinuation { (continuation: CheckedContinuation<Any, Never>) in
-                var settled = false
-                let lock = NSLock()
-                let finish: (Any) -> Void = { outcome in
-                    lock.lock()
-                    let first = !settled
-                    settled = true
-                    lock.unlock()
-                    if first {
-                        continuation.resume(returning: outcome)
-                    }
-                }
+                let once = SeedQuicConnectOnce(continuation)
                 connection.stateUpdateHandler = { state in
                     switch state {
                     case .ready:
-                        finish(connection as Any)
+                        once.finish(connection as Any)
                     case .failed(let err):
                         connection.cancel()
-                        finish(SeedQuicFailure(message: err.localizedDescription))
+                        once.finish(SeedQuicFailure(message: err.localizedDescription))
                     case .cancelled:
-                        finish(SeedQuicFailure(message: "QUIC connection cancelled"))
+                        once.finish(SeedQuicFailure(message: "QUIC connection cancelled"))
                     default:
                         break
                     }
@@ -116,7 +137,7 @@ enum networkQuic {
                 connection.start(queue: queue)
                 queue.asyncAfter(deadline: .now() + .nanoseconds(Int(min(timeoutNs, UInt64(Int.max))))) {
                     connection.cancel()
-                    finish(SeedQuicFailure(message: "QUIC connection timed out"))
+                    once.finish(SeedQuicFailure(message: "QUIC connection timed out"))
                 }
             }
         }

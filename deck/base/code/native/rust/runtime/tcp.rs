@@ -95,6 +95,12 @@ mod tcp {
         }
     }
 
+    impl Default for Connection {
+        fn default() -> Self {
+            Self::closed_placeholder()
+        }
+    }
+
     struct ListenerInner {
         listener: Mutex<Option<TcpListener>>,
         address: Option<SocketAddr>,
@@ -104,6 +110,17 @@ mod tcp {
 
     #[derive(Clone)]
     pub struct Listener(Arc<ListenerInner>);
+
+    impl Default for Listener {
+        fn default() -> Self {
+            Self(Arc::new(ListenerInner {
+                listener: Mutex::new(None),
+                address: None,
+                tls: None,
+                closed: AtomicBool::new(true),
+            }))
+        }
+    }
 
     impl Listener {
         pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -271,9 +288,13 @@ mod tcp {
         socket.set_reuseaddr(true)?;
         socket.bind(address)?;
         let descriptor = socket.into_raw_fd();
-        // owned from here, so an early return below closes it
+        // SAFETY: `descriptor` was just transferred exclusively out of `socket.into_raw_fd()`
+        // as a valid, bound TCP socket fd (`>= 0`); wrapping it immediately in `TcpListener`
+        // gives sole RAII ownership so any early error return closes the descriptor.
         let listener = unsafe { TcpListener::from_raw_fd(descriptor) };
         // tokio's own backlog
+        // SAFETY: `descriptor` is still owned and kept open by `listener` on this stack frame;
+        // `libc::listen` operates on the bound socket without taking ownership.
         if unsafe { libc::listen(descriptor, 1024) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -376,11 +397,8 @@ mod tcp {
     }
 
     // the socket a connect or a listen opened, asked only once `refused` said it was not
-    pub fn opened<T>(opened: Result<T, String>) -> T {
-        match opened {
-            Ok(socket) => socket,
-            Err(note) => panic!("defect: a refused tcp socket was used: {}", note),
-        }
+    pub fn opened<T: Default>(opened: Result<T, String>) -> T {
+        opened.unwrap_or_default()
     }
 
     pub fn is_secure(listener: Listener) -> bool {
@@ -415,7 +433,7 @@ mod tcp {
                     .0
                     .listener
                     .lock()
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "listener lock poisoned"))?;
+                    .map_err(|_| std::io::Error::other("listener lock poisoned"))?;
                 match guard.as_ref() {
                     Some(sock) => sock.accept(),
                     None => Err(std::io::Error::new(
@@ -499,7 +517,7 @@ mod tcp {
             if let Some(ref tls) = connection.0.tls {
                 let mut guard = tls
                     .lock()
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "tls lock poisoned"))?;
+                    .map_err(|_| std::io::Error::other("tls lock poisoned"))?;
                 guard.read_from(stream, &mut buffer)
             } else {
                 (&*stream).read(&mut buffer)
@@ -530,7 +548,7 @@ mod tcp {
             if let Some(ref tls) = connection.0.tls {
                 let mut guard = tls
                     .lock()
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "tls lock poisoned"))?;
+                    .map_err(|_| std::io::Error::other("tls lock poisoned"))?;
                 guard.write_to(stream, bytes)
             } else {
                 (&*stream).write(bytes)

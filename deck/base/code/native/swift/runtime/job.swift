@@ -11,6 +11,9 @@
 // A job is counted by the program's loop (runtime/loop.swift) from its start to its end, a wait on a job leaves the
 // loop and its settle wakes it, and a wait with a limit is a timer, so a wait on a job nothing can finish stops the
 // program as on Rust and Kotlin.
+import Foundation
+
+// SAFETY-SENDABLE: all mutable fields (current, answer, raised, nextWatcherId, watchers, task) are synchronized by lock (NSLock).
 final class SeedJob: @unchecked Sendable {
     private let lock = NSLock()
     private var current = "running"
@@ -18,11 +21,37 @@ final class SeedJob: @unchecked Sendable {
     private var raised: Error? = nil
     private var nextWatcherId: UInt64 = 0
     private var watchers: [UInt64: () -> Void] = [:]
-    fileprivate var task: Task<Void, Never>? = nil
+    private var task: Task<Void, Never>? = nil
 
     var state: String { lock.lock(); defer { lock.unlock() }; return current }
     var result: Any { lock.lock(); defer { lock.unlock() }; return answer }
     var error: Error? { lock.lock(); defer { lock.unlock() }; return raised }
+
+    fileprivate func attachTask(_ spawned: Task<Void, Never>) {
+        lock.lock()
+        task = spawned
+        let alreadyCancelled = current == "cancelled"
+        lock.unlock()
+        if alreadyCancelled {
+            spawned.cancel()
+        }
+    }
+
+    fileprivate func cancel() {
+        lock.lock()
+        let runningTask = task
+        var woken: [() -> Void] = []
+        if current == "running" {
+            current = "cancelled"
+            answer = ()
+            raised = nil
+            woken = Array(watchers.values)
+            watchers.removeAll(keepingCapacity: false)
+        }
+        lock.unlock()
+        runningTask?.cancel()
+        woken.forEach { $0() }
+    }
 
     // the job's outcome, once: a cancel that came first keeps the job cancelled
     fileprivate func settle(_ state: String, _ result: Any, _ error: Error?) {
@@ -63,6 +92,7 @@ final class SeedJob: @unchecked Sendable {
 }
 
 // one wake for a wait several things may end: the first to fire detaches all registered watchers and resumes it
+// SAFETY-SENDABLE: counted is immutable; waiting, fired, and cleanups are synchronized by lock (NSLock).
 final class SeedJobOnce: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: CheckedContinuation<Void, Never>?
@@ -108,6 +138,7 @@ final class SeedJobOnce: @unchecked Sendable {
 }
 
 // race-free bridge so parent task cancellation detaches registered watchers immediately
+// SAFETY-SENDABLE: cancelled and target are synchronized by lock (NSLock).
 final class SeedJobCancelBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
@@ -135,6 +166,7 @@ final class SeedJobCancelBox: @unchecked Sendable {
 }
 
 // coordinates `settleGroup`: fires once all running jobs succeed or as soon as any fails or is cancelled
+// SAFETY-SENDABLE: once is immutable; remaining is synchronized by lock (NSLock).
 final class SeedJobGroupGate: @unchecked Sendable {
     private let lock = NSLock()
     private var remaining: Int
@@ -180,11 +212,11 @@ enum job {
         }
         // on the program's one thread (runtime/loop.swift): it runs at once to its first wait, and is resumed there
         if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
-            started.task = Task.immediate(executorPreference: fateLoop.thread) { await body() }
+            started.attachTask(Task.immediate(executorPreference: fateLoop.thread) { await body() })
         } else if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
-            started.task = Task(executorPreference: fateLoop.thread) { await body() }
+            started.attachTask(Task(executorPreference: fateLoop.thread) { await body() })
         } else {
-            started.task = Task { await fateLoop.runLegacy(body) }
+            started.attachTask(Task { await fateLoop.runLegacy(body) })
         }
         return started
     }
@@ -322,8 +354,7 @@ enum job {
     }
 
     static func cancel(_ job: SeedJob) {
-        job.task?.cancel()
-        job.settle("cancelled", (), nil)
+        job.cancel()
     }
 
     static func alive(_ job: SeedJob) -> Bool { job.state == "running" }

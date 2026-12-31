@@ -59,6 +59,9 @@ mod current {
                 extern "C" {
                     fn _exit(code: i32) -> !;
                 }
+                // SAFETY: Re-entering `exit()` inside an exit handler cannot legally call
+                // `exit(3)` again under POSIX; stdout and stderr have been flushed above and
+                // `_exit` terminates the process immediately without invoking atexit handlers.
                 unsafe { _exit(code as i32) }
             }
         }
@@ -69,7 +72,8 @@ mod current {
     // the handlers of the process's normal end (`listen` of "exit"), as (its number, the handler), in the order they
     // began. Held per-thread inside ExitTable (whose Drop runs them on thread exit) so Rc closures never cross threads
     // and never depend on drop order against a separate guard TLS
-    struct ExitTable(std::cell::RefCell<Vec<(i64, std::rc::Rc<dyn Fn()>)>>);
+    type ExitEntry = (i64, std::rc::Rc<dyn Fn()>);
+    struct ExitTable(std::cell::RefCell<Vec<ExitEntry>>);
 
     impl Drop for ExitTable {
         fn drop(&mut self) {
@@ -158,6 +162,8 @@ mod current {
             }
 
             if !END_HOOKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // SAFETY: `end_at_exit` is a static `extern "C" fn()` registered at most once via
+                // `END_HOOKED`, and only reads thread-local state guarded by `try_with`.
                 unsafe {
                     atexit(end_at_exit);
                 }
@@ -169,8 +175,9 @@ mod current {
     // every handler listening on this thread, as (its number, the signal, the handler), in the order they began, as
     // node's process.on keeps them; and the last number given. Signal delivery only sets atomic bits in PENDING, and
     // the entry thread's watcher dispatches them here, so the table stays thread-local with zero unsafe Send/Sync
+    type SignalEntry = (i64, i32, std::rc::Rc<dyn Fn()>);
     thread_local! {
-        static HANDLERS: std::cell::RefCell<Vec<(i64, i32, std::rc::Rc<dyn Fn()>)>> =
+        static HANDLERS: std::cell::RefCell<Vec<SignalEntry>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -254,6 +261,8 @@ mod current {
         });
         #[cfg(unix)]
         {
+            // SAFETY: `number` is restricted to `{1, 2, 15}` (SIGHUP/SIGINT/SIGTERM) and `notice`
+            // is an `extern "C" fn(i32)` performing only an async-signal-safe atomic `fetch_or`.
             unsafe {
                 self::signal(number, notice as *const () as usize);
             }
@@ -292,6 +301,8 @@ mod current {
         #[cfg(unix)]
         {
             if let Some((number, false)) = left {
+                // SAFETY: `number` comes from `HANDLERS` (`{1, 2, 15}`) and `0` is POSIX `SIG_DFL`,
+                // safely restoring default signal disposition once no handlers remain.
                 unsafe {
                     self::signal(number, 0);
                 }

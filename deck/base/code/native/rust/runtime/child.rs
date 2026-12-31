@@ -12,9 +12,9 @@ mod child_runtime {
     pub fn wait(dock: std::rc::Rc<dyn std::any::Any>) -> i64 {
         match of(&dock) {
             Some(cell) => cell
-                .borrow_mut()
-                .wait()
+                .try_borrow_mut()
                 .ok()
+                .and_then(|mut child| child.wait().ok())
                 .and_then(|status| status.code())
                 .unwrap_or(-1) as i64,
             None => -1,
@@ -23,38 +23,63 @@ mod child_runtime {
 
     pub fn stop(dock: std::rc::Rc<dyn std::any::Any>) {
         if let Some(cell) = of(&dock) {
-            let id = cell.borrow().id() as i32;
-            unsafe {
-                libc::kill(id, libc::SIGTERM);
+            #[cfg(unix)]
+            {
+                if let Ok(child) = cell.try_borrow() {
+                    if let Ok(pid) = i32::try_from(child.id()) {
+                        if pid > 0 {
+                            // SAFETY: `pid` is checked strictly positive (`> 0`), so `libc::kill`
+                            // targets only this child process and never process group `0` or
+                            // broadcast `-1`; `libc::SIGTERM` is a valid POSIX signal.
+                            unsafe {
+                                libc::kill(pid, libc::SIGTERM);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(mut child) = cell.try_borrow_mut() {
+                    let _ = child.kill();
+                }
             }
         }
     }
 
     pub fn kill(dock: std::rc::Rc<dyn std::any::Any>) {
         if let Some(cell) = of(&dock) {
-            let _ = cell.borrow_mut().kill();
+            if let Ok(mut child) = cell.try_borrow_mut() {
+                let _ = child.kill();
+            }
         }
     }
 
     pub fn write(dock: std::rc::Rc<dyn std::any::Any>, data: String) {
         if let Some(cell) = of(&dock) {
-            if let Some(stdin) = cell.borrow_mut().stdin.as_mut() {
-                let _ = stdin.write_all(data.as_bytes());
+            if let Ok(mut child) = cell.try_borrow_mut() {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = stdin.write_all(data.as_bytes());
+                }
             }
         }
     }
 
     pub fn close(dock: std::rc::Rc<dyn std::any::Any>) {
         if let Some(cell) = of(&dock) {
-            std::mem::drop(cell.borrow_mut().stdin.take());
+            if let Ok(mut child) = cell.try_borrow_mut() {
+                std::mem::drop(child.stdin.take());
+            }
         }
     }
 
     pub fn read_out(dock: std::rc::Rc<dyn std::any::Any>) -> String {
         let mut buf = String::new();
         if let Some(cell) = of(&dock) {
-            if let Some(stdout) = cell.borrow_mut().stdout.as_mut() {
-                let _ = stdout.read_to_string(&mut buf);
+            if let Ok(mut child) = cell.try_borrow_mut() {
+                if let Some(stdout) = child.stdout.as_mut() {
+                    let _ = stdout.read_to_string(&mut buf);
+                }
             }
         }
         buf
@@ -63,8 +88,10 @@ mod child_runtime {
     pub fn read_error(dock: std::rc::Rc<dyn std::any::Any>) -> String {
         let mut buf = String::new();
         if let Some(cell) = of(&dock) {
-            if let Some(stderr) = cell.borrow_mut().stderr.as_mut() {
-                let _ = stderr.read_to_string(&mut buf);
+            if let Ok(mut child) = cell.try_borrow_mut() {
+                if let Some(stderr) = child.stderr.as_mut() {
+                    let _ = stderr.read_to_string(&mut buf);
+                }
             }
         }
         buf

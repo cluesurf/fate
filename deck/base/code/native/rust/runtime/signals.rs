@@ -47,6 +47,8 @@ mod signals {
             STOPPED.store(signum, Ordering::SeqCst);
         }
         let watcher = WATCHER.load(Ordering::SeqCst);
+        // SAFETY: `pthread_self` and `pthread_kill` are POSIX async-signal-safe; `watcher` is
+        // checked non-zero and was captured from `pthread_self()` on the live entry thread.
         unsafe {
             if watcher != 0 && pthread_self() != watcher {
                 pthread_kill(watcher, signum);
@@ -57,10 +59,13 @@ mod signals {
     // start answering the signals. True when they are watched, false on a platform without them
     pub fn watch() -> bool {
         #[cfg(unix)]
+        // SAFETY: `pthread_self` returns the calling thread's `pthread_t`; `WATCHED` contains only
+        // `{1, 15, 28}` (SIGHUP/SIGTERM/SIGWINCH) and `notice` uses only async-signal-safe atomics
+        // and `pthread_self`/`pthread_kill`.
         unsafe {
             WATCHER.store(pthread_self(), Ordering::SeqCst);
             for signum in WATCHED {
-                signal(signum, notice as usize);
+                signal(signum, notice as *const () as usize);
                 siginterrupt(signum, 1);
             }
             return true;
@@ -79,6 +84,8 @@ mod signals {
     // True when it was stopped and has resumed
     pub fn suspend() -> bool {
         #[cfg(unix)]
+        // SAFETY: `getpid()` returns the current process's valid positive PID and `STOP` is the
+        // platform's `SIGTSTP` signal number.
         unsafe {
             return kill(getpid(), STOP) == 0;
         }

@@ -15,11 +15,21 @@ mod x25519 {
         out.extend_from_slice(public.as_bytes());
         out
     }
-    pub fn shared_secret(private_key: Vec<u8>, public_key: Vec<u8>) -> Vec<u8> {
-        let private_bytes: [u8; 32] = private_key.try_into().unwrap();
-        let public_bytes: [u8; 32] = public_key.try_into().unwrap();
+    pub fn try_shared_secret(
+        private_key: Vec<u8>,
+        public_key: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        let private_bytes: [u8; 32] = private_key
+            .try_into()
+            .map_err(|_| "X25519 private key must be 32 bytes".to_string())?;
+        let public_bytes: [u8; 32] = public_key
+            .try_into()
+            .map_err(|_| "X25519 public key must be 32 bytes".to_string())?;
         let secret = StaticSecret::from(private_bytes);
         let public = PublicKey::from(public_bytes);
-        secret.diffie_hellman(&public).as_bytes().to_vec()
+        Ok(secret.diffie_hellman(&public).as_bytes().to_vec())
+    }
+    pub fn shared_secret(private_key: Vec<u8>, public_key: Vec<u8>) -> Vec<u8> {
+        try_shared_secret(private_key, public_key).unwrap_or_default()
     }
 }

@@ -13,27 +13,72 @@
 // of its own. Reached only through the public worker API.
 import Foundation
 
+// SAFETY-SENDABLE: entry is immutable; inbox/inboxHead/inboxClosed/ownTaken/ownClosed are guarded by inboxLock (NSCondition) and outbox/outboxHead/ended/form/taken by outboxLock (NSCondition).
 final class SeedWorker: @unchecked Sendable {
   let entry: String
-  // guards `inbox` and `inboxClosed`
-  let inboxLock = NSCondition()
-  var inbox: [String] = []
-  var inboxHead = 0
-  var inboxClosed = false
-  // guards `outbox`, `ended` and `form`
-  let outboxLock = NSCondition()
-  var outbox: [String] = []
-  var outboxHead = 0
-  var ended = false
-  var form = ""
-  // the starter's side only
-  var taken = ""
-  // the worker thread's side only
-  var ownTaken = ""
-  var ownClosed = false
+  private let inboxLock = NSCondition()
+  private var inbox: [String] = []
+  private var inboxHead = 0
+  private var inboxClosed = false
+  private var ownTaken = ""
+  private var ownClosed = false
+  private let outboxLock = NSCondition()
+  private var outbox: [String] = []
+  private var outboxHead = 0
+  private var ended = false
+  private var form = ""
+  private var taken = ""
 
   init(_ entry: String) {
     self.entry = entry
+  }
+
+  func postInbox(_ message: String) {
+    inboxLock.lock()
+    inbox.append(message)
+    inboxLock.broadcast()
+    inboxLock.unlock()
+  }
+
+  func closeInbox() {
+    inboxLock.lock()
+    inboxClosed = true
+    inboxLock.broadcast()
+    inboxLock.unlock()
+  }
+
+  func takeInbox() -> Bool {
+    inboxLock.lock()
+    defer { inboxLock.unlock() }
+    if ownClosed { return false }
+    while inboxHead >= inbox.count && !inboxClosed {
+      inboxLock.wait()
+    }
+    if inboxHead < inbox.count {
+      ownTaken = inbox[inboxHead]
+      inboxHead += 1
+      return true
+    }
+    ownClosed = true
+    return false
+  }
+
+  func readOwnTaken() -> String {
+    inboxLock.lock()
+    defer { inboxLock.unlock() }
+    return ownTaken
+  }
+
+  func setTaken(_ message: String) {
+    outboxLock.lock()
+    taken = message
+    outboxLock.unlock()
+  }
+
+  func readTaken() -> String {
+    outboxLock.lock()
+    defer { outboxLock.unlock() }
+    return taken
   }
 
   // the next message of the outbox, or none once the worker ended with none left: `nil` while neither
@@ -92,9 +137,11 @@ final class SeedWorker: @unchecked Sendable {
 // (`term.worker` in its dictionary, set by `start`) the value lives in the thread's dictionary under this box's own
 // key, made from `initial` the first time that worker reads it. Anywhere else it is the program's one value, as a
 // plain global was: the program's asynchronous tasks move between Swift's pool threads, and they share it
+// SAFETY-SENDABLE: key and initial are immutable; main is guarded by mainLock (NSLock), and worker entries live solely in Thread.current.threadDictionary.
 final class FateThreadLocalBox<T>: @unchecked Sendable {
   private let key = "term.module." + UUID().uuidString
   private let initial: () -> T
+  private let mainLock = NSLock()
   private var main: TermThreadLocalHeld<T>? = nil
 
   init(_ initial: @escaping () -> T) {
@@ -105,6 +152,8 @@ final class FateThreadLocalBox<T>: @unchecked Sendable {
     get {
       let thread = Thread.current.threadDictionary
       if thread["term.worker"] == nil {
+        mainLock.lock()
+        defer { mainLock.unlock() }
         if let held = main { return held.value }
         let made = TermThreadLocalHeld(initial())
         main = made
@@ -118,6 +167,8 @@ final class FateThreadLocalBox<T>: @unchecked Sendable {
     set {
       let thread = Thread.current.threadDictionary
       if thread["term.worker"] == nil {
+        mainLock.lock()
+        defer { mainLock.unlock() }
         if let held = main { held.value = newValue } else { main = TermThreadLocalHeld(newValue) }
         return
       }
@@ -173,24 +224,18 @@ enum termworker {
   }
 
   static func post(_ target: SeedWorker, _ message: String) {
-    target.inboxLock.lock()
-    target.inbox.append(message)
-    target.inboxLock.broadcast()
-    target.inboxLock.unlock()
+    target.postInbox(message)
   }
 
   static func close(_ target: SeedWorker) {
-    target.inboxLock.lock()
-    target.inboxClosed = true
-    target.inboxLock.broadcast()
-    target.inboxLock.unlock()
+    target.closeInbox()
   }
 
   // true once the worker sent a message, false once it ended with none left
   static func take(_ source: SeedWorker) async -> Bool {
     if let ready = source.poll() {
       guard let message = ready else { return false }
-      source.taken = message
+      source.setTaken(message)
       return true
     }
     let held = fateLoop.hold()
@@ -199,11 +244,11 @@ enum termworker {
     }
     fateLoop.release(held)
     guard let message = got else { return false }
-    source.taken = message
+    source.setTaken(message)
     return true
   }
 
-  static func taken(_ source: SeedWorker) -> String { source.taken }
+  static func taken(_ source: SeedWorker) -> String { source.readTaken() }
 
   // the worker's outcome once its entry has returned: empty, or the form of what it raised
   static func join(_ source: SeedWorker) async -> String {
@@ -219,22 +264,10 @@ enum termworker {
   // Messages sent before the close are read first
   static func ownTake() -> Bool {
     guard let worker = mine() else { return false }
-    if worker.ownClosed { return false }
-    worker.inboxLock.lock()
-    defer { worker.inboxLock.unlock() }
-    while worker.inboxHead >= worker.inbox.count && !worker.inboxClosed {
-      worker.inboxLock.wait()
-    }
-    if worker.inboxHead < worker.inbox.count {
-      worker.ownTaken = worker.inbox[worker.inboxHead]
-      worker.inboxHead += 1
-      return true
-    }
-    worker.ownClosed = true
-    return false
+    return worker.takeInbox()
   }
 
-  static func ownTaken() -> String { mine()?.ownTaken ?? "" }
+  static func ownTaken() -> String { mine()?.readOwnTaken() ?? "" }
 
   static func ownPost(_ message: String) {
     mine()?.send(message)
