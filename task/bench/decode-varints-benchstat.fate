@@ -1,0 +1,957 @@
+# Reproducible `benchstat`-compatible microbenchmark suite for
+# zero-copy UTF-8 views, count-then-reserve packed varints, and
+# Snappy raw block decoding.
+#
+# Benchmarks:
+#
+# 1. `BenchmarkDecodeVarints/samples=2000` (streaming 0-alloc
+#    varint scan over 2,000 realistic metric delta samples)
+# 2. `BenchmarkDecodePackedVarints/samples=2000` (count-then-
+#    reserve packed varint decode into a reusable output buffer)
+# 3. `BenchmarkDecodeRemoteWrite/series=200` and `series=2000`
+#    (Snappy decompression + zero-copy `utf8-slice-view` symbol
+#    table + packed varint label/timestamp/value decoding over a
+#    Prometheus Remote Write 2.0-style wire frame)
+#
+# Emits canonical `benchfmt` output rendered through declarative
+# `lace` templates so results pipe directly into `benchstat`.
+# Self-contained using `@fate/base/clock` (`read-nanoseconds`).
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/console
+  find error, name write-error-line
+  find log, name write-output-line
+
+load @fate/base/encoding/snappy
+  find default-maximum-snappy-bytes
+  find snappy-compress
+  find snappy-decompress-into
+  find snappy-error-message
+
+load @fate/base/encoding/utf8-view
+  find make-utf8-slice-view
+  find utf8-slice-view
+  find utf8-slice-view-equals-bytes
+  find utf8-slice-view-hash
+  find utf8-view-error-message
+
+load @fate/base/encoding/varint
+  find decode-packed-signed-into
+  find decode-packed-unsigned-into
+  find decode-unsigned-within
+  find encode-packed-signed
+  find encode-packed-unsigned
+  find encode-unsigned-into
+  find scan-packed-unsigned-summary
+  find varint-error-message
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-architecture
+  find read-platform
+
+load @fate/base/process
+  find exit
+
+load @fate/base/result
+  find result
+
+load @fate/base/text/number
+  find to-fixed
+
+# Single `benchstat`-compatible benchmark measurement row.
+form benchfmt-row
+  link name, like text
+  link iterations, like number
+  link nanoseconds-per-operation, like text
+  link megabytes-per-second, like text
+  link items-per-operation, like number
+  link string-allocations-per-operation, like number
+
+# Complete `benchfmt` document header plus measured rows.
+form benchfmt-report
+  link operating-system, like text
+  link architecture, like text
+  link package-name, like text
+  link suite-name, like text
+  link checksum, like number
+  link rows, like list benchfmt-row
+
+# Decoded zero-copy summary of one Prometheus Remote Write
+# 2.0-style wire frame.
+form remote-write-decode-summary
+  link symbol-count, like number
+  link series-count, like number
+  link sample-count, like number
+  link matched-name-labels, like number
+  link checksum, like number
+
+# Declarative `lace` formatter for one `benchstat` result line.
+lace emit-benchfmt-row
+  take row, like benchfmt-row
+
+  '{row.name}\t{row.iterations}\t'
+  '{row.nanoseconds-per-operation} ns/op\t'
+  '{row.megabytes-per-second} MB/s\t'
+  '{row.items-per-operation} items/op\t'
+  '{row.string-allocations-per-operation} string-allocs/op'
+  line
+
+# Declarative `lace` formatter for a full `benchfmt` document.
+lace emit-benchfmt-report
+  take report, like benchfmt-report
+
+  'goos: {report.operating-system}'
+  line
+  'goarch: {report.architecture}'
+  line
+  'pkg: {report.package-name}'
+  line
+  'suite: {report.suite-name}'
+  line
+  'checksum: {report.checksum}'
+  line
+  walk report.rows
+    take row
+
+    lace
+      emit-benchfmt-row(row)
+
+# Read one byte at a bounds-checked offset inside `source`.
+task read-wire-octet, mark private
+  take source, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, source
+      bind index
+      bind fallback, 0
+
+# Deterministic pseudo-random step (LCG mod 2^31 - 1) producing
+# reproducible realistic varint distributions with zero external
+# randomness.
+task next-deterministic-seed, mark private
+  take state, like number
+  like number
+
+  back modulo(add(multiply(state, 1103515245), 12345), 2147483647)
+
+# Build a deterministic 2,000-sample packed unsigned varint
+# payload mixing 1-, 2-, 3-, 5-, and 7-byte encodings.
+task build-varint-fixture
+  take sample-count, like number
+  like bytes
+
+  flex values, like list number
+    make list
+
+  flex state, 20261231
+  flex index, 0
+
+  walk case, is-below(index, sample-count)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, sample-count)
+    fall subtract(sample-count, index)
+
+    save state, next-deterministic-seed(state)
+    firm bucket, modulo(index, 10)
+    flex value, 0
+
+    fork
+      case is-below(bucket, 5)
+        save value, modulo(state, 128)
+      case is-below(bucket, 7)
+        save value, add(128, modulo(state, 16256))
+      case is-below(bucket, 8)
+        save value, add(16384, modulo(state, 2000000))
+      case is-same(bucket, 8)
+        save value, add(1700000000000, modulo(state, 60000))
+      miss
+        save value, add(268435456, modulo(state, 1000000000))
+
+    values.push(value)
+
+    save index, add(index, 1)
+
+  firm encoded, encode-packed-unsigned(values)
+
+  sift encoded
+    case okay
+      take value, name payload
+      back payload
+    case error
+      back bytes-from-text('')
+
+# Append a protobuf length-delimited field
+# `(field-tag, payload)` directly into `builder`.
+task write-length-delimited-field, mark private
+  take builder, like byte-builder
+  take tag-byte, like number
+  take payload, like bytes
+
+  builder.append-byte(tag-byte)
+  encode-unsigned-into(builder, bytes-length(payload))
+  builder.append(payload)
+
+# Build a realistic Snappy-compressed Prometheus Remote Write
+# 2.0-style wire frame containing a shared UTF-8 symbol table
+# (field 1, tag `0x0A`) and `series-count` timeseries messages
+# (field 4, tag `0x22`), each carrying packed label symbol
+# indices, packed ZigZag timestamp deltas, and packed sample
+# values.
+task build-remote-write-fixture
+  take series-count, like number
+  like bytes
+
+  firm frame-builder, make-byte-builder()
+
+  # Core shared symbols matching Prometheus Remote Write 2.0.
+  firm base-symbols
+    make list
+      '', '__name__', 'http_requests_total', 'job'
+      'api-gateway', 'instance', 'method', 'GET'
+      'POST', 'status', '200', '500'
+      'namespace', 'prod-us-west-2', 'pod'
+
+  walk base-symbols
+    take symbol-text
+
+    write-length-delimited-field
+      bind builder, frame-builder
+      bind tag-byte, 10
+      bind payload, bytes-from-text(symbol-text)
+
+  # Append one distinct pod and instance symbol per series so
+  # symbol-table decoding exercises realistic cardinality.
+  flex symbol-index, 0
+
+  walk case, is-below(symbol-index, series-count)
+    hold is-minimum(symbol-index, 0)
+    hold is-maximum(symbol-index, series-count)
+    fall subtract(series-count, symbol-index)
+
+    firm pod-symbol, 'api-gateway-west-{symbol-index}'
+
+    firm instance-symbol
+      '10.42.{modulo(divide(symbol-index, 250), 255)}.{modulo(symbol-index, 250)}:9090'
+
+    write-length-delimited-field
+      bind builder, frame-builder
+      bind tag-byte, 10
+      bind payload, bytes-from-text(pod-symbol)
+
+    write-length-delimited-field
+      bind builder, frame-builder
+      bind tag-byte, 10
+      bind payload, bytes-from-text(instance-symbol)
+
+    save symbol-index, add(symbol-index, 1)
+
+  # Encode each timeseries message (tag `0x22`).
+  firm base-symbol-count, base-symbols.length
+  flex series-index, 0
+
+  walk case, is-below(series-index, series-count)
+    hold is-minimum(series-index, 0)
+    hold is-maximum(series-index, series-count)
+    fall subtract(series-count, series-index)
+
+    firm pod-reference, add(base-symbol-count, multiply(series-index, 2))
+    firm instance-reference, add(pod-reference, 1)
+    flex method-reference, 7
+
+    case is-same(modulo(series-index, 4), 0)
+      save method-reference, 8
+
+    flex status-reference, 10
+
+    case is-same(modulo(series-index, 17), 0)
+      save status-reference, 11
+
+    # 7 label pairs -> 14 symbol-table indices.
+    firm label-references, like list number
+      make list
+        1
+        2
+        3
+        4
+        5
+        instance-reference
+        6
+        method-reference
+        9
+        status-reference
+        12
+        13
+        14
+        pod-reference
+
+    firm timestamp-deltas, like list number
+      make list, 15000, 15002, -1, 14999, 15001
+
+    firm sample-values, like list number
+      make list
+        add(100, series-index)
+        add(112, series-index)
+        add(125, series-index)
+        add(141, series-index)
+        add(160, series-index)
+
+    firm series-builder, make-byte-builder()
+    firm encoded-labels, encode-packed-unsigned(label-references)
+    firm encoded-deltas, encode-packed-signed(timestamp-deltas)
+    firm encoded-values, encode-packed-unsigned(sample-values)
+
+    sift encoded-labels
+      case okay
+        take value, name label-bytes
+
+        write-length-delimited-field
+          bind builder, series-builder
+          bind tag-byte, 10
+          bind payload, label-bytes
+
+      case error
+        back bytes-from-text('')
+
+    sift encoded-deltas
+      case okay
+        take value, name delta-bytes
+
+        write-length-delimited-field
+          bind builder, series-builder
+          bind tag-byte, 18
+          bind payload, delta-bytes
+
+      case error
+        back bytes-from-text('')
+
+    sift encoded-values
+      case okay
+        take value, name value-bytes
+
+        write-length-delimited-field
+          bind builder, series-builder
+          bind tag-byte, 26
+          bind payload, value-bytes
+
+      case error
+        back bytes-from-text('')
+
+    write-length-delimited-field
+      bind builder, frame-builder
+      bind tag-byte, 34
+      bind payload, series-builder.finish()
+
+    save series-index, add(series-index, 1)
+
+  back snappy-compress(frame-builder.finish())
+
+# Zero-copy decode of a Snappy-compressed Prometheus Remote
+# Write 2.0-style wire frame. Decompresses once into reusable
+# scratch storage, validates every symbol in-place as a
+# zero-copy `utf8-slice-view` (zero string heap allocations),
+# and decodes every timeseries' packed varints using
+# count-then-reserve into reusable buffers.
+task decode-remote-write-frame
+  take compressed, like bytes
+  take snappy-scratch, like list number
+  take label-scratch, like list number
+  take delta-scratch, like list number
+  take value-scratch, like list number
+  like result remote-write-decode-summary, text
+
+  firm decompressed
+    snappy-decompress-into
+      bind compressed
+      bind scratch, snappy-scratch
+      bind maximum-uncompressed-bytes, default-maximum-snappy-bytes
+
+  flex payload, bytes-from-text('')
+
+  sift decompressed
+    case okay
+      take value, name raw-frame
+      save payload, raw-frame
+    case error
+      take value, name problem
+      back make error, snappy-error-message(problem)
+
+  firm total-bytes, bytes-length(payload)
+  firm metric-name-key, bytes-from-text('__name__')
+
+  flex symbols, like list utf8-slice-view
+    make list
+
+  flex cursor, 0
+  flex series-count, 0
+  flex sample-count, 0
+  flex matched-name-labels, 0
+  flex checksum, 0
+
+  walk case, is-below(cursor, total-bytes)
+    hold is-minimum(cursor, 0)
+    hold is-maximum(cursor, total-bytes)
+    fall subtract(total-bytes, cursor)
+
+    firm tag-step
+      decode-unsigned-within
+        bind source, payload
+        bind offset, cursor
+        bind limit, total-bytes
+
+    flex field-tag, 0
+
+    sift tag-step
+      case okay
+        take value, name entry
+
+        save field-tag, entry.value
+        save cursor, entry.next-offset
+
+      case error
+        take value, name problem
+        back make error, varint-error-message(problem)
+
+    firm length-step
+      decode-unsigned-within
+        bind source, payload
+        bind offset, cursor
+        bind limit, total-bytes
+
+    flex field-length, 0
+
+    sift length-step
+      case okay
+        take value, name entry
+
+        save field-length, entry.value
+        save cursor, entry.next-offset
+
+      case error
+        take value, name problem
+        back make error, varint-error-message(problem)
+
+    case is-above(field-length, subtract(total-bytes, cursor))
+      back make error, 'remote write frame field truncated past end of buffer'
+
+    firm field-start, cursor
+    firm field-end, add(cursor, field-length)
+    save cursor, field-end
+
+    fork
+      case is-same(field-tag, 10)
+        # Field 1: zero-copy RFC 3629 validated UTF-8 symbol
+        # view.
+        firm view-result
+          make-utf8-slice-view
+            bind source, payload
+            bind start, field-start
+            bind byte-count, field-length
+
+        sift view-result
+          case okay
+            take value, name symbol-view
+
+            symbols.push(symbol-view)
+
+            save checksum
+              modulo add(checksum, utf8-slice-view-hash(symbol-view))
+                9007199254740991
+
+          case error
+            take value, name problem
+            back make error, utf8-view-error-message(problem)
+      case is-same(field-tag, 34)
+        # Field 4: timeseries message with packed varint inner
+        # fields.
+        save series-count, add(series-count, 1)
+        flex inner-cursor, field-start
+
+        walk case, is-below(inner-cursor, field-end)
+          hold is-minimum(inner-cursor, field-start)
+          hold is-maximum(inner-cursor, field-end)
+          fall subtract(field-end, inner-cursor)
+
+          firm inner-tag-step
+            decode-unsigned-within
+              bind source, payload
+              bind offset, inner-cursor
+              bind limit, field-end
+
+          flex inner-tag, 0
+
+          sift inner-tag-step
+            case okay
+              take value, name entry
+
+              save inner-tag, entry.value
+              save inner-cursor, entry.next-offset
+
+            case error
+              take value, name problem
+              back make error, varint-error-message(problem)
+
+          firm inner-length-step
+            decode-unsigned-within
+              bind source, payload
+              bind offset, inner-cursor
+              bind limit, field-end
+
+          flex inner-length, 0
+
+          sift inner-length-step
+            case okay
+              take value, name entry
+
+              save inner-length, entry.value
+              save inner-cursor, entry.next-offset
+
+            case error
+              take value, name problem
+              back make error, varint-error-message(problem)
+
+          case is-above(inner-length, subtract(field-end, inner-cursor))
+            back
+              make error, 'timeseries inner field truncated past message boundary'
+
+          firm inner-start, inner-cursor
+          save inner-cursor, add(inner-cursor, inner-length)
+
+          sift inner-tag
+            case 10
+              firm decoded-labels
+                decode-packed-unsigned-into
+                  bind source, payload
+                  bind start, inner-start
+                  bind byte-count, inner-length
+                  bind destination, label-scratch
+                  bind maximum-capacity, 1024
+
+              sift decoded-labels
+                case okay
+                  take value, name label-count
+
+                  flex pair-index, 0
+
+                  walk case, is-below(add(pair-index, 1), label-count)
+                    hold is-minimum(pair-index, 0)
+                    hold is-maximum(pair-index, label-count)
+                    fall subtract(label-count, pair-index)
+
+                    firm name-index, label-scratch.get(pair-index)
+                    firm value-index, label-scratch.get(add(pair-index, 1))
+
+                    case
+                      or
+                        is-minimum(name-index, symbols.length)
+                        is-minimum(value-index, symbols.length)
+
+                      back make error, 'label symbol index out of range'
+
+                    firm name-view, symbols.get(name-index)
+                    firm value-view, symbols.get(value-index)
+
+                    case utf8-slice-view-equals-bytes(name-view, metric-name-key)
+                      save matched-name-labels, add(matched-name-labels, 1)
+
+                    firm pair-bytes
+                      add(name-view.byte-length(), value-view.byte-length())
+
+                    save checksum, modulo(add(checksum, pair-bytes), 9007199254740991)
+                    save pair-index, add(pair-index, 2)
+
+                case error
+                  take value, name problem
+                  back make error, varint-error-message(problem)
+
+            case 18
+              firm decoded-deltas
+                decode-packed-signed-into
+                  bind source, payload
+                  bind start, inner-start
+                  bind byte-count, inner-length
+                  bind destination, delta-scratch
+                  bind maximum-capacity, 1024
+
+              sift decoded-deltas
+                case okay
+                  take value, name delta-count
+
+                  flex delta-index, 0
+
+                  walk case, is-below(delta-index, delta-count)
+                    hold is-minimum(delta-index, 0)
+                    hold is-maximum(delta-index, delta-count)
+                    fall subtract(delta-count, delta-index)
+
+                    save checksum
+                      modulo add(checksum, add(delta-scratch.get(delta-index), 100000))
+                        9007199254740991
+
+                    save delta-index, add(delta-index, 1)
+
+                case error
+                  take value, name problem
+                  back make error, varint-error-message(problem)
+
+            case 26
+              firm decoded-values
+                decode-packed-unsigned-into
+                  bind source, payload
+                  bind start, inner-start
+                  bind byte-count, inner-length
+                  bind destination, value-scratch
+                  bind maximum-capacity, 1024
+
+              sift decoded-values
+                case okay
+                  take value, name value-count
+
+                  save sample-count, add(sample-count, value-count)
+                  flex value-index, 0
+
+                  walk case, is-below(value-index, value-count)
+                    hold is-minimum(value-index, 0)
+                    hold is-maximum(value-index, value-count)
+                    fall subtract(value-count, value-index)
+
+                    save checksum
+                      modulo add(checksum, value-scratch.get(value-index))
+                        9007199254740991
+
+                    save value-index, add(value-index, 1)
+
+                case error
+                  take value, name problem
+                  back make error, varint-error-message(problem)
+
+            miss turn next
+      miss turn next
+
+  back
+    make okay
+      bind value
+        make remote-write-decode-summary
+          bind symbol-count, symbols.length
+          bind series-count
+          bind sample-count
+          bind matched-name-labels
+          bind checksum
+
+# Build a formatted `benchfmt-row` from elapsed nanoseconds and
+# processed byte volume.
+task make-benchfmt-row, mark private
+  take name, like text
+  take iterations, like number
+  take elapsed-nanoseconds, like number
+  take bytes-per-operation, like number
+  take items-per-operation, like number
+  like benchfmt-row
+
+  flex safe-elapsed, elapsed-nanoseconds
+
+  case is-maximum(safe-elapsed, 0)
+    save safe-elapsed, 1
+
+  firm nanoseconds-per-operation
+    divide(to-decimal(safe-elapsed), to-decimal(iterations))
+
+  firm total-bytes
+    multiply(to-decimal(bytes-per-operation), to-decimal(iterations))
+
+  # bytes / ns == GB/s, so `(bytes / ns) * 1000.0 == MB/s` (10^6
+  # B/s).
+  firm megabytes-per-second
+    multiply(divide(total-bytes, to-decimal(safe-elapsed)), 1000.0)
+
+  back
+    make benchfmt-row
+      bind name
+      bind iterations
+      bind nanoseconds-per-operation, to-fixed(nanoseconds-per-operation, 1)
+      bind megabytes-per-second, to-fixed(megabytes-per-second, 2)
+      bind items-per-operation
+      bind string-allocations-per-operation, 0
+
+# Run all configured rounds and produce a complete
+# `benchfmt-report`.
+task run-decode-benchmarks
+  take rounds, like number
+  take varint-iterations, like number
+  take remote-write-iterations, like number
+  take series-count, like number
+  like result benchfmt-report, text
+
+  firm sample-count, 2000
+  firm varint-payload, build-varint-fixture(sample-count)
+  firm varint-bytes, bytes-length(varint-payload)
+  firm remote-write-payload, build-remote-write-fixture(series-count)
+  firm remote-write-bytes, bytes-length(remote-write-payload)
+
+  flex rows, like list benchfmt-row
+    make list
+
+  flex reusable-packed, like list number
+    make list
+
+  flex snappy-scratch, like list number
+    make list
+
+  flex label-scratch, like list number
+    make list
+
+  flex delta-scratch, like list number
+    make list
+
+  flex value-scratch, like list number
+    make list
+
+  flex total-checksum, 0
+
+  # Warmup pass for JIT / allocator stabilization.
+  firm warmup-scan
+    scan-packed-unsigned-summary
+      bind source, varint-payload
+      bind start, 0
+      bind byte-count, varint-bytes
+
+  sift warmup-scan
+    case okay
+      take value, name summary
+
+      save total-checksum
+        modulo(add(total-checksum, summary.checksum), 9007199254740991)
+
+    case error
+      take value, name problem
+      back make error, varint-error-message(problem)
+
+  firm warmup-remote
+    decode-remote-write-frame
+      bind compressed, remote-write-payload
+      bind snappy-scratch
+      bind label-scratch
+      bind delta-scratch
+      bind value-scratch
+
+  sift warmup-remote
+    case okay
+      take value, name summary
+
+      save total-checksum
+        modulo(add(total-checksum, summary.checksum), 9007199254740991)
+
+    case error
+      take value, name problem
+      back make error, problem
+
+  flex round-index, 0
+
+  walk case, is-below(round-index, rounds)
+    hold is-minimum(round-index, 0)
+    hold is-maximum(round-index, rounds)
+    fall subtract(rounds, round-index)
+
+    # 1. DecodeVarints (streaming zero-allocation scan, 2,000 samples).
+    firm scan-start, read-nanoseconds()
+    flex scan-iteration, 0
+
+    walk case, is-below(scan-iteration, varint-iterations)
+      hold is-minimum(scan-iteration, 0)
+      hold is-maximum(scan-iteration, varint-iterations)
+      fall subtract(varint-iterations, scan-iteration)
+
+      firm step
+        scan-packed-unsigned-summary
+          bind source, varint-payload
+          bind start, 0
+          bind byte-count, varint-bytes
+
+      sift step
+        case okay
+          take value, name summary
+
+          save total-checksum
+            modulo(add(total-checksum, summary.checksum), 9007199254740991)
+
+        case error
+          take value, name problem
+          back make error, varint-error-message(problem)
+
+      save scan-iteration, add(scan-iteration, 1)
+
+    firm scan-elapsed, subtract(read-nanoseconds(), scan-start)
+
+    rows.push
+      make-benchfmt-row
+        bind name, 'BenchmarkDecodeVarints/samples={sample-count}-1'
+        bind iterations, varint-iterations
+        bind elapsed-nanoseconds, scan-elapsed
+        bind bytes-per-operation, varint-bytes
+        bind items-per-operation, sample-count
+
+    # 2. DecodePackedVarints (count-then-reserve into reusable buffer).
+    firm packed-start, read-nanoseconds()
+    flex packed-iteration, 0
+
+    walk case, is-below(packed-iteration, varint-iterations)
+      hold is-minimum(packed-iteration, 0)
+      hold is-maximum(packed-iteration, varint-iterations)
+      fall subtract(varint-iterations, packed-iteration)
+
+      firm step
+        decode-packed-unsigned-into
+          bind source, varint-payload
+          bind start, 0
+          bind byte-count, varint-bytes
+          bind destination, reusable-packed
+          bind maximum-capacity, sample-count
+
+      sift step
+        case okay
+          take value, name decoded-count
+
+          save total-checksum
+            modulo(add(total-checksum, decoded-count), 9007199254740991)
+
+        case error
+          take value, name problem
+          back make error, varint-error-message(problem)
+
+      save packed-iteration, add(packed-iteration, 1)
+
+    firm packed-elapsed, subtract(read-nanoseconds(), packed-start)
+
+    rows.push
+      make-benchfmt-row
+        bind name, 'BenchmarkDecodePackedVarints/samples={sample-count}-1'
+        bind iterations, varint-iterations
+        bind elapsed-nanoseconds, packed-elapsed
+        bind bytes-per-operation, varint-bytes
+        bind items-per-operation, sample-count
+
+    # 3. DecodeRemoteWrite (Snappy + zero-copy utf8-slice-view + packed varints).
+    firm remote-start, read-nanoseconds()
+    flex remote-iteration, 0
+
+    walk case, is-below(remote-iteration, remote-write-iterations)
+      hold is-minimum(remote-iteration, 0)
+      hold is-maximum(remote-iteration, remote-write-iterations)
+      fall subtract(remote-write-iterations, remote-iteration)
+
+      firm step
+        decode-remote-write-frame
+          bind compressed, remote-write-payload
+          bind snappy-scratch
+          bind label-scratch
+          bind delta-scratch
+          bind value-scratch
+
+      sift step
+        case okay
+          take value, name summary
+
+          save total-checksum
+            modulo(add(total-checksum, summary.checksum), 9007199254740991)
+
+        case error
+          take value, name problem
+          back make error, problem
+
+      save remote-iteration, add(remote-iteration, 1)
+
+    firm remote-elapsed, subtract(read-nanoseconds(), remote-start)
+
+    rows.push
+      make-benchfmt-row
+        bind name, 'BenchmarkDecodeRemoteWrite/series={series-count}-1'
+        bind iterations, remote-write-iterations
+        bind elapsed-nanoseconds, remote-elapsed
+        bind bytes-per-operation, remote-write-bytes
+        bind items-per-operation, series-count
+
+    save round-index, add(round-index, 1)
+
+  back
+    make okay
+      bind value
+        make benchfmt-report
+          bind operating-system, read-platform()
+          bind architecture, read-architecture()
+          bind package-name, '@fate/base/encoding'
+          bind suite-name, 'zero-copy-wire-decode'
+          bind checksum, total-checksum
+          bind rows
+
+# CLI handler emitting `benchstat`-compatible output via `lace`.
+task decode-varints-benchstat-command
+  take rounds, like number
+  take varint-iterations, like number
+  take remote-write-iterations, like number
+  take series-count, like number
+
+  firm outcome
+    run-decode-benchmarks
+      bind rounds
+      bind varint-iterations
+      bind remote-write-iterations
+      bind series-count
+
+  sift outcome
+    case okay
+      take value, name report
+
+      write-output-line
+        lace
+          emit-benchfmt-report(report)
+
+    case error
+      take value, name problem
+
+      write-error-line('decode-varints-benchstat failed: {problem}')
+      exit(1)
+
+# Run `DecodeVarints` and `DecodeRemoteWrite` benchmarks in
+# `benchstat` format
+hook decode-varints-benchstat
+  # Number of repeated measurement rounds for benchstat
+  take rounds
+    like number
+    fall 6
+
+  # Number of iterations per round for DecodeVarints benchmarks
+  take varint-iterations
+    like number
+    fall 100
+
+  # Number of iterations per round for DecodeRemoteWrite
+  # benchmark
+  take remote-write-iterations
+    like number
+    fall 10
+
+  # Number of Prometheus timeseries in the Remote Write fixture
+  take series-count
+    like number
+    fall 200
+
+  task decode-varints-benchstat-command

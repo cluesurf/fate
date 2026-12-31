@@ -1,0 +1,916 @@
+# Pure-Fate Google Snappy raw block compressor and decompressor
+# with pre-allocated exact output sizing.
+#
+# Implements the normative Snappy block format specification:
+#
+# - Leading uncompressed-length unsigned LEB128 header (<= 32-bit)
+# - Literal elements (tag 00): inline 1..60 bytes and 1/2/3/4-byte
+#   little-endian extended lengths
+# - Copy elements: 1-byte offset (tag 01, lengths 4..11, offset
+#   1..2047), 2-byte offset (tag 10, lengths 1..64, offset
+#   1..65535), and 4-byte offset (tag 11, lengths 1..64)
+# - Full overlapping / run-length copy semantics (`offset < length`)
+# - Fail-closed validation on corrupt headers, decompression bombs,
+#   truncated inputs, zero/out-of-bounds copy offsets, and output
+#   length mismatches.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find multiply-32
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find allocate, name bytes-allocate
+  find byte-at-or
+  find from-byte-list, name bytes-from-byte-list
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+# Default maximum uncompressed output size (64 MiB) guarding
+# against decompression bombs.
+firm default-maximum-snappy-bytes, 67108864
+
+# Maximum 32-bit unsigned uncompressed block length per the
+# Snappy block specification (`2^32 - 1`).
+firm maximum-snappy-header-length, 4294967295
+
+# Google Snappy 4-byte multiplicative hash constant
+# (`0x1E35A7BD`).
+firm snappy-hash-multiplier, 506832829
+
+# Structured fail-closed Snappy decompression errors.
+form snappy-error
+  case empty-input
+    link message, like text
+  case invalid-header
+    link offset, like number
+    link reason, like text
+  case output-limit-exceeded
+    link declared, like number
+    link limit, like number
+  case unexpected-end
+    link offset, like number
+    link needed, like number
+    link remaining, like number
+  case invalid-copy-offset
+    link offset, like number
+    link copy-offset, like number
+    link output-position, like number
+  case length-mismatch
+    link declared, like number
+    link produced, like number
+
+# Decoded Snappy uncompressed-length header and body start.
+form snappy-header
+  link uncompressed-length, like number
+  link body-offset, like number
+
+# Read a single byte at a bounds-checked index inside `source`.
+task read-snappy-octet, mark private
+  take source, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, source
+      bind index
+      bind fallback, 0
+
+# Format any `snappy-error` into a clear diagnostic message.
+task snappy-error-message
+  take problem, like snappy-error
+  like text
+
+  sift problem
+    case empty-input
+      take message
+      back message
+
+    case invalid-header
+      take offset
+      take reason
+      back 'invalid snappy header at offset {offset}: {reason}'
+
+    case output-limit-exceeded
+      take declared
+      take limit
+      back 'snappy uncompressed length {declared} exceeds limit of {limit} bytes'
+
+    case unexpected-end
+      take offset
+      take needed
+      take remaining
+      back 'truncated snappy at {offset} (needed {needed}, left {remaining})'
+
+    case invalid-copy-offset
+      take offset
+      take copy-offset
+      take output-position
+      back 'invalid snappy offset {copy-offset} at {output-position} (input {offset})'
+
+    case length-mismatch
+      take declared
+      take produced
+      back 'snappy output length mismatch (declared {declared}, produced {produced})'
+
+# Conservative upper bound on the compressed byte length of an
+# uncompressed block of `input-length` bytes per Snappy spec:
+# `32 + input-length + floor(input-length / 6)`.
+task snappy-maximum-compressed-length
+  take input-length, like number
+  like number
+  lead is-minimum(input-length, 0)
+  land is-minimum(back, 32)
+  land is-minimum(back, input-length)
+
+  back add(add(32, input-length), divide(input-length, 6))
+
+# Parse the leading unsigned LEB128 uncompressed-length header
+# (1..5 bytes, `<= 2^32 - 1`) without decompressing the body.
+task read-snappy-header
+  take compressed, like bytes
+  like result snappy-header, snappy-error
+
+  firm total, bytes-length(compressed)
+
+  case is-same(total, 0)
+    back
+      make error
+        bind value
+          make empty-input
+            bind message, 'snappy input is empty'
+
+  flex decoded-length, 0
+  flex multiplier, 1
+  flex index, 0
+
+  walk case, is-below(index, 5)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, 5)
+    fall subtract(5, index)
+
+    case is-minimum(index, total)
+      back
+        make error
+          bind value
+            make invalid-header
+              bind offset, index
+              bind reason, 'truncated uncompressed-length varint'
+
+    firm octet, read-snappy-octet(compressed, index)
+
+    case is-same(index, 4)
+      case is-minimum(octet, 16)
+        back
+          make error
+            bind value
+              make invalid-header
+                bind offset, index
+                bind reason, 'uncompressed length exceeds 32-bit unsigned maximum'
+
+      save decoded-length, add(decoded-length, multiply(octet, multiplier))
+
+      back
+        make okay
+          bind value
+            make snappy-header
+              bind uncompressed-length, decoded-length
+              bind body-offset, 5
+
+    case is-below(octet, 128)
+      save decoded-length, add(decoded-length, multiply(octet, multiplier))
+
+      back
+        make okay
+          bind value
+            make snappy-header
+              bind uncompressed-length, decoded-length
+              bind body-offset, add(index, 1)
+
+    save decoded-length
+      add(decoded-length, multiply(bitwise-and(octet, 127), multiplier))
+
+    save multiplier, multiply(multiplier, 128)
+    save index, add(index, 1)
+
+  back
+    make error
+      bind value
+        make invalid-header
+          bind offset, 5
+          bind reason, 'uncompressed length header exceeds 5 bytes'
+
+# Peek the declared uncompressed byte length of `compressed` in
+# O(1) time without allocating an output buffer.
+task snappy-uncompressed-length
+  take compressed, like bytes
+  like result number, snappy-error
+
+  firm header, read-snappy-header(compressed)
+
+  sift header
+    case okay
+      take value, name parsed
+      back make okay, parsed.uncompressed-length
+    case error
+      take value, name problem
+      back make error, problem
+
+# Append an unsigned 32-bit LEB128 length header into `builder`.
+task write-snappy-header, mark private
+  take builder, like byte-builder
+  take uncompressed-length, like number
+
+  flex remaining, uncompressed-length
+  flex step, 0
+
+  walk case, is-below(step, 5)
+    hold is-minimum(step, 0)
+    hold is-maximum(step, 5)
+    fall subtract(5, step)
+
+    firm low-seven, modulo(remaining, 128)
+    firm next-value, divide(remaining, 128)
+    save step, add(step, 1)
+
+    fork
+      case is-above(next-value, 0)
+        builder.append-byte(bitwise-or(low-seven, 128))
+
+        save remaining, next-value
+      miss
+        builder.append-byte(low-seven)
+
+        save step, 5
+
+# Emit a Snappy literal element covering `source[start .. start
+#
+# + literal-length)` using the shortest legal tag encoding.
+task emit-snappy-literal, mark private
+  take builder, like byte-builder
+  take source, like bytes
+  take start, like number
+  take literal-length, like number
+
+  case is-maximum(literal-length, 0)
+    back
+
+  firm adjusted, subtract(literal-length, 1)
+
+  fork
+    case is-below(adjusted, 60)
+      builder.append-byte(shift-left(adjusted, 2))
+    case is-below(adjusted, 256)
+      builder.append-byte(240)
+      builder.append-byte(adjusted)
+    case is-below(adjusted, 65536)
+      builder.append-byte(244)
+      builder.append-byte(bitwise-and(adjusted, 255))
+      builder.append-byte(bitwise-and(unsigned-shift-right(adjusted, 8), 255))
+    case is-below(adjusted, 16777216)
+      builder.append-byte(248)
+      builder.append-byte(bitwise-and(adjusted, 255))
+      builder.append-byte(bitwise-and(unsigned-shift-right(adjusted, 8), 255))
+      builder.append-byte bitwise-and(unsigned-shift-right(adjusted, 16), 255)
+    miss
+      builder.append-byte(252)
+      builder.append-byte(bitwise-and(adjusted, 255))
+      builder.append-byte(bitwise-and(unsigned-shift-right(adjusted, 8), 255))
+      builder.append-byte bitwise-and(unsigned-shift-right(adjusted, 16), 255)
+      builder.append-byte bitwise-and(unsigned-shift-right(adjusted, 24), 255)
+
+  flex index, 0
+
+  walk case, is-below(index, literal-length)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, literal-length)
+    fall subtract(literal-length, index)
+    builder.append-byte(read-snappy-octet(source, add(start, index)))
+
+    save index, add(index, 1)
+
+# Emit a single Snappy copy token for `copy-length` (`1..64`)
+# and `offset` (`1..65535`), selecting the compact 1-byte offset
+# form whenever `offset < 2048` and `4 <= copy-length <= 11`.
+task emit-snappy-copy-chunk, mark private
+  take builder, like byte-builder
+  take offset, like number
+  take copy-length, like number
+
+  case
+    and
+      is-below(offset, 2048)
+      is-minimum(copy-length, 4)
+      is-maximum(copy-length, 11)
+
+    firm high-offset, unsigned-shift-right(offset, 8)
+    firm low-offset, bitwise-and(offset, 255)
+    firm length-field, subtract(copy-length, 4)
+
+    firm tag-byte
+      bitwise-or bitwise-or(1, shift-left(length-field, 2))
+        shift-left(high-offset, 5)
+
+    builder.append-byte(tag-byte)
+    builder.append-byte(low-offset)
+
+    back
+
+  firm tag-two, bitwise-or(2, shift-left(subtract(copy-length, 1), 2))
+
+  builder.append-byte(tag-two)
+  builder.append-byte(bitwise-and(offset, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(offset, 8), 255))
+
+# Emit one or more Snappy copy tokens for an arbitrary
+# `match-length >= 4` at `offset` (`1..65535`).
+task emit-snappy-copy, mark private
+  take builder, like byte-builder
+  take offset, like number
+  take match-length, like number
+
+  flex remaining, match-length
+
+  walk case, is-above(remaining, 0)
+    hold is-minimum(remaining, 0)
+    hold is-maximum(remaining, match-length)
+    fall remaining
+
+    flex chunk, remaining
+
+    case is-above(chunk, 64)
+      save chunk, 64
+
+    # Avoid leaving a tiny 1..3-byte tail when a 68-byte match
+    # can split cleanly as 64 + 4 (keeping compact 1-byte copy
+    # tags eligible for small offsets).
+    case
+      and
+        is-above(remaining, 64)
+        is-below(subtract(remaining, chunk), 4)
+        is-below(offset, 2048)
+
+      save chunk, 60
+
+    emit-snappy-copy-chunk
+      bind builder
+      bind offset
+      bind copy-length, chunk
+
+    save remaining, subtract(remaining, chunk)
+
+# Compute a 12-bit hash (`0..4095`) over the 4-byte window at
+# `source[position .. position + 4)`.
+task hash-four-bytes, mark private
+  take source, like bytes
+  take position, like number
+  like number
+
+  firm byte-zero, read-snappy-octet(source, position)
+  firm byte-one, read-snappy-octet(source, add(position, 1))
+  firm byte-two, read-snappy-octet(source, add(position, 2))
+  firm byte-three, read-snappy-octet(source, add(position, 3))
+  firm word-low, bitwise-or(byte-zero, shift-left(byte-one, 8))
+  firm word-high, bitwise-or(byte-two, shift-left(byte-three, 8))
+  firm word-32, bitwise-or(word-low, shift-left(word-high, 16))
+
+  firm product
+    bitwise-and(multiply-32(word-32, snappy-hash-multiplier), 4294967295)
+
+  back unsigned-shift-right(product, 20)
+
+# True when the 4 bytes at `left` equal the 4 bytes at `right`.
+task matches-four-bytes, mark private
+  take source, like bytes
+  take left, like number
+  take right, like number
+  like boolean
+
+  firm left-zero, read-snappy-octet(source, left)
+  firm right-zero, read-snappy-octet(source, right)
+  firm left-one, read-snappy-octet(source, add(left, 1))
+  firm right-one, read-snappy-octet(source, add(right, 1))
+  firm left-two, read-snappy-octet(source, add(left, 2))
+  firm right-two, read-snappy-octet(source, add(right, 2))
+  firm left-three, read-snappy-octet(source, add(left, 3))
+  firm right-three, read-snappy-octet(source, add(right, 3))
+
+  back
+    and
+      is-same(left-zero, right-zero)
+      is-same(left-one, right-one)
+      is-same(left-two, right-two)
+      is-same(left-three, right-three)
+
+# Compress `input` into a canonical Snappy raw block in single
+# linear O(N) time with bounded 12-bit hash-table LZ77 matching
+# and pre-reserved output capacity.
+task snappy-compress
+  take input, like bytes
+  like bytes
+
+  firm total, bytes-length(input)
+  firm builder, make-byte-builder()
+
+  builder.reserve(snappy-maximum-compressed-length(total))
+  write-snappy-header(builder, total)
+
+  case is-same(total, 0)
+    back builder.finish()
+
+  case is-below(total, 15)
+    emit-snappy-literal
+      bind builder
+      bind source, input
+      bind start, 0
+      bind literal-length, total
+
+    back builder.finish()
+
+  flex hash-table, like hash number, number
+    make hash
+
+  firm search-limit, subtract(total, 4)
+
+  flex next-emit, 0
+  flex cursor, 0
+
+  walk case, is-maximum(cursor, search-limit)
+    hold is-minimum(cursor, 0)
+    hold is-maximum(cursor, total)
+    fall subtract(total, cursor)
+
+    firm slot, hash-four-bytes(input, cursor)
+    flex candidate, -1
+
+    case hash-table.has(slot)
+      save candidate, hash-table.get(slot)
+
+    hash-table.set(slot, cursor)
+
+    firm offset, subtract(cursor, candidate)
+
+    firm has-match
+      and
+        is-minimum(candidate, 0)
+        is-above(offset, 0)
+        is-maximum(offset, 65535)
+        matches-four-bytes
+          bind source, input
+          bind left, candidate
+          bind right, cursor
+
+    fork
+      case has-match
+        case is-above(cursor, next-emit)
+          emit-snappy-literal
+            bind builder
+            bind source, input
+            bind start, next-emit
+            bind literal-length, subtract(cursor, next-emit)
+
+        flex match-length, 4
+
+        walk case
+          and
+            is-below(add(cursor, match-length), total)
+            is-same read-snappy-octet(input, add(candidate, match-length))
+              read-snappy-octet(input, add(cursor, match-length))
+          hold is-minimum(match-length, 4)
+          hold is-maximum(add(cursor, match-length), total)
+          fall subtract(total, add(cursor, match-length))
+
+          save match-length, add(match-length, 1)
+
+        emit-snappy-copy
+          bind builder
+          bind offset
+          bind match-length
+
+        firm match-end, add(cursor, match-length)
+        firm tail-hash-position, subtract(match-end, 2)
+
+        case
+          and
+            is-above(tail-hash-position, cursor)
+            is-maximum(tail-hash-position, search-limit)
+
+          hash-table.set hash-four-bytes(input, tail-hash-position)
+            tail-hash-position
+
+        save cursor, match-end
+        save next-emit, match-end
+      miss
+        save cursor, add(cursor, 1)
+
+  case is-below(next-emit, total)
+    emit-snappy-literal
+      bind builder
+      bind source, input
+      bind start, next-emit
+      bind literal-length, subtract(total, next-emit)
+
+  back builder.finish()
+
+# Decompress a Snappy raw block into a caller-owned reusable
+# `scratch` byte list (preserving backing capacity across calls
+# to eliminate repeated allocations) with strict
+# `maximum-uncompressed-bytes` bound and full fail-closed
+# checks.
+task snappy-decompress-into
+  take compressed, like bytes
+  take scratch, like list number
+  take maximum-uncompressed-bytes, like number
+  like result bytes, snappy-error
+
+  firm header, read-snappy-header(compressed)
+
+  flex uncompressed-length, 0
+  flex cursor, 0
+
+  sift header
+    case okay
+      take value, name parsed
+
+      save uncompressed-length, parsed.uncompressed-length
+      save cursor, parsed.body-offset
+
+    case error
+      take value, name problem
+      back make error, problem
+
+  case is-above(uncompressed-length, maximum-uncompressed-bytes)
+    back
+      make error
+        bind value
+          make output-limit-exceeded
+            bind declared, uncompressed-length
+            bind limit, maximum-uncompressed-bytes
+
+  firm input-length, bytes-length(compressed)
+
+  case is-same(uncompressed-length, 0)
+    case is-different(cursor, input-length)
+      back
+        make error
+          bind value
+            make length-mismatch
+              bind declared, 0
+              bind produced, subtract(input-length, cursor)
+
+    firm empty-output, bytes-allocate(0)
+    back make okay, empty-output
+
+  scratch.clear()
+
+  flex output-position, 0
+
+  walk case, is-below(cursor, input-length)
+    hold is-minimum(cursor, 0)
+    hold is-maximum(cursor, input-length)
+    fall subtract(input-length, cursor)
+
+    firm tag-offset, cursor
+    firm tag, read-snappy-octet(compressed, cursor)
+    firm tag-kind, bitwise-and(tag, 3)
+    save cursor, add(cursor, 1)
+
+    sift tag-kind
+      case 0
+        # Literal element (tag bits 00).
+        firm length-code, unsigned-shift-right(tag, 2)
+        flex literal-length, 0
+
+        fork
+          case is-below(length-code, 60)
+            save literal-length, add(length-code, 1)
+          miss
+            firm extra-bytes, subtract(length-code, 59)
+            firm remaining-header, subtract(input-length, cursor)
+
+            case is-below(remaining-header, extra-bytes)
+              scratch.clear()
+
+              back
+                make error
+                  bind value
+                    make unexpected-end
+                      bind offset, tag-offset
+                      bind needed, extra-bytes
+                      bind remaining, remaining-header
+
+            flex extended, 0
+            flex scale, 1
+            flex byte-step, 0
+
+            walk case, is-below(byte-step, extra-bytes)
+              hold is-minimum(byte-step, 0)
+              hold is-maximum(byte-step, extra-bytes)
+              fall subtract(extra-bytes, byte-step)
+
+              firm next-octet, read-snappy-octet(compressed, add(cursor, byte-step))
+              save extended, add(extended, multiply(next-octet, scale))
+              save scale, multiply(scale, 256)
+              save byte-step, add(byte-step, 1)
+
+            save cursor, add(cursor, extra-bytes)
+            save literal-length, add(extended, 1)
+
+        firm remaining-payload, subtract(input-length, cursor)
+
+        case is-below(remaining-payload, literal-length)
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make unexpected-end
+                  bind offset, cursor
+                  bind needed, literal-length
+                  bind remaining, remaining-payload
+
+        case
+          is-above(literal-length, subtract(uncompressed-length, output-position))
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make length-mismatch
+                  bind declared, uncompressed-length
+                  bind produced, add(output-position, literal-length)
+
+        flex literal-index, 0
+
+        walk case, is-below(literal-index, literal-length)
+          hold is-minimum(literal-index, 0)
+          hold is-maximum(literal-index, literal-length)
+          fall subtract(literal-length, literal-index)
+          scratch.push(read-snappy-octet(compressed, add(cursor, literal-index)))
+
+          save literal-index, add(literal-index, 1)
+
+        save cursor, add(cursor, literal-length)
+        save output-position, add(output-position, literal-length)
+
+      case 1
+        # Copy with 1-byte offset (tag bits 01, length 4..11).
+        case is-minimum(cursor, input-length)
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make unexpected-end
+                  bind offset, tag-offset
+                  bind needed, 1
+                  bind remaining, 0
+
+        firm low-offset, read-snappy-octet(compressed, cursor)
+        firm high-offset, unsigned-shift-right(tag, 5)
+        firm copy-offset, bitwise-or(shift-left(high-offset, 8), low-offset)
+        firm copy-length, add(bitwise-and(unsigned-shift-right(tag, 2), 7), 4)
+        save cursor, add(cursor, 1)
+
+        case
+          or
+            is-same(copy-offset, 0)
+            is-above(copy-offset, output-position)
+
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make invalid-copy-offset
+                  bind offset, tag-offset
+                  bind copy-offset
+                  bind output-position
+
+        case
+          is-above(copy-length, subtract(uncompressed-length, output-position))
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make length-mismatch
+                  bind declared, uncompressed-length
+                  bind produced, add(output-position, copy-length)
+
+        flex copy-step, 0
+
+        walk case, is-below(copy-step, copy-length)
+          hold is-minimum(copy-step, 0)
+          hold is-maximum(copy-step, copy-length)
+          fall subtract(copy-length, copy-step)
+
+          firm source-index
+            subtract(add(output-position, copy-step), copy-offset)
+
+          scratch.push(scratch.get(source-index))
+
+          save copy-step, add(copy-step, 1)
+
+        save output-position, add(output-position, copy-length)
+
+      case 2
+        # Copy with 2-byte little-endian offset (tag bits 10,
+        # length 1..64).
+        firm remaining-two, subtract(input-length, cursor)
+
+        case is-below(remaining-two, 2)
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make unexpected-end
+                  bind offset, tag-offset
+                  bind needed, 2
+                  bind remaining, remaining-two
+
+        firm offset-zero, read-snappy-octet(compressed, cursor)
+        firm offset-one, read-snappy-octet(compressed, add(cursor, 1))
+        firm copy-offset, bitwise-or(offset-zero, shift-left(offset-one, 8))
+        firm copy-length, add(unsigned-shift-right(tag, 2), 1)
+        save cursor, add(cursor, 2)
+
+        case
+          or
+            is-same(copy-offset, 0)
+            is-above(copy-offset, output-position)
+
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make invalid-copy-offset
+                  bind offset, tag-offset
+                  bind copy-offset
+                  bind output-position
+
+        case
+          is-above(copy-length, subtract(uncompressed-length, output-position))
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make length-mismatch
+                  bind declared, uncompressed-length
+                  bind produced, add(output-position, copy-length)
+
+        fork
+          case is-same(copy-offset, 1)
+            firm repeat-octet, scratch.get(subtract(output-position, 1))
+            flex run-step, 0
+
+            walk case, is-below(run-step, copy-length)
+              hold is-minimum(run-step, 0)
+              hold is-maximum(run-step, copy-length)
+              fall subtract(copy-length, run-step)
+              scratch.push(repeat-octet)
+
+              save run-step, add(run-step, 1)
+          miss
+            flex copy-step, 0
+
+            walk case, is-below(copy-step, copy-length)
+              hold is-minimum(copy-step, 0)
+              hold is-maximum(copy-step, copy-length)
+              fall subtract(copy-length, copy-step)
+
+              firm source-index
+                subtract(add(output-position, copy-step), copy-offset)
+
+              scratch.push(scratch.get(source-index))
+
+              save copy-step, add(copy-step, 1)
+
+        save output-position, add(output-position, copy-length)
+
+      miss
+        # Copy with 4-byte little-endian offset (tag bits 11,
+        # length 1..64).
+        firm remaining-four, subtract(input-length, cursor)
+
+        case is-below(remaining-four, 4)
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make unexpected-end
+                  bind offset, tag-offset
+                  bind needed, 4
+                  bind remaining, remaining-four
+
+        firm offset-zero, read-snappy-octet(compressed, cursor)
+        firm offset-one, read-snappy-octet(compressed, add(cursor, 1))
+        firm offset-two, read-snappy-octet(compressed, add(cursor, 2))
+        firm offset-three, read-snappy-octet(compressed, add(cursor, 3))
+        firm low-half, bitwise-or(offset-zero, shift-left(offset-one, 8))
+        firm high-half, bitwise-or(offset-two, shift-left(offset-three, 8))
+        firm copy-offset, add(low-half, multiply(high-half, 65536))
+        firm copy-length, add(unsigned-shift-right(tag, 2), 1)
+        save cursor, add(cursor, 4)
+
+        case
+          or
+            is-same(copy-offset, 0)
+            is-above(copy-offset, output-position)
+
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make invalid-copy-offset
+                  bind offset, tag-offset
+                  bind copy-offset
+                  bind output-position
+
+        case
+          is-above(copy-length, subtract(uncompressed-length, output-position))
+          scratch.clear()
+
+          back
+            make error
+              bind value
+                make length-mismatch
+                  bind declared, uncompressed-length
+                  bind produced, add(output-position, copy-length)
+
+        flex copy-step, 0
+
+        walk case, is-below(copy-step, copy-length)
+          hold is-minimum(copy-step, 0)
+          hold is-maximum(copy-step, copy-length)
+          fall subtract(copy-length, copy-step)
+
+          firm source-index
+            subtract(add(output-position, copy-step), copy-offset)
+
+          scratch.push(scratch.get(source-index))
+
+          save copy-step, add(copy-step, 1)
+
+        save output-position, add(output-position, copy-length)
+
+  case is-different(output-position, uncompressed-length)
+    scratch.clear()
+
+    back
+      make error
+        bind value
+          make length-mismatch
+            bind declared, uncompressed-length
+            bind produced, output-position
+
+  firm materialized, bytes-from-byte-list(scratch)
+  back make okay, materialized
+
+# Decompress a Snappy raw block with an explicit maximum
+# uncompressed output limit.
+task snappy-decompress-bounded
+  take compressed, like bytes
+  take maximum-uncompressed-bytes, like number
+  like result bytes, snappy-error
+
+  flex scratch, like list number
+    make list
+
+  back
+    snappy-decompress-into
+      bind compressed
+      bind scratch
+      bind maximum-uncompressed-bytes
+
+# Decompress a Snappy raw block using the default 64 MiB safety
+# limit.
+task snappy-decompress
+  take compressed, like bytes
+  like result bytes, snappy-error
+
+  back
+    snappy-decompress-bounded
+      bind compressed
+      bind maximum-uncompressed-bytes, default-maximum-snappy-bytes

@@ -1,0 +1,1107 @@
+# High-throughput zero-allocation LEB128 varint codec and
+# count-then-reserve packed repeated varint decoder.
+#
+# Provides:
+#
+# - Fast-path unsigned LEB128 (`0..=2^53 - 1`, up to 8 bytes)
+#   and ZigZag signed LEB128 (`-2^52..=2^52 - 1`) with 1-byte
+#   and 2-byte fast exits and fail-closed overflow/EOF checks.
+# - Full 64-bit unsigned LEB128 (`varint-u64`, up to 10 bytes,
+#   rejecting 10th byte > 1) portable across all 5 backends.
+# - Count-then-reserve packed varint decoding: Pass 1 counts
+#   terminating octets and verifies trailing termination before
+#   allocating or writing into caller-owned reusable buffers,
+#   eliminating amortized growth reallocations and rejecting
+#   truncated tails or undersized destinations fail-closed.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+# Largest exact unsigned integer representable identically on
+# every backend (`2^53 - 1`).
+firm maximum-safe-unsigned, 9007199254740991
+
+# Minimum exact signed integer whose ZigZag encoding fits in
+# `maximum-safe-unsigned` (`-2^52`).
+firm minimum-safe-signed, -4503599627370496
+
+# Maximum exact signed integer whose ZigZag encoding fits in
+# `maximum-safe-unsigned` (`2^52 - 1`).
+firm maximum-safe-signed, 4503599627370495
+
+# Structured fail-closed varint encoding and decoding errors.
+form varint-error
+  case out-of-bounds
+    link start, like number
+    link length, like number
+    link available, like number
+  case unexpected-end
+    link offset, like number
+  case overflow
+    link offset, like number
+    link maximum-bytes, like number
+  case value-out-of-range
+    link value, like number
+  case destination-too-small
+    link required, like number
+    link available, like number
+
+# Decoded safe-range varint with next byte cursor and width.
+form decoded-varint
+  link value, like number
+  link next-offset, like number
+  link bytes-read, like number
+
+# Exact portable 64-bit unsigned integer as two 32-bit halves.
+form varint-u64
+  link high, like number
+  link low, like number
+
+# Decoded full 64-bit unsigned LEB128 varint with cursor.
+form decoded-varint-u64
+  link value, like varint-u64
+  link next-offset, like number
+  link bytes-read, like number
+
+# Result of streaming zero-allocation packed varint summation.
+form packed-varint-summary
+  link count, like number
+  link checksum, like number
+  link bytes-consumed, like number
+
+# Read a single byte at a bounds-checked index inside `source`.
+task read-varint-octet, mark private
+  take source, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, source
+      bind index
+      bind fallback, 0
+
+# Format any `varint-error` into a clear diagnostic message.
+task varint-error-message
+  take problem, like varint-error
+  like text
+
+  sift problem
+    case out-of-bounds
+      take start
+      take length
+      take available
+      back 'varint slice [{start}..+{length}) exceeds buffer of {available} bytes'
+
+    case unexpected-end
+      take offset
+      back 'unexpected end of input while decoding varint at offset {offset}'
+
+    case overflow
+      take offset
+      take maximum-bytes
+      back 'varint exceeded {maximum-bytes}-byte limit at offset {offset}'
+
+    case value-out-of-range
+      take value
+      back 'varint value {value} is outside the representable range'
+
+    case destination-too-small
+      take required
+      take available
+      back 'varint destination needs {required} slots, only {available} available'
+
+# Bijective ZigZag encoding mapping signed integers in
+# `[-2^52, 2^52 - 1]` to unsigned integers in `[0, 2^53 - 1]`.
+task zigzag-encode
+  take value, like number
+  like number
+  lead is-minimum(value, -4503599627370496)
+  lead is-maximum(value, 4503599627370495)
+  land is-minimum(back, 0)
+
+  case is-below(value, 0)
+    back subtract(multiply(subtract(0, value), 2), 1)
+
+  back multiply(value, 2)
+
+# Bijective inverse ZigZag decoding mapping unsigned integers in
+# `[0, 2^53 - 1]` back to `[-2^52, 2^52 - 1]`.
+task zigzag-decode
+  take value, like number
+  like number
+  lead is-minimum(value, 0)
+  lead is-maximum(value, 9007199254740991)
+
+  firm half, divide(value, 2)
+
+  case is-same(modulo(value, 2), 1)
+    back subtract(0, add(half, 1))
+
+  back half
+
+# Exact byte width (`1..8`) needed to encode unsigned `value` in
+# `[0, 2^53 - 1]` as LEB128 without allocating.
+task encoded-unsigned-length
+  take value, like number
+  like number
+  lead is-minimum(value, 0)
+  land is-minimum(back, 1)
+  land is-maximum(back, 8)
+
+  case is-below(value, 128)
+    back 1
+  case is-below(value, 16384)
+    back 2
+
+  flex remaining, divide(value, 16384)
+  flex width, 2
+
+  walk case, and(is-above(remaining, 0), is-below(width, 8))
+    hold is-minimum(width, 2)
+    hold is-maximum(width, 8)
+    fall subtract(8, width)
+
+    save remaining, divide(remaining, 128)
+    save width, add(width, 1)
+
+  back width
+
+# Exact byte width (`1..8`) needed to encode ZigZag signed
+# `value` in `[-2^52, 2^52 - 1]` without allocating.
+task encoded-signed-length
+  take value, like number
+  like number
+
+  back encoded-unsigned-length(zigzag-encode(value))
+
+# Append unsigned LEB128 `value` (`0..=2^53 - 1`) directly into
+# `builder` without intermediate allocations.
+task encode-unsigned-into
+  take builder, like byte-builder
+  take value, like number
+  like result number, varint-error
+
+  case
+    or
+      is-below(value, 0)
+      is-above(value, maximum-safe-unsigned)
+
+    back
+      make error
+        bind value
+          make value-out-of-range
+            bind value
+
+  case is-below(value, 128)
+    builder.append-byte(value)
+    back make okay, 1
+
+  flex remaining, value
+  flex written, 0
+
+  walk case, is-below(written, 8)
+    hold is-minimum(written, 0)
+    hold is-maximum(written, 8)
+    fall subtract(8, written)
+
+    firm low-seven, modulo(remaining, 128)
+    firm next-value, divide(remaining, 128)
+    save written, add(written, 1)
+
+    fork
+      case is-above(next-value, 0)
+        builder.append-byte(bitwise-or(low-seven, 128))
+
+        save remaining, next-value
+      miss
+        builder.append-byte(low-seven)
+        back make okay, written
+
+  back make okay, written
+
+# Encode a single unsigned integer (`0..=2^53 - 1`) into exact
+# LEB128 `bytes`.
+task encode-unsigned
+  take value, like number
+  like result bytes, varint-error
+
+  case
+    or
+      is-below(value, 0)
+      is-above(value, maximum-safe-unsigned)
+
+    back
+      make error
+        bind value
+          make value-out-of-range
+            bind value
+
+  firm builder, make-byte-builder()
+
+  builder.reserve(encoded-unsigned-length(value))
+
+  firm encoded, encode-unsigned-into(builder, value)
+
+  sift encoded
+    case okay
+      back make okay, builder.finish()
+    case error
+      take value, name problem
+      back make error, problem
+
+# Append ZigZag signed LEB128 `value` (`-2^52..=2^52 - 1`) into
+# `builder`.
+task encode-signed-into
+  take builder, like byte-builder
+  take value, like number
+  like result number, varint-error
+
+  case
+    or
+      is-below(value, minimum-safe-signed)
+      is-above(value, maximum-safe-signed)
+
+    back
+      make error
+        bind value
+          make value-out-of-range
+            bind value
+
+  back encode-unsigned-into(builder, zigzag-encode(value))
+
+# Encode a single ZigZag signed integer into exact LEB128
+# `bytes`.
+task encode-signed
+  take value, like number
+  like result bytes, varint-error
+
+  case
+    or
+      is-below(value, minimum-safe-signed)
+      is-above(value, maximum-safe-signed)
+
+    back
+      make error
+        bind value
+          make value-out-of-range
+            bind value
+
+  back encode-unsigned(zigzag-encode(value))
+
+# Decode one unsigned LEB128 integer (`0..=2^53 - 1`, at most 8
+# bytes) starting at `offset` within `source[0..limit)`. Uses
+# 1-byte and 2-byte fast exits for common small wire values and
+# rejects truncated EOF or overflow fail-closed.
+task decode-unsigned-within
+  take source, like bytes
+  take offset, like number
+  take limit, like number
+  like result decoded-varint, varint-error
+
+  firm available, bytes-length(source)
+
+  case
+    or
+      is-below(offset, 0)
+      is-below(limit, offset)
+      is-above(limit, available)
+
+    back
+      make error
+        bind value
+          make out-of-bounds
+            bind start, offset
+            bind length, subtract(limit, offset)
+            bind available
+
+  case is-minimum(offset, limit)
+    back
+      make error
+        bind value
+          make unexpected-end
+            bind offset
+
+  firm first, read-varint-octet(source, offset)
+
+  case is-below(first, 128)
+    back
+      make okay
+        bind value
+          make decoded-varint
+            bind value, first
+            bind next-offset, add(offset, 1)
+            bind bytes-read, 1
+
+  firm second-offset, add(offset, 1)
+
+  case is-minimum(second-offset, limit)
+    back
+      make error
+        bind value
+          make unexpected-end
+            bind offset, second-offset
+
+  firm second, read-varint-octet(source, second-offset)
+
+  case is-below(second, 128)
+    firm two-byte-value, add(bitwise-and(first, 127), multiply(second, 128))
+
+    back
+      make okay
+        bind value
+          make decoded-varint
+            bind value, two-byte-value
+            bind next-offset, add(offset, 2)
+            bind bytes-read, 2
+
+  flex total
+    add(bitwise-and(first, 127), multiply(bitwise-and(second, 127), 128))
+
+  flex multiplier, 16384
+  flex index, 2
+
+  walk case, is-below(index, 8)
+    hold is-minimum(index, 2)
+    hold is-maximum(index, 8)
+    fall subtract(8, index)
+
+    firm current-offset, add(offset, index)
+
+    case is-minimum(current-offset, limit)
+      back
+        make error
+          bind value
+            make unexpected-end
+              bind offset, current-offset
+
+    firm octet, read-varint-octet(source, current-offset)
+
+    # 8th byte (`index == 7`): only the low 4 bits (`0..15`) fit
+    # inside `2^53 - 1`; any continuation bit or bit >= 16
+    # overflows.
+    case is-same(index, 7)
+      case is-minimum(octet, 16)
+        back
+          make error
+            bind value
+              make overflow
+                bind offset
+                bind maximum-bytes, 8
+
+      save total, add(total, multiply(octet, multiplier))
+
+      back
+        make okay
+          bind value
+            make decoded-varint
+              bind value, total
+              bind next-offset, add(current-offset, 1)
+              bind bytes-read, 8
+
+    case is-below(octet, 128)
+      save total, add(total, multiply(octet, multiplier))
+
+      back
+        make okay
+          bind value
+            make decoded-varint
+              bind value, total
+              bind next-offset, add(current-offset, 1)
+              bind bytes-read, add(index, 1)
+
+    save total, add(total, multiply(bitwise-and(octet, 127), multiplier))
+    save multiplier, multiply(multiplier, 128)
+    save index, add(index, 1)
+
+  back
+    make error
+      bind value
+        make overflow
+          bind offset
+          bind maximum-bytes, 8
+
+# Decode one unsigned LEB128 integer starting at `offset` in
+# `source`.
+task decode-unsigned
+  take source, like bytes
+  take offset, like number
+  like result decoded-varint, varint-error
+
+  back
+    decode-unsigned-within
+      bind source
+      bind offset
+      bind limit, bytes-length(source)
+
+# Decode one ZigZag signed LEB128 integer starting at `offset`
+# within `source[0..limit)`.
+task decode-signed-within
+  take source, like bytes
+  take offset, like number
+  take limit, like number
+  like result decoded-varint, varint-error
+
+  firm decoded
+    decode-unsigned-within
+      bind source
+      bind offset
+      bind limit
+
+  sift decoded
+    case okay
+      take value, name entry
+
+      back
+        make okay
+          bind value
+            make decoded-varint
+              bind value, zigzag-decode(entry.value)
+              bind next-offset, entry.next-offset
+              bind bytes-read, entry.bytes-read
+
+    case error
+      take value, name problem
+      back make error, problem
+
+# Decode one ZigZag signed LEB128 integer starting at `offset`
+# in `source`.
+task decode-signed
+  take source, like bytes
+  take offset, like number
+  like result decoded-varint, varint-error
+
+  back
+    decode-signed-within
+      bind source
+      bind offset
+      bind limit, bytes-length(source)
+
+# Construct a normalized `varint-u64` from `(high, low)` 32-bit
+# halves.
+task make-varint-u64
+  take high, like number
+  take low, like number
+  like varint-u64
+
+  back
+    make varint-u64
+      bind high, bitwise-and(high, 4294967295)
+      bind low, bitwise-and(low, 4294967295)
+
+# Encode a full 64-bit unsigned integer (`varint-u64`, up to 10
+# bytes) into `builder`.
+task encode-u64-into
+  take builder, like byte-builder
+  take value, like varint-u64
+  like number
+
+  flex high-part, bitwise-and(value.high, 4294967295)
+  flex low-part, bitwise-and(value.low, 4294967295)
+  flex written, 0
+
+  walk case, is-below(written, 10)
+    hold is-minimum(written, 0)
+    hold is-maximum(written, 10)
+    fall subtract(10, written)
+
+    firm low-seven, bitwise-and(low-part, 127)
+    firm carry-bits, bitwise-and(high-part, 127)
+    firm shifted-low, unsigned-shift-right(low-part, 7)
+
+    firm next-low
+      bitwise-and bitwise-or(shifted-low, shift-left(carry-bits, 25))
+        4294967295
+
+    firm next-high, unsigned-shift-right(high-part, 7)
+    save written, add(written, 1)
+
+    fork
+      case or(is-above(next-low, 0), is-above(next-high, 0))
+        builder.append-byte(bitwise-or(low-seven, 128))
+
+        save low-part, next-low
+        save high-part, next-high
+      miss
+        builder.append-byte(low-seven)
+        back written
+
+  back written
+
+# Encode a full 64-bit unsigned integer into exact LEB128
+# `bytes`.
+task encode-u64
+  take value, like varint-u64
+  like bytes
+
+  firm builder, make-byte-builder()
+
+  builder.reserve(10)
+  encode-u64-into(builder, value)
+
+  back builder.finish()
+
+# Decode a full 64-bit unsigned LEB128 integer (up to 10 bytes,
+# strictly rejecting 10th byte > 1 or truncated EOF) starting at
+# `offset` within `source[0..limit)`.
+task decode-u64-within
+  take source, like bytes
+  take offset, like number
+  take limit, like number
+  like result decoded-varint-u64, varint-error
+
+  firm available, bytes-length(source)
+
+  case
+    or
+      is-below(offset, 0)
+      is-below(limit, offset)
+      is-above(limit, available)
+
+    back
+      make error
+        bind value
+          make out-of-bounds
+            bind start, offset
+            bind length, subtract(limit, offset)
+            bind available
+
+  flex low-part, 0
+  flex high-part, 0
+  flex index, 0
+
+  walk case, is-below(index, 10)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, 10)
+    fall subtract(10, index)
+
+    firm current-offset, add(offset, index)
+
+    case is-minimum(current-offset, limit)
+      back
+        make error
+          bind value
+            make unexpected-end
+              bind offset, current-offset
+
+    firm octet, read-varint-octet(source, current-offset)
+    firm payload, bitwise-and(octet, 127)
+
+    # 10th byte (`index == 9`) may carry only bit 63 (`0` or
+    # `1`).
+    case is-same(index, 9)
+      case is-above(octet, 1)
+        back
+          make error
+            bind value
+              make overflow
+                bind offset
+                bind maximum-bytes, 10
+
+      save high-part
+        bitwise-and(bitwise-or(high-part, shift-left(octet, 31)), 4294967295)
+
+      back
+        make okay
+          bind value
+            make decoded-varint-u64
+              bind value, make-varint-u64(high-part, low-part)
+              bind next-offset, add(current-offset, 1)
+              bind bytes-read, 10
+
+    fork
+      case is-below(index, 4)
+        firm low-shift, multiply(index, 7)
+
+        save low-part
+          bitwise-and bitwise-or(low-part, shift-left(payload, low-shift))
+            4294967295
+      case is-same(index, 4)
+        firm low-nibble, bitwise-and(payload, 15)
+        firm high-bits, unsigned-shift-right(payload, 4)
+
+        save low-part
+          bitwise-and bitwise-or(low-part, shift-left(low-nibble, 28)), 4294967295
+
+        save high-part
+          bitwise-and(bitwise-or(high-part, high-bits), 4294967295)
+      miss
+        firm high-shift, add(3, multiply(subtract(index, 5), 7))
+
+        save high-part
+          bitwise-and bitwise-or(high-part, shift-left(payload, high-shift))
+            4294967295
+
+    case is-below(octet, 128)
+      back
+        make okay
+          bind value
+            make decoded-varint-u64
+              bind value, make-varint-u64(high-part, low-part)
+              bind next-offset, add(current-offset, 1)
+              bind bytes-read, add(index, 1)
+
+    save index, add(index, 1)
+
+  back
+    make error
+      bind value
+        make overflow
+          bind offset
+          bind maximum-bytes, 10
+
+# Pass 1 of count-then-reserve packed varint decoding: counts
+# the exact number of complete varints inside `source[start ..
+# start + byte-count)` in one tight O(N) byte scan and verifies
+# that no varint is truncated at the end of the slice.
+task count-packed-varints
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like result number, varint-error
+
+  firm available, bytes-length(source)
+
+  case
+    or
+      is-below(start, 0)
+      is-below(byte-count, 0)
+      is-above(start, available)
+      is-above(byte-count, subtract(available, start))
+
+    back
+      make error
+        bind value
+          make out-of-bounds
+            bind start
+            bind length, byte-count
+            bind available
+
+  case is-same(byte-count, 0)
+    back make okay, 0
+
+  firm limit, add(start, byte-count)
+  firm tail-octet, read-varint-octet(source, subtract(limit, 1))
+
+  # Any packed slice whose final byte keeps bit 7 set is
+  # guaranteed to end mid-varint; reject before allocating.
+  case is-minimum(tail-octet, 128)
+    back
+      make error
+        bind value
+          make unexpected-end
+            bind offset, limit
+
+  flex count, 0
+  flex cursor, start
+
+  walk case, is-below(cursor, limit)
+    hold is-minimum(cursor, start)
+    hold is-maximum(cursor, limit)
+    fall subtract(limit, cursor)
+
+    case is-below(read-varint-octet(source, cursor), 128)
+      save count, add(count, 1)
+
+    save cursor, add(cursor, 1)
+
+  back make okay, count
+
+# Encode a list of unsigned integers (`0..=2^53 - 1`) as a
+# packed varint byte block with two-pass exact byte reservation.
+task encode-packed-unsigned
+  take values, like list number
+  like result bytes, varint-error
+
+  flex total-bytes, 0
+
+  walk values
+    take entry
+
+    case
+      or
+        is-below(entry, 0)
+        is-above(entry, maximum-safe-unsigned)
+
+      back
+        make error
+          bind value
+            make value-out-of-range
+              bind value, entry
+
+    save total-bytes, add(total-bytes, encoded-unsigned-length(entry))
+
+  firm builder, make-byte-builder()
+
+  builder.reserve(total-bytes)
+
+  walk values
+    take entry
+
+    firm written, encode-unsigned-into(builder, entry)
+
+    sift written
+      case okay
+        turn next
+      case error
+        take value, name problem
+        back make error, problem
+
+  back make okay, builder.finish()
+
+# Encode a list of ZigZag signed integers (`-2^52..=2^52 - 1`)
+# as a packed varint byte block with two-pass exact byte
+# reservation.
+task encode-packed-signed
+  take values, like list number
+  like result bytes, varint-error
+
+  flex total-bytes, 0
+
+  walk values
+    take entry
+
+    case
+      or
+        is-below(entry, minimum-safe-signed)
+        is-above(entry, maximum-safe-signed)
+
+      back
+        make error
+          bind value
+            make value-out-of-range
+              bind value, entry
+
+    save total-bytes, add(total-bytes, encoded-signed-length(entry))
+
+  firm builder, make-byte-builder()
+
+  builder.reserve(total-bytes)
+
+  walk values
+    take entry
+
+    firm written, encode-signed-into(builder, entry)
+
+    sift written
+      case okay
+        turn next
+      case error
+        take value, name problem
+        back make error, problem
+
+  back make okay, builder.finish()
+
+# Count-then-reserve packed unsigned varint decoder into a
+# caller-owned reusable `destination` list with explicit
+# `maximum-capacity` bound. Pass 1 counts exact elements and
+# rejects `destination-too-small` or truncated EOF before
+# mutating `destination`.
+task decode-packed-unsigned-into
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  take destination, like list number
+  take maximum-capacity, like number
+  like result number, varint-error
+
+  firm counted
+    count-packed-varints
+      bind source
+      bind start
+      bind byte-count
+
+  flex expected-count, 0
+
+  sift counted
+    case okay
+      take value, name total-items
+      save expected-count, total-items
+    case error
+      take value, name problem
+      back make error, problem
+
+  case is-above(expected-count, maximum-capacity)
+    back
+      make error
+        bind value
+          make destination-too-small
+            bind required, expected-count
+            bind available, maximum-capacity
+
+  destination.clear()
+
+  firm limit, add(start, byte-count)
+
+  flex cursor, start
+  flex decoded-count, 0
+
+  walk case, is-below(cursor, limit)
+    hold is-minimum(cursor, start)
+    hold is-maximum(cursor, limit)
+    fall subtract(limit, cursor)
+
+    firm step
+      decode-unsigned-within
+        bind source
+        bind offset, cursor
+        bind limit
+
+    sift step
+      case okay
+        take value, name entry
+
+        destination.push(entry.value)
+
+        save cursor, entry.next-offset
+        save decoded-count, add(decoded-count, 1)
+
+      case error
+        take value, name problem
+
+        destination.clear()
+        back make error, problem
+
+  back make okay, decoded-count
+
+# Count-then-reserve packed unsigned varint decoder returning a
+# freshly decoded `list number`. Pass 1 validates bounds and
+# exact element count before allocating the output list.
+task decode-packed-unsigned
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like result list(number), varint-error
+
+  firm counted
+    count-packed-varints
+      bind source
+      bind start
+      bind byte-count
+
+  flex expected-count, 0
+
+  sift counted
+    case okay
+      take value, name total-items
+      save expected-count, total-items
+    case error
+      take value, name problem
+      back make error, problem
+
+  flex output, like list number
+    make list
+
+  case is-same(expected-count, 0)
+    back make okay, output
+
+  firm decoded
+    decode-packed-unsigned-into
+      bind source
+      bind start
+      bind byte-count
+      bind destination, output
+      bind maximum-capacity, expected-count
+
+  sift decoded
+    case okay
+      back make okay, output
+    case error
+      take value, name problem
+      back make error, problem
+
+# Count-then-reserve packed ZigZag signed varint decoder into a
+# caller-owned reusable `destination` list with explicit
+# `maximum-capacity` bound.
+task decode-packed-signed-into
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  take destination, like list number
+  take maximum-capacity, like number
+  like result number, varint-error
+
+  firm counted
+    count-packed-varints
+      bind source
+      bind start
+      bind byte-count
+
+  flex expected-count, 0
+
+  sift counted
+    case okay
+      take value, name total-items
+      save expected-count, total-items
+    case error
+      take value, name problem
+      back make error, problem
+
+  case is-above(expected-count, maximum-capacity)
+    back
+      make error
+        bind value
+          make destination-too-small
+            bind required, expected-count
+            bind available, maximum-capacity
+
+  destination.clear()
+
+  firm limit, add(start, byte-count)
+
+  flex cursor, start
+  flex decoded-count, 0
+
+  walk case, is-below(cursor, limit)
+    hold is-minimum(cursor, start)
+    hold is-maximum(cursor, limit)
+    fall subtract(limit, cursor)
+
+    firm step
+      decode-signed-within
+        bind source
+        bind offset, cursor
+        bind limit
+
+    sift step
+      case okay
+        take value, name entry
+
+        destination.push(entry.value)
+
+        save cursor, entry.next-offset
+        save decoded-count, add(decoded-count, 1)
+
+      case error
+        take value, name problem
+
+        destination.clear()
+        back make error, problem
+
+  back make okay, decoded-count
+
+# Count-then-reserve packed ZigZag signed varint decoder
+# returning a freshly decoded `list number`.
+task decode-packed-signed
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like result list(number), varint-error
+
+  firm counted
+    count-packed-varints
+      bind source
+      bind start
+      bind byte-count
+
+  flex expected-count, 0
+
+  sift counted
+    case okay
+      take value, name total-items
+      save expected-count, total-items
+    case error
+      take value, name problem
+      back make error, problem
+
+  flex output, like list number
+    make list
+
+  case is-same(expected-count, 0)
+    back make okay, output
+
+  firm decoded
+    decode-packed-signed-into
+      bind source
+      bind start
+      bind byte-count
+      bind destination, output
+      bind maximum-capacity, expected-count
+
+  sift decoded
+    case okay
+      back make okay, output
+    case error
+      take value, name problem
+      back make error, problem
+
+# Zero-allocation streaming scan over packed unsigned varints
+# inside `source[start .. start + byte-count)`, returning exact
+# element count, masked 53-bit checksum, and bytes consumed.
+task scan-packed-unsigned-summary
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like result packed-varint-summary, varint-error
+
+  firm available, bytes-length(source)
+
+  case
+    or
+      is-below(start, 0)
+      is-below(byte-count, 0)
+      is-above(start, available)
+      is-above(byte-count, subtract(available, start))
+
+    back
+      make error
+        bind value
+          make out-of-bounds
+            bind start
+            bind length, byte-count
+            bind available
+
+  firm limit, add(start, byte-count)
+
+  flex cursor, start
+  flex count, 0
+  flex checksum, 0
+
+  walk case, is-below(cursor, limit)
+    hold is-minimum(cursor, start)
+    hold is-maximum(cursor, limit)
+    fall subtract(limit, cursor)
+
+    firm step
+      decode-unsigned-within
+        bind source
+        bind offset, cursor
+        bind limit
+
+    sift step
+      case okay
+        take value, name entry
+
+        save checksum, modulo(add(checksum, entry.value), 9007199254740991)
+        save cursor, entry.next-offset
+        save count, add(count, 1)
+
+      case error
+        take value, name problem
+        back make error, problem
+
+  back
+    make okay
+      bind value
+        make packed-varint-summary
+          bind count
+          bind checksum
+          bind bytes-consumed, subtract(cursor, start)

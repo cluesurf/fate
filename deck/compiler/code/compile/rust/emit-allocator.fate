@@ -1,0 +1,1663 @@
+# Zero-dependency, thread-safe 16 KiB 15-size-class slab
+# `GlobalAlloc` with built-in per-thread allocation counters for
+# the Rust backend, emitted declaratively via `lace`.
+
+load @fate/base/list
+  find list
+
+# Fixed 16 KiB slab size and alignment (`16384` bytes).
+firm rust-slab-size-bytes, 16384
+
+# Cache-line-aligned `SlabHeader` size at the start of every 16
+# KiB slab.
+firm rust-slab-header-bytes, 64
+
+# Largest allocation size routed through the slab allocator
+# (`<= 2048` bytes). Larger allocations forward directly to
+# `std::alloc::System`.
+firm rust-slab-maximum-allocation-bytes, 2048
+
+# Exact count of slab size classes.
+firm rust-slab-class-count, 15
+
+# Static cache-line-padded shard count for low-contention
+# per-thread allocation and safe cross-thread reclamation.
+firm rust-slab-shard-count, 64
+
+# Maximum completely empty 16 KiB slabs cached per shard and
+# size class before excess slabs are returned to `System`.
+firm rust-slab-maximum-empty-per-class, 2
+
+# Precomputed geometry for one of the 15 slab size classes.
+form rust-slab-class-geometry
+  link index, like number
+  link slot-size-bytes, like number
+  link slot-alignment-bytes, like number
+  link data-offset-bytes, like number
+  link slot-capacity, like number
+
+# Pure compile-time routing decision matching the emitted Rust
+# `classify_layout` dispatch for a `(size, align)` request.
+form rust-slab-layout-decision
+  link requested-size-bytes, like number
+  link requested-alignment-bytes, like number
+  link routed-to-slab, like boolean
+  link class-index, like number
+  link slot-size-bytes, like number
+  link slot-alignment-bytes, like number
+
+# Options controlling slab allocator emission.
+form rust-slab-allocator-options
+  link enabled-by-default, like boolean
+  link register-global-allocator, like boolean
+
+task default-rust-slab-allocator-options
+  like rust-slab-allocator-options
+
+  back
+    make rust-slab-allocator-options
+      bind enabled-by-default, true
+      bind register-global-allocator, false
+
+# Return the canonical 15 slab size classes in ascending byte
+# order.
+task rust-slab-size-classes
+  like list number
+
+  back
+    make list
+      16, 32, 48, 64
+      80, 96, 112, 128
+      160, 192, 256, 384
+      512, 1024, 2048
+
+# Return the highest power of two dividing `slot-size-bytes`,
+# guaranteeing every slot inside a 16 KiB slab satisfies this
+# alignment.
+task slab-class-alignment-bytes
+  take slot-size-bytes, like number
+  like number
+
+  case is-maximum(slot-size-bytes, 0)
+    back 0
+
+  flex alignment, 1
+  flex remaining, slot-size-bytes
+  flex step, 0
+
+  walk case, is-below(step, 30)
+    fork
+      case
+        and
+          is-above(remaining, 0)
+          is-same(modulo(remaining, 2), 0)
+
+        save alignment, multiply(alignment, 2)
+        save remaining, divide(remaining, 2)
+      miss
+        save remaining, 1
+
+    save step, add(step, 1)
+
+  back alignment
+
+# Return the byte offset of slot 0 inside a 16 KiB slab for a
+# class whose slot alignment is `slot-alignment-bytes`.
+task slab-class-data-offset-bytes
+  take slot-alignment-bytes, like number
+  like number
+
+  case is-maximum(slot-alignment-bytes, rust-slab-header-bytes)
+    back rust-slab-header-bytes
+
+  back slot-alignment-bytes
+
+# Return how many slots of `slot-size-bytes` fit inside one 16
+# KiB slab starting at `data-offset-bytes`.
+task slab-class-capacity
+  take slot-size-bytes, like number
+  take data-offset-bytes, like number
+  like number
+
+  case is-maximum(slot-size-bytes, 0)
+    back 0
+
+  firm usable-bytes, subtract(rust-slab-size-bytes, data-offset-bytes)
+
+  case is-maximum(usable-bytes, 0)
+    back 0
+
+  firm remainder, modulo(usable-bytes, slot-size-bytes)
+  back divide(subtract(usable-bytes, remainder), slot-size-bytes)
+
+# Compute the exact geometry table for all 15 slab size classes.
+task rust-slab-class-geometries
+  like list rust-slab-class-geometry
+
+  firm classes, rust-slab-size-classes()
+
+  flex geometries, like list rust-slab-class-geometry
+    make list
+
+  flex position, 0
+
+  walk classes
+    take slot-size-bytes
+
+    firm slot-alignment-bytes, slab-class-alignment-bytes(slot-size-bytes)
+
+    firm data-offset-bytes
+      slab-class-data-offset-bytes(slot-alignment-bytes)
+
+    firm slot-capacity
+      slab-class-capacity
+        bind slot-size-bytes
+        bind data-offset-bytes
+
+    geometries.push
+      make rust-slab-class-geometry
+        bind index, position
+        bind slot-size-bytes
+        bind slot-alignment-bytes
+        bind data-offset-bytes
+        bind slot-capacity
+
+    save position, add(position, 1)
+
+  back geometries
+
+# Classify a `(size, alignment)` allocation layout using the
+# exact routing rule emitted into the Rust `GlobalAlloc`.
+task classify-slab-layout
+  take requested-size-bytes, like number
+  take requested-alignment-bytes, like number
+  like rust-slab-layout-decision
+
+  firm invalid-bounds
+    or
+      is-maximum(requested-size-bytes, 0)
+      is-above(requested-size-bytes, rust-slab-maximum-allocation-bytes)
+      is-maximum(requested-alignment-bytes, 0)
+
+  case invalid-bounds
+    back
+      make rust-slab-layout-decision
+        bind requested-size-bytes
+        bind requested-alignment-bytes
+        bind routed-to-slab, false
+        bind class-index, -1
+        bind slot-size-bytes, 0
+        bind slot-alignment-bytes, 0
+
+  firm geometries, rust-slab-class-geometries()
+
+  walk geometries
+    take geometry
+
+    case is-maximum(requested-size-bytes, geometry.slot-size-bytes)
+      case
+        is-maximum(requested-alignment-bytes, geometry.slot-alignment-bytes)
+
+        back
+          make rust-slab-layout-decision
+            bind requested-size-bytes
+            bind requested-alignment-bytes
+            bind routed-to-slab, true
+            bind class-index, geometry.index
+            bind slot-size-bytes, geometry.slot-size-bytes
+            bind slot-alignment-bytes, geometry.slot-alignment-bytes
+
+      back
+        make rust-slab-layout-decision
+          bind requested-size-bytes
+          bind requested-alignment-bytes
+          bind routed-to-slab, false
+          bind class-index, -1
+          bind slot-size-bytes, 0
+          bind slot-alignment-bytes, 0
+
+  back
+    make rust-slab-layout-decision
+      bind requested-size-bytes
+      bind requested-alignment-bytes
+      bind routed-to-slab, false
+      bind class-index, -1
+      bind slot-size-bytes, 0
+      bind slot-alignment-bytes, 0
+
+lace rust-slab-constants-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take enabled-literal, like text
+  take geometries, like list rust-slab-class-geometry
+
+  '// Thread-safe 16 KiB 15-class slab GlobalAlloc with TLS counters.'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_ENABLED: bool = {{enabled-literal}};'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_SIZE: usize = {{rust-slab-size-bytes}};'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_HEADER_BYTES: usize = {{rust-slab-header-bytes}};'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_MAX_ALLOC_SIZE: usize ='
+  ' {{rust-slab-maximum-allocation-bytes}};'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_CLASS_COUNT: usize = {{rust-slab-class-count}};'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_SHARD_COUNT: usize = {{rust-slab-shard-count}};'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_CLASS_SIZES:'
+  ' [usize; {{rust-slab-class-count}}] = ['
+  line
+  indent
+    walk geometries
+      take geometry
+
+      '{{geometry.slot-size-bytes}},'
+      line
+  '];'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_CLASS_ALIGNS:'
+  ' [usize; {{rust-slab-class-count}}] = ['
+  line
+  indent
+    walk geometries
+      take geometry
+
+      '{{geometry.slot-alignment-bytes}},'
+      line
+  '];'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_CLASS_DATA_OFFSETS:'
+  ' [usize; {{rust-slab-class-count}}] = ['
+  line
+  indent
+    walk geometries
+      take geometry
+
+      '{{geometry.data-offset-bytes}},'
+      line
+  '];'
+  line
+  '#[allow(dead_code)]'
+  line
+  'pub const FATE_SLAB_CLASS_CAPACITIES:'
+  ' [usize; {{rust-slab-class-count}}] = ['
+  line
+  indent
+    walk geometries
+      take geometry
+
+      '{{geometry.slot-capacity}},'
+      line
+  '];'
+  line
+
+lace rust-slab-internal-types-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  'use std::alloc::{GlobalAlloc, Layout, System};'
+  line
+  'use std::cell::{Cell, UnsafeCell};'
+  line
+  'use std::ptr::null_mut;'
+  line
+  'use std::sync::atomic::{'
+  line
+  indent 'AtomicBool, AtomicU8, AtomicUsize, Ordering,', line
+  '};'
+  line
+  line
+  'const SLAB_SIZE: usize = super::FATE_SLAB_SIZE;'
+  line
+  'const SLAB_OFFSET_MASK: usize = SLAB_SIZE - 1;'
+  line
+  'const SLAB_HEADER_BYTES: usize = super::FATE_SLAB_HEADER_BYTES;'
+  line
+  'const MAX_SLAB_SIZE: usize = super::FATE_SLAB_MAX_ALLOC_SIZE;'
+  line
+  'const NUM_CLASSES: usize = super::FATE_SLAB_CLASS_COUNT;'
+  line
+  'const NUM_SHARDS: usize = super::FATE_SLAB_SHARD_COUNT;'
+  line
+  'const MAX_CACHED_EMPTY_PER_CLASS: usize ='
+  ' {{rust-slab-maximum-empty-per-class}};'
+  line
+  'const SLAB_MAGIC: u64 = 0x4641_5445_534C_4142;'
+  line
+  line
+  'const STATE_PARTIAL: u8 = 0;'
+  line
+  'const STATE_FULL: u8 = 1;'
+  line
+  'const STATE_EMPTY: u8 = 2;'
+  line
+  line
+  '// 0 = uninitialized, 1 = active, 2 = disabled (System passthrough).'
+  line
+  'static SLAB_MODE: AtomicU8 = AtomicU8::new(0);'
+  line
+  'static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);'
+  line
+  line
+  'struct ThreadLocalState {'
+  line
+  indent 'shard: Cell<usize>,'
+    line
+    'heap_allocations: Cell<u64>,'
+    line
+    'heap_bytes: Cell<u64>,'
+    line
+    'slab_hits: Cell<u64>,'
+    line
+  '}'
+  line
+  line
+  'impl ThreadLocalState {'
+  line
+  indent 'const fn new() -> Self {'
+    line
+    indent 'Self {'
+      line
+      indent 'shard: Cell::new(usize::MAX),'
+        line
+        'heap_allocations: Cell::new(0),'
+        line
+        'heap_bytes: Cell::new(0),'
+        line
+        'slab_hits: Cell::new(0),'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '// Const-initialized TLS with no Drop: zero heap alloc, teardown-safe.'
+  line
+  'thread_local! {'
+  line
+  indent 'static THREAD_STATE: ThreadLocalState ='
+    line
+    indent 'const { ThreadLocalState::new() };'
+      line
+  '}'
+  line
+  line
+  '#[repr(C, align(64))]'
+  line
+  'struct SlabHeader {'
+  line
+  indent 'magic: u64,'
+    line
+    'free_head: *mut u8,'
+    line
+    'prev: *mut SlabHeader,'
+    line
+    'next: *mut SlabHeader,'
+    line
+    'class_index: u16,'
+    line
+    'owner_shard: u16,'
+    line
+    'slot_size: u16,'
+    line
+    'capacity: u16,'
+    line
+    'live_count: u16,'
+    line
+    'bump_offset: u16,'
+    line
+    'bump_limit: u16,'
+    line
+    'list_state: u8,'
+    line
+    '_reserved: u8,'
+    line
+  '}'
+  line
+  line
+  'const _: [(); SLAB_HEADER_BYTES] ='
+  ' [(); std::mem::size_of::<SlabHeader>()];'
+  line
+  'const _: [(); SLAB_HEADER_BYTES] ='
+  ' [(); std::mem::align_of::<SlabHeader>()];'
+  line
+  line
+  '#[repr(C)]'
+  line
+  'struct ClassBin {'
+  line
+  indent 'partial_head: *mut SlabHeader,'
+    line
+    'empty_head: *mut SlabHeader,'
+    line
+    'empty_count: usize,'
+    line
+  '}'
+  line
+  line
+  'impl ClassBin {'
+  line
+  indent 'const fn empty() -> Self {'
+    line
+    indent 'Self {'
+      line
+      indent 'partial_head: null_mut(),'
+        line
+        'empty_head: null_mut(),'
+        line
+        'empty_count: 0,'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '#[repr(align(128))]'
+  line
+  'struct Shard {'
+  line
+  indent 'lock: AtomicBool,'
+    line
+    'bins: UnsafeCell<[ClassBin; NUM_CLASSES]>,'
+    line
+  '}'
+  line
+  line
+  '// SAFETY: All reads and writes to Shard::bins occur only while'
+  line
+  '// holding Shard::lock with Acquire/Release synchronization.'
+  line
+  'unsafe impl Sync for Shard {}'
+  line
+  line
+  'impl Shard {'
+  line
+  indent 'const fn new() -> Self {'
+    line
+    indent 'Self {'
+      line
+      indent 'lock: AtomicBool::new(false),'
+        line
+        'bins: UnsafeCell::new([const { ClassBin::empty() }; NUM_CLASSES]),'
+        line
+      '}'
+      line
+    '}'
+    line
+    line
+    '#[inline(always)]'
+    line
+    'fn acquire(&self) {'
+    line
+    indent 'let ok = self.lock.compare_exchange_weak('
+      line
+      indent 'false,'
+        line
+        'true,'
+        line
+        'Ordering::Acquire,'
+        line
+        'Ordering::Relaxed,'
+        line
+      ');'
+      line
+      'if ok.is_ok() {'
+      line
+      indent 'return;', line
+      '}'
+      line
+      'self.acquire_contended();'
+      line
+    '}'
+    line
+    line
+    '#[cold]'
+    line
+    'fn acquire_contended(&self) {'
+    line
+    indent 'let mut spins: u32 = 0;'
+      line
+      'loop {'
+      line
+      indent 'while self.lock.load(Ordering::Relaxed) {'
+        line
+        indent 'spins = spins.wrapping_add(1);'
+          line
+          'if (spins & 63) == 0 {'
+          line
+          indent 'std::thread::yield_now();', line
+          '} else {'
+          line
+          indent 'std::hint::spin_loop();', line
+          '}'
+          line
+        '}'
+        line
+        'let ok = self.lock.compare_exchange_weak('
+        line
+        indent 'false,'
+          line
+          'true,'
+          line
+          'Ordering::Acquire,'
+          line
+          'Ordering::Relaxed,'
+          line
+        ');'
+        line
+        'if ok.is_ok() {'
+        line
+        indent 'return;', line
+        '}'
+        line
+      '}'
+      line
+    '}'
+    line
+    line
+    '#[inline(always)]'
+    line
+    'fn release(&self) {'
+    line
+    indent 'self.lock.store(false, Ordering::Release);', line
+    '}'
+    line
+  '}'
+  line
+  line
+  'static SHARDS: [Shard; NUM_SHARDS] = [const { Shard::new() }; NUM_SHARDS];'
+  line
+
+lace rust-slab-internal-helpers-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  '#[inline(always)]'
+  line
+  'fn slab_is_active_or_lock() -> bool {'
+  line
+  indent 'let mode = SLAB_MODE.load(Ordering::Acquire);'
+    line
+    'if mode == 1 {'
+    line
+    indent 'return true;', line
+    '}'
+    line
+    'if mode == 2 {'
+    line
+    indent 'return false;', line
+    '}'
+    line
+    'let target = if super::FATE_SLAB_ENABLED { 1 } else { 2 };'
+    line
+    'match SLAB_MODE.compare_exchange('
+    line
+    indent '0,'
+      line
+      'target,'
+      line
+      'Ordering::AcqRel,'
+      line
+      'Ordering::Acquire,'
+      line
+    ') {'
+    line
+    indent 'Ok(_) => target == 1,'
+      line
+      'Err(actual) => actual == 1,'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'pub fn query_slab_active() -> bool {'
+  line
+  indent 'match SLAB_MODE.load(Ordering::Acquire) {'
+    line
+    indent '1 => true,'
+      line
+      '2 => false,'
+      line
+      '_ => super::FATE_SLAB_ENABLED,'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'pub fn disable_cache() -> bool {'
+  line
+  indent 'match SLAB_MODE.compare_exchange('
+    line
+    indent '0,'
+      line
+      '2,'
+      line
+      'Ordering::AcqRel,'
+      line
+      'Ordering::Acquire,'
+      line
+    ') {'
+    line
+    indent 'Ok(_) => true,', line, 'Err(actual) => actual == 2,', line
+    '}'
+    line
+  '}'
+  line
+  line
+  '#[inline(always)]'
+  line
+  'fn current_shard_index() -> usize {'
+  line
+  indent 'match THREAD_STATE.try_with(|state| {'
+    line
+    indent 'let cached = state.shard.get();'
+      line
+      'if cached < NUM_SHARDS {'
+      line
+      indent 'cached', line
+      '} else {'
+      line
+      indent 'let next = NEXT_SHARD.fetch_add(1, Ordering::Relaxed);'
+        line
+        'let assigned = next & (NUM_SHARDS - 1);'
+        line
+        'state.shard.set(assigned);'
+        line
+        'assigned'
+        line
+      '}'
+      line
+    '}) {'
+    line
+    indent 'Ok(index) => index,'
+      line
+      'Err(_) => {'
+      line
+      indent 'let stack_anchor: usize = 0;'
+        line
+        'let address = (&stack_anchor as *const usize) as usize;'
+        line
+        '(address >> 12) & (NUM_SHARDS - 1)'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '#[inline(always)]'
+  line
+  'fn record_allocation(bytes: usize, slab_hit: bool) {'
+  line
+  indent 'let _ = THREAD_STATE.try_with(|state| {'
+    line
+    indent 'let count = state.heap_allocations.get().wrapping_add(1);'
+      line
+      'state.heap_allocations.set(count);'
+      line
+      'let total = state.heap_bytes.get().wrapping_add(bytes as u64);'
+      line
+      'state.heap_bytes.set(total);'
+      line
+      'if slab_hit {'
+      line
+      indent 'let hits = state.slab_hits.get().wrapping_add(1);'
+        line
+        'state.slab_hits.set(hits);'
+        line
+      '}'
+      line
+    '});'
+    line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'pub fn heap_allocations() -> u64 {'
+  line
+  indent 'THREAD_STATE'
+    line
+    indent '.try_with(|state| state.heap_allocations.get())'
+      line
+      '.unwrap_or(0)'
+      line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'pub fn heap_bytes() -> u64 {'
+  line
+  indent 'THREAD_STATE'
+    line
+    indent '.try_with(|state| state.heap_bytes.get())'
+      line
+      '.unwrap_or(0)'
+      line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'pub fn slab_hits() -> u64 {'
+  line
+  indent 'THREAD_STATE'
+    line
+    indent '.try_with(|state| state.slab_hits.get())'
+      line
+      '.unwrap_or(0)'
+      line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'pub fn reset_thread_counters() {'
+  line
+  indent 'let _ = THREAD_STATE.try_with(|state| {'
+    line
+    indent 'state.heap_allocations.set(0);'
+      line
+      'state.heap_bytes.set(0);'
+      line
+      'state.slab_hits.set(0);'
+      line
+    '});'
+    line
+  '}'
+  line
+  line
+  '#[inline(always)]'
+  line
+  'fn size_to_class(size: usize) -> usize {'
+  line
+  indent 'if size <= 128 {'
+    line
+    indent '(size - 1) >> 4', line
+    '} else if size <= 160 {'
+    line
+    indent '8', line
+    '} else if size <= 192 {'
+    line
+    indent '9', line
+    '} else if size <= 256 {'
+    line
+    indent '10', line
+    '} else if size <= 384 {'
+    line
+    indent '11', line
+    '} else if size <= 512 {'
+    line
+    indent '12', line
+    '} else if size <= 1024 {'
+    line
+    indent '13', line
+    '} else {'
+    line
+    indent '14', line
+    '}'
+    line
+  '}'
+  line
+  line
+  '#[inline(always)]'
+  line
+  'pub fn classify_layout(layout: Layout) -> Option<usize> {'
+  line
+  indent 'let size = layout.size();'
+    line
+    'if size == 0 || size > MAX_SLAB_SIZE {'
+    line
+    indent 'return None;', line
+    '}'
+    line
+    'let class_index = size_to_class(size);'
+    line
+    'if layout.align() <= super::FATE_SLAB_CLASS_ALIGNS[class_index] {'
+    line
+    indent 'Some(class_index)', line
+    '} else {'
+    line
+    indent 'None', line
+    '}'
+    line
+  '}'
+  line
+
+lace rust-slab-internal-operations-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  '// SAFETY: Caller holds shard lock; slab and *head are valid headers.'
+  line
+  '#[inline(always)]'
+  line
+  'unsafe fn list_push(head: &mut *mut SlabHeader, slab: *mut SlabHeader) {'
+  line
+  indent 'let old_head = *head;'
+    line
+    '(*slab).prev = null_mut();'
+    line
+    '(*slab).next = old_head;'
+    line
+    'if !old_head.is_null() {'
+    line
+    indent '(*old_head).prev = slab;', line
+    '}'
+    line
+    '*head = slab;'
+    line
+  '}'
+  line
+  line
+  '// SAFETY: Caller holds shard lock; slab is linked in or detached.'
+  line
+  '#[inline(always)]'
+  line
+  'unsafe fn list_remove('
+  line
+  indent 'head: &mut *mut SlabHeader,'
+    line
+    'slab: *mut SlabHeader,'
+    line
+  ') {'
+  line
+  indent 'let prev = (*slab).prev;'
+    line
+    'let next = (*slab).next;'
+    line
+    'if !prev.is_null() {'
+    line
+    indent '(*prev).next = next;', line
+    '} else if *head == slab {'
+    line
+    indent '*head = next;', line
+    '}'
+    line
+    'if !next.is_null() {'
+    line
+    indent '(*next).prev = prev;', line
+    '}'
+    line
+    '(*slab).prev = null_mut();'
+    line
+    '(*slab).next = null_mut();'
+    line
+  '}'
+  line
+  line
+  '// SAFETY: Caller holds shard lock; head is a valid slab list.'
+  line
+  '#[inline(always)]'
+  line
+  'unsafe fn list_pop(head: &mut *mut SlabHeader) -> *mut SlabHeader {'
+  line
+  indent 'let slab = *head;'
+    line
+    'if !slab.is_null() {'
+    line
+    indent 'list_remove(head, slab);', line
+    '}'
+    line
+    'slab'
+    line
+  '}'
+  line
+  line
+  '// SAFETY: Caller holds shard lock; slab has live_count < capacity.'
+  line
+  '#[inline(always)]'
+  line
+  'unsafe fn pop_slot_from_slab(slab: *mut SlabHeader) -> *mut u8 {'
+  line
+  indent 'let free = (*slab).free_head;'
+    line
+    'if !free.is_null() {'
+    line
+    indent '(*slab).free_head = *(free as *const *mut u8);'
+      line
+      '(*slab).live_count = (*slab).live_count.wrapping_add(1);'
+      line
+      'return free;'
+      line
+    '}'
+    line
+    'let offset = (*slab).bump_offset as usize;'
+    line
+    'if offset >= (*slab).bump_limit as usize {'
+    line
+    indent 'return null_mut();', line
+    '}'
+    line
+    'let next_offset = (*slab).bump_offset.wrapping_add((*slab).slot_size);'
+    line
+    '(*slab).bump_offset = next_offset;'
+    line
+    '(*slab).live_count = (*slab).live_count.wrapping_add(1);'
+    line
+    '(slab as *mut u8).add(offset)'
+    line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'fn allocate_from_slab(class_index: usize) -> *mut u8 {'
+  line
+  indent 'let shard_index = current_shard_index();'
+    line
+    'let shard = &SHARDS[shard_index];'
+    line
+    'shard.acquire();'
+    line
+    '// SAFETY: shard.acquire() serializes mutable access to shard.bins.'
+    line
+    'let slot = unsafe {'
+    line
+    indent 'let bins = &mut *shard.bins.get();'
+      line
+      'let bin = &mut bins[class_index];'
+      line
+      'if !bin.partial_head.is_null() {'
+      line
+      indent 'let slab = bin.partial_head;'
+        line
+        'let ptr = pop_slot_from_slab(slab);'
+        line
+        'if !ptr.is_null() && (*slab).live_count >= (*slab).capacity {'
+        line
+        indent 'list_remove(&mut bin.partial_head, slab);'
+          line
+          '(*slab).list_state = STATE_FULL;'
+          line
+        '}'
+        line
+        'ptr'
+        line
+      '} else if !bin.empty_head.is_null() {'
+      line
+      indent 'let slab = list_pop(&mut bin.empty_head);'
+        line
+        'bin.empty_count = bin.empty_count.saturating_sub(1);'
+        line
+        'let ptr = pop_slot_from_slab(slab);'
+        line
+        'if !ptr.is_null() {'
+        line
+        indent 'if (*slab).live_count >= (*slab).capacity {'
+          line
+          indent '(*slab).list_state = STATE_FULL;', line
+          '} else {'
+          line
+          indent '(*slab).list_state = STATE_PARTIAL;'
+            line
+            'list_push(&mut bin.partial_head, slab);'
+            line
+          '}'
+          line
+        '}'
+        line
+        'ptr'
+        line
+      '} else {'
+      line
+      indent 'null_mut()', line
+      '}'
+      line
+    '};'
+    line
+    'shard.release();'
+    line
+    'if !slot.is_null() {'
+    line
+    indent 'return slot;', line
+    '}'
+    line
+    'allocate_fresh_slab(shard_index, class_index)'
+    line
+  '}'
+  line
+  line
+  '#[cold]'
+  line
+  'fn allocate_fresh_slab(shard_index: usize, class_index: usize) -> *mut u8 {'
+  line
+  indent 'let layout = match Layout::from_size_align(SLAB_SIZE, SLAB_SIZE) {'
+    line
+    indent 'Ok(valid) => valid,', line, 'Err(_) => return null_mut(),', line
+    '};'
+    line
+    '// SAFETY: layout has non-zero size 16384 and alignment 16384.'
+    line
+    'let raw = unsafe { System.alloc(layout) };'
+    line
+    'if raw.is_null() {'
+    line
+    indent 'return null_mut();', line
+    '}'
+    line
+    'if ((raw as usize) & SLAB_OFFSET_MASK) != 0 {'
+    line
+    indent '// SAFETY: raw was just returned by System.alloc(layout).'
+      line
+      'unsafe { System.dealloc(raw, layout) };'
+      line
+      'return null_mut();'
+      line
+    '}'
+    line
+    'let slot_size = super::FATE_SLAB_CLASS_SIZES[class_index];'
+    line
+    'let data_offset = super::FATE_SLAB_CLASS_DATA_OFFSETS[class_index];'
+    line
+    'let capacity = super::FATE_SLAB_CLASS_CAPACITIES[class_index];'
+    line
+    'let bump_limit = data_offset + capacity * slot_size;'
+    line
+    'let slab = raw as *mut SlabHeader;'
+    line
+    '// SAFETY: raw is 16384-aligned and uniquely owned before publication.'
+    line
+    'let first_slot = unsafe {'
+    line
+    indent 'slab.write(SlabHeader {'
+      line
+      indent 'magic: SLAB_MAGIC,'
+        line
+        'free_head: null_mut(),'
+        line
+        'prev: null_mut(),'
+        line
+        'next: null_mut(),'
+        line
+        'class_index: class_index as u16,'
+        line
+        'owner_shard: shard_index as u16,'
+        line
+        'slot_size: slot_size as u16,'
+        line
+        'capacity: capacity as u16,'
+        line
+        'live_count: 1,'
+        line
+        'bump_offset: (data_offset + slot_size) as u16,'
+        line
+        'bump_limit: bump_limit as u16,'
+        line
+        'list_state: STATE_PARTIAL,'
+        line
+        '_reserved: 0,'
+        line
+      '});'
+      line
+      'raw.add(data_offset)'
+      line
+    '};'
+    line
+    'let shard = &SHARDS[shard_index];'
+    line
+    'shard.acquire();'
+    line
+    '// SAFETY: shard.acquire() serializes access to shard.bins.'
+    line
+    'unsafe {'
+    line
+    indent 'let bins = &mut *shard.bins.get();'
+      line
+      'list_push(&mut bins[class_index].partial_head, slab);'
+      line
+    '}'
+    line
+    'shard.release();'
+    line
+    'first_slot'
+    line
+  '}'
+  line
+  line
+  '#[inline]'
+  line
+  'fn deallocate_to_slab(ptr: *mut u8, class_index: usize) {'
+  line
+  indent 'let offset_in_slab = (ptr as usize) & SLAB_OFFSET_MASK;'
+    line
+    'let slab = ptr.wrapping_sub(offset_in_slab) as *mut SlabHeader;'
+    line
+    '// SAFETY: ptr is live so live_count >= 1; magic/owner are immutable.'
+    line
+    'let (magic, owner_shard) = unsafe {'
+    line
+    indent '((*slab).magic, (*slab).owner_shard as usize)', line
+    '};'
+    line
+    'if magic != SLAB_MAGIC || owner_shard >= NUM_SHARDS {'
+    line
+    indent 'return;', line
+    '}'
+    line
+    'let shard = &SHARDS[owner_shard];'
+    line
+    'shard.acquire();'
+    line
+    '// SAFETY: shard.acquire() serializes access to slab and shard.bins.'
+    line
+    'let slab_to_release: *mut u8 = unsafe {'
+    line
+    indent 'let valid = (*slab).magic == SLAB_MAGIC'
+      line
+      indent '&& ((*slab).class_index as usize) == class_index'
+        line
+        '&& (*slab).live_count > 0;'
+        line
+      'if !valid {'
+      line
+      indent 'null_mut()', line
+      '} else {'
+      line
+      indent '*(ptr as *mut *mut u8) = (*slab).free_head;'
+        line
+        '(*slab).free_head = ptr;'
+        line
+        '(*slab).live_count -= 1;'
+        line
+        'let bins = &mut *shard.bins.get();'
+        line
+        'let bin = &mut bins[class_index];'
+        line
+        'if (*slab).list_state == STATE_FULL {'
+        line
+        indent '(*slab).list_state = STATE_PARTIAL;'
+          line
+          'list_push(&mut bin.partial_head, slab);'
+          line
+          'null_mut()'
+          line
+        '} else if (*slab).live_count == 0 {'
+        line
+        indent 'if (*slab).list_state == STATE_PARTIAL {'
+          line
+          indent 'list_remove(&mut bin.partial_head, slab);', line
+          '}'
+          line
+          'if bin.empty_count < MAX_CACHED_EMPTY_PER_CLASS {'
+          line
+          indent 'let start = super::FATE_SLAB_CLASS_DATA_OFFSETS[class_index];'
+            line
+            '(*slab).free_head = null_mut();'
+            line
+            '(*slab).bump_offset = start as u16;'
+            line
+            '(*slab).list_state = STATE_EMPTY;'
+            line
+            'list_push(&mut bin.empty_head, slab);'
+            line
+            'bin.empty_count += 1;'
+            line
+            'null_mut()'
+            line
+          '} else {'
+          line
+          indent '(*slab).magic = 0;', line, 'slab as *mut u8', line
+          '}'
+          line
+        '} else {'
+        line
+        indent 'null_mut()', line
+        '}'
+        line
+      '}'
+      line
+    '};'
+    line
+    'shard.release();'
+    line
+    'if !slab_to_release.is_null() {'
+    line
+    indent 'if let Ok(layout) = Layout::from_size_align(SLAB_SIZE, SLAB_SIZE) {'
+      line
+      indent '// SAFETY: slab_to_release is empty, unlinked, from System.'
+        line
+        'unsafe { System.dealloc(slab_to_release, layout) };'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+
+lace rust-slab-global-allocator-implementation-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  '// SAFETY: Honors GlobalAlloc size, alignment, zeroing, and realloc.'
+  line
+  'unsafe impl GlobalAlloc for super::FateSlabAllocator {'
+  line
+  indent '// SAFETY: Guards zero-size layouts before slabs or System.'
+    line
+    '#[inline]'
+    line
+    'unsafe fn alloc(&self, layout: Layout) -> *mut u8 {'
+    line
+    indent 'let size = layout.size();'
+      line
+      'if size == 0 {'
+      line
+      indent 'return layout.align() as *mut u8;', line
+      '}'
+      line
+      'if let Some(class_index) = classify_layout(layout) {'
+      line
+      indent 'if slab_is_active_or_lock() {'
+        line
+        indent 'let ptr = allocate_from_slab(class_index);'
+          line
+          'if !ptr.is_null() {'
+          line
+          indent 'record_allocation(size, true);', line
+          '}'
+          line
+          'return ptr;'
+          line
+        '}'
+        line
+      '}'
+      line
+      '// SAFETY: size > 0 and layout is valid per GlobalAlloc::alloc.'
+      line
+      'let ptr = unsafe { System.alloc(layout) };'
+      line
+      'if !ptr.is_null() {'
+      line
+      indent 'record_allocation(size, false);', line
+      '}'
+      line
+      'ptr'
+      line
+    '}'
+    line
+    line
+    '// SAFETY: Routes slab pointers to slab and others to System.'
+    line
+    '#[inline]'
+    line
+    'unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {'
+    line
+    indent 'if ptr.is_null() || layout.size() == 0 {'
+      line
+      indent 'return;', line
+      '}'
+      line
+      'if let Some(class_index) = classify_layout(layout) {'
+      line
+      indent 'if SLAB_MODE.load(Ordering::Acquire) == 1 {'
+        line
+        indent 'deallocate_to_slab(ptr, class_index);', line, 'return;', line
+        '}'
+        line
+      '}'
+      line
+      '// SAFETY: ptr was allocated by System with matching layout.'
+      line
+      'unsafe { System.dealloc(ptr, layout) };'
+      line
+    '}'
+    line
+    line
+    '// SAFETY: Zeroes slab slots or delegates non-slab layouts to System.'
+    line
+    '#[inline]'
+    line
+    'unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {'
+    line
+    indent 'let size = layout.size();'
+      line
+      'if size == 0 {'
+      line
+      indent 'return layout.align() as *mut u8;', line
+      '}'
+      line
+      'if let Some(class_index) = classify_layout(layout) {'
+      line
+      indent 'if slab_is_active_or_lock() {'
+        line
+        indent 'let ptr = allocate_from_slab(class_index);'
+          line
+          'if !ptr.is_null() {'
+          line
+          indent '// SAFETY: ptr is a fresh slot with at least size bytes.'
+            line
+            'unsafe { std::ptr::write_bytes(ptr, 0, size) };'
+            line
+            'record_allocation(size, true);'
+            line
+          '}'
+          line
+          'return ptr;'
+          line
+        '}'
+        line
+      '}'
+      line
+      '// SAFETY: size > 0 and layout is valid for System.alloc_zeroed.'
+      line
+      'let ptr = unsafe { System.alloc_zeroed(layout) };'
+      line
+      'if !ptr.is_null() {'
+      line
+      indent 'record_allocation(size, false);', line
+      '}'
+      line
+      'ptr'
+      line
+    '}'
+    line
+    line
+    '// SAFETY: Preserves prefix bytes across slab and System transitions.'
+    line
+    '#[inline]'
+    line
+    'unsafe fn realloc('
+    line
+    indent '&self,'
+      line
+      'ptr: *mut u8,'
+      line
+      'layout: Layout,'
+      line
+      'new_size: usize,'
+      line
+    ') -> *mut u8 {'
+    line
+    indent 'if new_size == 0 {'
+      line
+      indent 'self.dealloc(ptr, layout);'
+        line
+        'return layout.align() as *mut u8;'
+        line
+      '}'
+      line
+      'let new_layout = match Layout::from_size_align(new_size, layout.align()) {'
+      line
+      indent 'Ok(valid) => valid,', line, 'Err(_) => return null_mut(),', line
+      '};'
+      line
+      'if layout.size() == 0 {'
+      line
+      indent 'return self.alloc(new_layout);', line
+      '}'
+      line
+      'let slab_active = SLAB_MODE.load(Ordering::Acquire) == 1;'
+      line
+      'let old_class = if slab_active { classify_layout(layout) } else { None };'
+      line
+      'let new_class = if slab_active {'
+      line
+      indent 'classify_layout(new_layout)', line
+      '} else if let Some(candidate) = classify_layout(new_layout) {'
+      line
+      indent 'if slab_is_active_or_lock() { Some(candidate) } else { None }'
+        line
+      '} else {'
+      line
+      indent 'None', line
+      '};'
+      line
+      'if old_class.is_some() && old_class == new_class {'
+      line
+      indent 'return ptr;', line
+      '}'
+      line
+      'if old_class.is_none() && new_class.is_none() {'
+      line
+      indent '// SAFETY: Neither layout is slab-routed; ptr came from System.'
+        line
+        'let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };'
+        line
+        'if !new_ptr.is_null() {'
+        line
+        indent 'record_allocation(new_size, false);', line
+        '}'
+        line
+        'return new_ptr;'
+        line
+      '}'
+      line
+      'let new_ptr = self.alloc(new_layout);'
+      line
+      'if new_ptr.is_null() {'
+      line
+      indent 'return null_mut();', line
+      '}'
+      line
+      'let copy_len = layout.size().min(new_size);'
+      line
+      'if copy_len > 0 && !ptr.is_null() {'
+      line
+      indent '// SAFETY: ptr and new_ptr are disjoint for copy_len bytes.'
+        line
+        'unsafe { std::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len) };'
+        line
+      '}'
+      line
+      'self.dealloc(ptr, layout);'
+      line
+      'new_ptr'
+      line
+    '}'
+    line
+  '}'
+  line
+
+lace rust-slab-public-api-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  '#[allow(dead_code)]'
+  line
+  'pub struct FateSlabAllocator;'
+  line
+  line
+  '// Disable slab caching before the first slab allocation occurs.'
+  line
+  '// Returns true when disabled, false once slab allocations are live.'
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_slab_disable_cache() -> bool {'
+  line
+  indent '__fate_slab_internal::disable_cache()', line
+  '}'
+  line
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_slab_is_active() -> bool {'
+  line
+  indent '__fate_slab_internal::query_slab_active()', line
+  '}'
+  line
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_heap_allocations() -> u64 {'
+  line
+  indent '__fate_slab_internal::heap_allocations()', line
+  '}'
+  line
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_heap_bytes() -> u64 {'
+  line
+  indent '__fate_slab_internal::heap_bytes()', line
+  '}'
+  line
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_slab_hits() -> u64 {'
+  line
+  indent '__fate_slab_internal::slab_hits()', line
+  '}'
+  line
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_slab_stats() -> (u64, u64, u64) {'
+  line
+  indent '('
+    line
+    indent '__fate_slab_internal::heap_allocations(),'
+      line
+      '__fate_slab_internal::heap_bytes(),'
+      line
+      '__fate_slab_internal::slab_hits(),'
+      line
+    ')'
+    line
+  '}'
+  line
+  line
+  '#[allow(dead_code)]'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_reset_thread_heap_counters() {'
+  line
+  indent '__fate_slab_internal::reset_thread_counters();', line
+  '}'
+  line
+
+lace rust-slab-global-static-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  '#[global_allocator]'
+  line
+  'static FATE_GLOBAL_ALLOCATOR: FateSlabAllocator = FateSlabAllocator;'
+  line
+
+lace rust-slab-allocator-runtime-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take enabled-literal, like text
+  take register-global-allocator, like boolean
+  take geometries, like list rust-slab-class-geometry
+
+  lace rust-slab-constants-lace
+    bind enabled-literal
+    bind geometries
+  line
+  lace rust-slab-public-api-lace
+  line
+  '#[allow(dead_code, unused_unsafe)]'
+  line
+  'mod __fate_slab_internal {'
+  line
+  indent
+    lace rust-slab-internal-types-lace
+    line
+    lace rust-slab-internal-helpers-lace
+    line
+    lace rust-slab-internal-operations-lace
+    line
+    lace rust-slab-global-allocator-implementation-lace
+  '}'
+  line
+  case register-global-allocator
+    line
+    lace rust-slab-global-static-lace
+
+# Emit the zero-dependency 16 KiB 15-size-class slab
+# `GlobalAlloc` runtime and per-thread counters with
+# `FATE_SLAB_ENABLED = true` (without `#[global_allocator]`).
+task emit-rust-slab-allocator-runtime
+  like text
+
+  firm geometries, rust-slab-class-geometries()
+
+  back
+    lace rust-slab-allocator-runtime-lace
+      bind enabled-literal, 'true'
+      bind register-global-allocator, false
+      bind geometries
+
+# Emit the `#[global_allocator]` static registration binding
+# `FateSlabAllocator` as the binary's global allocator.
+task emit-rust-global-allocator-static
+  like text
+
+  back
+    lace rust-slab-global-static-lace
+
+# Emit the slab allocator runtime with configurable default
+# activation and optional `#[global_allocator]` registration.
+task emit-rust-slab-allocator-bundle
+  take options, like rust-slab-allocator-options
+  like text
+
+  firm geometries, rust-slab-class-geometries()
+  flex enabled-literal, 'false'
+
+  case options.enabled-by-default
+    save enabled-literal, 'true'
+
+  back
+    lace rust-slab-allocator-runtime-lace
+      bind enabled-literal
+      bind register-global-allocator, options.register-global-allocator
+      bind geometries

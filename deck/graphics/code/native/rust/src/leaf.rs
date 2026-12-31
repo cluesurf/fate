@@ -290,6 +290,29 @@ pub mod gpu_leaf {
             } else { false }
         }).unwrap_or(false)
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_gltf_primitive(dev: i64, gltf_id: i64, mi: i64, pi: i64, needs_tangents: bool, lod1_d: i64, lod2_d: i64, lod3_d: i64) -> Vec<f64> {
+        let Some(packed) = super::asset_leaf::pack_gltf_primitive(gltf_id, mi, pi, needs_tangents, lod1_d, lod2_d, lod3_d) else { return Vec::new(); };
+        let mut s = store().lock().unwrap();
+        let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
+        let Some(q) = ds.queue.as_ref() else { return Vec::new(); };
+        let vb_bytes: &[u8] = bytemuck::cast_slice(&packed.verts);
+        let ib_bytes: &[u8] = bytemuck::cast_slice(&packed.indices);
+        let vb = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.vertices"), size: (vb_bytes.len() as u64).max(4), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let ib = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.indices"), size: (ib_bytes.len() as u64).max(4), usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        q.write_buffer(&vb, 0, vb_bytes);
+        q.write_buffer(&ib, 0, ib_bytes);
+        let vb_id = s.buffers.push(vb);
+        let ib_id = s.buffers.push(ib);
+        vec![
+            vb_id as f64, ib_id as f64, packed.lod0_count as f64,
+            packed.lod_offsets[1] as f64, packed.lod_counts[1] as f64,
+            packed.lod_offsets[2] as f64, packed.lod_counts[2] as f64,
+            packed.lod_offsets[3] as f64, packed.lod_counts[3] as f64,
+            packed.min[0] as f64, packed.min[1] as f64, packed.min[2] as f64,
+            packed.max[0] as f64, packed.max[1] as f64, packed.max[2] as f64,
+        ]
+    }
     pub fn write_texture_u16<S: AsI64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
         let raw: Vec<u16> = data.to_i64_vec().into_iter().map(|v| v as u16).collect();
         let s = store().lock().unwrap();
@@ -397,14 +420,14 @@ pub mod gpu_leaf {
                 4 => vec![Some(imp_vbl_80)],
                 _ => vec![],
             };
-            let make_target = |fmt: i64| Some(wgpu::ColorTargetState { format: fmt_from(fmt), blend: match blend_mode { 1 => Some(wgpu::BlendState::ALPHA_BLENDING), 2 => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), _ => None }, write_mask: wgpu::ColorWrites::ALL });
+            let make_target = |fmt: i64| Some(wgpu::ColorTargetState { format: fmt_from(fmt), blend: match blend_mode { 1 => Some(wgpu::BlendState::ALPHA_BLENDING), 2 => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), _ => None }, write_mask: if blend_mode == 3 { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL } });
             let targets: Vec<Option<wgpu::ColorTargetState>> = if color_fmt >= 100 { vec![make_target(color_fmt - 100), make_target(color_fmt - 100)] } else if color_fmt >= 0 { vec![make_target(color_fmt)] } else { vec![] };
             ds.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(&label), layout: Some(&pl),
                 vertex: wgpu::VertexState { module: sh, entry_point: Some(&vs), buffers: &vbufs, compilation_options: Default::default() },
                 fragment: (!fs.is_empty()).then(|| wgpu::FragmentState { module: sh, entry_point: Some(&fs), targets: &targets, compilation_options: Default::default() }),
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: match cull { 1 => Some(wgpu::Face::Back), 2 => Some(wgpu::Face::Front), _ => None }, ..Default::default() },
-                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3 && depth_mode != 7 && depth_mode != 8), depth_compare: Some(match depth_mode { 2 | 3 => wgpu::CompareFunction::LessEqual, 5 => wgpu::CompareFunction::Greater, 6 | 7 => wgpu::CompareFunction::GreaterEqual, 8 => wgpu::CompareFunction::Always, _ => wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
+                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3 && depth_mode != 7 && depth_mode != 8 && depth_mode != 9), depth_compare: Some(match depth_mode { 2 | 3 => wgpu::CompareFunction::LessEqual, 5 => wgpu::CompareFunction::Greater, 6 | 7 => wgpu::CompareFunction::GreaterEqual, 8 => wgpu::CompareFunction::Always, 9 => wgpu::CompareFunction::Equal, _ => wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
                 multisample: Default::default(), multiview_mask: None, cache: None,
             })
         };
@@ -933,7 +956,9 @@ pub mod asset_leaf {
         let p = m.pbr_metallic_roughness(); let (bc, em) = (p.base_color_factor(), m.emissive_factor());
         let ns = m.normal_texture().map(|n| n.scale()).unwrap_or(1.0);
         let oc = m.occlusion_texture().map(|o| o.strength()).unwrap_or(1.0);
-        let uv = p.base_color_texture().and_then(|t| t.texture_transform()).map(|x| x.scale()[0]).unwrap_or(1.0);
+        // Full 2D KHR_texture_transform (scaleX, scaleY, offsetX, offsetY, rotation)
+        // is baked directly into vertex UVs in `pack_gltf_primitive`, so shader scalar uv_scale = 1.0.
+        let uv = 1.0_f32;
         let flags = (if matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask) { 1 } else { 0 }) + (if m.double_sided() || matches!(m.alpha_mode(), gltf::material::AlphaMode::Blend) { 2 } else { 0 });
         vec![bc[0] as f64, bc[1] as f64, bc[2] as f64, bc[3] as f64, p.metallic_factor() as f64, p.roughness_factor() as f64, ns as f64, oc as f64, uv as f64, em[0] as f64, em[1] as f64, em[2] as f64, m.alpha_cutoff().unwrap_or(0.0) as f64, flags as f64]
     }
@@ -942,7 +967,10 @@ pub mod asset_leaf {
         let s = gltfs().lock().unwrap();
         let Some(m) = s.get(id).and_then(|d| d.doc.materials().nth(mi_u)) else { return vec![-1; 4]; };
         let p = m.pbr_metallic_roughness();
-        vec![p.base_color_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), m.normal_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), p.metallic_roughness_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), m.occlusion_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1)]
+        let mr_idx = p.metallic_roughness_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1);
+        // PolyHaven models pack AO in red channel of `*_arm_2k.jpg` without a separate occlusionTexture.
+        let ao_idx = m.occlusion_texture().map(|t| t.texture().source().index() as i64).unwrap_or(mr_idx);
+        vec![p.base_color_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), m.normal_texture().map(|t| t.texture().source().index() as i64).unwrap_or(-1), mr_idx, ao_idx]
     }
     pub fn gltf_image_rgba8(id: i64, ii: i64) -> Vec<i64> {
         let Ok(ii_u) = usize::try_from(ii) else { return Vec::new(); };
@@ -954,11 +982,140 @@ pub mod asset_leaf {
     pub fn gltf_mesh_count(id: i64) -> i64 { gltfs().lock().unwrap().get(id).map(|d| d.doc.meshes().len() as i64).unwrap_or(0) }
     pub fn gltf_mesh_prim_count(id: i64, mi: i64) -> i64 { usize::try_from(mi).ok().and_then(|i| gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(i)).map(|m| m.primitives().len() as i64)).unwrap_or(0) }
     pub fn gltf_prim_meta(id: i64, mi: i64, pi: i64) -> Vec<i64> {
-        let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return vec![0, 0]; };
+        let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return vec![0, 0, 0]; };
         let s = gltfs().lock().unwrap();
-        let Some(d) = s.get(id) else { return vec![0, 0]; };
-        let Some(pr) = d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)) else { return vec![0, 0]; };
-        vec![pr.material().index().unwrap_or(0) as i64, if pr.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_tangents().is_some() { 1 } else { 0 }]
+        let Some(d) = s.get(id) else { return vec![0, 0, 0]; };
+        let Some(pr) = d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)) else { return vec![0, 0, 0]; };
+        let r = pr.reader(|b| d.bufs.get(b.index()).map(|v| &v[..]));
+        let has_t = if r.read_tangents().is_some() { 1 } else { 0 };
+        let ic = pr.indices().map(|a| a.count() as i64).unwrap_or_else(|| pr.get(&gltf::Semantic::Positions).map(|a| a.count() as i64).unwrap_or(0));
+        vec![pr.material().index().unwrap_or(0) as i64, has_t, ic]
+    }
+    pub(crate) struct PackedGltfPrim {
+        pub verts: Vec<f32>,
+        pub indices: Vec<u32>,
+        pub lod0_count: usize,
+        pub lod_offsets: [usize; 5],
+        pub lod_counts: [usize; 5],
+        pub min: [f32; 3],
+        pub max: [f32; 3],
+    }
+    pub(crate) fn pack_gltf_primitive(id: i64, mi: i64, pi: i64, needs_tangents: bool, lod1_d: i64, lod2_d: i64, lod3_d: i64) -> Option<PackedGltfPrim> {
+        let (mi_u, pi_u) = (usize::try_from(mi).ok()?, usize::try_from(pi).ok()?);
+        let s = gltfs().lock().unwrap();
+        let d = s.get(id)?;
+        let pr = d.doc.meshes().nth(mi_u)?.primitives().nth(pi_u)?;
+        let r = pr.reader(|b| d.bufs.get(b.index()).map(|v| &v[..]));
+        let pos: Vec<[f32; 3]> = r.read_positions()?.collect();
+        let vc = pos.len();
+        if vc == 0 { return None; }
+        let nrm: Vec<[f32; 3]> = r.read_normals().map(|it| it.collect()).unwrap_or_default();
+        let mat = pr.material();
+        let pbr = mat.pbr_metallic_roughness();
+        let bc_tex = pbr.base_color_texture();
+        let tc_set = bc_tex.as_ref().map(|t| t.tex_coord()).unwrap_or(0);
+        let (uv_sc, uv_off, uv_rot) = bc_tex
+            .as_ref()
+            .and_then(|t| t.texture_transform())
+            .map(|x| (x.scale(), x.offset(), x.rotation()))
+            .unwrap_or(([1.0, 1.0], [0.0, 0.0], 0.0));
+        let (cos_r, sin_r) = (uv_rot.cos(), uv_rot.sin());
+        let raw_uv: Vec<[f32; 2]> = r.read_tex_coords(tc_set)
+            .or_else(|| r.read_tex_coords(0))
+            .map(|tc| tc.into_f32().collect())
+            .unwrap_or_default();
+        let mut uvs = Vec::with_capacity(vc);
+        for i in 0..vc {
+            let uv = raw_uv.get(i).copied().unwrap_or([0.0, 0.0]);
+            let su = uv[0] * uv_sc[0];
+            let sv = uv[1] * uv_sc[1];
+            let tu = if uv_rot == 0.0 { su + uv_off[0] } else { su * cos_r + sv * sin_r + uv_off[0] };
+            let tv = if uv_rot == 0.0 { sv + uv_off[1] } else { -su * sin_r + sv * cos_r + uv_off[1] };
+            uvs.push([tu, tv]);
+        }
+        let base_indices: Vec<u32> = r.read_indices().map(|ind| ind.into_u32().collect()).unwrap_or_else(|| (0..vc as u32).collect());
+        let mut tans: Vec<[f32; 4]> = r.read_tangents().map(|it| it.collect()).unwrap_or_default();
+        if needs_tangents && tans.len() < vc {
+            let mut tan1 = vec![[0.0_f32; 3]; vc];
+            let mut tan2 = vec![[0.0_f32; 3]; vc];
+            for tri in base_indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= vc || i1 >= vc || i2 >= vc { continue; }
+                let (p0, p1, p2) = (pos[i0], pos[i1], pos[i2]);
+                let (w0, w1, w2) = (uvs[i0], uvs[i1], uvs[i2]);
+                let (x1, y1, z1) = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
+                let (x2, y2, z2) = (p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]);
+                let (s1, t1) = (w1[0] - w0[0], w1[1] - w0[1]);
+                let (s2, t2) = (w2[0] - w0[0], w2[1] - w0[1]);
+                let denom = s1 * t2 - s2 * t1;
+                if denom.abs() < 1e-8 { continue; }
+                let inv = 1.0 / denom;
+                let sdir = [(t2 * x1 - t1 * x2) * inv, (t2 * y1 - t1 * y2) * inv, (t2 * z1 - t1 * z2) * inv];
+                let tdir = [(s1 * x2 - s2 * x1) * inv, (s1 * y2 - s2 * y1) * inv, (s1 * z2 - s2 * z1) * inv];
+                for &idx in &[i0, i1, i2] {
+                    tan1[idx][0] += sdir[0]; tan1[idx][1] += sdir[1]; tan1[idx][2] += sdir[2];
+                    tan2[idx][0] += tdir[0]; tan2[idx][1] += tdir[1]; tan2[idx][2] += tdir[2];
+                }
+            }
+            tans.resize(vc, [1.0, 0.0, 0.0, 1.0]);
+            for i in 0..vc {
+                let n = nrm.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                let t = tan1[i];
+                let dot = n[0] * t[0] + n[1] * t[1] + n[2] * t[2];
+                let ox = t[0] - n[0] * dot;
+                let oy = t[1] - n[1] * dot;
+                let oz = t[2] - n[2] * dot;
+                let len = (ox * ox + oy * oy + oz * oz).sqrt();
+                if len > 1e-6 {
+                    let (tx, ty, tz) = (ox / len, oy / len, oz / len);
+                    let cx = n[1] * t[2] - n[2] * t[1];
+                    let cy = n[2] * t[0] - n[0] * t[2];
+                    let cz = n[0] * t[1] - n[1] * t[0];
+                    let w = if cx * tan2[i][0] + cy * tan2[i][1] + cz * tan2[i][2] < 0.0 { -1.0 } else { 1.0 };
+                    tans[i] = [tx, ty, tz, w];
+                } else {
+                    tans[i] = [1.0, 0.0, 0.0, 1.0];
+                }
+            }
+        }
+        let mut min = pos[0];
+        let mut max = pos[0];
+        let mut verts = Vec::with_capacity(vc * 12);
+        for i in 0..vc {
+            let p = pos[i];
+            for k in 0..3 { if p[k] < min[k] { min[k] = p[k]; } if p[k] > max[k] { max[k] = p[k]; } }
+            let n = nrm.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let t = tans.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+            let uv = uvs[i];
+            verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], t[0], t[1], t[2], t[3], uv[0], uv[1]]);
+        }
+        let lod0_count = base_indices.len();
+        let mut lod_offsets = [0usize; 5];
+        let mut lod_counts = [lod0_count; 5];
+        let mut indices = base_indices;
+        if lod0_count > 3000 {
+            let tri_count = lod0_count / 3;
+            let denoms = [lod1_d.max(1) as usize, lod2_d.max(1) as usize, lod3_d.max(1) as usize];
+            for (slot, &denom) in denoms.iter().enumerate() {
+                if denom > 1 {
+                    let off = indices.len();
+                    indices.reserve((tri_count / denom + 1) * 3);
+                    let mut ti = 0usize;
+                    while ti < tri_count {
+                        let b = ti * 3;
+                        indices.push(indices[b]);
+                        indices.push(indices[b + 1]);
+                        indices.push(indices[b + 2]);
+                        ti += denom;
+                    }
+                    lod_offsets[slot + 1] = off;
+                    lod_counts[slot + 1] = indices.len() - off;
+                }
+            }
+            lod_offsets[4] = lod_offsets[3];
+            lod_counts[4] = lod_counts[3];
+        }
+        Some(PackedGltfPrim { verts, indices, lod0_count, lod_offsets, lod_counts, min, max })
     }
     pub fn gltf_prim_positions(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_positions()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect())).unwrap_or_default() }
     pub fn gltf_prim_normals(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_normals()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect())).unwrap_or_default() }

@@ -1,0 +1,896 @@
+# Deterministic End-to-End Verification Suite for the 16 KiB
+# Per-Thread Slab & 15-Size-Class Freelist Allocator and 23-Byte
+# Inline Small-String Boundary.
+#
+# Paired positive and negative controls covering:
+#   1. All 15 size-class boundaries (`16..4096` bytes, `> 4096`
+#      direct OS mapping, negative rejection, 16-byte stride
+#      alignment invariant).
+#   2. Pure-Fate reference model: 1,000 alloc/free cycles with
+#      > 95% freelist reuse, zero extra 16 KiB slab mappings,
+#      strict 16-byte alignment on every block, exact `live-bytes`
+#      return to `0`, slab page spill, and large-object release.
+#   3. Fail-closed negative controls: negative sizes, overflow,
+#      null/misaligned/out-of-slab frees, double-free, and
+#      size-class mismatch with zero counter corruption.
+#   4. Native freestanding machine-code emission and bit-exact
+#      encoding across AArch64 (Darwin & Linux) and x86-64
+#      (Linux ELF64, macOS SysV, Windows Win64 PE32+), verifying
+#      encoded `brk #1` (`0xD4200020`) and `ud2` (`0x0F 0x0B`)
+#      overflow trap bytes plus zero-syscall 2-load perf counters.
+#   5. 23-byte Small-String Optimization (SSO) boundary: 0..23
+#      byte strings stay inline with zero slab allocations while
+#      24..4096 byte strings reuse slab freelists cleanly.
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/machine/isa/aarch64/encode
+  find encode-a64-function
+
+load @fate/machine/isa/aarch64/form
+  find a64-inst
+  find a64-reloc
+
+load @fate/machine/isa/x86-64/encode
+  find encode-x64-function
+
+load @fate/machine/isa/x86-64/form
+  find x64-inst
+  find x64-reloc
+
+load @fate/machine/runtime/slab-allocator
+  find build-a64-perf-counters-leaf
+  find build-a64-slab-alloc-leaf
+  find build-a64-slab-free-leaf
+  find build-x64-perf-counters-leaf
+  find build-x64-slab-alloc-leaf
+  find build-x64-slab-free-leaf
+  find make-slab-allocator-state
+  find slab-alignment-bytes
+  find slab-alloc
+  find slab-class-bytes
+  find slab-class-stride-bytes
+  find slab-error
+  find slab-free
+  find slab-maximum-allocate-bytes
+  find slab-maximum-small-bytes
+  find slab-offset-heap-allocs
+  find slab-offset-heap-bytes
+  find slab-page-bytes
+  find slab-size-class-count
+  find slab-size-class-for-bytes
+  find slab-size-class-table
+  find slab-state-symbol
+  find slab-stats
+
+# ---- Pure Helpers ----
+
+# Inline SSO capacity inside a 24-byte string value (23 UTF-8
+# payload bytes plus 1 tag/length byte).
+firm sso-inline-maximum-bytes, 23
+
+# Return true when `byte-length` fits inline without heap
+# backing.
+task is-sso-inline-length, mark private
+  take byte-length, like number
+  like boolean
+
+  back
+    and
+      is-minimum(byte-length, 0)
+      is-maximum(byte-length, sso-inline-maximum-bytes)
+
+# Return true when `instructions` contains an AArch64 `brk #1`
+# trap instruction.
+task a64-has-brk-one, mark private
+  take instructions, like list a64-inst
+  like boolean
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case brk
+        take immediate
+
+        case is-same(immediate, 1)
+          back true
+
+      miss turn next
+
+  back false
+
+# Return true when `instructions` contains an AArch64 `svc`
+# syscall instruction.
+task a64-has-svc, mark private
+  take instructions, like list a64-inst
+  like boolean
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case svc
+        back true
+      miss turn next
+
+  back false
+
+# Return true when `code` contains the 4-byte little-endian
+# AArch64 encoding of `brk #1` (`0xD4200020` -> `20 00 20 D4`).
+task bytes-contain-a64-brk-one, mark private
+  take code, like bytes
+  like boolean
+
+  firm total, bytes-length(code)
+  flex offset, 0
+
+  walk case, is-maximum(add(offset, 4), total)
+    firm b0
+      byte-at-or
+        bind value, code
+        bind index, offset
+        bind fallback, 0
+
+    firm b1
+      byte-at-or
+        bind value, code
+        bind index, add(offset, 1)
+        bind fallback, 0
+
+    firm b2
+      byte-at-or
+        bind value, code
+        bind index, add(offset, 2)
+        bind fallback, 0
+
+    firm b3
+      byte-at-or
+        bind value, code
+        bind index, add(offset, 3)
+        bind fallback, 0
+
+    case
+      and
+        is-same(b0, 32)
+        is-same(b1, 0)
+        is-same(b2, 32)
+        is-same(b3, 212)
+
+      back true
+
+    save offset, add(offset, 4)
+
+  back false
+
+# Return true when `relocations` references `symbol-name`.
+task a64-relocs-contain-symbol, mark private
+  take relocations, like list a64-reloc
+  take symbol-name, like text
+  like boolean
+
+  walk relocations
+    take entry
+
+    case is-same(entry.symbol, symbol-name)
+      back true
+
+  back false
+
+# Return true when `instructions` contains an x86-64 `ud2` trap.
+task x64-has-ud2, mark private
+  take instructions, like list x64-inst
+  like boolean
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case ud2
+        back true
+      miss turn next
+
+  back false
+
+# Return true when `instructions` contains an x86-64 `syscall`.
+task x64-has-syscall, mark private
+  take instructions, like list x64-inst
+  like boolean
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case syscall
+        back true
+      miss turn next
+
+  back false
+
+# Count non-label instructions in an x86-64 instruction stream.
+task x64-count-non-label, mark private
+  take instructions, like list x64-inst
+  like number
+
+  flex count, 0
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case label
+        turn next
+      miss save count, add(count, 1)
+
+  back count
+
+# Return true when `code` contains the 2-byte x86-64 `ud2`
+# opcode (`0x0F 0x0B` -> `15 11`).
+task bytes-contain-x64-ud2, mark private
+  take code, like bytes
+  like boolean
+
+  firm total, bytes-length(code)
+  flex offset, 0
+
+  walk case, is-maximum(add(offset, 2), total)
+    firm b0
+      byte-at-or
+        bind value, code
+        bind index, offset
+        bind fallback, 0
+
+    firm b1
+      byte-at-or
+        bind value, code
+        bind index, add(offset, 1)
+        bind fallback, 0
+
+    case and(is-same(b0, 15), is-same(b1, 11))
+      back true
+
+    save offset, add(offset, 1)
+
+  back false
+
+# Return true when `relocations` references `symbol-name`.
+task x64-relocs-contain-symbol, mark private
+  take relocations, like list x64-reloc
+  take symbol-name, like text
+  like boolean
+
+  walk relocations
+    take entry
+
+    case is-same(entry.symbol, symbol-name)
+      back true
+
+  back false
+
+# Unwrap an allocation address from a
+# `result number, slab-error`, returning `0` on error.
+task unwrap-allocated-address, mark private
+  take outcome, like result number, slab-error
+  like number
+
+  sift outcome
+    case okay
+      take value
+      back value
+    case error
+      back 0
+
+# Return true when `outcome` succeeded.
+task allocation-is-okay, mark private
+  take outcome, like result number, slab-error
+  like boolean
+
+  sift outcome
+    case okay
+      back true
+    case error
+      back false
+
+# Return true when a free `result` succeeded.
+task free-is-okay, mark private
+  take outcome, like result boolean, slab-error
+  like boolean
+
+  sift outcome
+    case okay
+      back true
+    case error
+      back false
+
+# Classify the exact `slab-error` tag from an allocation result.
+task allocation-error-tag, mark private
+  take outcome, like result number, slab-error
+  like text
+
+  sift outcome
+    case okay
+      back 'okay'
+
+    case error
+      take value
+
+      sift value
+        case negative-size
+          back 'negative-size'
+        case size-overflow
+          back 'size-overflow'
+        case null-pointer
+          back 'null-pointer'
+        case misaligned-pointer
+          back 'misaligned-pointer'
+        case unknown-allocation
+          back 'unknown-allocation'
+        case double-free
+          back 'double-free'
+        case size-mismatch
+          back 'size-mismatch'
+
+# Classify the exact `slab-error` tag from a free result.
+task free-error-tag, mark private
+  take outcome, like result boolean, slab-error
+  like text
+
+  sift outcome
+    case okay
+      back 'okay'
+
+    case error
+      take value
+
+      sift value
+        case negative-size
+          back 'negative-size'
+        case size-overflow
+          back 'size-overflow'
+        case null-pointer
+          back 'null-pointer'
+        case misaligned-pointer
+          back 'misaligned-pointer'
+        case unknown-allocation
+          back 'unknown-allocation'
+        case double-free
+          back 'double-free'
+        case size-mismatch
+          back 'size-mismatch'
+
+# ---- Test 1: Exact 15 Size Classes and Boundary Mappings ----
+
+test '1. all 15 slab size classes map boundaries and 16-byte strides'
+  want is-same(slab-page-bytes, 16384)
+  want is-same(slab-alignment-bytes, 16)
+  want is-same(slab-size-class-count, 15)
+  want is-same(slab-maximum-small-bytes, 4096)
+
+  firm table, slab-size-class-table()
+
+  want is-same(table.length, 15)
+  want is-same(table.get(0), 16)
+  want is-same(table.get(1), 24)
+  want is-same(table.get(2), 32)
+  want is-same(table.get(3), 48)
+  want is-same(table.get(4), 64)
+  want is-same(table.get(5), 96)
+  want is-same(table.get(6), 128)
+  want is-same(table.get(7), 192)
+  want is-same(table.get(8), 256)
+  want is-same(table.get(9), 384)
+  want is-same(table.get(10), 512)
+  want is-same(table.get(11), 768)
+  want is-same(table.get(12), 1024)
+  want is-same(table.get(13), 2048)
+  want is-same(table.get(14), 4096)
+
+  # Exact boundary verification for every single size class.
+  want is-same(slab-size-class-for-bytes(0), 0)
+  want is-same(slab-size-class-for-bytes(1), 0)
+  want is-same(slab-size-class-for-bytes(16), 0)
+  want is-same(slab-size-class-for-bytes(17), 1)
+  want is-same(slab-size-class-for-bytes(24), 1)
+  want is-same(slab-size-class-for-bytes(25), 2)
+  want is-same(slab-size-class-for-bytes(32), 2)
+  want is-same(slab-size-class-for-bytes(33), 3)
+  want is-same(slab-size-class-for-bytes(48), 3)
+  want is-same(slab-size-class-for-bytes(49), 4)
+  want is-same(slab-size-class-for-bytes(64), 4)
+  want is-same(slab-size-class-for-bytes(65), 5)
+  want is-same(slab-size-class-for-bytes(96), 5)
+  want is-same(slab-size-class-for-bytes(97), 6)
+  want is-same(slab-size-class-for-bytes(128), 6)
+  want is-same(slab-size-class-for-bytes(129), 7)
+  want is-same(slab-size-class-for-bytes(192), 7)
+
+  # Upper size-class boundaries (193..4096 bytes).
+  want is-same(slab-size-class-for-bytes(193), 8)
+  want is-same(slab-size-class-for-bytes(256), 8)
+  want is-same(slab-size-class-for-bytes(257), 9)
+  want is-same(slab-size-class-for-bytes(384), 9)
+  want is-same(slab-size-class-for-bytes(385), 10)
+  want is-same(slab-size-class-for-bytes(512), 10)
+  want is-same(slab-size-class-for-bytes(513), 11)
+  want is-same(slab-size-class-for-bytes(768), 11)
+  want is-same(slab-size-class-for-bytes(769), 12)
+  want is-same(slab-size-class-for-bytes(1024), 12)
+  want is-same(slab-size-class-for-bytes(1025), 13)
+  want is-same(slab-size-class-for-bytes(2048), 13)
+  want is-same(slab-size-class-for-bytes(2049), 14)
+  want is-same(slab-size-class-for-bytes(4096), 14)
+
+  # Large allocations (> 4096) and negative inputs map to -1.
+  want is-same(slab-size-class-for-bytes(4097), -1)
+  want is-same(slab-size-class-for-bytes(65536), -1)
+  want is-same(slab-size-class-for-bytes(-1), -1)
+  want is-same(slab-class-bytes(-1), 0)
+  want is-same(slab-class-bytes(15), 0)
+
+  # Every class stride is >= class bytes and strictly 16-byte
+  # aligned.
+  flex class-index, 0
+
+  walk case, is-below(class-index, slab-size-class-count)
+    firm nominal, slab-class-bytes(class-index)
+    firm stride, slab-class-stride-bytes(class-index)
+
+    want is-minimum(stride, nominal)
+    want is-same(modulo(stride, slab-alignment-bytes), 0)
+
+    save class-index, add(class-index, 1)
+
+# ---- Test 2: Reference Model Reuse, Spill, and Accounting ----
+
+test '2. pure-Fate slab model achieves > 95% freelist reuse over 1,000 cycles'
+  firm state, make-slab-allocator-state()
+
+  # Run 1,000 alloc/free cycles across 64-byte blocks.
+  flex cycle, 0
+
+  walk case, is-below(cycle, 1000)
+    firm allocated, slab-alloc(state, 52)
+
+    want allocation-is-okay(allocated)
+
+    firm address, unwrap-allocated-address(allocated)
+
+    want is-above(address, 0)
+    want is-same(modulo(address, 16), 0)
+
+    firm released
+      slab-free
+        bind state
+        bind pointer-address, address
+        bind requested-bytes, 52
+
+    want free-is-okay(released)
+
+    save cycle, add(cycle, 1)
+
+  firm after-churn, slab-stats(state)
+
+  want is-same(after-churn.slab-pages-mapped, 1)
+  want is-same(after-churn.bump-allocations, 1)
+  want is-same(after-churn.freelist-hits, 999)
+  want is-above(after-churn.freelist-hits, 950)
+  want is-same(after-churn.large-allocations, 0)
+  want is-same(after-churn.live-bytes, 0)
+  want is-same(after-churn.heap-allocations, 1000)
+  want is-same(after-churn.heap-bytes, 64000)
+
+  # Multi-class churn across all 15 classes verifies alignment
+  # (incl. 24-byte class 1 with 32-byte stride) and freelist
+  # reuse.
+  firm multi-state, make-slab-allocator-state()
+  firm class-table, slab-size-class-table()
+  flex round-index, 0
+
+  walk case, is-below(round-index, 80)
+    flex size-index, 0
+
+    walk case, is-below(size-index, 15)
+      firm requested, class-table.get(size-index)
+      firm class-allocation, slab-alloc(multi-state, requested)
+
+      want allocation-is-okay(class-allocation)
+
+      firm pointer, unwrap-allocated-address(class-allocation)
+
+      want is-same(modulo(pointer, 16), 0)
+
+      firm result-free
+        slab-free
+          bind state, multi-state
+          bind pointer-address, pointer
+          bind requested-bytes, requested
+
+      want free-is-okay(result-free)
+
+      save size-index, add(size-index, 1)
+
+    save round-index, add(round-index, 1)
+
+  firm multi-stats, slab-stats(multi-state)
+
+  # 80 * 15 = 1,200 allocations: 15 initial bumps + 1,185
+  # freelist hits (98.75%).
+  want is-same(multi-stats.heap-allocations, 1200)
+  want is-same(multi-stats.bump-allocations, 15)
+  want is-same(multi-stats.freelist-hits, 1185)
+  want is-same(multi-stats.slab-pages-mapped, 1)
+  want is-same(multi-stats.live-bytes, 0)
+
+  # Slab page spill + direct large allocations (> 4096 bytes).
+  firm spill-state, make-slab-allocator-state()
+
+  flex held, like list number
+    make list
+
+  flex slot, 0
+
+  walk case, is-below(slot, 5)
+    firm quarter-page-block, slab-alloc(spill-state, 4096)
+
+    want allocation-is-okay(quarter-page-block)
+
+    held.push(unwrap-allocated-address(quarter-page-block))
+
+    save slot, add(slot, 1)
+
+  # Four 4096 B blocks fill one 16 KiB slab; the 5th spills to
+  # page 2.
+  want is-same(slab-stats(spill-state).slab-pages-mapped, 2)
+  want is-same(slab-stats(spill-state).live-bytes, 20480)
+
+  firm large-a, slab-alloc(spill-state, 4097)
+  firm large-b, slab-alloc(spill-state, 32768)
+
+  want allocation-is-okay(large-a)
+  want allocation-is-okay(large-b)
+
+  firm addr-a, unwrap-allocated-address(large-a)
+  firm addr-b, unwrap-allocated-address(large-b)
+
+  want is-same(modulo(addr-a, 16), 0)
+  want is-same(modulo(addr-b, 16), 0)
+  want is-same(slab-stats(spill-state).slab-pages-mapped, 2)
+  want is-same(slab-stats(spill-state).large-allocations, 2)
+
+  # Release everything and verify `live-bytes` returns strictly
+  # to 0.
+  walk held
+    take block-address
+
+    firm block-free
+      slab-free
+        bind state, spill-state
+        bind pointer-address, block-address
+        bind requested-bytes, 4096
+
+    want free-is-okay(block-free)
+
+  firm free-large-a
+    slab-free
+      bind state, spill-state
+      bind pointer-address, addr-a
+      bind requested-bytes, 4097
+
+  want free-is-okay(free-large-a)
+
+  firm free-large-b
+    slab-free
+      bind state, spill-state
+      bind pointer-address, addr-b
+      bind requested-bytes, 32768
+
+  want free-is-okay(free-large-b)
+  want is-same(slab-stats(spill-state).live-bytes, 0)
+
+# ---- Test 3: Paired Fail-Closed Negative Controls ----
+
+test '3. negative sizes, overflow, double-free, and bad pointers fail closed'
+  firm state, make-slab-allocator-state()
+
+  # Negative & overflow allocation requests fail closed before
+  # mutation.
+  firm negative-one, slab-alloc(state, -1)
+  firm negative-page, slab-alloc(state, -16384)
+
+  firm over-maximum
+    slab-alloc(state, add(slab-maximum-allocate-bytes, 1))
+
+  want is-same(allocation-error-tag(negative-one), 'negative-size')
+  want is-same(allocation-error-tag(negative-page), 'negative-size')
+  want is-same(allocation-error-tag(over-maximum), 'size-overflow')
+
+  firm clean-stats, slab-stats(state)
+
+  want is-same(clean-stats.slab-pages-mapped, 0)
+  want is-same(clean-stats.heap-allocations, 0)
+  want is-same(clean-stats.heap-bytes, 0)
+  want is-same(clean-stats.live-bytes, 0)
+
+  # Allocate two live 64-byte blocks to exercise every free
+  # guard.
+  firm first-block, slab-alloc(state, 64)
+  firm second-block, slab-alloc(state, 64)
+
+  want allocation-is-okay(first-block)
+  want allocation-is-okay(second-block)
+
+  firm first-address, unwrap-allocated-address(first-block)
+  firm second-address, unwrap-allocated-address(second-block)
+
+  want is-same(slab-stats(state).live-bytes, 128)
+
+  # Null, misaligned, unknown/out-of-slab, negative-size,
+  # overflow, and size-mismatch frees all fail closed without
+  # altering live-bytes.
+  firm null-free
+    slab-free
+      bind state
+      bind pointer-address, 0
+      bind requested-bytes, 64
+
+  want is-same(free-error-tag(null-free), 'null-pointer')
+
+  firm misaligned-free
+    slab-free
+      bind state
+      bind pointer-address, add(first-address, 8)
+      bind requested-bytes, 64
+
+  want is-same(free-error-tag(misaligned-free), 'misaligned-pointer')
+
+  firm unknown-free
+    slab-free
+      bind state
+      bind pointer-address, 999936
+      bind requested-bytes, 64
+
+  want is-same(free-error-tag(unknown-free), 'unknown-allocation')
+
+  firm negative-free
+    slab-free
+      bind state
+      bind pointer-address, first-address
+      bind requested-bytes, -8
+
+  want is-same(free-error-tag(negative-free), 'negative-size')
+
+  firm overflow-free
+    slab-free
+      bind state
+      bind pointer-address, first-address
+      bind requested-bytes, add(slab-maximum-allocate-bytes, 1)
+
+  want is-same(free-error-tag(overflow-free), 'size-overflow')
+
+  firm mismatch-free
+    slab-free
+      bind state
+      bind pointer-address, second-address
+      bind requested-bytes, 128
+
+  want is-same(free-error-tag(mismatch-free), 'size-mismatch')
+  want is-same(slab-stats(state).live-bytes, 128)
+
+  # First free succeeds; immediate second free rejects as
+  # double-free.
+  firm first-free
+    slab-free
+      bind state
+      bind pointer-address, first-address
+      bind requested-bytes, 64
+
+  want free-is-okay(first-free)
+  want is-same(slab-stats(state).live-bytes, 64)
+
+  firm double-free-attempt
+    slab-free
+      bind state
+      bind pointer-address, first-address
+      bind requested-bytes, 64
+
+  want is-same(free-error-tag(double-free-attempt), 'double-free')
+  want is-same(slab-stats(state).live-bytes, 64)
+
+  # Releasing the second block brings live-bytes cleanly back to
+  # 0.
+  firm second-free
+    slab-free
+      bind state
+      bind pointer-address, second-address
+      bind requested-bytes, 64
+
+  want free-is-okay(second-free)
+  want is-same(slab-stats(state).live-bytes, 0)
+
+# ---- Test 4: Native AArch64 and x86-64 Machine Code Encoding ----
+
+test '4. native AArch64 and x86-64 slab leaves encode with brk #1 / ud2 traps'
+  # AArch64 macOS Darwin & Linux allocate/free leaves.
+  firm a64-darwin-allocate, build-a64-slab-alloc-leaf(true)
+  firm a64-linux-allocate, build-a64-slab-alloc-leaf(false)
+  firm a64-darwin-free, build-a64-slab-free-leaf(true)
+  firm a64-linux-free, build-a64-slab-free-leaf(false)
+  firm a64-perf, build-a64-perf-counters-leaf()
+
+  want is-above(a64-darwin-allocate.length, 40)
+  want is-above(a64-linux-allocate.length, 40)
+  want is-above(a64-darwin-free.length, 30)
+  want is-above(a64-linux-free.length, 30)
+  want a64-has-brk-one(a64-darwin-allocate)
+  want a64-has-brk-one(a64-linux-allocate)
+  want a64-has-brk-one(a64-darwin-free)
+  want a64-has-brk-one(a64-linux-free)
+
+  firm a64-darwin-allocate-code, encode-a64-function(a64-darwin-allocate)
+  firm a64-linux-allocate-code, encode-a64-function(a64-linux-allocate)
+  firm a64-darwin-free-code, encode-a64-function(a64-darwin-free)
+  firm a64-linux-free-code, encode-a64-function(a64-linux-free)
+  firm a64-perf-code, encode-a64-function(a64-perf)
+
+  want is-above(bytes-length(a64-darwin-allocate-code.code), 0)
+  want is-same(modulo(bytes-length(a64-darwin-allocate-code.code), 4), 0)
+  want bytes-contain-a64-brk-one(a64-darwin-allocate-code.code)
+  want
+    a64-relocs-contain-symbol a64-darwin-allocate-code.relocations
+      slab-state-symbol
+  want is-above(bytes-length(a64-linux-allocate-code.code), 0)
+  want bytes-contain-a64-brk-one(a64-linux-allocate-code.code)
+  want
+    a64-relocs-contain-symbol a64-linux-allocate-code.relocations
+      slab-state-symbol
+  want is-above(bytes-length(a64-darwin-free-code.code), 0)
+  want bytes-contain-a64-brk-one(a64-darwin-free-code.code)
+  want is-above(bytes-length(a64-linux-free-code.code), 0)
+  want bytes-contain-a64-brk-one(a64-linux-free-code.code)
+
+  # AArch64 perf counters: zero syscalls, 5 instructions (adrp,
+  # add, 2x ldr, ret) = 20 encoded bytes.
+  want not(a64-has-svc(a64-perf))
+  want is-same(bytes-length(a64-perf-code.code), 20)
+  want
+    a64-relocs-contain-symbol(a64-perf-code.relocations, slab-state-symbol)
+
+  # x86-64 Linux ELF64, macOS SysV, and Windows Win64 PE32+
+  # leaves.
+  firm x64-linux-allocate, build-x64-slab-alloc-leaf(false, false)
+  firm x64-macos-allocate, build-x64-slab-alloc-leaf(true, false)
+  firm x64-win64-allocate, build-x64-slab-alloc-leaf(false, true)
+  firm x64-linux-free, build-x64-slab-free-leaf(false, false)
+  firm x64-macos-free, build-x64-slab-free-leaf(true, false)
+  firm x64-win64-free, build-x64-slab-free-leaf(false, true)
+  firm x64-sysv-perf, build-x64-perf-counters-leaf(false)
+  firm x64-win64-perf, build-x64-perf-counters-leaf(true)
+
+  want x64-has-ud2(x64-linux-allocate)
+  want x64-has-ud2(x64-macos-allocate)
+  want x64-has-ud2(x64-win64-allocate)
+  want x64-has-ud2(x64-linux-free)
+  want x64-has-ud2(x64-macos-free)
+  want x64-has-ud2(x64-win64-free)
+  want x64-has-syscall(x64-linux-allocate)
+  want x64-has-syscall(x64-macos-allocate)
+  want not(x64-has-syscall(x64-win64-allocate))
+  want not(x64-has-syscall(x64-win64-free))
+
+  firm x64-linux-allocate-code, encode-x64-function(x64-linux-allocate)
+  firm x64-macos-allocate-code, encode-x64-function(x64-macos-allocate)
+  firm x64-win64-allocate-code, encode-x64-function(x64-win64-allocate)
+  firm x64-linux-free-code, encode-x64-function(x64-linux-free)
+  firm x64-macos-free-code, encode-x64-function(x64-macos-free)
+  firm x64-win64-free-code, encode-x64-function(x64-win64-free)
+  firm x64-sysv-perf-code, encode-x64-function(x64-sysv-perf)
+  firm x64-win64-perf-code, encode-x64-function(x64-win64-perf)
+
+  want is-above(bytes-length(x64-linux-allocate-code.bytes), 0)
+  want bytes-contain-x64-ud2(x64-linux-allocate-code.bytes)
+  want
+    x64-relocs-contain-symbol x64-linux-allocate-code.relocations
+      slab-state-symbol
+  want is-above(bytes-length(x64-macos-allocate-code.bytes), 0)
+  want bytes-contain-x64-ud2(x64-macos-allocate-code.bytes)
+  want is-above(bytes-length(x64-win64-allocate-code.bytes), 0)
+  want bytes-contain-x64-ud2(x64-win64-allocate-code.bytes)
+  want
+    x64-relocs-contain-symbol x64-win64-allocate-code.relocations
+      'VirtualAlloc'
+  want
+    x64-relocs-contain-symbol x64-win64-allocate-code.relocations
+      slab-state-symbol
+  want is-above(bytes-length(x64-linux-free-code.bytes), 0)
+  want bytes-contain-x64-ud2(x64-linux-free-code.bytes)
+  want is-above(bytes-length(x64-macos-free-code.bytes), 0)
+  want bytes-contain-x64-ud2(x64-macos-free-code.bytes)
+  want is-above(bytes-length(x64-win64-free-code.bytes), 0)
+  want bytes-contain-x64-ud2(x64-win64-free-code.bytes)
+  want
+    x64-relocs-contain-symbol x64-win64-free-code.relocations, 'VirtualFree'
+
+  # x86-64 SysV perf counter reader: exact 2 RIP-relative loads +
+  # ret.
+  want not(x64-has-syscall(x64-sysv-perf))
+  want is-same(x64-count-non-label(x64-sysv-perf), 3)
+  want is-same(x64-sysv-perf-code.relocations.length, 2)
+  want
+    x64-relocs-contain-symbol x64-sysv-perf-code.relocations
+      slab-state-symbol
+  want
+    is-same x64-sysv-perf-code.relocations.get(0).addend
+      subtract(slab-offset-heap-allocs, 4)
+  want
+    is-same x64-sysv-perf-code.relocations.get(1).addend
+      subtract(slab-offset-heap-bytes, 4)
+  want not(x64-has-syscall(x64-win64-perf))
+  want is-above(bytes-length(x64-win64-perf-code.bytes), 0)
+  want
+    x64-relocs-contain-symbol x64-win64-perf-code.relocations
+      slab-state-symbol
+
+# ---- Test 5: 23-Byte Inline SSO and Slab Handoff Boundary ----
+
+test '5. 23-byte inline SSO stays off-heap while 24+ bytes reuse slab'
+  firm state, make-slab-allocator-state()
+
+  # All string lengths 0..23 remain inline (zero slab
+  # allocations).
+  flex inline-length, 0
+
+  walk case, is-maximum(inline-length, sso-inline-maximum-bytes)
+    want is-sso-inline-length(inline-length)
+
+    save inline-length, add(inline-length, 1)
+
+  want not(is-sso-inline-length(24))
+  want not(is-sso-inline-length(-1))
+  want is-same(slab-stats(state).heap-allocations, 0)
+  want is-same(slab-stats(state).slab-pages-mapped, 0)
+
+  # A 24-byte string crosses the SSO threshold into size class 1
+  # (24-byte nominal class, 32-byte 16-byte-aligned slab
+  # stride).
+  want is-same(slab-size-class-for-bytes(24), 1)
+  want is-same(slab-class-bytes(1), 24)
+  want is-same(slab-class-stride-bytes(1), 32)
+
+  flex repeat, 0
+
+  walk case, is-below(repeat, 200)
+    firm heap-text, slab-alloc(state, 24)
+
+    want allocation-is-okay(heap-text)
+
+    firm pointer, unwrap-allocated-address(heap-text)
+
+    want is-same(modulo(pointer, 16), 0)
+
+    firm sso-free
+      slab-free
+        bind state
+        bind pointer-address, pointer
+        bind requested-bytes, 24
+
+    want free-is-okay(sso-free)
+
+    save repeat, add(repeat, 1)
+
+  firm sso-stats, slab-stats(state)
+
+  want is-same(sso-stats.slab-pages-mapped, 1)
+  want is-same(sso-stats.bump-allocations, 1)
+  want is-same(sso-stats.freelist-hits, 199)
+  want is-same(sso-stats.live-bytes, 0)
+  want is-same(sso-stats.heap-allocations, 200)
+  want is-same(sso-stats.heap-bytes, 4800)

@@ -1,0 +1,2073 @@
+# Concurrent multi-agent scaling and peak RSS benchmark harness.
+#
+# Spawns N isolated agent worktrees in parallel
+# (`agent-01..agent-N`), running repeated edit -> check -> build
+# -> test cycles under both standalone cold invocations and a
+# shared resident UDS workspace daemon (`fate serve daemon`)
+# backed by `base-store.rack`.
+#
+# Run via:
+#   fate run task/bench/multi-agent-scale.fate -- multi-agent-scale
+#     [--agents 20] [--iterations 3] [--compiler <path>]
+#     [--mode daemon|cold|both] [--maximum-total-rss-megabytes 4096]
+#     [--maximum-p95-milliseconds 500] [--json]
+
+load @fate/base/bytes
+  find byte-at-or, name scale-bench-byte-at-or
+  find from-text, name scale-bench-bytes-from-text
+  find length, name scale-bench-bytes-length
+
+load @fate/base/clock
+  find read-nanoseconds, name scale-bench-read-nanoseconds
+  find sleep, name scale-bench-sleep
+
+load @fate/base/console
+  find error, name scale-bench-error
+  find log, name scale-bench-log
+
+load @fate/base/environment
+  find directory, name scale-bench-current-directory
+  find has-variable, name scale-bench-has-variable
+  find variable, name scale-bench-variable
+
+load @fate/base/file/blocking
+  find exists, name scale-bench-path-exists
+  find write-path, name scale-bench-write-path
+
+load @fate/base/file/create
+  find make-folder, name scale-bench-make-folder
+
+load @fate/base/file/remove
+  find remove-all, name scale-bench-remove-all
+
+load @fate/base/float
+  find round, name scale-bench-float-round
+  find to-decimal, name scale-bench-to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find from-boolean, name scale-bench-json-from-boolean
+  find from-number, name scale-bench-json-from-number
+  find from-text, name scale-bench-json-from-text
+  find make-array, name scale-bench-json-make-array
+  find make-object, name scale-bench-json-make-object
+  find push-item, name scale-bench-json-push-item
+  find set-field, name scale-bench-json-set-field
+
+load @fate/base/json/indent
+  find stringify-indented, name scale-bench-stringify-indented
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-architecture, name scale-bench-architecture
+  find read-platform, name scale-bench-platform
+
+load @fate/base/ordering
+  find ordering
+
+load @fate/base/path
+  find directory, name scale-bench-path-directory
+  find join, name scale-bench-path-join
+  find resolve-path, name scale-bench-resolve-path
+
+load @fate/base/process
+  find child, name scale-bench-child
+  find exit, name scale-bench-exit
+
+load @fate/base/process/child
+  find read-state, name scale-bench-child-state
+  find start, name scale-bench-child-start
+  find stop, name scale-bench-child-stop
+  find wait, name scale-bench-child-wait
+
+load @fate/base/process/current
+  find read, name scale-bench-read-process
+
+load @fate/base/process/run
+  find run, name scale-bench-process-run
+
+load @fate/base/task
+  find gather, name scale-bench-gather
+
+load @fate/base/text
+  find contains, name scale-bench-contains
+  find pad-left, name scale-bench-pad-left
+  find split, name scale-bench-split
+  find to-lower-case, name scale-bench-to-lower-case
+  find trim, name scale-bench-trim
+
+# ---- Constants ----
+
+# Exact bytes per mebibyte (`1024 * 1024`) for RSS budget
+# accounting.
+firm scale-bytes-per-megabyte, 1048576.0
+
+# Exact bytes per kibibyte (`1024`) for Linux `/usr/bin/time -v`
+# RSS.
+firm scale-bytes-per-kilobyte, 1024
+
+# Per-step subprocess wall-clock timeout in milliseconds (120
+# seconds).
+firm scale-step-timeout-milliseconds, 120000
+
+# ---- Structured Benchmark Forms ----
+
+# Percentile latency summary in milliseconds across measured
+# samples.
+form latency-percentiles
+  link p50-ms, like float
+  link p95-ms, like float
+  link maximum-ms, like float
+  link sample-count, like number
+
+# Measured outcome of one check, build, or test subprocess
+# invocation.
+form agent-step-sample
+  link index, like number
+  link iteration, like number
+  link name, like text
+  link exit-code, like number
+  link ok, like boolean
+  link lock-collision, like boolean
+  link elapsed-milliseconds, like float
+  link peak-rss-bytes, like number
+  link detail, like text
+
+# Aggregated outcome across all iterations of one concurrent
+# agent.
+form agent-cycle-result
+  link index, like number
+  link total-runs, like number
+  link failures, like number
+  link lock-collisions, like number
+  link peak-rss-bytes, like number
+  link latencies-milliseconds, like list float
+  link diagnostics, like list text
+
+# Fail-closed budget gate verdict for RAM, latency, failures,
+# and locks.
+form multi-agent-budget-verdict
+  link ok, like boolean
+  link within-ram-budget, like boolean
+  link within-latency-budget, like boolean
+  link zero-failures, like boolean
+  link zero-lock-collisions, like boolean
+  link combined-peak-rss-mb, like float
+  link mean-rss-per-agent-mb, like float
+  link reasons, like list text
+
+# Aggregated metrics for one execution mode (`cold` or
+# `daemon`).
+form multi-agent-mode-report
+  link ok, like boolean
+  link agents, like number
+  link iterations, like number
+  link mode, like text
+  link total-runs, like number
+  link failures, like number
+  link lock-collisions, like number
+  link p50-ms, like float
+  link p95-ms, like float
+  link maximum-ms, like float
+  link combined-peak-rss-mb, like float
+  link mean-rss-per-agent-mb, like float
+  link maximum-total-rss-megabytes, like number
+  link maximum-p95-milliseconds, like number
+  link within-ram-budget, like boolean
+  link within-latency-budget, like boolean
+  link daemon-peak-rss-mb, like float
+  link base-store-present, like boolean
+  link diagnostics, like list text
+
+# Unified top-level benchmark report across executed modes.
+form multi-agent-scale-report
+  link ok, like boolean
+  link agents, like number
+  link iterations, like number
+  link mode, like text
+  link compiler, like text
+  link platform, like text
+  link total-runs, like number
+  link failures, like number
+  link lock-collisions, like number
+  link p50-ms, like float
+  link p95-ms, like float
+  link maximum-ms, like float
+  link combined-peak-rss-mb, like float
+  link mean-rss-per-agent-mb, like float
+  link maximum-total-rss-megabytes, like number
+  link maximum-p95-milliseconds, like number
+  link within-ram-budget, like boolean
+  link within-latency-budget, like boolean
+  link modes, like list multi-agent-mode-report
+  link diagnostics, like list text
+
+# ---- Pure Parsing, Math, Source Generation, and Budget Helpers ----
+
+# Strictly parse a non-negative base-10 ASCII integer within
+# `maximum-digits`, returning `-1` on empty or malformed input.
+task parse-strict-unsigned-integer, mark private
+  take raw-text, like text
+  take maximum-digits, like number
+  like number
+
+  firm trimmed, scale-bench-trim(raw-text)
+  firm octets, scale-bench-bytes-from-text(trimmed)
+  firm size, scale-bench-bytes-length(octets)
+
+  firm invalid-size
+    or
+      is-same(size, 0)
+      is-above(size, maximum-digits)
+
+  case invalid-size
+    back -1
+
+  flex index, 0
+  flex total, 0
+
+  walk case, is-below(index, size)
+    hold is-minimum(index, 0)
+    fall subtract(size, index)
+
+    firm octet
+      scale-bench-byte-at-or
+        bind value, octets
+        bind index
+        bind fallback, -1
+
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+    case not(is-digit)
+      back -1
+
+    save total, add(multiply(total, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  back total
+
+# Parse peak resident set size in bytes from `/usr/bin/time -l`
+# (macOS, reported in bytes) or `/usr/bin/time -v` (Linux,
+# reported in kibibytes). Fails closed to `0` on malformed or
+# absent output.
+task parse-peak-rss-bytes
+  take timing-stderr, like text
+  like number
+
+  case is-absent(timing-stderr)
+    back 0
+
+  firm lines, scale-bench-split(timing-stderr, '\n')
+  flex peak-bytes, 0
+
+  walk lines
+    take raw-line
+
+    firm trimmed, scale-bench-trim(raw-line)
+
+    case is-absent(trimmed)
+      turn next
+
+    firm lowered, scale-bench-to-lower-case(trimmed)
+
+    case not(scale-bench-contains(lowered, 'maximum resident set size'))
+      turn next
+
+    fork
+      case scale-bench-contains(lowered, 'kbytes')
+        firm colon-parts, scale-bench-split(lowered, ':')
+
+        case is-same(colon-parts.length, 2)
+          firm right-token, scale-bench-trim(colon-parts.get(1))
+          firm kibibytes, parse-strict-unsigned-integer(right-token, 12)
+
+          case is-minimum(kibibytes, 0)
+            firm parsed-linux-bytes, multiply(kibibytes, scale-bytes-per-kilobyte)
+
+            case is-above(parsed-linux-bytes, peak-bytes)
+              save peak-bytes, parsed-linux-bytes
+      miss
+        firm label-parts
+          scale-bench-split(lowered, 'maximum resident set size')
+
+        case is-same(label-parts.length, 2)
+          firm trailing-token, scale-bench-trim(label-parts.get(1))
+
+          case is-absent(trailing-token)
+            firm left-token, scale-bench-trim(label-parts.get(0))
+            firm parsed-macos-bytes, parse-strict-unsigned-integer(left-token, 15)
+
+            case is-above(parsed-macos-bytes, peak-bytes)
+              save peak-bytes, parsed-macos-bytes
+
+  back peak-bytes
+
+# Three-way ascending comparator for `float` latency samples.
+task compare-latency-floats, mark private
+  take left, like float
+  take right, like float
+  like ordering
+
+  case is-below(left, right)
+    back make less
+  case is-above(left, right)
+    back make greater
+
+  back make equal
+
+# Exact integer nearest-rank index
+# `ceil((percent * count) / 100) - 1`, clamped safely to
+# `[0, count - 1]`.
+task nearest-rank-index, mark private
+  take count, like number
+  take percent, like number
+  like number
+
+  case is-maximum(count, 1)
+    back 0
+
+  firm numerator, add(multiply(percent, count), 99)
+  firm rank-one-based, divide(numerator, 100)
+  flex zero-based, subtract(rank-one-based, 1)
+
+  case is-below(zero-based, 0)
+    save zero-based, 0
+
+  firm last-index, subtract(count, 1)
+
+  case is-above(zero-based, last-index)
+    save zero-based, last-index
+
+  back zero-based
+
+# Compute exact nearest-rank p50, p95, and maximum latency in
+# milliseconds from an unsorted list of latency samples.
+task compute-latency-percentiles
+  take samples, like list float
+  like latency-percentiles
+
+  firm count, samples.length
+
+  case is-same(count, 0)
+    back
+      make latency-percentiles
+        bind p50-ms, 0.0
+        bind p95-ms, 0.0
+        bind maximum-ms, 0.0
+        bind sample-count, 0
+
+  flex clamped, like list float
+    make list
+
+  walk samples
+    take sample
+
+    fork
+      case is-below(sample, 0.0)
+        clamped.push(0.0)
+      miss
+        clamped.push(sample)
+
+  firm sorted, clamped.sort(compare-latency-floats)
+  firm p50-index, nearest-rank-index(count, 50)
+  firm p95-index, nearest-rank-index(count, 95)
+  firm maximum-index, subtract(count, 1)
+
+  back
+    make latency-percentiles
+      bind p50-ms, sorted.get(p50-index)
+      bind p95-ms, sorted.get(p95-index)
+      bind maximum-ms, sorted.get(maximum-index)
+      bind sample-count, count
+
+# Round a decimal value to two decimal places for clean
+# reporting.
+task round-two-decimals, mark private
+  take value, like float
+  like float
+
+  firm scaled, scale-bench-float-round(multiply(value, 100.0))
+  back divide(scaled, 100.0)
+
+# Evaluate fail-closed RAM, latency, failure, and lock-collision
+# budgets for one concurrent multi-agent benchmark run.
+task evaluate-multi-agent-budget
+  take agents, like number
+  take total-runs, like number
+  take failures, like number
+  take lock-collisions, like number
+  take combined-peak-rss-bytes, like number
+  take p95-ms, like float
+  take maximum-total-rss-megabytes, like number
+  take maximum-p95-milliseconds, like number
+  like multi-agent-budget-verdict
+
+  firm combined-peak-rss-mb
+    round-two-decimals
+      divide(scale-bench-to-decimal(combined-peak-rss-bytes), scale-bytes-per-megabyte)
+
+  flex mean-rss-per-agent-mb, 0.0
+
+  case is-above(agents, 0)
+    save mean-rss-per-agent-mb
+      round-two-decimals
+        divide(combined-peak-rss-mb, scale-bench-to-decimal(agents))
+
+  firm has-runs, and(is-above(agents, 0), is-above(total-runs, 0))
+  firm zero-failures, is-same(failures, 0)
+  firm zero-lock-collisions, is-same(lock-collisions, 0)
+  firm rss-limit-mb, scale-bench-to-decimal(maximum-total-rss-megabytes)
+
+  firm within-ram-budget
+    and
+      is-above(maximum-total-rss-megabytes, 0)
+      is-minimum(combined-peak-rss-bytes, 0)
+      is-maximum(combined-peak-rss-mb, rss-limit-mb)
+
+  firm latency-limit-ms, scale-bench-to-decimal(maximum-p95-milliseconds)
+
+  firm within-latency-budget
+    and
+      is-above(maximum-p95-milliseconds, 0)
+      is-minimum(p95-ms, 0.0)
+      is-maximum(p95-ms, latency-limit-ms)
+
+  flex reasons, like list text
+    make list
+
+  case not(has-runs)
+    reasons.push('no agent benchmark runs completed')
+
+  case not(zero-failures)
+    reasons.push('agent step failures detected: {failures}')
+
+  case not(zero-lock-collisions)
+    reasons.push('cache or lock collisions detected: {lock-collisions}')
+
+  case not(within-ram-budget)
+    firm ram-message
+      'combined RSS {combined-peak-rss-mb} MB > {maximum-total-rss-megabytes} MB'
+
+    reasons.push(ram-message)
+
+  case not(within-latency-budget)
+    firm latency-message
+      'p95 latency {p95-ms} ms > {maximum-p95-milliseconds} ms'
+
+    reasons.push(latency-message)
+
+  firm all-passed
+    and
+      has-runs
+      zero-failures
+      zero-lock-collisions
+      within-ram-budget
+      within-latency-budget
+
+  back
+    make multi-agent-budget-verdict
+      bind ok, all-passed
+      bind within-ram-budget
+      bind within-latency-budget
+      bind zero-failures
+      bind zero-lock-collisions
+      bind combined-peak-rss-mb
+      bind mean-rss-per-agent-mb
+      bind reasons
+
+# Detect lock contention, temp-directory collisions, or
+# WAL/cache corruption signatures from a subprocess exit and
+# stderr/stdout.
+task detect-lock-collision
+  take exit-code, like number
+  take output-text, like text
+  take error-text, like text
+  like boolean
+
+  firm combined, scale-bench-to-lower-case('{output-text}\n{error-text}')
+
+  firm explicit-collision
+    or
+      scale-bench-contains(combined, 'lock collision')
+      scale-bench-contains(combined, 'lock contention')
+      scale-bench-contains(combined, 'cache corruption')
+      scale-bench-contains(combined, 'corrupt wal')
+      scale-bench-contains(combined, 'wal corruption')
+
+  case explicit-collision
+    back true
+  case is-same(exit-code, 0)
+    back false
+
+  back
+    or
+      scale-bench-contains(combined, 'could not acquire lock')
+      scale-bench-contains(combined, 'failed to acquire lock')
+      scale-bench-contains(combined, 'lock busy')
+      scale-bench-contains(combined, 'flock')
+      scale-bench-contains(combined, 'eagain')
+      scale-bench-contains(combined, 'ewouldblock')
+      scale-bench-contains(combined, 'resource temporarily unavailable')
+      scale-bench-contains(combined, 'slot-1')
+      scale-bench-contains(combined, 'local.roll')
+
+# Format a 2-digit zero-padded agent label (`01`, `02`, ...,
+# `20`).
+task format-agent-tag
+  take agent-index, like number
+  like text
+
+  back
+    scale-bench-pad-left
+      bind value, '{agent-index}'
+      bind length, 2
+      bind fill, '0'
+
+# Compute the deterministic expected numeric result for
+# `run-agent-cycle(7)` at `(agent-index, iteration)`.
+task expected-agent-cycle-value
+  take agent-index, like number
+  take iteration, like number
+  like number
+
+  firm weight, add(multiply(agent-index, 3), add(iteration, 1))
+  firm combined, add(multiply(7, weight), 1)
+
+  back add(combined, add(iteration, 2))
+
+# Render the per-agent `deck.fate` package manifest.
+task render-multi-agent-deck-manifest
+  take agent-index, like number
+  like text
+
+  firm agent-tag, format-agent-tag(agent-index)
+
+  firm body
+    text
+      deck @bench/agent-{agent-tag}
+        head 'Isolated concurrent agent benchmark package {agent-tag}'
+        mark '0.1.0'
+
+  back '{body}\n'
+
+# Render the stable helper module `code/helper.fate` imported by
+# `code/base.fate` in each agent worktree.
+task render-multi-agent-shared-module
+  take agent-index, like number
+  like text
+
+  firm agent-tag, format-agent-tag(agent-index)
+
+  firm body
+    text
+      # Shared helper module for concurrent agent {agent-tag}.
+
+      load @fate/base/text
+        find trim, name helper-trim
+
+      task combine-scale-factor
+        take seed, like number
+        take weight, like number
+        like number
+
+        firm tag-label, helper-trim(' agent-{agent-tag} ')
+
+        case is-absent(tag-label)
+          back 0
+
+        back add(multiply(seed, weight), 1)
+
+  back '{body}\n'
+
+# Render a distinct, valid Fate entry module (`code/base.fate`)
+# per `(agent-index, iteration)` importing `@fate/base/*` and
+# `./helper` so every edit iteration genuinely invalidates and
+# exercises caches.
+task render-multi-agent-source
+  take agent-index, like number
+  take iteration, like number
+  like text
+
+  firm agent-tag, format-agent-tag(agent-index)
+  firm weight, add(multiply(agent-index, 3), add(iteration, 1))
+
+  firm body
+    text
+      # Generated module for agent {agent-tag} iteration {iteration}.
+
+      load @fate/base/list
+        find list
+
+      load @fate/base/text
+        find trim, name agent-trim
+
+      load ./helper
+        find combine-scale-factor
+
+      task compute-agent-{agent-tag}-iteration-{iteration}
+        take seed, like number
+        like number
+
+        firm label, agent-trim(' agent-{agent-tag}-iter-{iteration} ')
+
+        flex items, like list, like text
+          make list
+
+        items.push(label)
+        items.push('step-{iteration}')
+
+        firm scaled, combine-scale-factor(seed, {weight})
+
+        back add(scaled, add({iteration}, items.length))
+
+      task run-agent-cycle
+        take seed, like number
+        like number
+
+        back compute-agent-{agent-tag}-iteration-{iteration}(seed)
+
+  back '{body}\n'
+
+# Render the matching unit test (`test/cycle.fate`) verifying
+# the freshly edited module in each agent worktree.
+task render-multi-agent-test-source
+  take agent-index, like number
+  take iteration, like number
+  like text
+
+  firm agent-tag, format-agent-tag(agent-index)
+  firm expected, expected-agent-cycle-value(agent-index, iteration)
+
+  firm body
+    text
+      # Cycle verification test for agent {agent-tag} iteration {iteration}.
+
+      load ../code/base
+        find run-agent-cycle
+
+      test 'agent {agent-tag} iteration {iteration} computes expected cycle output'
+        want is-same(run-agent-cycle(7), {expected})
+
+  back '{body}\n'
+
+# ---- JSON Encoding ----
+
+task bench-put-text, mark private
+  take object, like unknown
+  take key, like text
+  take value, like text
+  like unknown
+
+  firm encoded, scale-bench-json-from-text(value)
+
+  back
+    scale-bench-json-set-field
+      bind value, object
+      bind key
+      bind field, encoded
+
+task bench-put-boolean, mark private
+  take object, like unknown
+  take key, like text
+  take value, like boolean
+  like unknown
+
+  firm encoded, scale-bench-json-from-boolean(value)
+
+  back
+    scale-bench-json-set-field
+      bind value, object
+      bind key
+      bind field, encoded
+
+task bench-put-number, mark private
+  take object, like unknown
+  take key, like text
+  take value, like number
+  like unknown
+
+  firm encoded
+    scale-bench-json-from-number(scale-bench-to-decimal(value))
+
+  back
+    scale-bench-json-set-field
+      bind value, object
+      bind key
+      bind field, encoded
+
+task bench-put-float, mark private
+  take object, like unknown
+  take key, like text
+  take value, like float
+  like unknown
+
+  firm encoded, scale-bench-json-from-number(value)
+
+  back
+    scale-bench-json-set-field
+      bind value, object
+      bind key
+      bind field, encoded
+
+task bench-put-raw, mark private
+  take object, like unknown
+  take key, like text
+  take value, like unknown
+  like unknown
+
+  back
+    scale-bench-json-set-field
+      bind value, object
+      bind key
+      bind field, value
+
+task encode-text-array, mark private
+  take items, like list text
+  like unknown
+
+  flex array, scale-bench-json-make-array()
+
+  walk items
+    take item
+
+    firm encoded, scale-bench-json-from-text(item)
+    save array, scale-bench-json-push-item(array, encoded)
+
+  back array
+
+task encode-mode-report-object, mark private
+  take item, like multi-agent-mode-report
+  like unknown
+
+  flex object, scale-bench-json-make-object()
+
+  save object
+    bench-put-boolean
+      bind object
+      bind key, 'ok'
+      bind value, item.ok
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'agents'
+      bind value, item.agents
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'iterations'
+      bind value, item.iterations
+
+  save object
+    bench-put-text
+      bind object
+      bind key, 'mode'
+      bind value, item.mode
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'total_runs'
+      bind value, item.total-runs
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'failures'
+      bind value, item.failures
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'lock_collisions'
+      bind value, item.lock-collisions
+
+  save object
+    bench-put-float
+      bind object
+      bind key, 'p50_ms'
+      bind value, item.p50-ms
+
+  save object
+    bench-put-float
+      bind object
+      bind key, 'p95_ms'
+      bind value, item.p95-ms
+
+  save object
+    bench-put-float
+      bind object
+      bind key, 'max_ms'
+      bind value, item.maximum-ms
+
+  save object
+    bench-put-float
+      bind object
+      bind key, 'combined_peak_rss_mb'
+      bind value, item.combined-peak-rss-mb
+
+  save object
+    bench-put-float
+      bind object
+      bind key, 'mean_rss_per_agent_mb'
+      bind value, item.mean-rss-per-agent-mb
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'maximum_total_rss_megabytes'
+      bind value, item.maximum-total-rss-megabytes
+
+  save object
+    bench-put-number
+      bind object
+      bind key, 'maximum_p95_milliseconds'
+      bind value, item.maximum-p95-milliseconds
+
+  save object
+    bench-put-boolean
+      bind object
+      bind key, 'within_ram_budget'
+      bind value, item.within-ram-budget
+
+  save object
+    bench-put-boolean
+      bind object
+      bind key, 'within_latency_budget'
+      bind value, item.within-latency-budget
+
+  save object
+    bench-put-float
+      bind object
+      bind key, 'daemon_peak_rss_mb'
+      bind value, item.daemon-peak-rss-mb
+
+  save object
+    bench-put-boolean
+      bind object
+      bind key, 'base_store_present'
+      bind value, item.base-store-present
+
+  save object
+    bench-put-raw
+      bind object
+      bind key, 'diagnostics'
+      bind value, encode-text-array(item.diagnostics)
+
+  back object
+
+# Encode a `multi-agent-scale-report` as indented JSON with
+# exact snake_case metric keys that round-trip cleanly through
+# `@fate/base/json`.
+task encode-multi-agent-report-json
+  take report, like multi-agent-scale-report
+  like text
+
+  flex modes-array, scale-bench-json-make-array()
+
+  walk report.modes
+    take mode-item
+
+    firm encoded-mode, encode-mode-report-object(mode-item)
+    save modes-array, scale-bench-json-push-item(modes-array, encoded-mode)
+
+  flex root-object, scale-bench-json-make-object()
+
+  save root-object
+    bench-put-boolean
+      bind object, root-object
+      bind key, 'ok'
+      bind value, report.ok
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'agents'
+      bind value, report.agents
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'iterations'
+      bind value, report.iterations
+
+  save root-object
+    bench-put-text
+      bind object, root-object
+      bind key, 'mode'
+      bind value, report.mode
+
+  save root-object
+    bench-put-text
+      bind object, root-object
+      bind key, 'compiler'
+      bind value, report.compiler
+
+  save root-object
+    bench-put-text
+      bind object, root-object
+      bind key, 'platform'
+      bind value, report.platform
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'total_runs'
+      bind value, report.total-runs
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'failures'
+      bind value, report.failures
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'lock_collisions'
+      bind value, report.lock-collisions
+
+  save root-object
+    bench-put-float
+      bind object, root-object
+      bind key, 'p50_ms'
+      bind value, report.p50-ms
+
+  save root-object
+    bench-put-float
+      bind object, root-object
+      bind key, 'p95_ms'
+      bind value, report.p95-ms
+
+  save root-object
+    bench-put-float
+      bind object, root-object
+      bind key, 'max_ms'
+      bind value, report.maximum-ms
+
+  save root-object
+    bench-put-float
+      bind object, root-object
+      bind key, 'combined_peak_rss_mb'
+      bind value, report.combined-peak-rss-mb
+
+  save root-object
+    bench-put-float
+      bind object, root-object
+      bind key, 'mean_rss_per_agent_mb'
+      bind value, report.mean-rss-per-agent-mb
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'maximum_total_rss_megabytes'
+      bind value, report.maximum-total-rss-megabytes
+
+  save root-object
+    bench-put-number
+      bind object, root-object
+      bind key, 'maximum_p95_milliseconds'
+      bind value, report.maximum-p95-milliseconds
+
+  save root-object
+    bench-put-boolean
+      bind object, root-object
+      bind key, 'within_ram_budget'
+      bind value, report.within-ram-budget
+
+  save root-object
+    bench-put-boolean
+      bind object, root-object
+      bind key, 'within_latency_budget'
+      bind value, report.within-latency-budget
+
+  save root-object
+    bench-put-raw
+      bind object, root-object
+      bind key, 'modes'
+      bind value, modes-array
+
+  save root-object
+    bench-put-raw
+      bind object, root-object
+      bind key, 'diagnostics'
+      bind value, encode-text-array(report.diagnostics)
+
+  back scale-bench-stringify-indented(root-object, 2)
+
+# ---- Workspace Discovery and Subprocess Timing Harness ----
+
+# Walk upward from the current working directory to locate the
+# nearest Fate workspace holding `deck.fate` and `deck/base`.
+task discover-workspace-root, mark private
+  like text
+
+  case scale-bench-has-variable('FATE_ROOT')
+    firm override-root, scale-bench-trim(scale-bench-variable('FATE_ROOT'))
+
+    case is-present(override-root)
+      back
+        scale-bench-resolve-path(scale-bench-current-directory(), override-root)
+
+  firm start, scale-bench-current-directory()
+
+  flex current, start
+  flex depth, 0
+
+  walk case, is-below(depth, 128)
+    hold is-minimum(depth, 0)
+    fall subtract(128, depth)
+
+    firm has-deck
+      scale-bench-path-exists(scale-bench-path-join(current, 'deck.fate'))
+
+    firm has-base
+      scale-bench-path-exists(scale-bench-path-join(current, 'deck/base'))
+
+    case and(has-deck, has-base)
+      back current
+
+    firm parent, scale-bench-path-directory(current)
+    firm at-top, or(is-same(parent, current), is-absent(parent))
+
+    case at-top
+      back start
+
+    save current, parent
+    save depth, add(depth, 1)
+
+  back start
+
+# Resolve the target `fate` executable path (explicit
+# `--compiler`, local `host/native/fate`, or `fate` on PATH).
+task resolve-compiler-binary, mark private
+  take compiler-override, like text
+  take workspace-root, like text
+  like text
+
+  firm trimmed, scale-bench-trim(compiler-override)
+
+  case is-present(trimmed)
+    back scale-bench-resolve-path(scale-bench-current-directory(), trimmed)
+
+  firm native-fate
+    scale-bench-path-join(workspace-root, 'host/native/fate')
+
+  case scale-bench-path-exists(native-fate)
+    back native-fate
+
+  firm native-term
+    scale-bench-path-join(workspace-root, 'host/native/term')
+
+  case scale-bench-path-exists(native-term)
+    back native-term
+
+  back 'fate'
+
+# Build `/usr/bin/time` wrapper arguments for macOS (`-l`) or
+# Linux (`-v`) around `compiler` and `compiler-arguments`.
+task build-timed-arguments, mark private
+  take host-platform, like text
+  take compiler, like text
+  take compiler-arguments, like list text
+  like list text
+
+  flex wrapped, like list text
+    make list
+
+  fork
+    case is-same(host-platform, 'darwin')
+      wrapped.push('-l')
+      wrapped.push(compiler)
+    case is-same(host-platform, 'linux')
+      wrapped.push('-v')
+      wrapped.push(compiler)
+    miss
+      wrapped.push(compiler)
+
+  walk compiler-arguments
+    take argument
+
+    wrapped.push(argument)
+
+  back wrapped
+
+# Select the outer command (`/usr/bin/time` on macOS/Linux,
+# direct compiler fallback elsewhere).
+task resolve-timed-command, mark private
+  take host-platform, like text
+  take compiler, like text
+  like text
+
+  firm is-posix-time
+    or
+      is-same(host-platform, 'darwin')
+      is-same(host-platform, 'linux')
+
+  case is-posix-time
+    back '/usr/bin/time'
+
+  back compiler
+
+# Execute one timed compiler step (`check`, `build`, or `test`)
+# inside an isolated agent directory.
+task run-timed-agent-step
+  mark private
+  mark async
+  mark unsafe
+  take agent-index, like number
+  take iteration, like number
+  take step-name, like text
+  take agent-directory, like text
+  take compiler, like text
+  take compiler-arguments, like list text
+  take host-platform, like text
+  take environment, like hash text, text
+  like agent-step-sample
+
+  firm outer-command, resolve-timed-command(host-platform, compiler)
+
+  flex outer-arguments, like list text
+    make list
+
+  fork
+    case is-same(outer-command, '/usr/bin/time')
+      save outer-arguments
+        build-timed-arguments
+          bind host-platform
+          bind compiler
+          bind compiler-arguments
+    miss
+      save outer-arguments, compiler-arguments
+
+  firm started-nanoseconds, scale-bench-read-nanoseconds()
+
+  fork
+    mark unsafe
+    firm ran
+      scale-bench-process-run
+        bind command, outer-command
+        bind argument-list, outer-arguments
+        bind directory, agent-directory
+        bind environment
+        bind limit, scale-step-timeout-milliseconds
+
+    firm ended-nanoseconds, scale-bench-read-nanoseconds()
+
+    firm elapsed-nanoseconds
+      subtract(ended-nanoseconds, started-nanoseconds)
+
+    firm elapsed-milliseconds
+      round-two-decimals
+        divide(scale-bench-to-decimal(elapsed-nanoseconds), 1000000.0)
+
+    firm peak-rss-bytes, parse-peak-rss-bytes(ran.error)
+
+    firm collided
+      detect-lock-collision
+        bind exit-code, ran.code
+        bind output-text, ran.output
+        bind error-text, ran.error
+
+    firm step-ok, and(is-same(ran.code, 0), not(collided))
+    flex detail-text, ''
+
+    case not(step-ok)
+      firm trimmed-error, scale-bench-trim(ran.error)
+      firm trimmed-output, scale-bench-trim(ran.output)
+
+      fork
+        case is-present(trimmed-error)
+          save detail-text, trimmed-error
+        miss
+          save detail-text, trimmed-output
+
+    back
+      make agent-step-sample
+        bind index, agent-index
+        bind iteration
+        bind name, step-name
+        bind exit-code, ran.code
+        bind ok, step-ok
+        bind lock-collision, collided
+        bind elapsed-milliseconds
+        bind peak-rss-bytes
+        bind detail, detail-text
+
+  halt take
+    take problem
+
+    firm failed-nanoseconds
+      subtract(scale-bench-read-nanoseconds(), started-nanoseconds)
+
+    firm failed-milliseconds
+      round-two-decimals
+        divide(scale-bench-to-decimal(failed-nanoseconds), 1000000.0)
+
+    back
+      make agent-step-sample
+        bind index, agent-index
+        bind iteration
+        bind name, step-name
+        bind exit-code, -1
+        bind ok, false
+        bind lock-collision, false
+        bind elapsed-milliseconds, failed-milliseconds
+        bind peak-rss-bytes, 0
+        bind detail, problem.note
+
+# Provision one isolated agent worktree (`deck.fate`,
+# `code/helper.fate`, initial `code/base.fate`, and
+# `test/cycle.fate`).
+task initialize-agent-worktree, mark private
+  take agent-index, like number
+  take agent-directory, like text
+  like boolean
+
+  firm code-directory, scale-bench-path-join(agent-directory, 'code')
+  firm test-directory, scale-bench-path-join(agent-directory, 'test')
+
+  fork
+    mark unsafe
+    scale-bench-make-folder(code-directory)
+    scale-bench-make-folder(test-directory)
+
+  halt take
+    take problem
+
+    back false
+
+  firm wrote-deck
+    scale-bench-write-path
+      scale-bench-path-join(agent-directory, 'deck.fate')
+      render-multi-agent-deck-manifest(agent-index)
+
+  firm wrote-helper
+    scale-bench-write-path
+      scale-bench-path-join(code-directory, 'helper.fate')
+      render-multi-agent-shared-module(agent-index)
+
+  firm wrote-base
+    scale-bench-write-path
+      scale-bench-path-join(code-directory, 'base.fate')
+      render-multi-agent-source(agent-index, 0)
+
+  firm wrote-test
+    scale-bench-write-path
+      scale-bench-path-join(test-directory, 'cycle.fate')
+      render-multi-agent-test-source(agent-index, 0)
+
+  back and(wrote-deck, wrote-helper, wrote-base, wrote-test)
+
+# Run `iterations` consecutive edit -> check -> build -> test
+# cycles for one concurrent agent inside its isolated worktree.
+task run-single-agent-cycles
+  mark private
+  mark async
+  take agent-index, like number
+  take agent-directory, like text
+  take iterations, like number
+  take compiler, like text
+  take host-platform, like text
+  take environment, like hash text, text
+  like agent-cycle-result
+
+  firm code-file, scale-bench-path-join(agent-directory, 'code/base.fate')
+
+  firm test-file
+    scale-bench-path-join(agent-directory, 'test/cycle.fate')
+
+  flex total-runs, 0
+  flex failures, 0
+  flex lock-collisions, 0
+  flex peak-rss-bytes, 0
+
+  flex latencies, like list float
+    make list
+
+  flex diagnostics, like list text
+    make list
+
+  firm check-arguments, like list text
+    make list
+      'check'
+      'code/base.fate'
+      '--plain'
+      '--color'
+      'never'
+
+  firm build-arguments, like list text
+    make list
+      'build', '--plain', '--color', 'never'
+
+  firm test-arguments, like list text
+    make list
+      'test', '--no-cache', '--plain', '--color'
+      'never'
+
+  flex iteration, 1
+
+  walk case, is-maximum(iteration, iterations)
+    hold is-minimum(iteration, 1)
+    fall subtract(add(iterations, 1), iteration)
+
+    firm wrote-edit
+      scale-bench-write-path code-file
+        render-multi-agent-source(agent-index, iteration)
+
+    firm wrote-test
+      scale-bench-write-path test-file
+        render-multi-agent-test-source(agent-index, iteration)
+
+    case not(and(wrote-edit, wrote-test))
+      save total-runs, add(total-runs, 1)
+      save failures, add(failures, 1)
+
+      firm write-message
+        'agent {agent-index} iteration {iteration}: source write failed'
+
+      diagnostics.push(write-message)
+
+      save iteration, add(iteration, 1)
+      turn next
+
+    firm check-sample
+      run-timed-agent-step
+        bind agent-index
+        bind iteration
+        bind step-name, 'check'
+        bind agent-directory
+        bind compiler
+        bind compiler-arguments, check-arguments
+        bind host-platform
+        bind environment
+
+    firm build-sample
+      run-timed-agent-step
+        bind agent-index
+        bind iteration
+        bind step-name, 'build'
+        bind agent-directory
+        bind compiler
+        bind compiler-arguments, build-arguments
+        bind host-platform
+        bind environment
+
+    firm test-sample
+      run-timed-agent-step
+        bind agent-index
+        bind iteration
+        bind step-name, 'test'
+        bind agent-directory
+        bind compiler
+        bind compiler-arguments, test-arguments
+        bind host-platform
+        bind environment
+
+    firm step-samples, like list agent-step-sample
+      make list
+        check-sample
+        build-sample
+        test-sample
+
+    walk step-samples
+      take sample
+
+      save total-runs, add(total-runs, 1)
+
+      latencies.push(sample.elapsed-milliseconds)
+
+      case is-above(sample.peak-rss-bytes, peak-rss-bytes)
+        save peak-rss-bytes, sample.peak-rss-bytes
+
+      case sample.lock-collision
+        save lock-collisions, add(lock-collisions, 1)
+
+      case not(sample.ok)
+        save failures, add(failures, 1)
+
+        firm step-prefix
+          'agent {sample.index} iter {sample.iteration} {sample.name}'
+
+        firm step-message
+          '{step-prefix} exit {sample.exit-code}: {sample.detail}'
+
+        diagnostics.push(step-message)
+
+    save iteration, add(iteration, 1)
+
+  back
+    make agent-cycle-result
+      bind index, agent-index
+      bind total-runs
+      bind failures
+      bind lock-collisions
+      bind peak-rss-bytes
+      bind latencies-milliseconds, latencies
+      bind diagnostics
+
+# Build one immutable async closure per concurrent agent worker
+# so every task captures its own worktree path cleanly across
+# backends.
+task make-agent-worker-task, mark private
+  take agent-index, like number
+  take agent-directory, like text
+  take iterations, like number
+  take compiler, like text
+  take host-platform, like text
+  take environment, like hash text, text
+  like task
+    mark async
+    like agent-cycle-result
+
+  back
+    task
+      mark async
+      like agent-cycle-result
+
+      back
+        run-single-agent-cycles
+          bind agent-index
+          bind agent-directory
+          bind iterations
+          bind compiler
+          bind host-platform
+          bind environment
+
+# Build a fresh environment override map for cold or daemon
+# mode.
+task build-mode-environment, mark private
+  take workspace-root, like text
+  take shared-cache-directory, like text
+  take use-daemon, like boolean
+  like hash text, text
+
+  flex overrides, like hash text, text
+    make hash
+
+  firm stdlib-directory
+    scale-bench-path-join(workspace-root, 'deck/base')
+
+  overrides.set('FATE_STDLIB', stdlib-directory)
+  overrides.set('TERM_STDLIB', stdlib-directory)
+  overrides.set('FATE_CACHE_HOME', shared-cache-directory)
+  overrides.set('TERM_CACHE_HOME', shared-cache-directory)
+
+  fork
+    case use-daemon
+      overrides.set('FATE_NO_DAEMON', '0')
+      overrides.set('TERM_NO_DAEMON', '0')
+    miss
+      overrides.set('FATE_NO_DAEMON', '1')
+      overrides.set('TERM_NO_DAEMON', '1')
+
+  back overrides
+
+# Wait briefly for a freshly started shared resident daemon to
+# expose its UDS socket or discovery descriptor.
+task wait-for-daemon-ready
+  mark private
+  mark async
+  take daemon-root, like text
+  take daemon-child, like scale-bench-child
+  like boolean
+
+  firm socket-path
+    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.sock')
+
+  firm descriptor-path
+    scale-bench-path-join(daemon-root, '.base/@fate/code/daemon.json')
+
+  flex attempt, 0
+
+  walk case, is-below(attempt, 60)
+    hold is-minimum(attempt, 0)
+    fall subtract(60, attempt)
+
+    firm ready
+      or
+        scale-bench-path-exists(socket-path)
+        scale-bench-path-exists(descriptor-path)
+
+    case ready
+      back true
+
+    firm state, scale-bench-child-state(daemon-child)
+
+    case state.ended
+      back false
+
+    scale-bench-sleep(50)
+
+    save attempt, add(attempt, 1)
+
+  back false
+
+# Execute one complete concurrent benchmark mode (`cold` or
+# `daemon`) across `agents` isolated worktrees and return its
+# structured report.
+task run-multi-agent-mode, mark async
+  take mode-name, like text
+  take agents, like number
+  take iterations, like number
+  take compiler, like text
+  take workspace-root, like text
+  take bench-root, like text
+  take agent-directories, like list text
+  take host-platform, like text
+  take maximum-total-rss-megabytes, like number
+  take maximum-p95-milliseconds, like number
+  like multi-agent-mode-report
+
+  firm use-daemon, is-same(mode-name, 'daemon')
+
+  firm shared-cache-directory
+    scale-bench-path-join(bench-root, 'cache-{mode-name}')
+
+  flex diagnostics, like list text
+    make list
+
+  fork
+    mark unsafe
+    scale-bench-make-folder(shared-cache-directory)
+
+  halt take
+    take folder-problem
+
+    firm cache-folder-error
+      'cache folder create failed: {folder-problem.note}'
+
+    diagnostics.push(cache-folder-error)
+
+  firm environment
+    build-mode-environment
+      bind workspace-root
+      bind shared-cache-directory
+      bind use-daemon
+
+  firm base-store-rack
+    scale-bench-path-join workspace-root, '.base/@fate/code/base-store.rack'
+
+  firm base-store-beam
+    scale-bench-path-join workspace-root, '.base/@fate/code/base-store.beam'
+
+  firm base-store-present
+    or
+      scale-bench-path-exists(base-store-rack)
+      scale-bench-path-exists(base-store-beam)
+
+  flex daemon-peak-rss-bytes, 0
+  flex daemon-started, false
+
+  flex daemon-handles, like list scale-bench-child
+    make list
+
+  case use-daemon
+    firm daemon-arguments, like list text
+      make list
+        'serve', 'daemon', '--port', '0'
+        '--idle-milliseconds', '120000'
+
+    firm outer-daemon-command
+      resolve-timed-command(host-platform, compiler)
+
+    flex outer-daemon-arguments, like list text
+      make list
+
+    fork
+      case is-same(outer-daemon-command, '/usr/bin/time')
+        save outer-daemon-arguments
+          build-timed-arguments
+            bind host-platform
+            bind compiler
+            bind compiler-arguments, daemon-arguments
+      miss
+        save outer-daemon-arguments, daemon-arguments
+
+    fork
+      mark unsafe
+      firm spawned-daemon
+        scale-bench-child-start
+          bind command, outer-daemon-command
+          bind argument-list, outer-daemon-arguments
+          bind directory, bench-root
+          bind environment
+          bind limit, 0
+          bind group, true
+
+      daemon-handles.push(spawned-daemon)
+
+      save daemon-started, true
+      firm daemon-ready, wait-for-daemon-ready(bench-root, spawned-daemon)
+
+      case not(daemon-ready)
+        firm ready-message
+          'shared daemon did not expose UDS socket within 3000ms'
+
+        diagnostics.push(ready-message)
+
+    halt take
+      take daemon-problem
+
+      firm start-message, 'shared daemon start failed: {daemon-problem.note}'
+
+      diagnostics.push(start-message)
+
+  flex worker-tasks
+    like list
+      like task
+        mark async
+        like agent-cycle-result
+    make list
+
+  flex agent-cursor, 0
+
+  walk case, is-below(agent-cursor, agent-directories.length)
+    hold is-minimum(agent-cursor, 0)
+    fall subtract(agent-directories.length, agent-cursor)
+
+    firm current-agent-index, add(agent-cursor, 1)
+    firm current-agent-directory, agent-directories.get(agent-cursor)
+
+    worker-tasks.push
+      make-agent-worker-task
+        bind agent-index, current-agent-index
+        bind agent-directory, current-agent-directory
+        bind iterations
+        bind compiler
+        bind host-platform
+        bind environment
+
+    save agent-cursor, add(agent-cursor, 1)
+
+  firm agent-results, scale-bench-gather(worker-tasks)
+
+  case and(daemon-started, is-present(daemon-handles))
+    firm active-daemon, daemon-handles.get(0)
+
+    fork
+      mark unsafe
+      scale-bench-child-stop(active-daemon, 'gentle')
+
+      firm daemon-outcome, scale-bench-child-wait(active-daemon)
+      save daemon-peak-rss-bytes, parse-peak-rss-bytes(daemon-outcome.error)
+
+    halt take
+      take stop-problem
+
+      firm stop-message, 'shared daemon stop failed: {stop-problem.note}'
+
+      diagnostics.push(stop-message)
+
+  flex total-runs, 0
+  flex failures, 0
+  flex lock-collisions, 0
+  flex combined-peak-rss-bytes, daemon-peak-rss-bytes
+
+  flex all-latencies, like list float
+    make list
+
+  walk agent-results
+    take result
+
+    save total-runs, add(total-runs, result.total-runs)
+    save failures, add(failures, result.failures)
+    save lock-collisions, add(lock-collisions, result.lock-collisions)
+
+    save combined-peak-rss-bytes
+      add(combined-peak-rss-bytes, result.peak-rss-bytes)
+
+    walk result.latencies-milliseconds
+      take latency
+
+      all-latencies.push(latency)
+
+    walk result.diagnostics
+      take note-line
+
+      diagnostics.push(note-line)
+
+  firm percentiles, compute-latency-percentiles(all-latencies)
+
+  firm verdict
+    evaluate-multi-agent-budget
+      bind agents
+      bind total-runs
+      bind failures
+      bind lock-collisions
+      bind combined-peak-rss-bytes
+      bind p95-ms, percentiles.p95-ms
+      bind maximum-total-rss-megabytes
+      bind maximum-p95-milliseconds
+
+  walk verdict.reasons
+    take reason
+
+    diagnostics.push(reason)
+
+  firm daemon-peak-rss-mb
+    round-two-decimals
+      divide(scale-bench-to-decimal(daemon-peak-rss-bytes), scale-bytes-per-megabyte)
+
+  back
+    make multi-agent-mode-report
+      bind ok, verdict.ok
+      bind agents
+      bind iterations
+      bind mode, mode-name
+      bind total-runs
+      bind failures
+      bind lock-collisions
+      bind p50-ms, percentiles.p50-ms
+      bind p95-ms, percentiles.p95-ms
+      bind maximum-ms, percentiles.maximum-ms
+      bind combined-peak-rss-mb, verdict.combined-peak-rss-mb
+      bind mean-rss-per-agent-mb, verdict.mean-rss-per-agent-mb
+      bind maximum-total-rss-megabytes
+      bind maximum-p95-milliseconds
+      bind within-ram-budget, verdict.within-ram-budget
+      bind within-latency-budget, verdict.within-latency-budget
+      bind daemon-peak-rss-mb
+      bind base-store-present
+      bind diagnostics
+
+# Run the complete concurrent multi-agent scaling benchmark
+# harness for the requested mode (`daemon`, `cold`, or `both`).
+task run-multi-agent-scale, mark async
+  take agents, like number
+  take iterations, like number
+  take compiler, like text
+  take mode, like text
+  take maximum-total-rss-megabytes, like number
+  take maximum-p95-milliseconds, like number
+  like multi-agent-scale-report
+
+  firm workspace-root, discover-workspace-root()
+
+  firm resolved-compiler
+    resolve-compiler-binary(compiler, workspace-root)
+
+  firm host-platform, scale-bench-platform()
+  firm host-architecture, scale-bench-architecture()
+  firm platform-label, '{host-platform}-{host-architecture}'
+  firm normalized-mode, scale-bench-to-lower-case(scale-bench-trim(mode))
+
+  flex selected-modes, like list text
+    make list
+
+  flex top-diagnostics, like list text
+    make list
+
+  sift normalized-mode
+    case 'daemon'
+      selected-modes.push('daemon')
+    case 'cold'
+      selected-modes.push('cold')
+    case 'both'
+      selected-modes.push('cold')
+      selected-modes.push('daemon')
+
+    miss
+      firm mode-error
+        'invalid --mode "{mode}" (expected daemon, cold, or both)'
+
+      top-diagnostics.push(mode-error)
+
+  case is-maximum(agents, 0)
+    top-diagnostics.push('--agents must be at least 1')
+
+  case is-maximum(iterations, 0)
+    top-diagnostics.push('--iterations must be at least 1')
+
+  case is-present(top-diagnostics)
+    flex empty-modes, like list multi-agent-mode-report
+      make list
+
+    back
+      make multi-agent-scale-report
+        bind ok, false
+        bind agents
+        bind iterations
+        bind mode, normalized-mode
+        bind compiler, resolved-compiler
+        bind platform, platform-label
+        bind total-runs, 0
+        bind failures, 1
+        bind lock-collisions, 0
+        bind p50-ms, 0.0
+        bind p95-ms, 0.0
+        bind maximum-ms, 0.0
+        bind combined-peak-rss-mb, 0.0
+        bind mean-rss-per-agent-mb, 0.0
+        bind maximum-total-rss-megabytes
+        bind maximum-p95-milliseconds
+        bind within-ram-budget, false
+        bind within-latency-budget, false
+        bind modes, empty-modes
+        bind diagnostics, top-diagnostics
+
+  firm process-identifier, scale-bench-read-process().id
+
+  firm bench-root
+    scale-bench-path-join workspace-root
+      'tmp/multi-agent-bench-{process-identifier}'
+
+  fork
+    mark unsafe
+    scale-bench-make-folder(bench-root)
+
+  halt take
+    take root-problem
+
+    firm root-error, 'benchmark root create failed: {root-problem.note}'
+
+    top-diagnostics.push(root-error)
+
+  firm root-deck-path, scale-bench-path-join(bench-root, 'deck.fate')
+
+  firm root-deck-body
+    text
+      deck @bench/multi-agent-workspace
+        head 'Temporary concurrent multi-agent scaling benchmark workspace'
+        mark '0.1.0'
+
+  scale-bench-write-path(root-deck-path, '{root-deck-body}\n')
+
+  flex agent-directories, like list text
+    make list
+
+  flex agent-index, 1
+
+  walk case, is-maximum(agent-index, agents)
+    hold is-minimum(agent-index, 1)
+    fall subtract(add(agents, 1), agent-index)
+
+    firm agent-tag, format-agent-tag(agent-index)
+
+    firm agent-directory
+      scale-bench-path-join(bench-root, 'agent-{agent-tag}')
+
+    case not(initialize-agent-worktree(agent-index, agent-directory))
+      top-diagnostics.push('failed to initialize agent-{agent-tag} worktree')
+
+    agent-directories.push(agent-directory)
+
+    save agent-index, add(agent-index, 1)
+
+  flex mode-reports, like list multi-agent-mode-report
+    make list
+
+  walk selected-modes
+    take active-mode
+
+    firm mode-report
+      run-multi-agent-mode
+        bind mode-name, active-mode
+        bind agents
+        bind iterations
+        bind compiler, resolved-compiler
+        bind workspace-root
+        bind bench-root
+        bind agent-directories
+        bind host-platform
+        bind maximum-total-rss-megabytes
+        bind maximum-p95-milliseconds
+
+    mode-reports.push(mode-report)
+
+  fork
+    mark unsafe
+    scale-bench-remove-all(bench-root)
+
+  halt take
+    take cleanup-problem
+
+    case is-present(cleanup-problem.note)
+      scale-bench-error('cleanup notice: {cleanup-problem.note}')
+
+  flex overall-ok, is-absent(top-diagnostics)
+  flex total-runs, 0
+  flex total-failures, 0
+  flex total-lock-collisions, 0
+  flex worst-p50-ms, 0.0
+  flex worst-p95-ms, 0.0
+  flex worst-maximum-ms, 0.0
+  flex worst-combined-rss-mb, 0.0
+  flex worst-mean-rss-mb, 0.0
+  flex all-within-ram, true
+  flex all-within-latency, true
+
+  walk mode-reports
+    take item
+
+    case not(item.ok)
+      save overall-ok, false
+
+    case not(item.within-ram-budget)
+      save all-within-ram, false
+
+    case not(item.within-latency-budget)
+      save all-within-latency, false
+
+    save total-runs, add(total-runs, item.total-runs)
+    save total-failures, add(total-failures, item.failures)
+
+    save total-lock-collisions
+      add(total-lock-collisions, item.lock-collisions)
+
+    case is-above(item.p50-ms, worst-p50-ms)
+      save worst-p50-ms, item.p50-ms
+
+    case is-above(item.p95-ms, worst-p95-ms)
+      save worst-p95-ms, item.p95-ms
+
+    case is-above(item.maximum-ms, worst-maximum-ms)
+      save worst-maximum-ms, item.maximum-ms
+
+    case is-above(item.combined-peak-rss-mb, worst-combined-rss-mb)
+      save worst-combined-rss-mb, item.combined-peak-rss-mb
+
+    case is-above(item.mean-rss-per-agent-mb, worst-mean-rss-mb)
+      save worst-mean-rss-mb, item.mean-rss-per-agent-mb
+
+    walk item.diagnostics
+      take diagnostic-line
+
+      top-diagnostics.push('[{item.mode}] {diagnostic-line}')
+
+  back
+    make multi-agent-scale-report
+      bind ok, overall-ok
+      bind agents
+      bind iterations
+      bind mode, normalized-mode
+      bind compiler, resolved-compiler
+      bind platform, platform-label
+      bind total-runs
+      bind failures, total-failures
+      bind lock-collisions, total-lock-collisions
+      bind p50-ms, worst-p50-ms
+      bind p95-ms, worst-p95-ms
+      bind maximum-ms, worst-maximum-ms
+      bind combined-peak-rss-mb, worst-combined-rss-mb
+      bind mean-rss-per-agent-mb, worst-mean-rss-mb
+      bind maximum-total-rss-megabytes
+      bind maximum-p95-milliseconds
+      bind within-ram-budget, all-within-ram
+      bind within-latency-budget, all-within-latency
+      bind modes, mode-reports
+      bind diagnostics, top-diagnostics
+
+# ---- CLI Entry Point ----
+
+task multi-agent-scale-command, mark async
+  take agents, like number
+  take iterations, like number
+  take compiler, like text
+  take mode, like text
+  take maximum-total-rss-megabytes, like number
+  take maximum-p95-milliseconds, like number
+  take json, like boolean
+
+  firm report
+    run-multi-agent-scale
+      bind agents
+      bind iterations
+      bind compiler
+      bind mode
+      bind maximum-total-rss-megabytes
+      bind maximum-p95-milliseconds
+
+  fork
+    case json
+      scale-bench-log(encode-multi-agent-report-json(report))
+    miss
+      flex verdict-label, 'PASS'
+
+      case not(report.ok)
+        save verdict-label, 'FAIL'
+
+      firm summary-head, 'multi-agent-scale {verdict-label}'
+
+      firm summary-meta
+        'agents={report.agents}, iterations={report.iterations}'
+
+      scale-bench-log '{summary-head} ({summary-meta}, mode={report.mode})'
+
+      walk report.modes
+        take item
+
+        flex mode-verdict, 'PASS'
+
+        case not(item.ok)
+          save mode-verdict, 'FAIL'
+
+        firm run-stats
+          'runs={item.total-runs} failures={item.failures} locks={item.lock-collisions}'
+
+        firm latency-stats
+          'p50={item.p50-ms}ms p95={item.p95-ms}ms max={item.maximum-ms}ms'
+
+        firm rss-stats
+          'rss={item.combined-peak-rss-mb}MB ({item.mean-rss-per-agent-mb}MB/agent)'
+
+        scale-bench-log '  [{item.mode}] {mode-verdict} {run-stats}'
+        scale-bench-log '    {latency-stats} {rss-stats}'
+
+      walk report.diagnostics
+        take diagnostic-line
+
+        scale-bench-error('  FAIL: {diagnostic-line}')
+
+  case not(report.ok)
+    scale-bench-exit(1)
+
+# Benchmark concurrent multi-agent edit, check, build, and test
+# scaling
+hook multi-agent-scale
+  # Number of concurrent simulated coding agents
+  take agents
+    like number
+    fall 20
+
+  # Number of edit-check-build-test iterations per agent
+  take iterations
+    like number
+    fall 3
+
+  # Path to the fate compiler binary (auto-detected when
+  # omitted)
+  take compiler
+    like text
+    fall ''
+
+  # Benchmark execution mode (daemon, cold, or both)
+  take mode
+    like text
+    take daemon
+    take cold
+    take both
+    fall 'both'
+
+  # Maximum combined peak RSS across all concurrent agents in
+  # megabytes
+  take maximum-total-rss-megabytes
+    like number
+    fall 4096
+
+  # Maximum p95 cycle latency in milliseconds
+  take maximum-p95-milliseconds
+    like number
+    fall 500
+
+  # Print structured JSON benchmark report to stdout
+  take json
+    like boolean
+    fall false
+
+  task multi-agent-scale-command

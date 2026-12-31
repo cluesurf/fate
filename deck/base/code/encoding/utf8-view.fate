@@ -1,0 +1,900 @@
+# Zero-copy RFC 3629 UTF-8 validated borrowed string slices over
+# immutable `bytes` buffers.
+#
+# A `utf8-slice-view` references `(source, start, length)` with
+# zero per-string heap allocation while guaranteeing strict RFC
+# 3629 UTF-8 well-formedness on construction. Overlong
+# sequences, UTF-16 surrogates (`U+D800..U+DFFF`), code points
+# above `U+10FFFF`, lone continuation bytes, invalid lead bytes,
+# and truncated sequences are rejected fail-closed.
+#
+# Equality, raw-byte comparison, three-way code-point ordering,
+# prefix/suffix checks, UTF-8 rune counting, boundary-checked
+# sub-slicing, and deterministic 53-bit hashing all operate
+# directly over the backing `bytes` buffer with zero string
+# allocations.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text, name bytes-to-text
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find ordering
+
+load @fate/base/result
+  find result
+
+# Structured fail-closed diagnostics for RFC 3629 UTF-8 slice
+# validation and character-boundary sub-slicing.
+form utf8-view-error
+  case out-of-bounds
+    link start, like number
+    link length, like number
+    link available, like number
+  case invalid-lead-byte
+    link offset, like number
+    link octet, like number
+  case overlong-encoding
+    link offset, like number
+    link octet, like number
+  case surrogate-code-point
+    link offset, like number
+    link octet, like number
+  case code-point-out-of-range
+    link offset, like number
+    link octet, like number
+  case truncated-sequence
+    link offset, like number
+    link expected, like number
+    link remaining, like number
+  case invalid-continuation
+    link offset, like number
+    link octet, like number
+  case invalid-boundary
+    link offset, like number
+    link length, like number
+
+# Read a single byte at a bounds-checked index inside `source`.
+task read-view-octet, mark private
+  take source, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, source
+      bind index
+      bind fallback, 0
+
+# True when `octet` is a UTF-8 continuation byte (`0x80..0xBF`).
+task is-continuation-byte, mark private
+  take octet, like number
+  like boolean
+
+  back
+    and
+      is-minimum(octet, 128)
+      is-maximum(octet, 191)
+
+# Format any `utf8-view-error` into a clear diagnostic message.
+task utf8-view-error-message
+  take problem, like utf8-view-error
+  like text
+
+  sift problem
+    case out-of-bounds
+      take start
+      take length
+      take available
+      back 'utf8 slice [{start}..+{length}) exceeds buffer of {available} bytes'
+
+    case invalid-lead-byte
+      take offset
+      take octet
+      back 'invalid UTF-8 lead byte {octet} at offset {offset}'
+
+    case overlong-encoding
+      take offset
+      take octet
+      back 'overlong UTF-8 encoding starting with byte {octet} at offset {offset}'
+
+    case surrogate-code-point
+      take offset
+      take octet
+      back 'UTF-16 surrogate code point byte {octet} at offset {offset}'
+
+    case code-point-out-of-range
+      take offset
+      take octet
+      back 'UTF-8 code point above U+10FFFF with byte {octet} at offset {offset}'
+
+    case truncated-sequence
+      take offset
+      take expected
+      take remaining
+      back 'truncated {expected}-byte UTF-8 at {offset} ({remaining} left)'
+
+    case invalid-continuation
+      take offset
+      take octet
+      back 'invalid UTF-8 continuation byte {octet} at offset {offset}'
+
+    case invalid-boundary
+      take offset
+      take length
+      back 'subslice [{offset}..+{length}) splits a multi-byte UTF-8 character'
+
+# Verified end-offset bound for a valid `[start, start +
+# byte-count)` slice within a buffer of `available` bytes.
+task verified-utf8-slice-end
+  take start, like number
+  take byte-count, like number
+  take available, like number
+  like number
+  lead is-minimum(start, 0)
+  lead is-minimum(byte-count, 0)
+  lead is-maximum(add(start, byte-count), available)
+  land is-minimum(back, start)
+  land is-maximum(back, available)
+
+  firm end-offset, add(start, byte-count)
+
+  case is-above(end-offset, available)
+    back available
+
+  back end-offset
+
+# Validate `source[start .. start + byte-count)` strictly
+# against RFC 3629 in a single O(N) linear pass with zero
+# allocations. Returns `okay(true)` when all bytes are ASCII
+# (`0x00..0x7F`), `okay(false)` when valid multi-byte UTF-8
+# scalars are present, or `error(utf8-view-error)` on the first
+# ill-formed sequence.
+task validate-utf8-range
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like result boolean, utf8-view-error
+
+  firm available, bytes-length(source)
+
+  case
+    or
+      is-below(start, 0)
+      is-below(byte-count, 0)
+      is-above(start, available)
+      is-above(byte-count, subtract(available, start))
+
+    back
+      make error
+        bind value
+          make out-of-bounds
+            bind start
+            bind length, byte-count
+            bind available
+
+  firm limit
+    verified-utf8-slice-end
+      bind start
+      bind byte-count
+      bind available
+
+  flex cursor, start
+  flex ascii-only, true
+
+  walk case, is-below(cursor, limit)
+    hold is-minimum(cursor, start)
+    hold is-maximum(cursor, limit)
+    fall subtract(limit, cursor)
+
+    firm first, read-view-octet(source, cursor)
+
+    case is-below(first, 128)
+      save cursor, add(cursor, 1)
+      turn next
+
+    save ascii-only, false
+    firm remaining, subtract(limit, cursor)
+
+    # Reject lone continuation bytes (`0x80..0xBF`).
+    case is-below(first, 192)
+      back
+        make error
+          bind value
+            make invalid-lead-byte
+              bind offset, subtract(cursor, start)
+              bind octet, first
+
+    # Reject overlong 2-byte lead bytes (`0xC0..0xC1`).
+    case is-below(first, 194)
+      back
+        make error
+          bind value
+            make overlong-encoding
+              bind offset, subtract(cursor, start)
+              bind octet, first
+
+    # 2-byte sequence (`0xC2..0xDF`, `0x80..0xBF`).
+    case is-maximum(first, 223)
+      case is-below(remaining, 2)
+        back
+          make error
+            bind value
+              make truncated-sequence
+                bind offset, subtract(cursor, start)
+                bind expected, 2
+                bind remaining
+
+      firm second, read-view-octet(source, add(cursor, 1))
+
+      case not(is-continuation-byte(second))
+        back
+          make error
+            bind value
+              make invalid-continuation
+                bind offset, subtract(add(cursor, 1), start)
+                bind octet, second
+
+      save cursor, add(cursor, 2)
+      turn next
+
+    # 3-byte sequence (`0xE0..0xEF`).
+    case is-maximum(first, 239)
+      case is-below(remaining, 3)
+        back
+          make error
+            bind value
+              make truncated-sequence
+                bind offset, subtract(cursor, start)
+                bind expected, 3
+                bind remaining
+
+      firm second, read-view-octet(source, add(cursor, 1))
+      firm third, read-view-octet(source, add(cursor, 2))
+
+      case is-same(first, 224)
+        case is-below(second, 160)
+          case is-minimum(second, 128)
+            back
+              make error
+                bind value
+                  make overlong-encoding
+                    bind offset, subtract(cursor, start)
+                    bind octet, second
+
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+        case is-above(second, 191)
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+      case is-same(first, 237)
+        case
+          and
+            is-minimum(second, 160)
+            is-maximum(second, 191)
+
+          back
+            make error
+              bind value
+                make surrogate-code-point
+                  bind offset, subtract(cursor, start)
+                  bind octet, second
+
+        case or(is-below(second, 128), is-above(second, 159))
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+      case
+        and
+          is-different(first, 224)
+          is-different(first, 237)
+
+        case not(is-continuation-byte(second))
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+      case not(is-continuation-byte(third))
+        back
+          make error
+            bind value
+              make invalid-continuation
+                bind offset, subtract(add(cursor, 2), start)
+                bind octet, third
+
+      save cursor, add(cursor, 3)
+      turn next
+
+    # 4-byte sequence (`0xF0..0xF4`).
+    case is-maximum(first, 244)
+      case is-below(remaining, 4)
+        back
+          make error
+            bind value
+              make truncated-sequence
+                bind offset, subtract(cursor, start)
+                bind expected, 4
+                bind remaining
+
+      firm second, read-view-octet(source, add(cursor, 1))
+      firm third, read-view-octet(source, add(cursor, 2))
+      firm fourth, read-view-octet(source, add(cursor, 3))
+
+      case is-same(first, 240)
+        case
+          and
+            is-minimum(second, 128)
+            is-below(second, 144)
+
+          back
+            make error
+              bind value
+                make overlong-encoding
+                  bind offset, subtract(cursor, start)
+                  bind octet, second
+
+        case or(is-below(second, 144), is-above(second, 191))
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+      case is-same(first, 244)
+        case
+          and
+            is-minimum(second, 144)
+            is-maximum(second, 191)
+
+          back
+            make error
+              bind value
+                make code-point-out-of-range
+                  bind offset, subtract(cursor, start)
+                  bind octet, second
+
+        case or(is-below(second, 128), is-above(second, 143))
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+      case
+        and
+          is-different(first, 240)
+          is-different(first, 244)
+
+        case not(is-continuation-byte(second))
+          back
+            make error
+              bind value
+                make invalid-continuation
+                  bind offset, subtract(add(cursor, 1), start)
+                  bind octet, second
+
+      case not(is-continuation-byte(third))
+        back
+          make error
+            bind value
+              make invalid-continuation
+                bind offset, subtract(add(cursor, 2), start)
+                bind octet, third
+
+      case not(is-continuation-byte(fourth))
+        back
+          make error
+            bind value
+              make invalid-continuation
+                bind offset, subtract(add(cursor, 3), start)
+                bind octet, fourth
+
+      save cursor, add(cursor, 4)
+      turn next
+
+    # Lead bytes `0xF5..0xFF` exceed `U+10FFFF` or are invalid.
+    back
+      make error
+        bind value
+          make code-point-out-of-range
+            bind offset, subtract(cursor, start)
+            bind octet, first
+
+  back make okay, ascii-only
+
+# Zero-copy validated UTF-8 slice referencing `[start, start +
+# length)` inside `source` without allocating a string copy.
+form utf8-slice-view
+  link source, like bytes
+  link start, like number
+  link length, like number
+  link ascii-only, like boolean
+
+  # Exact length in UTF-8 bytes.
+  task byte-length
+    take self
+    like number
+
+    back self.length
+
+  # True when the slice holds zero bytes.
+  task is-empty
+    take self
+    like boolean
+
+    back is-same(self.length, 0)
+
+  # True when every byte in the slice is ASCII (`0x00..0x7F`).
+  task is-ascii
+    take self
+    like boolean
+
+    back self.ascii-only
+
+  # Read the UTF-8 byte at `index`, or `none` when out of
+  # bounds.
+  task byte-at
+    take self
+    take index, like number
+    like maybe number
+
+    case
+      or
+        is-below(index, 0)
+        is-minimum(index, self.length)
+
+      back make none
+
+    back make some, read-view-octet(self.source, add(self.start, index))
+
+  # Read the UTF-8 byte at `index`, or `fallback` when out of
+  # bounds.
+  task byte-at-or
+    take self
+    take index, like number
+    take fallback, like number
+    like number
+
+    case
+      or
+        is-below(index, 0)
+        is-minimum(index, self.length)
+
+      back fallback
+
+    back read-view-octet(self.source, add(self.start, index))
+
+  # Zero-copy byte-for-byte equality against another
+  # `utf8-slice-view`.
+  task equals
+    take self
+    take other, like utf8-slice-view
+    like boolean
+
+    back utf8-slice-views-equal(self, other)
+
+  # Zero-copy three-way lexicographic comparison in Unicode
+  # scalar value order (identical to unsigned UTF-8 byte order).
+  task compare
+    take self
+    take other, like utf8-slice-view
+    like ordering
+
+    back utf8-slice-views-compare(self, other)
+
+  # Zero-copy deterministic 53-bit hash identical across all
+  # backends.
+  task hash-53
+    take self
+    like number
+
+    back utf8-slice-view-hash(self)
+
+  # True when `self` starts with the exact UTF-8 bytes of
+  # `prefix`, with zero allocations.
+  task starts-with
+    take self
+    take prefix, like utf8-slice-view
+    like boolean
+
+    case is-above(prefix.length, self.length)
+      back false
+
+    flex index, 0
+
+    walk case, is-below(index, prefix.length)
+      hold is-minimum(index, 0)
+      hold is-maximum(index, prefix.length)
+      fall subtract(prefix.length, index)
+
+      firm left-octet, read-view-octet(self.source, add(self.start, index))
+
+      firm right-octet
+        read-view-octet(prefix.source, add(prefix.start, index))
+
+      case is-different(left-octet, right-octet)
+        back false
+
+      save index, add(index, 1)
+
+    back true
+
+  # True when `self` ends with the exact UTF-8 bytes of
+  # `suffix`, with zero allocations.
+  task ends-with
+    take self
+    take suffix, like utf8-slice-view
+    like boolean
+
+    case is-above(suffix.length, self.length)
+      back false
+
+    firm base-offset, add(self.start, subtract(self.length, suffix.length))
+    flex index, 0
+
+    walk case, is-below(index, suffix.length)
+      hold is-minimum(index, 0)
+      hold is-maximum(index, suffix.length)
+      fall subtract(suffix.length, index)
+
+      firm left-octet, read-view-octet(self.source, add(base-offset, index))
+
+      firm right-octet
+        read-view-octet(suffix.source, add(suffix.start, index))
+
+      case is-different(left-octet, right-octet)
+        back false
+
+      save index, add(index, 1)
+
+    back true
+
+  # O(1) zero-copy sub-slice checked to fall strictly on UTF-8
+  # scalar boundaries (never re-scans the interior bytes).
+  task subslice
+    take self
+    take offset, like number
+    take slice-length, like number
+    like result utf8-slice-view, utf8-view-error
+
+    case
+      or
+        is-below(offset, 0)
+        is-below(slice-length, 0)
+        is-above(offset, self.length)
+        is-above(slice-length, subtract(self.length, offset))
+
+      back
+        make error
+          bind value
+            make out-of-bounds
+              bind start, offset
+              bind length, slice-length
+              bind available, self.length
+
+    firm absolute-start, add(self.start, offset)
+    firm absolute-end, add(absolute-start, slice-length)
+
+    case
+      and
+        is-above(offset, 0)
+        is-below(offset, self.length)
+
+      case is-continuation-byte(read-view-octet(self.source, absolute-start))
+        back
+          make error
+            bind value
+              make invalid-boundary
+                bind offset
+                bind length, slice-length
+
+    case is-below(add(offset, slice-length), self.length)
+      case is-continuation-byte(read-view-octet(self.source, absolute-end))
+        back
+          make error
+            bind value
+              make invalid-boundary
+                bind offset
+                bind length, slice-length
+
+    back
+      make okay
+        bind value
+          make utf8-slice-view
+            bind source, self.source
+            bind start, absolute-start
+            bind length, slice-length
+            bind ascii-only, self.ascii-only
+
+  # Count Unicode scalar values without allocating. Runs in O(1)
+  # for ASCII views and one linear pass for multi-byte UTF-8.
+  task rune-count
+    take self
+    like number
+
+    case self.ascii-only
+      back self.length
+
+    flex total, 0
+    flex index, 0
+
+    walk case, is-below(index, self.length)
+      hold is-minimum(index, 0)
+      hold is-maximum(index, self.length)
+      fall subtract(self.length, index)
+
+      firm octet, read-view-octet(self.source, add(self.start, index))
+
+      case not(is-continuation-byte(octet))
+        save total, add(total, 1)
+
+      save index, add(index, 1)
+
+    back total
+
+  # Explicit opt-in materialization to an owned `bytes` buffer.
+  task to-bytes
+    take self
+    like bytes
+
+    back
+      bytes-slice
+        bind value, self.source
+        bind start, self.start
+        bind end, add(self.start, self.length)
+
+  # Explicit opt-in materialization to an owned `text` string.
+  task to-text
+    take self
+    like text
+
+    case is-absent(self)
+      back ''
+
+    back bytes-to-text(self.to-bytes())
+
+# Construct a strictly validated zero-copy `utf8-slice-view`
+# over `source[start .. start + byte-count)`.
+task make-utf8-slice-view
+  take source, like bytes
+  take start, like number
+  take byte-count, like number
+  like result utf8-slice-view, utf8-view-error
+
+  firm validated
+    validate-utf8-range
+      bind source
+      bind start
+      bind byte-count
+
+  sift validated
+    case okay
+      take value, name ascii-flag
+
+      back
+        make okay
+          bind value
+            make utf8-slice-view
+              bind source
+              bind start
+              bind length, byte-count
+              bind ascii-only, ascii-flag
+
+    case error
+      take value, name problem
+      back make error, problem
+
+# Construct a validated zero-copy `utf8-slice-view` covering the
+# entire `source` buffer.
+task utf8-slice-view-from-bytes
+  take source, like bytes
+  like result utf8-slice-view, utf8-view-error
+
+  back
+    make-utf8-slice-view
+      bind source
+      bind start, 0
+      bind byte-count, bytes-length(source)
+
+# Construct a `utf8-slice-view` over UTF-8 bytes encoded from a
+# valid `text` value.
+task utf8-slice-view-from-text
+  take value, like text
+  like utf8-slice-view
+
+  firm encoded, bytes-from-text(value)
+  firm encoded-length, bytes-length(encoded)
+
+  flex ascii-flag, true
+  flex index, 0
+
+  walk case, is-below(index, encoded-length)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, encoded-length)
+    fall subtract(encoded-length, index)
+
+    case is-minimum(read-view-octet(encoded, index), 128)
+      save ascii-flag, false
+      save index, encoded-length
+
+      turn next
+
+    save index, add(index, 1)
+
+  back
+    make utf8-slice-view
+      bind source, encoded
+      bind start, 0
+      bind length, encoded-length
+      bind ascii-only, ascii-flag
+
+# Zero-copy byte-for-byte equality between two validated UTF-8
+# slice views.
+task utf8-slice-views-equal
+  take left, like utf8-slice-view
+  take right, like utf8-slice-view
+  like boolean
+
+  case is-different(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, left.length)
+    fall subtract(left.length, index)
+
+    firm left-octet, read-view-octet(left.source, add(left.start, index))
+    firm right-octet, read-view-octet(right.source, add(right.start, index))
+
+    case is-different(left-octet, right-octet)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Zero-copy equality of a `utf8-slice-view` against a raw
+# `bytes` literal buffer without allocating intermediate text.
+task utf8-slice-view-equals-bytes
+  take view, like utf8-slice-view
+  take expected, like bytes
+  like boolean
+
+  firm expected-length, bytes-length(expected)
+
+  case is-different(view.length, expected-length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, expected-length)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, expected-length)
+    fall subtract(expected-length, index)
+
+    firm view-octet, read-view-octet(view.source, add(view.start, index))
+    firm expected-octet, read-view-octet(expected, index)
+
+    case is-different(view-octet, expected-octet)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Zero-copy three-way comparison of two validated UTF-8 slice
+# views in exact Unicode code-point order.
+task utf8-slice-views-compare
+  take left, like utf8-slice-view
+  take right, like utf8-slice-view
+  like ordering
+
+  flex shared-length, left.length
+
+  case is-below(right.length, shared-length)
+    save shared-length, right.length
+
+  flex index, 0
+
+  walk case, is-below(index, shared-length)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, shared-length)
+    fall subtract(shared-length, index)
+
+    firm left-octet, read-view-octet(left.source, add(left.start, index))
+    firm right-octet, read-view-octet(right.source, add(right.start, index))
+
+    case is-below(left-octet, right-octet)
+      back make less
+    case is-above(left-octet, right-octet)
+      back make greater
+
+    save index, add(index, 1)
+
+  case is-below(left.length, right.length)
+    back make less
+  case is-above(left.length, right.length)
+    back make greater
+
+  back make equal
+
+# Zero-copy deterministic 53-bit hash over `[start, start +
+# length)` using two independent 32-bit multiplicative lanes
+# (cyrb53 mixing), identical across Node, Browser, Rust, Swift,
+# and Kotlin with zero intermediate allocations.
+task utf8-slice-view-hash
+  take view, like utf8-slice-view
+  like number
+  land is-minimum(back, 0)
+
+  flex lane-one, 3735928559
+  flex lane-two, 1103547991
+  flex index, 0
+
+  walk case, is-below(index, view.length)
+    hold is-minimum(index, 0)
+    hold is-maximum(index, view.length)
+    fall subtract(view.length, index)
+
+    firm octet, read-view-octet(view.source, add(view.start, index))
+
+    save lane-one
+      multiply-32(bitwise-exclusive-or(lane-one, octet), 2654435761)
+
+    save lane-two
+      multiply-32(bitwise-exclusive-or(lane-two, octet), 1597334677)
+
+    save index, add(index, 1)
+
+  firm masked-one, bitwise-and(lane-one, 4294967295)
+  firm shifted-one, unsigned-shift-right(masked-one, 16)
+
+  firm mix-one
+    multiply-32(bitwise-exclusive-or(lane-one, shifted-one), 2246822507)
+
+  firm masked-two, bitwise-and(lane-two, 4294967295)
+  firm shifted-two, unsigned-shift-right(masked-two, 13)
+
+  firm mix-two
+    multiply-32(bitwise-exclusive-or(lane-two, shifted-two), 3266489909)
+
+  firm folded-one, bitwise-exclusive-or(mix-one, mix-two)
+  firm folded-two, bitwise-exclusive-or(mix-two, mix-one)
+  firm low-bits, bitwise-and(folded-one, 4294967295)
+  firm high-bits, bitwise-and(folded-two, 2097151)
+
+  back add(multiply(high-bits, 4294967296), low-bits)

@@ -1,0 +1,2991 @@
+# Performance and error-safety advisory lint rules (L101-L104):
+#
+# - L101 (`silent-catch`): flags `halt take` and `hook halt`
+#   catch clauses that discard the caught exception with an empty
+#   or no-op body without logging, re-raising, returning a
+#   fallback, mutating state, or explicitly acknowledging via an
+#   `ignored*` / `recovered*` / `skipped*` / `dropped*` / `_*`
+#   binding or `# lint off L101`.
+# - L102 (`clone-in-loop`): flags explicit `.clone()`, `.copy()`,
+#   `clone(...)`, and `copy(...)` calls directly inside `walk`
+#   and `walk case` loop bodies where an immutable borrow or
+#   hoisted copy outside the loop suffices, while exempting
+#   copy-on-write forks that mutate the copy and per-iteration
+#   snapshots of loop-varying values.
+# - L103 (`needless-clone`): flags `.clone()` and `clone(...)`
+#   calls on immutable primitive literals or on local/parameter
+#   values immediately returned or consumed on their sole final
+#   use.
+# - L104 (`unused-raise`): flags bodied non-native tasks whose
+#   explicit `halt <form>` signature bound declares an exception
+#   form that neither the task body nor its callees can raise.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find trim
+  find trim-end
+  find trim-start
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+
+load @fate/compiler/compile/expr-equal
+  find expressions-equal
+
+load @fate/compiler/check/effects
+  find raise-sets-of
+
+load @fate/compiler/check/extend
+  find exception-form
+
+load ./check-support
+  find lint-facts
+  find report
+  find rule-report
+  find unused-raise-cache
+  find utf16-units
+
+# ---- shared AST helpers ----
+
+form report-sink, mark shared
+  link items, like list rule-report
+
+form read-table, mark shared
+  link entries, like hash text, number
+
+form clone-call-detail
+  link kind, like text
+  link source, like expression
+  link span, like span
+
+form loop-facts, mark shared
+  link locals, like hash text, boolean
+  link mutated, like hash text, boolean
+  link collection-mutated, like hash text, boolean
+
+form final-use-context
+  link candidates, like hash text, boolean
+  link captured, like hash text, boolean
+  link loop-locals, like hash text, boolean
+  link in-loop, like boolean
+  link outer-after-reads, like hash text, boolean
+
+form call-summary, mark shared
+  link direct-callees, like list text
+  link has-opaque, like boolean
+  link has-division, like boolean
+
+task extract-base-variable, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      take name
+      back name
+    case member
+      take target
+      back extract-base-variable(target)
+    miss back ''
+
+task is-mutating-method, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'push'
+      back true
+    case 'pop'
+      back true
+    case 'shift'
+      back true
+    case 'unshift'
+      back true
+    case 'splice'
+      back true
+    case 'sort'
+      back true
+    case 'reverse'
+      back true
+    case 'set'
+      back true
+    case 'delete'
+      back true
+    case 'clear'
+      back true
+    case 'remove'
+      back true
+    case 'insert'
+      back true
+    case 'append'
+      back true
+    case 'extend'
+      back true
+    case 'put'
+      back true
+    case 'add'
+      back true
+    miss back false
+
+task is-collection-insert-method, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'push'
+      back true
+    case 'unshift'
+      back true
+    case 'set'
+      back true
+    case 'insert'
+      back true
+    case 'append'
+      back true
+    case 'put'
+      back true
+    case 'add'
+      back true
+    miss back false
+
+# Whether `line-index` holds a `# lint off <code>` or
+# `# lint-off <code>` comment covering an enclosing block.
+task line-has-inline-suppression, mark private
+  take lines, like list text
+  take line-index, like number
+  take code, like text
+  like boolean
+
+  case
+    or
+      is-below(line-index, 0)
+      is-minimum(line-index, lines.length)
+
+    back false
+
+  firm trimmed, trim(lines.get(line-index))
+
+  case not(starts-with(trimmed, '#'))
+    back false
+
+  back
+    and
+      or
+        contains(trimmed, 'lint off ')
+        contains(trimmed, 'lint-off ')
+      contains(trimmed, code)
+
+# Iterative pre-order list of all expressions nested inside
+# `root` without crossing into lazy `closure` bodies.
+task eager-expressions-in, mark private
+  take root, like expression
+  like list expression
+
+  flex queue, like list expression
+    make list
+
+  queue.push(root)
+
+  flex cursor, 0
+  flex fuel, 65536
+
+  walk case, and(is-below(cursor, queue.length), is-above(fuel, 0))
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+    save fuel, subtract(fuel, 1)
+
+    sift current
+      case binary
+        take left
+        take right
+        queue.push(left)
+        queue.push(right)
+
+      case unary
+        take operand
+        queue.push(operand)
+
+      case call
+        take callee
+        take args, name call-arguments
+        queue.push(callee)
+
+        walk call-arguments
+          take argument
+          queue.push(argument)
+
+      case array
+        take items
+
+        walk items
+          take item
+          queue.push(item)
+
+      case map
+        take entries
+
+        walk entries
+          take entry
+          queue.push(entry.key)
+          queue.push(entry.value)
+
+      case record
+        take fields
+        take positional
+        take base
+
+        walk fields
+          take field
+          queue.push(field.value)
+
+        walk positional
+          take item
+          queue.push(item)
+
+        sift base
+          case some
+            take spread-source
+            queue.push(spread-source)
+          case none
+            void
+
+      case member
+        take target
+        take index
+        queue.push(target)
+
+        sift index
+          case some
+            take index-expression
+            queue.push(index-expression)
+          case none
+            void
+
+      case await
+        take expr, name awaited
+        queue.push(awaited)
+
+      case template
+        take parts
+
+        walk parts
+          take part
+
+          sift part
+            case value
+              take inner
+              queue.push(inner)
+            case chunk
+              turn next
+
+      case conditional
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          queue.push(branch.cond)
+          queue.push(branch.value)
+
+        sift otherwise
+          case some
+            take fallback
+            queue.push(fallback)
+          case none
+            void
+
+      miss void
+
+  back queue
+
+# Extract an explicit `.clone()` / `clone(x)` (and optionally
+# `.copy()` / `copy(x)`) call. Multi-argument `copy(from, to)`
+# calls are never treated as value clones.
+task match-clone-call, mark private
+  take node, like expression
+  take include-copy, like boolean
+  like maybe clone-call-detail
+
+  sift node
+    case call
+      take callee
+      take args, name call-arguments
+      take span, name call-span
+
+      sift callee
+        case member
+          take target
+          take name, name method-name
+
+          case is-same(call-arguments.length, 0)
+            case is-same(method-name, 'clone')
+              firm detail
+                make clone-call-detail
+                  bind kind, 'clone'
+                  bind source, target
+                  bind span, call-span
+
+              back make some, detail
+
+            case and(include-copy, is-same(method-name, 'copy'))
+              firm detail
+                make clone-call-detail
+                  bind kind, 'copy'
+                  bind source, target
+                  bind span, call-span
+
+              back make some, detail
+
+        case variable
+          take name, name function-name
+
+          case is-same(call-arguments.length, 1)
+            case is-same(function-name, 'clone')
+              firm detail
+                make clone-call-detail
+                  bind kind, 'clone'
+                  bind source, call-arguments.get(0)
+                  bind span, call-span
+
+              back make some, detail
+
+            case and(include-copy, is-same(function-name, 'copy'))
+              firm detail
+                make clone-call-detail
+                  bind kind, 'copy'
+                  bind source, call-arguments.get(0)
+                  bind span, call-span
+
+              back make some, detail
+
+        miss back make none
+
+      back make none
+
+    miss back make none
+
+# ---- L101: silent-catch ----
+
+task is-acknowledged-catch-name, mark private
+  take name, like text
+  like boolean
+
+  case is-absent(name)
+    back false
+
+  back
+    or
+      starts-with(name, '_')
+      is-same(name, 'ignored')
+      starts-with(name, 'ignored-')
+      is-same(name, 'recovered')
+      starts-with(name, 'recovered-')
+      is-same(name, 'skipped')
+      starts-with(name, 'skipped-')
+      is-same(name, 'dropped')
+      starts-with(name, 'dropped-')
+      is-same(name, 'unused')
+      starts-with(name, 'unused-')
+      is-same(name, 'swallowed')
+      starts-with(name, 'swallowed-')
+      is-same(name, 'suppressed')
+      starts-with(name, 'suppressed-')
+
+task expression-has-side-effect, mark private
+  take node, like expression
+  like boolean
+
+  walk eager-expressions-in(node)
+    take current
+
+    sift current
+      case call
+        back true
+      case await
+        back true
+      miss turn next
+
+  back false
+
+task block-handles-catch, mark private
+  take statements, like list statement
+  like boolean
+
+  walk statements
+    take item
+
+    case statement-handles-catch(item)
+      back true
+
+  back false
+
+task statement-handles-catch, mark private
+  take node, like statement
+  like boolean
+
+  sift node
+    case return
+      back true
+    case throw
+      back true
+    case exit
+      back true
+    case break
+      back true
+    case continue
+      back true
+    case hold
+      back true
+
+    case assign
+      take target
+      take op, name operator
+      take value
+
+      sift operator
+        case set
+          back not(expressions-equal(target, value))
+        miss back true
+
+    case expression
+      take expr, name expression-node
+      back expression-has-side-effect(expression-node)
+
+    case let
+      take name
+      take init
+
+      case is-acknowledged-catch-name(name)
+        back true
+
+      back expression-has-side-effect(init)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case
+          or
+            expression-has-side-effect(branch.cond)
+            block-handles-catch(branch.body)
+
+          back true
+
+      sift otherwise
+        case some
+          take miss-body
+          back block-handles-catch(miss-body)
+        case none
+          back false
+
+    case match
+      take subject
+      take cases
+      take otherwise
+
+      case expression-has-side-effect(subject)
+        back true
+
+      walk cases
+        take arm
+
+        case block-handles-catch(arm.body)
+          back true
+
+      sift otherwise
+        case some
+          take miss-body
+          back block-handles-catch(miss-body)
+        case none
+          back false
+
+    case while
+      take cond, name condition
+      take body
+
+      back
+        or
+          expression-has-side-effect(condition)
+          block-handles-catch(body)
+
+    case for-each
+      take iterable
+      take body
+
+      back
+        or
+          expression-has-side-effect(iterable)
+          block-handles-catch(body)
+
+    case guard
+      take body
+      take catches
+      take finally
+
+      case block-handles-catch(body)
+        back true
+
+      walk catches
+        take clause
+
+        case block-handles-catch(clause.body)
+          back true
+
+      sift finally
+        case some
+          take end-body
+          back block-handles-catch(end-body)
+        case none
+          back false
+
+    miss back false
+
+task silent-catch
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  flex out, like list rule-report
+    make list
+
+  sift node
+    case guard
+      take catches
+      take span, name guard-span
+
+      case
+        line-has-inline-suppression
+          bind lines, facts.lines
+          bind line-index, subtract(guard-span.start.line, 1)
+          bind code, 'L101'
+
+        back out
+
+      walk catches
+        take clause
+
+        case is-acknowledged-catch-name(clause.name)
+          turn next
+
+        case not(block-handles-catch(clause.body))
+          out.push
+            report
+              bind message
+                'silent catch ignores the caught exception; log, re-raise, return a fallback, or bind an `ignored-*` name'
+              bind span, clause.span
+
+    miss back out
+
+  back out
+
+# ---- L102: clone-in-loop ----
+
+task record-expression-mutations, mark private
+  take root, like expression
+  take facts, like loop-facts
+
+  walk eager-expressions-in(root)
+    take current
+
+    sift current
+      case call
+        take callee
+        take args, name call-arguments
+
+        sift callee
+          case member
+            take target
+            take name, name method-name
+
+            case is-mutating-method(method-name)
+              firm owner, extract-base-variable(target)
+
+              case is-present(owner)
+                facts.mutated.set(owner, true)
+                facts.collection-mutated.set(owner, true)
+
+          case variable
+            take name, name function-name
+
+            case
+              and
+                is-mutating-method(function-name)
+                is-above(call-arguments.length, 0)
+
+              firm owner, extract-base-variable(call-arguments.get(0))
+
+              case is-present(owner)
+                facts.mutated.set(owner, true)
+                facts.collection-mutated.set(owner, true)
+
+          miss void
+
+      miss void
+
+task collect-loop-facts, mark private
+  take statements, like list statement
+  take facts, like loop-facts
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take name
+        take init
+        facts.locals.set(name, true)
+        record-expression-mutations(init, facts)
+
+      case assign
+        take target
+        take value
+        firm owner, extract-base-variable(target)
+
+        case is-present(owner)
+          facts.mutated.set(owner, true)
+
+          sift target
+            case member
+              facts.collection-mutated.set(owner, true)
+            miss void
+
+        record-expression-mutations(target, facts)
+        record-expression-mutations(value, facts)
+
+      case expression
+        take expr, name expression-node
+        record-expression-mutations(expression-node, facts)
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            record-expression-mutations(returned, facts)
+          case none
+            void
+
+      case throw
+        take value
+        record-expression-mutations(value, facts)
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          record-expression-mutations(branch.cond, facts)
+          collect-loop-facts(branch.body, facts)
+
+        sift otherwise
+          case some
+            take miss-body
+            collect-loop-facts(miss-body, facts)
+          case none
+            void
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        record-expression-mutations(subject, facts)
+
+        walk cases
+          take arm
+
+          walk arm.binds
+            take bound
+            facts.locals.set(bound, true)
+
+          collect-loop-facts(arm.body, facts)
+
+        sift otherwise
+          case some
+            take miss-body
+            collect-loop-facts(miss-body, facts)
+          case none
+            void
+
+      case guard
+        take body
+        take catches
+        take finally
+        collect-loop-facts(body, facts)
+
+        walk catches
+          take clause
+
+          case is-present(clause.name)
+            facts.locals.set(clause.name, true)
+
+          collect-loop-facts(clause.body, facts)
+
+        sift finally
+          case some
+            take end-body
+            collect-loop-facts(end-body, facts)
+          case none
+            void
+
+      case while
+        take cond, name condition
+        take body
+        record-expression-mutations(condition, facts)
+        collect-loop-facts(body, facts)
+
+      case for-each
+        take item, name loop-item
+        take index, name loop-index
+        take iterable
+        take body
+        facts.locals.set(loop-item, true)
+
+        case is-present(loop-index)
+          facts.locals.set(loop-index, true)
+
+        record-expression-mutations(iterable, facts)
+        collect-loop-facts(body, facts)
+
+      miss void
+
+task expression-depends-on-loop, mark private
+  take root, like expression
+  take facts, like loop-facts
+  like boolean
+
+  walk eager-expressions-in(root)
+    take current
+
+    sift current
+      case variable
+        take name
+
+        case or(facts.locals.has(name), facts.mutated.has(name))
+          back true
+
+      miss turn next
+
+  back false
+
+task report-loop-clone, mark private
+  take detail, like clone-call-detail
+  take varying, like boolean
+  take out, like report-sink
+
+  fork
+    case varying
+      out.items.push
+        report
+          bind message
+            'explicit `{detail.kind}` inside a loop; borrow immutably instead of cloning on every iteration'
+          bind span, detail.span
+    miss
+      out.items.push
+        report
+          bind message
+            'explicit `{detail.kind}` of a loop-invariant value inside a loop; borrow immutably or hoist the copy outside the loop'
+          bind span, detail.span
+
+task scan-loop-expression, mark private
+  take node, like expression
+  take facts, like loop-facts
+  take allow-varying-snapshot, like boolean
+  take out, like report-sink
+  take depth, like number
+
+  case is-maximum(depth, 0)
+    back
+
+  firm next-depth, subtract(depth, 1)
+
+  sift match-clone-call(node, true)
+    case some
+      take detail
+      firm varying, expression-depends-on-loop(detail.source, facts)
+
+      case not(and(allow-varying-snapshot, varying))
+        report-loop-clone
+          bind detail
+          bind varying
+          bind out
+
+      scan-loop-expression
+        bind node, detail.source
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+      back
+
+    case none
+      void
+
+  sift node
+    case call
+      take callee
+      take args, name call-arguments
+      flex insert-call, false
+
+      sift callee
+        case member
+          take name, name method-name
+
+          case is-collection-insert-method(method-name)
+            save insert-call, true
+
+        case variable
+          take name, name function-name
+
+          case is-collection-insert-method(function-name)
+            save insert-call, true
+
+        miss void
+
+      scan-loop-expression
+        bind node, callee
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+      walk call-arguments
+        take argument
+
+        scan-loop-expression
+          bind node, argument
+          bind facts
+          bind allow-varying-snapshot, insert-call
+          bind out
+          bind depth, next-depth
+
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+
+        scan-loop-expression
+          bind node, field.value
+          bind facts
+          bind allow-varying-snapshot, true
+          bind out
+          bind depth, next-depth
+
+      walk positional
+        take item
+
+        scan-loop-expression
+          bind node, item
+          bind facts
+          bind allow-varying-snapshot, true
+          bind out
+          bind depth, next-depth
+
+      sift base
+        case some
+          take spread-source
+
+          scan-loop-expression
+            bind node, spread-source
+            bind facts
+            bind allow-varying-snapshot, false
+            bind out
+            bind depth, next-depth
+
+        case none
+          void
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        scan-loop-expression
+          bind node, item
+          bind facts
+          bind allow-varying-snapshot, true
+          bind out
+          bind depth, next-depth
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        scan-loop-expression
+          bind node, entry.key
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, next-depth
+
+        scan-loop-expression
+          bind node, entry.value
+          bind facts
+          bind allow-varying-snapshot, true
+          bind out
+          bind depth, next-depth
+
+    case binary
+      take left
+      take right
+
+      scan-loop-expression
+        bind node, left
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+      scan-loop-expression
+        bind node, right
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+    case unary
+      take operand
+
+      scan-loop-expression
+        bind node, operand
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+    case member
+      take target
+      take index
+
+      scan-loop-expression
+        bind node, target
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+      sift index
+        case some
+          take index-expression
+
+          scan-loop-expression
+            bind node, index-expression
+            bind facts
+            bind allow-varying-snapshot, false
+            bind out
+            bind depth, next-depth
+
+        case none
+          void
+
+    case await
+      take expr, name awaited
+
+      scan-loop-expression
+        bind node, awaited
+        bind facts
+        bind allow-varying-snapshot, false
+        bind out
+        bind depth, next-depth
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            scan-loop-expression
+              bind node, inner
+              bind facts
+              bind allow-varying-snapshot, false
+              bind out
+              bind depth, next-depth
+
+          case chunk
+            turn next
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        scan-loop-expression
+          bind node, branch.cond
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, next-depth
+
+        scan-loop-expression
+          bind node, branch.value
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, next-depth
+
+      sift otherwise
+        case some
+          take fallback
+
+          scan-loop-expression
+            bind node, fallback
+            bind facts
+            bind allow-varying-snapshot, false
+            bind out
+            bind depth, next-depth
+
+        case none
+          void
+
+    # Do not descend into closures: they run lazily when invoked.
+    miss void
+
+task scan-loop-block, mark private
+  take statements, like list statement
+  take facts, like loop-facts
+  take out, like report-sink
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take name
+        take init
+
+        # A copy bound to a variable that is mutated inside the
+        # loop (`flex next, base.copy(); next.push(...)`) is a
+        # genuine copy-on-write fork, not a redundant clone.
+        sift match-clone-call(init, true)
+          case some
+            take detail
+
+            case facts.mutated.has(name)
+              scan-loop-expression
+                bind node, detail.source
+                bind facts
+                bind allow-varying-snapshot, false
+                bind out
+                bind depth, 256
+
+              turn next
+
+          case none
+            void
+
+        scan-loop-expression
+          bind node, init
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, 256
+
+      case assign
+        take target
+        take value
+
+        scan-loop-expression
+          bind node, target
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, 256
+
+        # Assigning a copy into a variable that undergoes
+        # collection mutation in the loop (`save hold, copy(...)`
+        # followed by `hold.push(...)`) is a copy-on-write fork.
+        firm assigned-owner, extract-base-variable(target)
+
+        sift match-clone-call(value, true)
+          case some
+            take detail
+
+            case
+              and
+                is-present(assigned-owner)
+                facts.collection-mutated.has(assigned-owner)
+
+              scan-loop-expression
+                bind node, detail.source
+                bind facts
+                bind allow-varying-snapshot, false
+                bind out
+                bind depth, 256
+
+              turn next
+
+          case none
+            void
+
+        scan-loop-expression
+          bind node, value
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, 256
+
+      case expression
+        take expr, name expression-node
+
+        scan-loop-expression
+          bind node, expression-node
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, 256
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+
+            scan-loop-expression
+              bind node, returned
+              bind facts
+              bind allow-varying-snapshot, false
+              bind out
+              bind depth, 256
+
+          case none
+            void
+
+      case throw
+        take value
+
+        scan-loop-expression
+          bind node, value
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, 256
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          scan-loop-expression
+            bind node, branch.cond
+            bind facts
+            bind allow-varying-snapshot, false
+            bind out
+            bind depth, 256
+
+          scan-loop-block
+            bind statements, branch.body
+            bind facts
+            bind out
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-loop-block
+              bind statements, miss-body
+              bind facts
+              bind out
+
+          case none
+            void
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        scan-loop-expression
+          bind node, subject
+          bind facts
+          bind allow-varying-snapshot, false
+          bind out
+          bind depth, 256
+
+        walk cases
+          take arm
+
+          scan-loop-block
+            bind statements, arm.body
+            bind facts
+            bind out
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-loop-block
+              bind statements, miss-body
+              bind facts
+              bind out
+
+          case none
+            void
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        scan-loop-block
+          bind statements, body
+          bind facts
+          bind out
+
+        walk catches
+          take clause
+
+          scan-loop-block
+            bind statements, clause.body
+            bind facts
+            bind out
+
+        sift finally
+          case some
+            take end-body
+
+            scan-loop-block
+              bind statements, end-body
+              bind facts
+              bind out
+
+          case none
+            void
+
+      # Stop at nested loops and nested functions: each nested
+      # loop is checked directly with its own invariance scope.
+      miss void
+
+task clone-in-loop
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  firm out
+    make report-sink
+      bind items, make list
+
+  sift node
+    case for-each
+      take item, name loop-item
+      take index, name loop-index
+      take body
+      take span, name loop-span
+
+      case
+        line-has-inline-suppression
+          bind lines, facts.lines
+          bind line-index, subtract(loop-span.start.line, 1)
+          bind code, 'L102'
+
+        back out.items
+
+      firm loop-data
+        make loop-facts
+          bind locals, make hash
+          bind mutated, make hash
+          bind collection-mutated, make hash
+
+      loop-data.locals.set(loop-item, true)
+
+      case is-present(loop-index)
+        loop-data.locals.set(loop-index, true)
+
+      collect-loop-facts(body, loop-data)
+
+      scan-loop-block
+        bind statements, body
+        bind facts, loop-data
+        bind out
+
+    case while
+      take body
+      take span, name loop-span
+
+      case
+        line-has-inline-suppression
+          bind lines, facts.lines
+          bind line-index, subtract(loop-span.start.line, 1)
+          bind code, 'L102'
+
+        back out.items
+
+      firm loop-data
+        make loop-facts
+          bind locals, make hash
+          bind mutated, make hash
+          bind collection-mutated, make hash
+
+      collect-loop-facts(body, loop-data)
+
+      scan-loop-block
+        bind statements, body
+        bind facts, loop-data
+        bind out
+
+    miss back out.items
+
+  back out.items
+
+# ---- L103: needless-clone ----
+
+task is-immutable-primitive-literal, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case string
+      back true
+    case template
+      back true
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case unit
+      back true
+
+    case unary
+      take op, name operator
+      take operand
+
+      sift operator
+        case negate
+          sift operand
+            case integer
+              back true
+            case float
+              back true
+            miss back false
+
+        case not
+          sift operand
+            case boolean
+              back true
+            miss back false
+
+    miss back false
+
+task needless-clone-expression
+  take node, like expression
+  like list rule-report
+
+  flex out, like list rule-report
+    make list
+
+  sift match-clone-call(node, false)
+    case some
+      take detail
+
+      case is-immutable-primitive-literal(detail.source)
+        out.push
+          report
+            bind message
+              'needless clone of an immutable primitive literal; use the value directly'
+            bind span, detail.span
+
+    case none
+      void
+
+  back out
+
+task block-has-explicit-clone, mark private
+  take statements, like list statement
+  like boolean
+
+  walk expressions-in(statements)
+    take current
+
+    sift match-clone-call(current, false)
+      case some
+        back true
+      case none
+        turn next
+
+  back false
+
+task record-statement-reads, mark private
+  take item, like statement
+  take index, like number
+  take last-read, like read-table
+
+  # For plain `save x, <expr>`, the written variable target is
+  # overwritten rather than read; every other expression in the
+  # statement counts as a read.
+  sift item
+    case assign
+      take target
+      take op, name operator
+      take value
+      take span, name assign-span
+
+      sift target
+        case variable
+          sift operator
+            case set
+              flex value-only, like list statement
+                make list
+
+              value-only.push
+                make expression
+                  bind expr, value
+                  bind span, assign-span
+
+              walk expressions-in(value-only)
+                take current
+
+                sift current
+                  case variable
+                    take name, name read-name
+                    last-read.entries.set(read-name, index)
+                  miss void
+
+              back
+
+            miss void
+
+        miss void
+
+    miss void
+
+  flex single, like list statement
+    make list
+
+  single.push(item)
+
+  walk expressions-in(single)
+    take current
+
+    sift current
+      case variable
+        take name, name read-name
+        last-read.entries.set(read-name, index)
+      miss void
+
+task collect-captured-names, mark private
+  take statements, like list statement
+  like hash text, boolean
+
+  flex captured, like hash text, boolean
+    make hash
+
+  walk expressions-in(statements)
+    take current
+
+    sift current
+      case closure
+        take body
+
+        walk expressions-in(body)
+          take inner
+
+          sift inner
+            case variable
+              take name
+              captured.set(name, true)
+            miss void
+
+      miss void
+
+  back captured
+
+task collect-expression-read-counts, mark private
+  take root, like expression
+  take extra-read-node, like maybe expression
+  like hash text, number
+
+  flex counts, like hash text, number
+    make hash
+
+  walk eager-expressions-in(root)
+    take current
+
+    sift current
+      case variable
+        take name
+        flex next-count, 1
+
+        case counts.has(name)
+          save next-count, add(counts.get(name), 1)
+
+        counts.set(name, next-count)
+
+      miss void
+
+  sift extra-read-node
+    case some
+      take extra-node
+
+      walk eager-expressions-in(extra-node)
+        take current
+
+        sift current
+          case variable
+            take name
+            flex next-count, 1
+
+            case counts.has(name)
+              save next-count, add(counts.get(name), 1)
+
+            counts.set(name, next-count)
+
+          miss void
+
+    case none
+      void
+
+  back counts
+
+task check-final-use-in-expression, mark private
+  take node, like expression
+  take extra-read-node, like maybe expression
+  take statement-index, like number
+  take last-read, like hash text, number
+  take is-return, like boolean
+  take candidates, like hash text, boolean
+  take loop-locals, like hash text, boolean
+  take context, like final-use-context
+  take out, like report-sink
+
+  firm read-counts, collect-expression-read-counts(node, extra-read-node)
+
+  walk eager-expressions-in(node)
+    take current
+
+    sift match-clone-call(current, false)
+      case some
+        take detail
+
+        sift detail.source
+          case variable
+            take name, name variable-name
+
+            case
+              or
+                not(candidates.has(variable-name))
+                context.captured.has(variable-name)
+
+              turn next
+
+            case
+              and
+                context.in-loop
+                not(loop-locals.has(variable-name))
+
+              turn next
+
+            case not(is-return)
+              case context.outer-after-reads.has(variable-name)
+                turn next
+
+              case
+                and
+                  last-read.has(variable-name)
+                  is-above(last-read.get(variable-name), statement-index)
+
+                turn next
+
+            flex total-reads, 0
+
+            case read-counts.has(variable-name)
+              save total-reads, read-counts.get(variable-name)
+
+            case is-same(total-reads, 1)
+              fork
+                case is-return
+                  out.items.push
+                    report
+                      bind message
+                        'needless clone of "{variable-name}": immediately returned on its sole final use; return it directly'
+                      bind span, detail.span
+                miss
+                  out.items.push
+                    report
+                      bind message
+                        'needless clone of "{variable-name}": consumed on its sole final use; pass it directly'
+                      bind span, detail.span
+
+          miss turn next
+
+      case none
+        turn next
+
+task copy-boolean-hash, mark private
+  take source, like hash text, boolean
+  like hash text, boolean
+
+  flex copied, like hash text, boolean
+    make hash
+
+  walk source.keys()
+    take key
+    copied.set(key, true)
+
+  back copied
+
+task build-after-reads, mark private
+  take outer-after, like hash text, boolean
+  take last-read, like hash text, number
+  take statement-index, like number
+  like hash text, boolean
+
+  flex combined, copy-boolean-hash(outer-after)
+
+  walk last-read.keys()
+    take name
+
+    case is-above(last-read.get(name), statement-index)
+      combined.set(name, true)
+
+  back combined
+
+task scan-final-use-block, mark private
+  take statements, like list statement
+  take context, like final-use-context
+  take out, like report-sink
+
+  case not(block-has-explicit-clone(statements))
+    back
+
+  firm last-read
+    make read-table
+      bind entries, make hash
+
+  walk statements
+    take item
+    take statement-index
+
+    record-statement-reads
+      bind item
+      bind index, statement-index
+      bind last-read
+
+  flex block-candidates, copy-boolean-hash(context.candidates)
+  flex block-loop-locals, copy-boolean-hash(context.loop-locals)
+
+  firm block-mutations
+    make loop-facts
+      bind locals, make hash
+      bind mutated, make hash
+      bind collection-mutated, make hash
+
+  collect-loop-facts(statements, block-mutations)
+
+  walk statements
+    take item
+    take statement-index
+
+    firm no-extra-node, like maybe expression
+      make none
+
+    sift item
+      case let
+        take name
+        take mutable
+        take init
+
+        flex skip-copy-on-write, false
+
+        case and(mutable, block-mutations.mutated.has(name))
+          sift match-clone-call(init, false)
+            case some
+              save skip-copy-on-write, true
+            case none
+              void
+
+        case not(skip-copy-on-write)
+          check-final-use-in-expression
+            bind node, init
+            bind extra-read-node, no-extra-node
+            bind statement-index
+            bind last-read, last-read.entries
+            bind is-return, false
+            bind candidates, block-candidates
+            bind loop-locals, block-loop-locals
+            bind context
+            bind out
+
+        block-candidates.set(name, true)
+
+        case context.in-loop
+          block-loop-locals.set(name, true)
+
+      case assign
+        take target
+        take value
+        flex target-reads, like maybe expression
+          make none
+
+        sift target
+          case variable
+            void
+          miss
+            save target-reads, make some, target
+
+        check-final-use-in-expression
+          bind node, value
+          bind extra-read-node, target-reads
+          bind statement-index
+          bind last-read, last-read.entries
+          bind is-return, false
+          bind candidates, block-candidates
+          bind loop-locals, block-loop-locals
+          bind context
+          bind out
+
+      case expression
+        take expr, name expression-node
+
+        check-final-use-in-expression
+          bind node, expression-node
+          bind extra-read-node, no-extra-node
+          bind statement-index
+          bind last-read, last-read.entries
+          bind is-return, false
+          bind candidates, block-candidates
+          bind loop-locals, block-loop-locals
+          bind context
+          bind out
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+
+            check-final-use-in-expression
+              bind node, returned
+              bind extra-read-node, no-extra-node
+              bind statement-index
+              bind last-read, last-read.entries
+              bind is-return, true
+              bind candidates, block-candidates
+              bind loop-locals, block-loop-locals
+              bind context
+              bind out
+
+          case none
+            void
+
+      case throw
+        take value
+
+        check-final-use-in-expression
+          bind node, value
+          bind extra-read-node, no-extra-node
+          bind statement-index
+          bind last-read, last-read.entries
+          bind is-return, false
+          bind candidates, block-candidates
+          bind loop-locals, block-loop-locals
+          bind context
+          bind out
+
+      case if
+        take branches
+        take otherwise
+
+        firm child-after
+          build-after-reads
+            bind outer-after, context.outer-after-reads
+            bind last-read, last-read.entries
+            bind statement-index
+
+        firm child-context
+          make final-use-context
+            bind candidates, copy-boolean-hash(block-candidates)
+            bind captured, context.captured
+            bind loop-locals, copy-boolean-hash(block-loop-locals)
+            bind in-loop, context.in-loop
+            bind outer-after-reads, child-after
+
+        walk branches
+          take branch
+
+          scan-final-use-block
+            bind statements, branch.body
+            bind context, child-context
+            bind out
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-final-use-block
+              bind statements, miss-body
+              bind context, child-context
+              bind out
+
+          case none
+            void
+
+      case match
+        take cases
+        take otherwise
+
+        firm child-after
+          build-after-reads
+            bind outer-after, context.outer-after-reads
+            bind last-read, last-read.entries
+            bind statement-index
+
+        firm child-context
+          make final-use-context
+            bind candidates, copy-boolean-hash(block-candidates)
+            bind captured, context.captured
+            bind loop-locals, copy-boolean-hash(block-loop-locals)
+            bind in-loop, context.in-loop
+            bind outer-after-reads, child-after
+
+        walk cases
+          take arm
+
+          scan-final-use-block
+            bind statements, arm.body
+            bind context, child-context
+            bind out
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-final-use-block
+              bind statements, miss-body
+              bind context, child-context
+              bind out
+
+          case none
+            void
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        firm child-after
+          build-after-reads
+            bind outer-after, context.outer-after-reads
+            bind last-read, last-read.entries
+            bind statement-index
+
+        flex guard-captured, copy-boolean-hash(context.captured)
+        flex body-after, copy-boolean-hash(child-after)
+
+        walk catches
+          take clause
+
+          walk expressions-in(clause.body)
+            take current
+
+            sift current
+              case variable
+                take name, name read-name
+                body-after.set(read-name, true)
+              miss void
+
+        sift finally
+          case some
+            take end-body
+
+            walk expressions-in(end-body)
+              take current
+
+              sift current
+                case variable
+                  take name, name read-name
+                  body-after.set(read-name, true)
+                  guard-captured.set(read-name, true)
+                miss void
+
+          case none
+            void
+
+        firm body-context
+          make final-use-context
+            bind candidates, copy-boolean-hash(block-candidates)
+            bind captured, guard-captured
+            bind loop-locals, copy-boolean-hash(block-loop-locals)
+            bind in-loop, context.in-loop
+            bind outer-after-reads, body-after
+
+        firm child-context
+          make final-use-context
+            bind candidates, copy-boolean-hash(block-candidates)
+            bind captured, guard-captured
+            bind loop-locals, copy-boolean-hash(block-loop-locals)
+            bind in-loop, context.in-loop
+            bind outer-after-reads, child-after
+
+        scan-final-use-block
+          bind statements, body
+          bind context, body-context
+          bind out
+
+        walk catches
+          take clause
+
+          scan-final-use-block
+            bind statements, clause.body
+            bind context, child-context
+            bind out
+
+        sift finally
+          case some
+            take end-body
+
+            firm end-context
+              make final-use-context
+                bind candidates, copy-boolean-hash(block-candidates)
+                bind captured, context.captured
+                bind loop-locals, copy-boolean-hash(block-loop-locals)
+                bind in-loop, context.in-loop
+                bind outer-after-reads, child-after
+
+            scan-final-use-block
+              bind statements, end-body
+              bind context, end-context
+              bind out
+
+          case none
+            void
+
+      case while
+        take body
+
+        firm child-after
+          build-after-reads
+            bind outer-after, context.outer-after-reads
+            bind last-read, last-read.entries
+            bind statement-index
+
+        firm loop-context
+          make final-use-context
+            bind candidates, copy-boolean-hash(block-candidates)
+            bind captured, context.captured
+            bind loop-locals, make hash
+            bind in-loop, true
+            bind outer-after-reads, child-after
+
+        scan-final-use-block
+          bind statements, body
+          bind context, loop-context
+          bind out
+
+      case for-each
+        take body
+
+        firm child-after
+          build-after-reads
+            bind outer-after, context.outer-after-reads
+            bind last-read, last-read.entries
+            bind statement-index
+
+        firm loop-context
+          make final-use-context
+            bind candidates, copy-boolean-hash(block-candidates)
+            bind captured, context.captured
+            bind loop-locals, make hash
+            bind in-loop, true
+            bind outer-after-reads, child-after
+
+        scan-final-use-block
+          bind statements, body
+          bind context, loop-context
+          bind out
+
+      miss void
+
+task collect-shared-form-names, mark private
+  take program, like list statement
+  like hash text, boolean
+
+  flex shared-forms, like hash text, boolean
+    make hash
+
+  walk program
+    take item
+
+    sift item
+      case record-type
+        take name
+        take shared
+
+        case shared
+          shared-forms.set(name, true)
+
+      miss void
+
+  back shared-forms
+
+task is-shared-parameter-type, mark private
+  take declared, like maybe type
+  take shared-forms, like hash text, boolean
+  like boolean
+
+  sift declared
+    case some
+      take resolved
+
+      sift resolved
+        case named
+          take name
+          back shared-forms.has(name)
+        miss back false
+
+    case none
+      back false
+
+task needless-clone-statement
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  firm out
+    make report-sink
+      bind items, make list
+
+  sift node
+    case function
+      take params, name function-parameters
+      take body
+
+      case not(block-has-explicit-clone(body))
+        back out.items
+
+      firm shared-forms, collect-shared-form-names(facts.program)
+      flex candidates, like hash text, boolean
+        make hash
+
+      walk function-parameters
+        take parameter
+
+        case
+          and
+            is-different(parameter.name, 'self')
+            not(is-shared-parameter-type(parameter.type, shared-forms))
+
+          candidates.set(parameter.name, true)
+
+      firm captured, collect-captured-names(body)
+
+      firm root-context
+        make final-use-context
+          bind candidates
+          bind captured
+          bind loop-locals, make hash
+          bind in-loop, false
+          bind outer-after-reads, make hash
+
+      scan-final-use-block
+        bind statements, body
+        bind context, root-context
+        bind out
+
+    miss back out.items
+
+  back out.items
+
+# ---- L104: unused-raise ----
+
+task is-infallible-builtin-name, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'add'
+      back true
+    case 'subtract'
+      back true
+    case 'multiply'
+      back true
+    case 'is-same'
+      back true
+    case 'is-equal'
+      back true
+    case 'is-different'
+      back true
+    case 'is-unequal'
+      back true
+    case 'is-below'
+      back true
+    case 'is-above'
+      back true
+    case 'is-minimum'
+      back true
+    case 'is-maximum'
+      back true
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'not'
+      back true
+    case 'negate'
+      back true
+    case 'abs'
+      back true
+    case 'min'
+      back true
+    case 'max'
+      back true
+    case 'minimum'
+      back true
+    case 'maximum'
+      back true
+    case 'is-present'
+      back true
+    case 'is-absent'
+      back true
+    case 'is-empty'
+      back true
+    case 'is-not-empty'
+      back true
+    case 'size'
+      back true
+    case 'length'
+      back true
+    case 'trim'
+      back true
+    case 'trim-start'
+      back true
+    case 'trim-end'
+      back true
+    case 'split'
+      back true
+    case 'join'
+      back true
+    case 'contains'
+      back true
+    case 'starts-with'
+      back true
+    case 'ends-with'
+      back true
+    case 'substring'
+      back true
+    case 'slice'
+      back true
+    case 'index-of'
+      back true
+    case 'last-index-of'
+      back true
+    case 'rune-count'
+      back true
+    case 'to-runes'
+      back true
+    case 'from-runes'
+      back true
+    case 'to-lower-case'
+      back true
+    case 'to-upper-case'
+      back true
+    case 'replace'
+      back true
+    case 'replace-all'
+      back true
+    case 'repeat'
+      back true
+    case 'concat'
+      back true
+    case 'push'
+      back true
+    case 'has'
+      back true
+    case 'set'
+      back true
+    case 'keys'
+      back true
+    case 'values'
+      back true
+    case 'entries'
+      back true
+    case 'get-or'
+      back true
+    case 'copy'
+      back true
+    case 'clone'
+      back true
+    case 'sort'
+      back true
+    case 'reverse'
+      back true
+    case 'clear'
+      back true
+    case 'delete'
+      back true
+    case 'remove'
+      back true
+    case 'show'
+      back true
+    case 'print'
+      back true
+    miss back false
+
+task is-defect-only-builtin-name, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'divide'
+      back true
+    case 'modulo'
+      back true
+    case 'get'
+      back true
+    case 'pop'
+      back true
+    case 'at'
+      back true
+    case 'rune-at'
+      back true
+    case 'rune-code-at'
+      back true
+    miss back false
+
+task direct-record-parent, mark private
+  take node, like statement
+  like text
+
+  sift node
+    case record-type
+      take chain
+      take extend
+
+      case is-present(chain)
+        back chain.get(subtract(chain.length, 1))
+
+      sift extend
+        case some
+          take extended
+
+          sift extended.base
+            case named
+              take name
+              back name
+            miss back ''
+
+        case none
+          back ''
+
+    miss back ''
+
+task reaches-exception-root, mark private
+  take parent-of, like hash text, text
+  take name, like text
+  take root-marker, like text
+  like boolean
+
+  flex current, name
+  flex fuel, 32
+
+  walk case, and(is-present(current), is-above(fuel, 0))
+    case is-same(current, root-marker)
+      back true
+
+    case not(parent-of.has(current))
+      back false
+
+    save current, parent-of.get(current)
+    save fuel, subtract(fuel, 1)
+
+  back false
+
+task declared-covers-raised, mark private
+  take declared, like text
+  take raised, like text
+  take parent-of, like hash text, text
+  like boolean
+
+  case is-same(declared, raised)
+    back true
+
+  case is-same(declared, exception-form())
+    back true
+
+  flex current, raised
+  flex fuel, 32
+
+  walk case, and(is-present(current), is-above(fuel, 0))
+    case is-same(current, declared)
+      back true
+
+    case not(parent-of.has(current))
+      back false
+
+    save current, parent-of.get(current)
+    save fuel, subtract(fuel, 1)
+
+  back false
+
+task scan-expression-opacity, mark private
+  take root, like expression
+  take local-functions, like hash text, boolean
+  take summary, like call-summary
+
+  walk eager-expressions-in(root)
+    take current
+
+    sift current
+      case binary
+        take op, name operator
+
+        sift operator
+          case divide
+            save summary.has-division, true
+          case remainder
+            save summary.has-division, true
+          miss void
+
+      case call
+        take callee
+        take propagate
+
+        sift callee
+          case variable
+            take name, name callee-name
+
+            fork
+              case local-functions.has(callee-name)
+                summary.direct-callees.push(callee-name)
+              case is-infallible-builtin-name(callee-name)
+                case propagate
+                  save summary.has-opaque, true
+              case is-defect-only-builtin-name(callee-name)
+                save summary.has-division, true
+
+                case propagate
+                  save summary.has-opaque, true
+              miss
+                save summary.has-opaque, true
+
+          case member
+            take name, name method-name
+
+            fork
+              case is-infallible-builtin-name(method-name)
+                case propagate
+                  save summary.has-opaque, true
+              case is-defect-only-builtin-name(method-name)
+                save summary.has-division, true
+
+                case propagate
+                  save summary.has-opaque, true
+              miss
+                save summary.has-opaque, true
+
+          miss
+            save summary.has-opaque, true
+
+      miss void
+
+task block-has-reraise, mark private
+  take statements, like list statement
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case throw
+        take again
+
+        case again
+          back true
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case block-has-reraise(branch.body)
+            back true
+
+        sift otherwise
+          case some
+            take miss-body
+
+            case block-has-reraise(miss-body)
+              back true
+
+          case none
+            void
+
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+
+          case block-has-reraise(arm.body)
+            back true
+
+        sift otherwise
+          case some
+            take miss-body
+
+            case block-has-reraise(miss-body)
+              back true
+
+          case none
+            void
+
+      case while
+        take body
+
+        case block-has-reraise(body)
+          back true
+
+      case for-each
+        take body
+
+        case block-has-reraise(body)
+          back true
+
+      miss void
+
+  back false
+
+task clause-is-catch-all, mark private
+  take clause-type, like maybe type
+  like boolean
+
+  sift clause-type
+    case none
+      back true
+    case some
+      take resolved
+
+      sift resolved
+        case named
+          take name
+          back is-same(name, exception-form())
+        miss back false
+
+task scan-block-opacity, mark private
+  take statements, like list statement
+  take local-functions, like hash text, boolean
+  take summary, like call-summary
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take init
+
+        scan-expression-opacity
+          bind root, init
+          bind local-functions
+          bind summary
+
+      case assign
+        take target
+        take value
+
+        scan-expression-opacity
+          bind root, target
+          bind local-functions
+          bind summary
+
+        scan-expression-opacity
+          bind root, value
+          bind local-functions
+          bind summary
+
+      case expression
+        take expr, name expression-node
+
+        scan-expression-opacity
+          bind root, expression-node
+          bind local-functions
+          bind summary
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+
+            scan-expression-opacity
+              bind root, returned
+              bind local-functions
+              bind summary
+
+          case none
+            void
+
+      case throw
+        take value
+
+        scan-expression-opacity
+          bind root, value
+          bind local-functions
+          bind summary
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          scan-expression-opacity
+            bind root, branch.cond
+            bind local-functions
+            bind summary
+
+          scan-block-opacity
+            bind statements, branch.body
+            bind local-functions
+            bind summary
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-block-opacity
+              bind statements, miss-body
+              bind local-functions
+              bind summary
+
+          case none
+            void
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        scan-expression-opacity
+          bind root, subject
+          bind local-functions
+          bind summary
+
+        walk cases
+          take arm
+
+          scan-block-opacity
+            bind statements, arm.body
+            bind local-functions
+            bind summary
+
+        sift otherwise
+          case some
+            take miss-body
+
+            scan-block-opacity
+              bind statements, miss-body
+              bind local-functions
+              bind summary
+
+          case none
+            void
+
+      case while
+        take cond, name condition
+        take body
+
+        scan-expression-opacity
+          bind root, condition
+          bind local-functions
+          bind summary
+
+        scan-block-opacity
+          bind statements, body
+          bind local-functions
+          bind summary
+
+      case for-each
+        take iterable
+        take body
+
+        scan-expression-opacity
+          bind root, iterable
+          bind local-functions
+          bind summary
+
+        scan-block-opacity
+          bind statements, body
+          bind local-functions
+          bind summary
+
+      case guard
+        take body
+        take catches
+        take finally
+        flex swallows-all, false
+
+        walk catches
+          take clause
+
+          case
+            and
+              clause-is-catch-all(clause.type)
+              not(block-has-reraise(clause.body))
+
+            save swallows-all, true
+
+          scan-block-opacity
+            bind statements, clause.body
+            bind local-functions
+            bind summary
+
+        case not(swallows-all)
+          scan-block-opacity
+            bind statements, body
+            bind local-functions
+            bind summary
+
+        sift finally
+          case some
+            take end-body
+
+            scan-block-opacity
+              bind statements, end-body
+              bind local-functions
+              bind summary
+
+          case none
+            void
+
+      miss void
+
+task ensure-unused-raise-cache, mark private
+  take facts, like lint-facts
+  like unused-raise-cache
+
+  flex cache, facts.unused-raises
+
+  case cache.filled
+    back cache
+
+  firm marker, exception-form()
+  flex parent-of, like hash text, text
+    make hash
+  flex local-functions, like hash text, boolean
+    make hash
+
+  walk facts.program
+    take item
+
+    sift item
+      case record-type
+        take name
+        firm parent, direct-record-parent(item)
+
+        case is-present(parent)
+          parent-of.set(name, parent)
+
+      case function
+        take name
+        take stub
+        take body
+
+        case and(not(stub), is-present(body))
+          local-functions.set(name, true)
+
+      miss void
+
+  flex exceptions, like list text
+    make list
+
+  walk parent-of.keys()
+    take record-name
+
+    case
+      reaches-exception-root
+        bind parent-of
+        bind name, record-name
+        bind root-marker, marker
+
+      exceptions.push(record-name)
+
+  firm resolved-sets, raise-sets-of(facts.program, exceptions)
+  flex native-table, like hash text, boolean
+    make hash
+
+  walk resolved-sets.native
+    take native-name
+    native-table.set(native-name, true)
+
+  flex reverse-callers, like hash text, list(text)
+    make hash
+  flex opaque-table, like hash text, boolean
+    make hash
+  flex division-table, like hash text, boolean
+    make hash
+  flex queue, like list text
+    make list
+
+  walk facts.program
+    take item
+
+    sift item
+      case function
+        take name
+        take stub
+        take body
+
+        case or(stub, is-absent(body))
+          turn next
+
+        firm summary
+          make call-summary
+            bind direct-callees, make list
+            bind has-opaque, false
+            bind has-division, false
+
+        scan-block-opacity
+          bind statements, body
+          bind local-functions
+          bind summary
+
+        case summary.has-division
+          division-table.set(name, true)
+
+        case or(summary.has-opaque, native-table.has(name))
+          case not(opaque-table.has(name))
+            opaque-table.set(name, true)
+            queue.push(name)
+
+        walk summary.direct-callees
+          take callee-name
+          flex callers, like list text
+            make list
+
+          case reverse-callers.has(callee-name)
+            save callers, reverse-callers.get(callee-name)
+
+          callers.push(name)
+          reverse-callers.set(callee-name, callers)
+
+      miss void
+
+  flex cursor, 0
+  flex opaque-fuel, add(facts.program.length, 1)
+
+  walk case, and(is-below(cursor, queue.length), is-above(opaque-fuel, 0))
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+    save opaque-fuel, subtract(opaque-fuel, 1)
+
+    case reverse-callers.has(current)
+      walk reverse-callers.get(current)
+        take caller
+
+        case not(opaque-table.has(caller))
+          opaque-table.set(caller, true)
+          queue.push(caller)
+
+  flex division-queue, like list text
+    make list
+
+  walk division-table.keys()
+    take name
+    division-queue.push(name)
+
+  flex division-cursor, 0
+  flex division-fuel, add(facts.program.length, 1)
+
+  walk case, and(is-below(division-cursor, division-queue.length), is-above(division-fuel, 0))
+    firm current, division-queue.get(division-cursor)
+    save division-cursor, add(division-cursor, 1)
+    save division-fuel, subtract(division-fuel, 1)
+
+    case reverse-callers.has(current)
+      walk reverse-callers.get(current)
+        take caller
+
+        case not(division-table.has(caller))
+          division-table.set(caller, true)
+          division-queue.push(caller)
+
+  save cache.sets, resolved-sets.raises
+  save cache.native, native-table
+  save cache.opaque, opaque-table
+  save cache.division, division-table
+  save cache.parent-of, parent-of
+  save cache.filled, true
+
+  back cache
+
+task find-declared-raise-span, mark private
+  take lines, like list text
+  take function-span, like span
+  take declared, like text
+  like span
+
+  case is-absent(lines)
+    back function-span
+
+  firm target-line, 'halt {declared}'
+  flex last-line, function-span.end.line
+
+  case is-minimum(last-line, lines.length)
+    save last-line, subtract(lines.length, 1)
+
+  flex row, add(function-span.start.line, 1)
+
+  walk case, is-maximum(row, last-line)
+    firm raw-line, lines.get(row)
+    firm trimmed, trim(raw-line)
+
+    case is-same(trimmed, target-line)
+      firm start-column, subtract(utf16-units(raw-line).length, utf16-units(trim-start(raw-line)).length)
+      firm end-column, utf16-units(trim-end(raw-line)).length
+
+      back
+        make span
+          bind start
+            make position
+              bind line, row
+              bind column, start-column
+          bind end
+            make position
+              bind line, row
+              bind column, end-column
+
+    save row, add(row, 1)
+
+  back function-span
+
+task unused-raise
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  flex out, like list rule-report
+    make list
+
+  sift node
+    case function
+      take name
+      take body
+      take stub
+      take is-risk
+      take raises
+      take span, name function-span
+
+      case
+        or
+          is-absent(raises)
+          stub
+          is-risk
+          is-absent(body)
+
+        back out
+
+      case
+        line-has-inline-suppression
+          bind lines, facts.lines
+          bind line-index, subtract(function-span.start.line, 1)
+          bind code, 'L104'
+
+        back out
+
+      firm cache, ensure-unused-raise-cache(facts)
+
+      case
+        or
+          cache.native.has(name)
+          cache.opaque.has(name)
+
+        back out
+
+      flex actual-raises, like list text
+        make list
+
+      case cache.sets.has(name)
+        save actual-raises, cache.sets.get(name)
+
+      flex seen-declared, like hash text, boolean
+        make hash
+
+      walk raises
+        take declared
+
+        case seen-declared.has(declared)
+          turn next
+
+        seen-declared.set(declared, true)
+
+        case
+          and
+            is-same(declared, 'defect')
+            cache.division.has(name)
+
+          turn next
+
+        flex covered, false
+
+        walk actual-raises
+          take raised
+
+          case
+            declared-covers-raised
+              bind declared
+              bind raised
+              bind parent-of, cache.parent-of
+
+            save covered, true
+
+        case not(covered)
+          firm report-span
+            find-declared-raise-span
+              bind lines, facts.lines
+              bind function-span
+              bind declared
+
+          out.push
+            report
+              bind message
+                'task "{name}" declares `halt {declared}` but neither its body nor its callees can raise `{declared}`'
+              bind span, report-span
+
+    miss back out
+
+  back out

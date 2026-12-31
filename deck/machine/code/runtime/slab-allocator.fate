@@ -1,0 +1,3557 @@
+# Freestanding 16 KiB Per-Thread Slab and 15-Size-Class Freelist
+# Allocator for `@fate/machine`.
+#
+# Provides:
+#   1. Exact 15 power-of-two / sub-page size classes
+#      (`16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768,
+#      1024, 2048, 4096` bytes) backed by 16 KiB (`16384` byte)
+#      slabs with strict 16-byte pointer alignment and direct OS
+#      `mmap` / `VirtualAlloc` delegation for requests `> 4096`
+#      bytes.
+#   2. Deterministic pure-Fate reference model
+#      (`slab-allocator-state`, `slab-alloc`, `slab-free`,
+#      `slab-stats`) with fail-closed negative-size, overflow,
+#      null, misalignment, double-free, unknown-address, and
+#      size-mismatch guards plus monotonic allocation counters.
+#   3. Zero-libc freestanding native machine-code leaf emitters
+#      across AArch64 (macOS Darwin & Linux) and x86-64 (Linux
+#      ELF64, macOS SysV, and Windows Win64 PE32+) with checked
+#      overflow traps (`brk #1` on AArch64, `ud2` on x86-64) and
+#      two-instruction zero-syscall perf-counter readers.
+mark stable
+
+load @fate/base/bit
+  find bitwise-or
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/machine/isa/aarch64/form
+  find a64-cond
+  find a64-extend
+  find a64-index-mode
+  find a64-inst
+  find a64-mem-width
+  find a64-reg
+  find a64-shift
+  find reg-lr
+  find reg-sp
+  find reg-x
+  find reg-xzr
+
+load @fate/machine/isa/x86-64/form
+  find mem-base-disp
+  find mem-index
+  find mem-rip-symbol
+  find x64-alu-op
+  find x64-cond
+  find x64-inst
+  find x64-reg
+  find x64-width
+
+# ---- Public Slab Geometry and State Layout Constants ----
+
+# Canonical 16 KiB OS slab page size (`16384` bytes).
+firm slab-page-bytes, 16384
+
+# Strict minimum alignment guaranteed on every returned pointer.
+firm slab-alignment-bytes, 16
+
+# Exact count of small size classes handled by the freelist.
+firm slab-size-class-count, 15
+
+# Inclusive maximum small-object size routed through slab
+# classes.
+firm slab-maximum-small-bytes, 4096
+
+# Maximum allocation byte request accepted without overflow
+# (`2^52 - 16384`, exact on both 53-bit and 64-bit hosts).
+firm slab-maximum-allocate-bytes, 4503599627354112
+
+# Symbol name of the 256-byte zero-initialized per-thread state
+# block in `.bss` / `.data`.
+firm slab-state-symbol, '__term_slab_state'
+
+# Total byte size of `__term_slab_state` (32 x 8-byte slots, 4 x
+# 64-byte cache lines).
+firm slab-state-byte-size, 256
+
+# Byte offsets inside `__term_slab_state`:
+#   [+0..+119]  15 x 8-byte intrusive freelist heads
+#   [+120]      active 16 KiB slab bump cursor
+#   [+128]      active 16 KiB slab exclusive end
+#   [+136]      monotonic `heap_allocs` counter
+#   [+144]      monotonic `heap_bytes` counter
+#   [+152]      mapped 16 KiB slab page count
+#   [+160]      O(1) freelist hit count
+#   [+168]      bump-pointer allocation count
+#   [+176]      direct large allocation count
+#   [+184]      current live allocated bytes
+firm slab-offset-freelists, 0
+
+firm slab-offset-cursor, 120
+
+firm slab-offset-end, 128
+
+firm slab-offset-heap-allocs, 136
+
+firm slab-offset-heap-bytes, 144
+
+firm slab-offset-pages-mapped, 152
+
+firm slab-offset-freelist-hits, 160
+
+firm slab-offset-bump-allocations, 168
+
+firm slab-offset-large-allocations, 176
+
+firm slab-offset-live-bytes, 184
+
+# Initial simulated 16 KiB-aligned page base for the reference
+# model (`0x10000`).
+firm slab-initial-base-address, 65536
+
+# ---- Public Size-Class Mapping ----
+
+# Map `requested-bytes` to one of the 15 slab size-class indices
+# (`0..14`), or `-1` for large requests (`> 4096` bytes) and
+# negative inputs.
+task slab-size-class-for-bytes
+  take requested-bytes, like number
+  like number
+
+  case is-below(requested-bytes, 0)
+    back -1
+  case is-above(requested-bytes, slab-maximum-small-bytes)
+    back -1
+
+  case is-maximum(requested-bytes, 64)
+    case is-maximum(requested-bytes, 32)
+      case is-maximum(requested-bytes, 16)
+        back 0
+      case is-maximum(requested-bytes, 24)
+        back 1
+
+      back 2
+
+    case is-maximum(requested-bytes, 48)
+      back 3
+
+    back 4
+
+  case is-maximum(requested-bytes, 512)
+    case is-maximum(requested-bytes, 192)
+      case is-maximum(requested-bytes, 96)
+        back 5
+      case is-maximum(requested-bytes, 128)
+        back 6
+
+      back 7
+
+    case is-maximum(requested-bytes, 256)
+      back 8
+    case is-maximum(requested-bytes, 384)
+      back 9
+
+    back 10
+
+  case is-maximum(requested-bytes, 1024)
+    case is-maximum(requested-bytes, 768)
+      back 11
+
+    back 12
+
+  case is-maximum(requested-bytes, 2048)
+    back 13
+
+  back 14
+
+# Return the nominal byte capacity of slab size class `0..14`,
+# or `0` when `class-index` is out of range.
+task slab-class-bytes
+  take class-index, like number
+  like number
+
+  sift class-index
+    case 0
+      back 16
+    case 1
+      back 24
+    case 2
+      back 32
+    case 3
+      back 48
+    case 4
+      back 64
+    case 5
+      back 96
+    case 6
+      back 128
+    case 7
+      back 192
+
+    # Upper size classes (256..4096 bytes).
+    case 8
+      back 256
+    case 9
+      back 384
+    case 10
+      back 512
+    case 11
+      back 768
+    case 12
+      back 1024
+    case 13
+      back 2048
+    case 14
+      back 4096
+    miss back 0
+
+# Return the 16-byte-aligned physical bump stride for size class
+# `0..14`. Class 1 (`24` bytes) advances by `32` bytes so every
+# returned block pointer satisfies `address % 16 == 0`.
+task slab-class-stride-bytes
+  take class-index, like number
+  like number
+
+  case is-same(class-index, 1)
+    back 32
+
+  back slab-class-bytes(class-index)
+
+# Return all 15 nominal size classes in ascending order.
+task slab-size-class-table
+  like list number
+
+  flex table, like list number
+    make list
+
+  flex class-index, 0
+
+  walk case, is-below(class-index, slab-size-class-count)
+    table.push(slab-class-bytes(class-index))
+
+    save class-index, add(class-index, 1)
+
+  back table
+
+# ---- Pure-Fate Reference Model ----
+
+# Fail-closed error reasons returned by the pure-Fate slab
+# reference model.
+form slab-error
+  case negative-size
+    link requested-bytes, like number
+  case size-overflow
+    link requested-bytes, like number
+  case null-pointer
+  case misaligned-pointer
+    link address, like number
+  case unknown-allocation
+    link address, like number
+  case double-free
+    link address, like number
+  case size-mismatch
+    link address, like number
+    link expected-bytes, like number
+    link actual-bytes, like number
+
+# Immutable point-in-time snapshot of allocator telemetry and
+# monotonic performance counters.
+form slab-stats-snapshot
+  link slab-pages-mapped, like number
+  link freelist-hits, like number
+  link bump-allocations, like number
+  link large-allocations, like number
+  link live-bytes, like number
+  link heap-allocations, like number
+  link heap-bytes, like number
+
+# Metadata tracking one allocated address for O(1) fail-closed
+# double-free, out-of-slab, and size-mismatch detection.
+form slab-allocation-record, mark private
+  link address, like number
+  link class-index, like number
+  link accounted-bytes, like number
+  link stride-bytes, like number
+  link is-live, like boolean
+
+# Deterministic per-thread slab allocator state modeling 15
+# size-class freelists, an active 16 KiB bump slab, direct large
+# mappings, and monotonic `heap-allocations` / `heap-bytes`
+# counters.
+form slab-allocator-state, mark shared
+  link freelists, like list list(number)
+  link cursor, like number
+  link end, like number
+  link next-page-base, like number
+  link allocations, like hash number, slab-allocation-record
+  link slab-pages-mapped, like number
+  link freelist-hits, like number
+  link bump-allocations, like number
+  link large-allocations, like number
+  link live-bytes, like number
+  link heap-allocations, like number
+  link heap-bytes, like number
+
+# Round a non-negative byte count upward to a multiple of
+# `alignment`.
+task slab-align-up, mark private
+  take value, like number
+  take alignment, like number
+  like number
+
+  firm remainder, modulo(value, alignment)
+
+  case is-same(remainder, 0)
+    back value
+
+  back add(value, subtract(alignment, remainder))
+
+# Create a fresh zeroed per-thread slab allocator reference
+# state.
+task make-slab-allocator-state
+  like slab-allocator-state
+
+  flex freelists, like list list(number)
+    make list
+
+  flex class-index, 0
+
+  walk case, is-below(class-index, slab-size-class-count)
+    flex bucket, like list number
+      make list
+
+    freelists.push(bucket)
+
+    save class-index, add(class-index, 1)
+
+  flex allocations, like hash number, slab-allocation-record
+    make hash
+
+  back
+    make slab-allocator-state
+      bind freelists
+      bind cursor, 0
+      bind end, 0
+      bind next-page-base, slab-initial-base-address
+      bind allocations
+      bind slab-pages-mapped, 0
+      bind freelist-hits, 0
+      bind bump-allocations, 0
+      bind large-allocations, 0
+      bind live-bytes, 0
+      bind heap-allocations, 0
+      bind heap-bytes, 0
+
+# Allocate a 16-byte-aligned block from `state` for
+# `requested-bytes`. Rejects negative sizes and overflow
+# fail-closed before mutating any state or counter.
+task slab-alloc
+  take state, like slab-allocator-state
+  take requested-bytes, like number
+  like result number, slab-error
+
+  case is-below(requested-bytes, 0)
+    back
+      make error
+        bind value
+          make negative-size
+            bind requested-bytes
+
+  case is-above(requested-bytes, slab-maximum-allocate-bytes)
+    back
+      make error
+        bind value
+          make size-overflow
+            bind requested-bytes
+
+  firm class-index, slab-size-class-for-bytes(requested-bytes)
+
+  # Large allocations (> 4096 bytes) bypass small slabs and map
+  # a dedicated 16 KiB-aligned OS region directly.
+  case is-below(class-index, 0)
+    firm accounted-bytes
+      slab-align-up(requested-bytes, slab-alignment-bytes)
+
+    firm mapped-span, slab-align-up(requested-bytes, slab-page-bytes)
+    firm address, state.next-page-base
+    save state.next-page-base, add(address, mapped-span)
+    save state.large-allocations, add(state.large-allocations, 1)
+    save state.heap-allocations, add(state.heap-allocations, 1)
+    save state.heap-bytes, add(state.heap-bytes, accounted-bytes)
+    save state.live-bytes, add(state.live-bytes, accounted-bytes)
+
+    state.allocations.set
+      bind key, address
+      bind value
+        make slab-allocation-record
+          bind address
+          bind class-index, -1
+          bind accounted-bytes
+          bind stride-bytes, mapped-span
+          bind is-live, true
+
+    back
+      make okay
+        bind value, address
+
+  firm class-bytes, slab-class-bytes(class-index)
+  firm stride-bytes, slab-class-stride-bytes(class-index)
+  firm bucket, state.freelists.get(class-index)
+
+  # Fast path 1: O(1) pop from the size class freelist.
+  case is-present(bucket)
+    firm reused-address, bucket.pop()
+    save state.freelist-hits, add(state.freelist-hits, 1)
+    save state.heap-allocations, add(state.heap-allocations, 1)
+    save state.heap-bytes, add(state.heap-bytes, class-bytes)
+    save state.live-bytes, add(state.live-bytes, class-bytes)
+
+    state.allocations.set
+      bind key, reused-address
+      bind value
+        make slab-allocation-record
+          bind address, reused-address
+          bind class-index
+          bind accounted-bytes, class-bytes
+          bind stride-bytes
+          bind is-live, true
+
+    back
+      make okay
+        bind value, reused-address
+
+  # Fast path 2: bump pointer inside the active 16 KiB slab.
+  firm next-cursor, add(state.cursor, stride-bytes)
+
+  case
+    and
+      is-above(state.cursor, 0)
+      is-maximum(next-cursor, state.end)
+
+    firm bump-address, state.cursor
+    save state.cursor, next-cursor
+    save state.bump-allocations, add(state.bump-allocations, 1)
+    save state.heap-allocations, add(state.heap-allocations, 1)
+    save state.heap-bytes, add(state.heap-bytes, class-bytes)
+    save state.live-bytes, add(state.live-bytes, class-bytes)
+
+    state.allocations.set
+      bind key, bump-address
+      bind value
+        make slab-allocation-record
+          bind address, bump-address
+          bind class-index
+          bind accounted-bytes, class-bytes
+          bind stride-bytes
+          bind is-live, true
+
+    back
+      make okay
+        bind value, bump-address
+
+  # Slow path 3: map a fresh 16 KiB slab page and bump-allocate
+  # from its base.
+  firm page-base, state.next-page-base
+
+  save state.next-page-base, add(page-base, slab-page-bytes)
+  save state.slab-pages-mapped, add(state.slab-pages-mapped, 1)
+  save state.cursor, add(page-base, stride-bytes)
+  save state.end, add(page-base, slab-page-bytes)
+  save state.bump-allocations, add(state.bump-allocations, 1)
+  save state.heap-allocations, add(state.heap-allocations, 1)
+  save state.heap-bytes, add(state.heap-bytes, class-bytes)
+  save state.live-bytes, add(state.live-bytes, class-bytes)
+
+  state.allocations.set
+    bind key, page-base
+    bind value
+      make slab-allocation-record
+        bind address, page-base
+        bind class-index
+        bind accounted-bytes, class-bytes
+        bind stride-bytes
+        bind is-live, true
+
+  back
+    make okay
+      bind value, page-base
+
+# Free a previously allocated block back into its size-class
+# freelist (for `<= 4096` bytes) or release its large mapping.
+# Rejects negative size, overflow, null, misalignment,
+# unknown/out-of-slab pointers, double-free, and size mismatches
+# fail-closed.
+task slab-free
+  take state, like slab-allocator-state
+  take pointer-address, like number
+  take requested-bytes, like number
+  like result boolean, slab-error
+
+  case is-below(requested-bytes, 0)
+    back
+      make error
+        bind value
+          make negative-size
+            bind requested-bytes
+
+  case is-above(requested-bytes, slab-maximum-allocate-bytes)
+    back
+      make error
+        bind value
+          make size-overflow
+            bind requested-bytes
+
+  case is-maximum(pointer-address, 0)
+    back
+      make error
+        bind value, make null-pointer
+
+  case is-different(modulo(pointer-address, slab-alignment-bytes), 0)
+    back
+      make error
+        bind value
+          make misaligned-pointer
+            bind address, pointer-address
+
+  case not(state.allocations.has(pointer-address))
+    back
+      make error
+        bind value
+          make unknown-allocation
+            bind address, pointer-address
+
+  firm record, state.allocations.get(pointer-address)
+
+  case not(record.is-live)
+    back
+      make error
+        bind value
+          make double-free
+            bind address, pointer-address
+
+  firm class-index, slab-size-class-for-bytes(requested-bytes)
+
+  firm expected-bytes
+    fork
+      case is-below(class-index, 0)
+        slab-align-up(requested-bytes, slab-alignment-bytes)
+      miss
+        slab-class-bytes(class-index)
+
+  case
+    or
+      is-different(class-index, record.class-index)
+      is-different(expected-bytes, record.accounted-bytes)
+
+    back
+      make error
+        bind value
+          make size-mismatch
+            bind address, pointer-address
+            bind expected-bytes, record.accounted-bytes
+            bind actual-bytes, expected-bytes
+
+  state.allocations.set
+    bind key, pointer-address
+    bind value
+      make slab-allocation-record
+        bind address, record.address
+        bind class-index, record.class-index
+        bind accounted-bytes, record.accounted-bytes
+        bind stride-bytes, record.stride-bytes
+        bind is-live, false
+
+  save state.live-bytes
+    subtract(state.live-bytes, record.accounted-bytes)
+
+  case is-minimum(class-index, 0)
+    firm bucket, state.freelists.get(class-index)
+
+    bucket.push(pointer-address)
+
+  back
+    make okay
+      bind value, true
+
+# Read an immutable snapshot of all allocator statistics and
+# monotonic heap performance counters from `state`.
+task slab-stats
+  take state, like slab-allocator-state
+  like slab-stats-snapshot
+
+  back
+    make slab-stats-snapshot
+      bind slab-pages-mapped, state.slab-pages-mapped
+      bind freelist-hits, state.freelist-hits
+      bind bump-allocations, state.bump-allocations
+      bind large-allocations, state.large-allocations
+      bind live-bytes, state.live-bytes
+      bind heap-allocations, state.heap-allocations
+      bind heap-bytes, state.heap-bytes
+
+# ---- Private AArch64 Instruction Emitter Helpers ----
+
+# Emit a single AArch64 class assignment arm setting
+# `x10 = class-index`, `x15 = class-bytes`, `x14 = stride-bytes`
+# and optionally jumping to `done-label`.
+task emit-a64-class-arm, mark private
+  take instructions, like list a64-inst
+  take class-index, like number
+  take class-bytes, like number
+  take stride-bytes, like number
+  take done-label, like text
+  take emit-branch, like boolean
+  like list a64-inst
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(10)
+      bind immediate, class-index
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(15)
+      bind immediate, class-bytes
+      bind shift, 0
+
+  fork
+    case is-same(stride-bytes, class-bytes)
+      instructions.push
+        make a64-inst.mov
+          bind destination, reg-x(14)
+          bind source, reg-x(15)
+    miss
+      instructions.push
+        make a64-inst.movz
+          bind destination, reg-x(14)
+          bind immediate, stride-bytes
+          bind shift, 0
+
+  case emit-branch
+    instructions.push
+      make a64-inst.b
+        bind target, done-label
+
+  back instructions
+
+# Emit an AArch64 unsigned comparison
+# `size-register > threshold` branching to `target-label`.
+task emit-a64-compare-high, mark private
+  take instructions, like list a64-inst
+  take size-register, like a64-reg
+  take threshold, like number
+  take target-label, like text
+  like list a64-inst
+
+  instructions.push
+    make a64-inst.cmp-imm
+      bind source, size-register
+      bind immediate, threshold
+      bind shift-12, false
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.hi
+      bind target, target-label
+
+  back instructions
+
+# Emit an O(1) depth-4 balanced binary decision tree mapping
+# `0 <= size-register <= 4096` to `x10 = class-index (0..14)`,
+# `x15 = class-bytes`, and `x14 = stride-bytes`.
+task emit-a64-slab-class-lookup, mark private
+  take instructions, like list a64-inst
+  take size-register, like a64-reg
+  take label-prefix, like text
+  take done-label, like text
+  like list a64-inst
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 64
+      bind target-label, '{label-prefix}_gt64'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 32
+      bind target-label, '{label-prefix}_gt32'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 16
+      bind target-label, '{label-prefix}_gt16'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 0
+      bind class-bytes, 16
+      bind stride-bytes, 16
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt16'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 24
+      bind target-label, '{label-prefix}_c2'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 1
+      bind class-bytes, 24
+      bind stride-bytes, 32
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_c2'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 2
+      bind class-bytes, 32
+      bind stride-bytes, 32
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt32'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 48
+      bind target-label, '{label-prefix}_c4'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 3
+      bind class-bytes, 48
+      bind stride-bytes, 48
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_c4'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 4
+      bind class-bytes, 64
+      bind stride-bytes, 64
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt64'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 512
+      bind target-label, '{label-prefix}_gt512'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 192
+      bind target-label, '{label-prefix}_gt192'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 96
+      bind target-label, '{label-prefix}_gt96'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 5
+      bind class-bytes, 96
+      bind stride-bytes, 96
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt96'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 128
+      bind target-label, '{label-prefix}_c7'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 6
+      bind class-bytes, 128
+      bind stride-bytes, 128
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_c7'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 7
+      bind class-bytes, 192
+      bind stride-bytes, 192
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt192'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 256
+      bind target-label, '{label-prefix}_gt256'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 8
+      bind class-bytes, 256
+      bind stride-bytes, 256
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt256'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 384
+      bind target-label, '{label-prefix}_c10'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 9
+      bind class-bytes, 384
+      bind stride-bytes, 384
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_c10'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 10
+      bind class-bytes, 512
+      bind stride-bytes, 512
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt512'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 1024
+      bind target-label, '{label-prefix}_gt1024'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 768
+      bind target-label, '{label-prefix}_c12'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 11
+      bind class-bytes, 768
+      bind stride-bytes, 768
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_c12'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 12
+      bind class-bytes, 1024
+      bind stride-bytes, 1024
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_gt1024'
+
+  save instructions
+    emit-a64-compare-high
+      bind instructions
+      bind size-register
+      bind threshold, 2048
+      bind target-label, '{label-prefix}_c14'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 13
+      bind class-bytes, 2048
+      bind stride-bytes, 2048
+      bind done-label
+      bind emit-branch, true
+
+  instructions.push
+    make a64-inst.label
+      bind name, '{label-prefix}_c14'
+
+  save instructions
+    emit-a64-class-arm
+      bind instructions
+      bind class-index, 14
+      bind class-bytes, 4096
+      bind stride-bytes, 4096
+      bind done-label
+      bind emit-branch, false
+
+  instructions.push
+    make a64-inst.label
+      bind name, done-label
+
+  back instructions
+
+# Load the base address of `__term_slab_state` into
+# `base-register`.
+task emit-a64-load-slab-state, mark private
+  take instructions, like list a64-inst
+  take base-register, like a64-reg
+  like list a64-inst
+
+  instructions.push
+    make a64-inst.adrp
+      bind destination, base-register
+      bind symbol, slab-state-symbol
+
+  instructions.push
+    make a64-inst.add-imm-symbol
+      bind destination, base-register
+      bind source, base-register
+      bind symbol, slab-state-symbol
+
+  back instructions
+
+# Increment a 64-bit counter slot at
+# `[base-register + slot-offset]` by `1` using
+# `scratch-register`.
+task emit-a64-inc-slot, mark private
+  take instructions, like list a64-inst
+  take base-register, like a64-reg
+  take slot-offset, like number
+  take scratch-register, like a64-reg
+  like list a64-inst
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, scratch-register
+      bind base, base-register
+      bind offset, slot-offset
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.add-imm
+      bind destination, scratch-register
+      bind source, scratch-register
+      bind immediate, 1
+      bind shift-12, false
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, scratch-register
+      bind base, base-register
+      bind offset, slot-offset
+      bind width, make a64-mem-width.width-64
+
+  back instructions
+
+# Add `delta-register` to `[base-register + slot-offset]` using
+# `scratch-register`.
+task emit-a64-add-slot-register, mark private
+  take instructions, like list a64-inst
+  take base-register, like a64-reg
+  take slot-offset, like number
+  take delta-register, like a64-reg
+  take scratch-register, like a64-reg
+  like list a64-inst
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, scratch-register
+      bind base, base-register
+      bind offset, slot-offset
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.add-reg
+      bind destination, scratch-register
+      bind left, scratch-register
+      bind right, delta-register
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, scratch-register
+      bind base, base-register
+      bind offset, slot-offset
+      bind width, make a64-mem-width.width-64
+
+  back instructions
+
+# Emit an anonymous RW
+# `mmap(NULL, x1, PROT_READ|PROT_WRITE, ...)` syscall on AArch64
+# Darwin (`svc #128`) or Linux (`svc #0`), branching to
+# `oom-label` on OS failure.
+task emit-a64-mmap-call, mark private
+  take instructions, like list a64-inst
+  take is-macos, like boolean
+  take oom-label, like text
+  like list a64-inst
+
+  firm mmap-flags
+    fork
+      case is-macos
+        4098
+      miss
+        34
+
+  firm mmap-syscall
+    fork
+      case is-macos
+        197
+      miss
+        222
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(2)
+      bind immediate, 3
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(3)
+      bind immediate, mmap-flags
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.movn
+      bind destination, reg-x(4)
+      bind immediate, 0
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(5)
+      bind immediate, 0
+      bind shift, 0
+
+  fork
+    case is-macos
+      instructions.push
+        make a64-inst.movz
+          bind destination, reg-x(16)
+          bind immediate, mmap-syscall
+          bind shift, 0
+
+      instructions.push
+        make a64-inst.svc
+          bind immediate, 128
+
+      instructions.push
+        make a64-inst.b-cond
+          bind condition, make a64-cond.cs
+          bind target, oom-label
+    miss
+      instructions.push
+        make a64-inst.movz
+          bind destination, reg-x(8)
+          bind immediate, mmap-syscall
+          bind shift, 0
+
+      instructions.push
+        make a64-inst.svc
+          bind immediate, 0
+
+      instructions.push
+        make a64-inst.movn
+          bind destination, reg-x(15)
+          bind immediate, 4094
+          bind shift, 0
+
+      instructions.push
+        make a64-inst.cmp-reg
+          bind left, reg-x(0)
+          bind right, reg-x(15)
+          bind shift-kind, make a64-shift.shift-lsl
+          bind shift-amount, 0
+
+      instructions.push
+        make a64-inst.b-cond
+          bind condition, make a64-cond.cs
+          bind target, oom-label
+
+  back instructions
+
+# ---- Public AArch64 Freestanding Leaf Emitters ----
+
+# Emit
+# `__term_slab_alloc(x0 = requested_bytes) -> x0 = pointer | 0`
+# for AArch64 macOS Darwin (`is-macos = true`) or Linux
+# (`is-macos = false`).
+#
+# Execution order:
+#   1. Fail-closed negative-size guard (`brk #1`).
+#   2. Large-request check (`> 4096` -> checked overflow guard +
+#      direct 16 KiB-aligned `mmap`).
+#   3. O(1) 15-class lookup -> O(1) freelist pop (~6 instructions,
+#      zero syscall) -> 16 KiB slab bump pointer -> cold 16 KiB
+#      `mmap` refill.
+task build-a64-slab-alloc-leaf
+  take is-macos, like boolean
+  like list a64-inst
+
+  flex instructions, like list a64-inst
+    make list
+
+  instructions.push
+    make a64-inst.label
+      bind name, '__term_slab_alloc'
+
+  # Guard 1: reject negative sizes via `brk #1` before
+  # arithmetic.
+  instructions.push
+    make a64-inst.cmp-imm
+      bind source, reg-x(0)
+      bind immediate, 0
+      bind shift-12, false
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.lt
+      bind target, '.L_a64_salloc_overflow'
+
+  # Guard 2: delegate requests > 4096 bytes straight to `mmap`.
+  instructions.push
+    make a64-inst.cmp-imm
+      bind source, reg-x(0)
+      bind immediate, 1
+      bind shift-12, true
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.hi
+      bind target, '.L_a64_salloc_large'
+
+  # Map `0 <= x0 <= 4096` to `x10 = class`, `x15 = bytes`,
+  # `x14 = stride`.
+  save instructions
+    emit-a64-slab-class-lookup
+      bind instructions
+      bind size-register, reg-x(0)
+      bind label-prefix, '.L_a64_salloc'
+      bind done-label, '.L_a64_salloc_ready'
+
+  # Fast path 1: O(1) pop from `freelists[x10]` (zero syscall).
+  save instructions, emit-a64-load-slab-state(instructions, reg-x(9))
+
+  instructions.push
+    make a64-inst.ldr-reg
+      bind target, reg-x(11)
+      bind base, reg-x(9)
+      bind index, reg-x(10)
+      bind extend, make a64-extend.extend-lsl
+      bind scaled, true
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.cbz
+      bind source, reg-x(11)
+      bind target, '.L_a64_salloc_bump'
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(11)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.str-reg
+      bind source, reg-x(12)
+      bind base, reg-x(9)
+      bind index, reg-x(10)
+      bind extend, make a64-extend.extend-lsl
+      bind scaled, true
+      bind width, make a64-mem-width.width-64
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-allocs
+      bind scratch-register, reg-x(13)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-bytes
+      bind delta-register, reg-x(15)
+      bind scratch-register, reg-x(13)
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-freelist-hits
+      bind scratch-register, reg-x(13)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-live-bytes
+      bind delta-register, reg-x(15)
+      bind scratch-register, reg-x(13)
+
+  instructions.push
+    make a64-inst.mov
+      bind destination, reg-x(0)
+      bind source, reg-x(11)
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  # Fast path 2: bump pointer inside active 16 KiB slab.
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_salloc_bump'
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(11)
+      bind base, reg-x(9)
+      bind offset, slab-offset-cursor
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.cbz
+      bind source, reg-x(11)
+      bind target, '.L_a64_salloc_refill'
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(9)
+      bind offset, slab-offset-end
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.adds-reg
+      bind destination, reg-x(13)
+      bind left, reg-x(11)
+      bind right, reg-x(14)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.cs
+      bind target, '.L_a64_salloc_refill'
+
+  instructions.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(13)
+      bind right, reg-x(12)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.hi
+      bind target, '.L_a64_salloc_refill'
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, reg-x(13)
+      bind base, reg-x(9)
+      bind offset, slab-offset-cursor
+      bind width, make a64-mem-width.width-64
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-allocs
+      bind scratch-register, reg-x(13)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-bytes
+      bind delta-register, reg-x(15)
+      bind scratch-register, reg-x(13)
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-bump-allocations
+      bind scratch-register, reg-x(13)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-live-bytes
+      bind delta-register, reg-x(15)
+      bind scratch-register, reg-x(13)
+
+  instructions.push
+    make a64-inst.mov
+      bind destination, reg-x(0)
+      bind source, reg-x(11)
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  # Slow path 3: map a fresh 16 KiB slab from OS `mmap`.
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_salloc_refill'
+
+  instructions.push
+    make a64-inst.stp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make a64-index-mode.index-pre
+
+  instructions.push
+    make a64-inst.mov
+      bind destination, reg-x(19)
+      bind source, reg-x(14)
+
+  instructions.push
+    make a64-inst.mov
+      bind destination, reg-x(20)
+      bind source, reg-x(15)
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(1)
+      bind immediate, slab-page-bytes
+      bind shift, 0
+
+  save instructions
+    emit-a64-mmap-call
+      bind instructions
+      bind is-macos
+      bind oom-label, '.L_a64_salloc_oom'
+
+  save instructions, emit-a64-load-slab-state(instructions, reg-x(9))
+
+  instructions.push
+    make a64-inst.add-reg
+      bind destination, reg-x(10)
+      bind left, reg-x(0)
+      bind right, reg-x(19)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(11)
+      bind immediate, slab-page-bytes
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.add-reg
+      bind destination, reg-x(11)
+      bind left, reg-x(0)
+      bind right, reg-x(11)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, reg-x(10)
+      bind base, reg-x(9)
+      bind offset, slab-offset-cursor
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, reg-x(11)
+      bind base, reg-x(9)
+      bind offset, slab-offset-end
+      bind width, make a64-mem-width.width-64
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-pages-mapped
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-bump-allocations
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-allocs
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-bytes
+      bind delta-register, reg-x(20)
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-live-bytes
+      bind delta-register, reg-x(20)
+      bind scratch-register, reg-x(12)
+
+  instructions.push
+    make a64-inst.ldp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-post
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  # Large allocation path (> 4096 bytes) with checked overflow
+  # guard before rounding up to a 16 KiB multiple.
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_salloc_large'
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(15)
+      bind immediate, 16383
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.adds-reg
+      bind destination, reg-x(1)
+      bind left, reg-x(0)
+      bind right, reg-x(15)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.cs
+      bind target, '.L_a64_salloc_overflow'
+
+  instructions.push
+    make a64-inst.tbnz
+      bind source, reg-x(1)
+      bind bit, 63
+      bind target, '.L_a64_salloc_overflow'
+
+  instructions.push
+    make a64-inst.lsr-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(1)
+      bind amount, 14
+
+  instructions.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(1)
+      bind amount, 14
+
+  instructions.push
+    make a64-inst.stp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make a64-index-mode.index-pre
+
+  instructions.push
+    make a64-inst.add-imm
+      bind destination, reg-x(19)
+      bind source, reg-x(0)
+      bind immediate, 15
+      bind shift-12, false
+
+  instructions.push
+    make a64-inst.lsr-imm
+      bind destination, reg-x(19)
+      bind source, reg-x(19)
+      bind amount, 4
+
+  instructions.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(19)
+      bind source, reg-x(19)
+      bind amount, 4
+
+  save instructions
+    emit-a64-mmap-call
+      bind instructions
+      bind is-macos
+      bind oom-label, '.L_a64_salloc_oom'
+
+  save instructions, emit-a64-load-slab-state(instructions, reg-x(9))
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-large-allocations
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-inc-slot
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-allocs
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-heap-bytes
+      bind delta-register, reg-x(19)
+      bind scratch-register, reg-x(12)
+
+  save instructions
+    emit-a64-add-slot-register
+      bind instructions
+      bind base-register, reg-x(9)
+      bind slot-offset, slab-offset-live-bytes
+      bind delta-register, reg-x(19)
+      bind scratch-register, reg-x(12)
+
+  instructions.push
+    make a64-inst.ldp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-post
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  # Cold OOM return (`0`) and checked overflow trap (`brk #1`).
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_salloc_oom'
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.ldp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-post
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_salloc_overflow'
+
+  instructions.push
+    make a64-inst.brk
+      bind immediate, 1
+
+  back instructions
+
+# Emit
+# `__term_slab_free(x0 = pointer, x1 = requested_bytes) -> x0`
+# for AArch64 macOS Darwin or Linux. Returns `1` when freed, `0`
+# on null pointer, and traps via `brk #1` on negative size,
+# overflow, or misaligned pointer (`pointer & 15 != 0`).
+task build-a64-slab-free-leaf
+  take is-macos, like boolean
+  like list a64-inst
+
+  flex instructions, like list a64-inst
+    make list
+
+  instructions.push
+    make a64-inst.label
+      bind name, '__term_slab_free'
+
+  # Guard 1: negative size traps via `brk #1`.
+  instructions.push
+    make a64-inst.cmp-imm
+      bind source, reg-x(1)
+      bind immediate, 0
+      bind shift-12, false
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.lt
+      bind target, '.L_a64_sfree_overflow'
+
+  # Guard 2: null pointer is a clean no-op returning `0`.
+  instructions.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_sfree_null'
+
+  # Guard 3: misaligned pointer (`x0 & 15 != 0`) traps via
+  # `brk #1`.
+  instructions.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(15)
+      bind source, reg-x(0)
+      bind amount, 60
+
+  instructions.push
+    make a64-inst.cbnz
+      bind source, reg-x(15)
+      bind target, '.L_a64_sfree_overflow'
+
+  # Large blocks (> 4096 bytes) unmap directly via `munmap`.
+  instructions.push
+    make a64-inst.cmp-imm
+      bind source, reg-x(1)
+      bind immediate, 1
+      bind shift-12, true
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.hi
+      bind target, '.L_a64_sfree_large'
+
+  # Small block O(1) push onto `freelists[x10]`.
+  save instructions
+    emit-a64-slab-class-lookup
+      bind instructions
+      bind size-register, reg-x(1)
+      bind label-prefix, '.L_a64_sfree'
+      bind done-label, '.L_a64_sfree_ready'
+
+  save instructions, emit-a64-load-slab-state(instructions, reg-x(9))
+
+  instructions.push
+    make a64-inst.ldr-reg
+      bind target, reg-x(11)
+      bind base, reg-x(9)
+      bind index, reg-x(10)
+      bind extend, make a64-extend.extend-lsl
+      bind scaled, true
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, reg-x(11)
+      bind base, reg-x(0)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.str-reg
+      bind source, reg-x(0)
+      bind base, reg-x(9)
+      bind index, reg-x(10)
+      bind extend, make a64-extend.extend-lsl
+      bind scaled, true
+      bind width, make a64-mem-width.width-64
+
+  # Saturating decrement of `live_bytes` (`[x9 + 184]`).
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(9)
+      bind offset, slab-offset-live-bytes
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.subs-reg
+      bind destination, reg-x(12)
+      bind left, reg-x(12)
+      bind right, reg-x(15)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.csel
+      bind destination, reg-x(12)
+      bind left, reg-xzr()
+      bind right, reg-x(12)
+      bind condition, make a64-cond.cc
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, reg-x(12)
+      bind base, reg-x(9)
+      bind offset, slab-offset-live-bytes
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 1
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  # Large block `munmap(x0 = pointer, x1 = align_16k(size))`.
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_sfree_large'
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(15)
+      bind immediate, 16383
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.adds-reg
+      bind destination, reg-x(14)
+      bind left, reg-x(1)
+      bind right, reg-x(15)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.cs
+      bind target, '.L_a64_sfree_overflow'
+
+  instructions.push
+    make a64-inst.tbnz
+      bind source, reg-x(14)
+      bind bit, 63
+      bind target, '.L_a64_sfree_overflow'
+
+  # Saturating decrement of `live_bytes` by `align_16(size)`.
+  instructions.push
+    make a64-inst.add-imm
+      bind destination, reg-x(15)
+      bind source, reg-x(1)
+      bind immediate, 15
+      bind shift-12, false
+
+  instructions.push
+    make a64-inst.lsr-imm
+      bind destination, reg-x(15)
+      bind source, reg-x(15)
+      bind amount, 4
+
+  instructions.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(15)
+      bind source, reg-x(15)
+      bind amount, 4
+
+  save instructions, emit-a64-load-slab-state(instructions, reg-x(9))
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(9)
+      bind offset, slab-offset-live-bytes
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.subs-reg
+      bind destination, reg-x(12)
+      bind left, reg-x(12)
+      bind right, reg-x(15)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  instructions.push
+    make a64-inst.csel
+      bind destination, reg-x(12)
+      bind left, reg-xzr()
+      bind right, reg-x(12)
+      bind condition, make a64-cond.cc
+
+  instructions.push
+    make a64-inst.str-imm
+      bind source, reg-x(12)
+      bind base, reg-x(9)
+      bind offset, slab-offset-live-bytes
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.lsr-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(14)
+      bind amount, 14
+
+  instructions.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(1)
+      bind amount, 14
+
+  fork
+    case is-macos
+      instructions.push
+        make a64-inst.movz
+          bind destination, reg-x(16)
+          bind immediate, 73
+          bind shift, 0
+
+      instructions.push
+        make a64-inst.svc
+          bind immediate, 128
+    miss
+      instructions.push
+        make a64-inst.movz
+          bind destination, reg-x(8)
+          bind immediate, 215
+          bind shift, 0
+
+      instructions.push
+        make a64-inst.svc
+          bind immediate, 0
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 1
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_sfree_null'
+
+  instructions.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  instructions.push
+    make a64-inst.label
+      bind name, '.L_a64_sfree_overflow'
+
+  instructions.push
+    make a64-inst.brk
+      bind immediate, 1
+
+  back instructions
+
+# Emit
+# `__term_slab_perf_counters() -> (x0 = heap_allocs, x1 = heap_bytes)`
+# reading both per-thread counter slots directly in two loads
+# with zero syscall.
+task build-a64-perf-counters-leaf
+  like list a64-inst
+
+  flex instructions, like list a64-inst
+    make list
+
+  instructions.push
+    make a64-inst.label
+      bind name, '__term_slab_perf_counters'
+
+  save instructions, emit-a64-load-slab-state(instructions, reg-x(9))
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(9)
+      bind offset, slab-offset-heap-allocs
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(1)
+      bind base, reg-x(9)
+      bind offset, slab-offset-heap-bytes
+      bind width, make a64-mem-width.width-64
+
+  instructions.push
+    make a64-inst.ret
+      bind target, reg-lr()
+
+  back instructions
+
+# ---- Private x86-64 Instruction Emitter Helpers ----
+
+# Emit a Win64 PE32+ indirect IAT call to `import-symbol`.
+task emit-x64-win64-iat-call, mark private
+  take instructions, like list x64-inst
+  take import-symbol, like text
+  like list x64-inst
+
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol(import-symbol, 0)
+
+  instructions.push
+    make x64-inst.call-r
+      bind target, make x64-reg.rax
+
+  back instructions
+
+# Emit an x86-64 unsigned comparison `size-register > threshold`
+# branching to `target-label`.
+task emit-x64-compare-above, mark private
+  take instructions, like list x64-inst
+  take size-register, like x64-reg
+  take threshold, like number
+  take target-label, like text
+  like list x64-inst
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, size-register
+      bind immediate, threshold
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.a
+      bind target, target-label
+
+  back instructions
+
+# Emit a single x86-64 class assignment arm setting
+# `class-register = class-index`,
+# `bytes-register = class-bytes`, and optionally
+# `stride-register = stride-bytes`.
+task emit-x64-class-arm, mark private
+  take instructions, like list x64-inst
+  take class-register, like x64-reg
+  take bytes-register, like x64-reg
+  take stride-register, like x64-reg
+  take write-stride, like boolean
+  take class-index, like number
+  take class-bytes, like number
+  take stride-bytes, like number
+  take done-label, like text
+  take emit-jump, like boolean
+  like list x64-inst
+
+  instructions.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, class-register
+      bind immediate, class-index
+
+  instructions.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, bytes-register
+      bind immediate, class-bytes
+
+  case write-stride
+    instructions.push
+      make x64-inst.mov-ri
+        bind width, make x64-width.w32
+        bind destination, stride-register
+        bind immediate, stride-bytes
+
+  case emit-jump
+    instructions.push
+      make x64-inst.jmp-label
+        bind target, done-label
+
+  back instructions
+
+# Emit an O(1) depth-4 balanced binary decision tree on x86-64
+# mapping `0 <= size-register <= 4096` to `(class-register,
+# bytes-register, stride-register)` using only SysV+Win64 common
+# volatile registers.
+task emit-x64-slab-class-lookup, mark private
+  take instructions, like list x64-inst
+  take size-register, like x64-reg
+  take class-register, like x64-reg
+  take bytes-register, like x64-reg
+  take stride-register, like x64-reg
+  take write-stride, like boolean
+  take label-prefix, like text
+  take done-label, like text
+  like list x64-inst
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 64
+      bind target-label, '{label-prefix}_gt64'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 32
+      bind target-label, '{label-prefix}_gt32'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 16
+      bind target-label, '{label-prefix}_gt16'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 0
+      bind class-bytes, 16
+      bind stride-bytes, 16
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt16'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 24
+      bind target-label, '{label-prefix}_c2'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 1
+      bind class-bytes, 24
+      bind stride-bytes, 32
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_c2'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 2
+      bind class-bytes, 32
+      bind stride-bytes, 32
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt32'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 48
+      bind target-label, '{label-prefix}_c4'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 3
+      bind class-bytes, 48
+      bind stride-bytes, 48
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_c4'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 4
+      bind class-bytes, 64
+      bind stride-bytes, 64
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt64'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 512
+      bind target-label, '{label-prefix}_gt512'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 192
+      bind target-label, '{label-prefix}_gt192'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 96
+      bind target-label, '{label-prefix}_gt96'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 5
+      bind class-bytes, 96
+      bind stride-bytes, 96
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt96'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 128
+      bind target-label, '{label-prefix}_c7'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 6
+      bind class-bytes, 128
+      bind stride-bytes, 128
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_c7'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 7
+      bind class-bytes, 192
+      bind stride-bytes, 192
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt192'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 256
+      bind target-label, '{label-prefix}_gt256'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 8
+      bind class-bytes, 256
+      bind stride-bytes, 256
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt256'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 384
+      bind target-label, '{label-prefix}_c10'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 9
+      bind class-bytes, 384
+      bind stride-bytes, 384
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_c10'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 10
+      bind class-bytes, 512
+      bind stride-bytes, 512
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt512'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 1024
+      bind target-label, '{label-prefix}_gt1024'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 768
+      bind target-label, '{label-prefix}_c12'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 11
+      bind class-bytes, 768
+      bind stride-bytes, 768
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_c12'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 12
+      bind class-bytes, 1024
+      bind stride-bytes, 1024
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_gt1024'
+
+  save instructions
+    emit-x64-compare-above
+      bind instructions
+      bind size-register
+      bind threshold, 2048
+      bind target-label, '{label-prefix}_c14'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 13
+      bind class-bytes, 2048
+      bind stride-bytes, 2048
+      bind done-label
+      bind emit-jump, true
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{label-prefix}_c14'
+
+  save instructions
+    emit-x64-class-arm
+      bind instructions
+      bind class-register
+      bind bytes-register
+      bind stride-register
+      bind write-stride
+      bind class-index, 14
+      bind class-bytes, 4096
+      bind stride-bytes, 4096
+      bind done-label
+      bind emit-jump, false
+
+  instructions.push
+    make x64-inst.label
+      bind name, done-label
+
+  back instructions
+
+# Emit an x86-64 OS anonymous RW allocation of `length-register`
+# bytes via SysV `mmap` syscall or Win64 `VirtualAlloc` IAT call
+# (assuming `rsp % 16 == 0` with 32-byte shadow space on Win64).
+task emit-x64-os-map, mark private
+  take instructions, like list x64-inst
+  take length-register, like x64-reg
+  take is-macos, like boolean
+  take is-win64, like boolean
+  take oom-label, like text
+  like list x64-inst
+
+  fork
+    case is-win64
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rdx
+          bind source, length-register
+
+      instructions.push
+        make x64-inst.alu-rr
+          bind operation, make x64-alu-op.op-xor
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rcx
+          bind source, make x64-reg.rcx
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.r8
+          bind immediate, 12288
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.r9
+          bind immediate, 4
+
+      save instructions, emit-x64-win64-iat-call(instructions, 'VirtualAlloc')
+
+      instructions.push
+        make x64-inst.test-rr
+          bind width, make x64-width.w64
+          bind left, make x64-reg.rax
+          bind right, make x64-reg.rax
+
+      instructions.push
+        make x64-inst.jcc-label
+          bind condition, make x64-cond.e
+          bind target, oom-label
+    miss
+      firm mmap-flags
+        fork
+          case is-macos
+            4098
+          miss
+            34
+
+      firm mmap-syscall
+        fork
+          case is-macos
+            bitwise-or(33554432, 197)
+          miss
+            9
+
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsi
+          bind source, length-register
+
+      instructions.push
+        make x64-inst.alu-rr
+          bind operation, make x64-alu-op.op-xor
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rdi
+          bind source, make x64-reg.rdi
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rdx
+          bind immediate, 3
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.r10
+          bind immediate, mmap-flags
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.r8
+          bind immediate, -1
+
+      instructions.push
+        make x64-inst.alu-rr
+          bind operation, make x64-alu-op.op-xor
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.r9
+          bind source, make x64-reg.r9
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rax
+          bind immediate, mmap-syscall
+
+      instructions.push make x64-inst.syscall
+
+      fork
+        case is-macos
+          instructions.push
+            make x64-inst.jcc-label
+              bind condition, make x64-cond.b
+              bind target, oom-label
+        miss
+          instructions.push
+            make x64-inst.alu-ri
+              bind operation, make x64-alu-op.op-cmp
+              bind width, make x64-width.w64
+              bind destination, make x64-reg.rax
+              bind immediate, -4095
+
+          instructions.push
+            make x64-inst.jcc-label
+              bind condition, make x64-cond.ae
+              bind target, oom-label
+
+  back instructions
+
+# ---- Public x86-64 Freestanding Leaf Emitters (SysV & Win64) ----
+
+# Emit `__term_slab_alloc(rdi|rcx = requested_bytes) -> rax` for
+# x86-64 Linux ELF64 (`is-macos = false, is-win64 = false`),
+# macOS SysV (`is-macos = true, is-win64 = false`), or Windows
+# Win64 PE32+ (`is-win64 = true`).
+#
+# Uses strictly common volatile registers
+# (`rax, rcx, rdx, r8..r11`) on the hot freelist and bump paths
+# so zero callee-saved pushes occur on either SysV or Win64.
+task build-x64-slab-alloc-leaf
+  take is-macos, like boolean
+  take is-win64, like boolean
+  like list x64-inst
+
+  flex instructions, like list x64-inst
+    make list
+
+  firm prefix
+    fork
+      case is-win64
+        '.L_w64_salloc'
+      miss
+        '.L_x64_salloc'
+
+  firm register-rcx, make x64-reg.rcx
+  firm register-r9, make x64-reg.r9
+  firm register-rax, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.label
+      bind name, '__term_slab_alloc'
+
+  # Move first ABI argument into common volatile `r8`.
+  firm first-argument
+    fork
+      case is-win64
+        make x64-reg.rcx
+      miss
+        make x64-reg.rdi
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind source, first-argument
+
+  # Guard 1: reject negative sizes via `ud2` before arithmetic.
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind immediate, 0
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.l
+      bind target, '{prefix}_overflow'
+
+  # Guard 2: delegate requests > 4096 bytes straight to OS map.
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind immediate, slab-maximum-small-bytes
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.a
+      bind target, '{prefix}_large'
+
+  # Map `0 <= r8 <= 4096` to `r9 = class`, `r10 = bytes`,
+  # `r11 = stride`.
+  save instructions
+    emit-x64-slab-class-lookup
+      bind instructions
+      bind size-register, make x64-reg.r8
+      bind class-register, make x64-reg.r9
+      bind bytes-register, make x64-reg.r10
+      bind stride-register, make x64-reg.r11
+      bind write-stride, true
+      bind label-prefix, prefix
+      bind done-label, '{prefix}_ready'
+
+  # Fast path 1: O(1) pop from `freelists[r9]` (zero syscall).
+  instructions.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rcx
+      bind memory, mem-rip-symbol(slab-state-symbol, 0)
+
+  firm freelist-slot
+    mem-index
+      bind base, register-rcx
+      bind index, register-r9
+      bind scale, 8
+      bind displacement, 0
+
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, freelist-slot
+
+  instructions.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '{prefix}_bump'
+
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(register-rax, 0)
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, freelist-slot
+      bind source, make x64-reg.rdx
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-allocs)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-bytes)
+      bind source, make x64-reg.r10
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-freelist-hits)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+      bind source, make x64-reg.r10
+
+  instructions.push make x64-inst.ret
+
+  # Fast path 2: bump pointer inside active 16 KiB slab.
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_bump'
+
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rcx, slab-offset-cursor)
+
+  instructions.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '{prefix}_refill'
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.r11
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.b
+      bind target, '{prefix}_refill'
+
+  instructions.push
+    make x64-inst.alu-rm
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(register-rcx, slab-offset-end)
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.a
+      bind target, '{prefix}_refill'
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-cursor)
+      bind source, make x64-reg.rdx
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-allocs)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-bytes)
+      bind source, make x64-reg.r10
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-bump-allocations)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+      bind source, make x64-reg.r10
+
+  instructions.push make x64-inst.ret
+
+  # Slow path 3: refill 16 KiB slab via `mmap` or
+  # `VirtualAlloc`.
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_refill'
+
+  instructions.push
+    make x64-inst.push-r
+      bind register, make x64-reg.rbx
+
+  instructions.push
+    make x64-inst.push-r
+      bind register, make x64-reg.r12
+
+  case is-win64
+    instructions.push
+      make x64-inst.alu-ri
+        bind operation, make x64-alu-op.op-sub
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rsp
+        bind immediate, 40
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.r11
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.r10
+
+  instructions.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r8
+      bind immediate, slab-page-bytes
+
+  save instructions
+    emit-x64-os-map
+      bind instructions
+      bind length-register, make x64-reg.r8
+      bind is-macos
+      bind is-win64
+      bind oom-label, '{prefix}_oom'
+
+  instructions.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rcx
+      bind memory, mem-rip-symbol(slab-state-symbol, 0)
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rbx
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-cursor)
+      bind source, make x64-reg.rdx
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind immediate, slab-page-bytes
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-end)
+      bind source, make x64-reg.rdx
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-pages-mapped)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-bump-allocations)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-allocs)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-bytes)
+      bind source, make x64-reg.r12
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+      bind source, make x64-reg.r12
+
+  case is-win64
+    instructions.push
+      make x64-inst.alu-ri
+        bind operation, make x64-alu-op.op-add
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rsp
+        bind immediate, 40
+
+  instructions.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r12
+
+  instructions.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rbx
+
+  instructions.push make x64-inst.ret
+
+  # Large allocation path (> 4096 bytes) with checked overflow
+  # guard.
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_large'
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind source, make x64-reg.r8
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind immediate, 16383
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.b
+      bind target, '{prefix}_overflow'
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.o
+      bind target, '{prefix}_overflow'
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind immediate, subtract(0, slab-page-bytes)
+
+  instructions.push
+    make x64-inst.push-r
+      bind register, make x64-reg.rbx
+
+  instructions.push
+    make x64-inst.push-r
+      bind register, make x64-reg.r12
+
+  case is-win64
+    instructions.push
+      make x64-inst.alu-ri
+        bind operation, make x64-alu-op.op-sub
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rsp
+        bind immediate, 40
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.r8
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind immediate, 15
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind immediate, subtract(0, slab-alignment-bytes)
+
+  save instructions
+    emit-x64-os-map
+      bind instructions
+      bind length-register, make x64-reg.r9
+      bind is-macos
+      bind is-win64
+      bind oom-label, '{prefix}_oom'
+
+  instructions.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rcx
+      bind memory, mem-rip-symbol(slab-state-symbol, 0)
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-large-allocations)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mi
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-allocs)
+      bind immediate, 1
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-heap-bytes)
+      bind source, make x64-reg.r12
+
+  instructions.push
+    make x64-inst.alu-mr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+      bind source, make x64-reg.r12
+
+  case is-win64
+    instructions.push
+      make x64-inst.alu-ri
+        bind operation, make x64-alu-op.op-add
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rsp
+        bind immediate, 40
+
+  instructions.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r12
+
+  instructions.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rbx
+
+  instructions.push make x64-inst.ret
+
+  # Cold OOM return (`0`) and checked overflow trap (`ud2`).
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_oom'
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  case is-win64
+    instructions.push
+      make x64-inst.alu-ri
+        bind operation, make x64-alu-op.op-add
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rsp
+        bind immediate, 40
+
+  instructions.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.r12
+
+  instructions.push
+    make x64-inst.pop-r
+      bind register, make x64-reg.rbx
+
+  instructions.push make x64-inst.ret
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_overflow'
+
+  instructions.push make x64-inst.ud2
+  back instructions
+
+# Emit
+# `__term_slab_free(rdi|rcx = pointer, rsi|rdx = requested_bytes) -> rax`
+# for x86-64 Linux ELF64, macOS SysV, or Windows Win64 PE32+.
+task build-x64-slab-free-leaf
+  take is-macos, like boolean
+  take is-win64, like boolean
+  like list x64-inst
+
+  flex instructions, like list x64-inst
+    make list
+
+  firm prefix
+    fork
+      case is-win64
+        '.L_w64_sfree'
+      miss
+        '.L_x64_sfree'
+
+  firm register-rcx, make x64-reg.rcx
+  firm register-r8, make x64-reg.r8
+  firm register-r10, make x64-reg.r10
+
+  instructions.push
+    make x64-inst.label
+      bind name, '__term_slab_free'
+
+  # Normalize ABI arguments into common volatile
+  # `(r8 = ptr, r9 = size)`.
+  fork
+    case is-win64
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.r8
+          bind source, make x64-reg.rcx
+
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.r9
+          bind source, make x64-reg.rdx
+    miss
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.r8
+          bind source, make x64-reg.rdi
+
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.r9
+          bind source, make x64-reg.rsi
+
+  # Guard 1: reject negative sizes via `ud2`.
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind immediate, 0
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.l
+      bind target, '{prefix}_overflow'
+
+  # Guard 2: null pointer is a clean no-op returning `0`.
+  instructions.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.r8
+      bind right, make x64-reg.r8
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '{prefix}_null'
+
+  # Guard 3: misaligned pointer (`r8 & 15 != 0`) traps via
+  # `ud2`.
+  instructions.push
+    make x64-inst.test-ri
+      bind width, make x64-width.w64
+      bind left, make x64-reg.r8
+      bind immediate, 15
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '{prefix}_overflow'
+
+  # Large blocks (> 4096 bytes) release via `munmap` /
+  # `VirtualFree`.
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind immediate, slab-maximum-small-bytes
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.a
+      bind target, '{prefix}_large'
+
+  # Map `0 <= r9 <= 4096` to `r10 = class`, `r11 = class_bytes`.
+  save instructions
+    emit-x64-slab-class-lookup
+      bind instructions
+      bind size-register, make x64-reg.r9
+      bind class-register, make x64-reg.r10
+      bind bytes-register, make x64-reg.r11
+      bind stride-register, make x64-reg.r11
+      bind write-stride, false
+      bind label-prefix, prefix
+      bind done-label, '{prefix}_ready'
+
+  # Small block O(1) push onto `freelists[r10]`.
+  instructions.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rcx
+      bind memory, mem-rip-symbol(slab-state-symbol, 0)
+
+  firm freelist-slot
+    mem-index
+      bind base, register-rcx
+      bind index, register-r10
+      bind scale, 8
+      bind displacement, 0
+
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, freelist-slot
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-r8, 0)
+      bind source, make x64-reg.rdx
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, freelist-slot
+      bind source, make x64-reg.r8
+
+  # Saturating decrement of `live_bytes`.
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.r11
+
+  instructions.push
+    make x64-inst.cmovcc-rr
+      bind condition, make x64-cond.b
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+      bind source, make x64-reg.rdx
+
+  instructions.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  instructions.push make x64-inst.ret
+
+  # Large block unmap (`munmap` on SysV, `VirtualFree` on
+  # Win64).
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_large'
+
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r10
+      bind source, make x64-reg.r9
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r10
+      bind immediate, 16383
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.b
+      bind target, '{prefix}_overflow'
+
+  instructions.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.o
+      bind target, '{prefix}_overflow'
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r10
+      bind immediate, subtract(0, slab-page-bytes)
+
+  # Saturating decrement of `live_bytes` by `align_16(size)`.
+  instructions.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind source, make x64-reg.r9
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind immediate, 15
+
+  instructions.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind immediate, subtract(0, slab-alignment-bytes)
+
+  instructions.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rcx
+      bind memory, mem-rip-symbol(slab-state-symbol, 0)
+
+  instructions.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.r11
+
+  instructions.push
+    make x64-inst.cmovcc-rr
+      bind condition, make x64-cond.b
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rax
+
+  instructions.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rcx, slab-offset-live-bytes)
+      bind source, make x64-reg.rdx
+
+  fork
+    case is-win64
+      instructions.push
+        make x64-inst.alu-ri
+          bind operation, make x64-alu-op.op-sub
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsp
+          bind immediate, 40
+
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rcx
+          bind source, make x64-reg.r8
+
+      instructions.push
+        make x64-inst.alu-rr
+          bind operation, make x64-alu-op.op-xor
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rdx
+          bind source, make x64-reg.rdx
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.r8
+          bind immediate, 32768
+
+      save instructions, emit-x64-win64-iat-call(instructions, 'VirtualFree')
+
+      instructions.push
+        make x64-inst.alu-ri
+          bind operation, make x64-alu-op.op-add
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsp
+          bind immediate, 40
+    miss
+      firm munmap-syscall
+        fork
+          case is-macos
+            bitwise-or(33554432, 73)
+          miss
+            11
+
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rdi
+          bind source, make x64-reg.r8
+
+      instructions.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsi
+          bind source, make x64-reg.r10
+
+      instructions.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rax
+          bind immediate, munmap-syscall
+
+      instructions.push make x64-inst.syscall
+
+  instructions.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  instructions.push make x64-inst.ret
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_null'
+
+  instructions.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  instructions.push make x64-inst.ret
+
+  instructions.push
+    make x64-inst.label
+      bind name, '{prefix}_overflow'
+
+  instructions.push make x64-inst.ud2
+  back instructions
+
+# Emit `__term_slab_perf_counters` reading `heap_allocs` into
+# `rax` and `heap_bytes` into `rdx` in two RIP-relative loads
+# with zero syscall. On Win64 (`is-win64 = true`), also stores
+# both values into `[rcx + 0]` and `[rcx + 8]` when `rcx != 0`.
+task build-x64-perf-counters-leaf
+  take is-win64, like boolean
+  like list x64-inst
+
+  flex instructions, like list x64-inst
+    make list
+      make x64-inst.label
+        bind name, '__term_slab_perf_counters'
+      make x64-inst.mov-rm
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rax
+        bind memory, mem-rip-symbol(slab-state-symbol, slab-offset-heap-allocs)
+      make x64-inst.mov-rm
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rdx
+        bind memory, mem-rip-symbol(slab-state-symbol, slab-offset-heap-bytes)
+
+  case is-win64
+    firm register-rcx, make x64-reg.rcx
+
+    instructions.push
+      make x64-inst.test-rr
+        bind width, make x64-width.w64
+        bind left, make x64-reg.rcx
+        bind right, make x64-reg.rcx
+
+    instructions.push
+      make x64-inst.jcc-label
+        bind condition, make x64-cond.e
+        bind target, '.L_w64_sperf_done'
+
+    instructions.push
+      make x64-inst.mov-mr
+        bind width, make x64-width.w64
+        bind memory, mem-base-disp(register-rcx, 0)
+        bind source, make x64-reg.rax
+
+    instructions.push
+      make x64-inst.mov-mr
+        bind width, make x64-width.w64
+        bind memory, mem-base-disp(register-rcx, 8)
+        bind source, make x64-reg.rdx
+
+    instructions.push
+      make x64-inst.label
+        bind name, '.L_w64_sperf_done'
+
+  instructions.push make x64-inst.ret
+  back instructions

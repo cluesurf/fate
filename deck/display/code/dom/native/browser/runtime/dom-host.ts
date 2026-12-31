@@ -5,39 +5,34 @@
 let termTrustedPolicy: { createHTML(input: string): unknown } | null | undefined
 
 const DOM_URL_ATTRS = new Set([
-  'href',
-  'src',
-  'action',
-  'formaction',
-  'xlink:href',
-  'poster',
-  'cite',
-  'data',
-  'ping',
-  'background',
-  'srcset',
+  'href', 'src', 'action', 'formaction', 'xlink:href', 'poster',
+  'cite', 'data', 'ping', 'background', 'srcset',
 ])
-
-const DOM_SVG_ANIMATION_TAGS = new Set([
-  'animate',
-  'set',
-  'animatetransform',
-  'animatemotion',
-])
-
+const DOM_SVG_ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion'])
 const DOM_DANGEROUS_ANIMATION_TARGETS = new Set([
-  'href',
-  'xlink:href',
-  'src',
-  'srcdoc',
-  'action',
-  'formaction',
-  'data',
-  'poster',
-  'ping',
-  'background',
-  'style',
-  'srcset',
+  'href', 'xlink:href', 'src', 'srcdoc', 'action', 'formaction',
+  'data', 'poster', 'ping', 'background', 'style', 'srcset',
+])
+const DOM_SVG_TAGS = new Set([
+  'svg', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon',
+  'ellipse', 'g', 'defs', 'use', 'symbol', 'clippath', 'mask',
+  'pattern', 'lineargradient', 'radialgradient', 'stop', 'tspan',
+  'textpath', 'foreignobject', 'marker', 'filter', 'fegaussianblur',
+  'feoffset', 'feblend', 'fecolormatrix', 'femerge', 'femergenode',
+  'desc', 'metadata', 'animate', 'animatetransform',
+])
+const DOM_MATH_TAGS = new Set([
+  'math', 'mi', 'mn', 'mo', 'ms', 'mtext', 'mrow', 'mfrac', 'msqrt',
+  'mroot', 'msub', 'msup', 'msubsup', 'mover', 'munder', 'munderover',
+  'mtable', 'mtr', 'mtd', 'mspace', 'mpadded', 'mphantom', 'menclose',
+  'mfenced', 'mstyle', 'merror', 'semantics', 'annotation',
+  'annotation-xml', 'mmultiscripts', 'mprescripts',
+])
+const DOM_BOOL_ATTRS = new Set([
+  'disabled', 'checked', 'selected', 'readonly', 'required', 'hidden',
+  'open', 'multiple', 'novalidate', 'autofocus', 'autoplay', 'controls',
+  'loop', 'muted', 'playsinline', 'defer', 'async', 'ismap', 'reversed',
+  'inert',
 ])
 
 const DOM_ALLOWED_HTML_TAGS = new Set([
@@ -407,32 +402,14 @@ function termTrustedHtml(html: string): any {
 }
 
 const domHost = {
-  trustedHtml(markup: string): unknown {
-    return termTrustedHtml(markup)
-  },
-  listOf<T>(item: T): T[] {
-    return [item]
-  },
-
-  pushItem<T>(items: T[], item: T): number {
-    return items.push(item)
-  },
-
-  shiftOptions(): { padding: number } {
-    return { padding: 8 }
-  },
-
-  positionOptions(
-    placement: string,
-    middleware: unknown[],
-  ): { placement: string; strategy: 'fixed'; middleware: unknown[] } {
+  trustedHtml(markup: string): unknown { return termTrustedHtml(markup) },
+  listOf<T>(item: T): T[] { return [item] },
+  pushItem<T>(items: T[], item: T): number { return items.push(item) },
+  shiftOptions(): { padding: number } { return { padding: 8 } },
+  positionOptions(placement: string, middleware: unknown[]): { placement: string; strategy: 'fixed'; middleware: unknown[] } {
     return { placement, strategy: 'fixed', middleware }
   },
-
-  placePanel(
-    panel: HTMLElement,
-    pending: Promise<{ x: number; y: number }>,
-  ): Promise<string> {
+  placePanel(panel: HTMLElement, pending: Promise<{ x: number; y: number }>): Promise<string> {
     return pending.then((at) => {
       panel.style.position = 'fixed'
       panel.style.left = at.x + 'px'
@@ -440,194 +417,112 @@ const domHost = {
       return panel.style.top
     })
   },
-
-  makeSizeObserver(
-    element: HTMLElement,
-    handler: (width: number) => unknown,
-  ): ResizeObserver {
+  makeSizeObserver(element: HTMLElement, handler: (width: number) => unknown): ResizeObserver {
     return new ResizeObserver(() => handler(element.clientWidth))
   },
-
-  observeElement(observer: ResizeObserver, element: Element): void {
-    observer.observe(element)
+  observeElement(observer: ResizeObserver, element: Element): void { observer.observe(element) },
+  disconnectObserver(observer: ResizeObserver): void { observer.disconnect() },
+  makeMap(): Map<unknown, unknown> { return new Map() },
+  makeSet(): Set<unknown> { return new Set() },
+  hasEntry(collection: Map<unknown, unknown> | Set<unknown>, key: unknown): boolean { return collection.has(key) },
+  getEntry(collection: Map<unknown, unknown>, key: unknown): unknown { return collection.get(key) },
+  putEntry(collection: Map<unknown, unknown>, key: unknown, value: unknown): Map<unknown, unknown> { return collection.set(key, value) },
+  addEntry(collection: Set<unknown>, value: unknown): Set<unknown> { return collection.add(value) },
+  removeEntry(collection: Map<unknown, unknown> | Set<unknown>, key: unknown): boolean { return collection.delete(key) },
+  listItems(collection: Iterable<unknown>): unknown[] { return Array.from(collection) },
+  isBlank(value: string): boolean { return !value },
+  isAbsent(value: unknown): boolean { return !value },
+  hasNoFontSet(): boolean { return typeof document === 'undefined' || !document.fonts },
+  hasNoFontFace(): boolean { return typeof document === 'undefined' || !document.fonts || typeof FontFace === 'undefined' },
+  hasNoWindow(): boolean { return typeof window === 'undefined' },
+  fontsCheck(family: string): boolean { return document.fonts.check('1em "' + escapeCssString(family) + '"') },
+  fontsLoad(family: string, loaded: (count: number) => unknown, failed: () => unknown): Promise<unknown> {
+    return document.fonts.load('1em "' + escapeCssString(family) + '"').then((faces) => loaded(faces.length), () => failed())
   },
-
-  disconnectObserver(observer: ResizeObserver): void {
-    observer.disconnect()
-  },
-
-  makeMap(): Map<unknown, unknown> {
-    return new Map()
-  },
-
-  makeSet(): Set<unknown> {
-    return new Set()
-  },
-
-  hasEntry(
-    collection: Map<unknown, unknown> | Set<unknown>,
-    key: unknown,
-  ): boolean {
-    return collection.has(key)
-  },
-
-  getEntry(collection: Map<unknown, unknown>, key: unknown): unknown {
-    return collection.get(key)
-  },
-
-  putEntry(
-    collection: Map<unknown, unknown>,
-    key: unknown,
-    value: unknown,
-  ): Map<unknown, unknown> {
-    return collection.set(key, value)
-  },
-
-  addEntry(collection: Set<unknown>, value: unknown): Set<unknown> {
-    return collection.add(value)
-  },
-
-  removeEntry(
-    collection: Map<unknown, unknown> | Set<unknown>,
-    key: unknown,
-  ): boolean {
-    return collection.delete(key)
-  },
-
-  listItems(collection: Iterable<unknown>): unknown[] {
-    return Array.from(collection)
-  },
-
-  isBlank(value: string): boolean {
-    return !value
-  },
-
-  isAbsent(value: unknown): boolean {
-    return !value
-  },
-
-  hasNoFontSet(): boolean {
-    return typeof document === 'undefined' || !document.fonts
-  },
-
-  hasNoFontFace(): boolean {
-    return (
-      typeof document === 'undefined' ||
-      !document.fonts ||
-      typeof FontFace === 'undefined'
-    )
-  },
-
-  hasNoWindow(): boolean {
-    return typeof window === 'undefined'
-  },
-
-  fontsCheck(family: string): boolean {
-    return document.fonts.check('1em "' + escapeCssString(family) + '"')
-  },
-
-  fontsLoad(
-    family: string,
-    loaded: (count: number) => unknown,
-    failed: () => unknown,
-  ): Promise<unknown> {
-    return document.fonts
-      .load('1em "' + escapeCssString(family) + '"')
-      .then((faces) => loaded(faces.length), () => failed())
-  },
-
   newFontFace(family: string, url: string): FontFace {
     const trimmedUrl = String(url ?? '').trim()
     if (!trimmedUrl || !isSafeDomUrl(trimmedUrl, false)) {
       throw new TypeError('blocked unsafe font url')
     }
-    return new FontFace(
-      escapeCssString(family),
-      'url("' + escapeCssString(trimmedUrl) + '")',
-    )
+    return new FontFace(escapeCssString(family), 'url("' + escapeCssString(trimmedUrl) + '")')
   },
-
   addFont(face: FontFace): FontFaceSet {
-    return (
-      document.fonts as FontFaceSet & { add(font: FontFace): FontFaceSet }
-    ).add(face)
+    return (document.fonts as FontFaceSet & { add(font: FontFace): FontFaceSet }).add(face)
   },
-
-  loadFaceQuietly(face: FontFace): Promise<FontFace | undefined> {
-    return face.load().catch(() => undefined)
-  },
-
-  sliceFrom(value: string, at: number): string {
-    return value.slice(at)
-  },
-
-  startTimer(handler: () => void, wait: number): ReturnType<typeof setTimeout> {
-    return setTimeout(handler, wait)
-  },
-
-  stopTimer(timer: ReturnType<typeof setTimeout>): void {
-    clearTimeout(timer)
-  },
-
-  now(): number {
-    return typeof performance !== 'undefined' ? performance.now() : Date.now()
-  },
-
-  maximum(a: number, b: number): number {
-    return Math.max(a, b)
-  },
-
-  nextMicrotask(handler: () => unknown): Promise<unknown> {
-    return Promise.resolve().then(handler)
-  },
-
-  callHandler(handler: () => unknown): unknown {
-    return handler()
-  },
-
+  loadFaceQuietly(face: FontFace): Promise<FontFace | undefined> { return face.load().catch(() => undefined) },
+  sliceFrom(value: string, at: number): string { return value.slice(at) },
+  startTimer(handler: () => void, wait: number): ReturnType<typeof setTimeout> { return setTimeout(handler, wait) },
+  stopTimer(timer: ReturnType<typeof setTimeout>): void { clearTimeout(timer) },
+  now(): number { return typeof performance !== 'undefined' ? performance.now() : Date.now() },
+  maximum(a: number, b: number): number { return Math.max(a, b) },
+  nextMicrotask(handler: () => unknown): Promise<unknown> { return Promise.resolve().then(handler) },
+  callHandler(handler: () => unknown): unknown { return handler() },
   reportDeadlineThrow(family: string, problem: unknown): void {
-    console.error(
-      '[fontset] deadline subscriber for "' + family + '" threw',
-      problem,
-    )
+    console.error('[fontset] deadline subscriber for "' + family + '" threw', problem)
   },
-
   moveBefore(parent: any, node: any, anchor: any): unknown {
-    return parent &&
-      parent.isConnected &&
-      node &&
-      node.parentNode === parent &&
-      typeof parent.moveBefore === 'function'
+    return parent && parent.isConnected && node && node.parentNode === parent && typeof parent.moveBefore === 'function'
       ? parent.moveBefore(node, anchor)
       : parent.insertBefore(node, anchor)
   },
-
-  firstChild(node: Node): ChildNode | null {
-    return node.firstChild ?? null
+  firstChild(node: Node): ChildNode | null { return node.firstChild ?? null },
+  nextSibling(node: Node): ChildNode | null { return node.nextSibling ?? null },
+  createFragment(): DocumentFragment { return document.createDocumentFragment() },
+  addEventListener(target: EventTarget, event: string, listener: EventListenerOrEventListenerObject, passive?: boolean): void {
+    if (passive === undefined) {
+      target.addEventListener(event, listener)
+    } else {
+      target.addEventListener(event, listener, { passive })
+    }
   },
-
-  nextSibling(node: Node): ChildNode | null {
-    return node.nextSibling ?? null
-  },
-
-  createFragment(): DocumentFragment {
-    return document.createDocumentFragment()
-  },
-
-  addEventListener(
-    target: EventTarget,
-    event: string,
-    listener: EventListenerOrEventListenerObject,
-  ): void {
-    target.addEventListener(event, listener)
-  },
-
-  removeEventListener(
-    target: EventTarget,
-    event: string,
-    listener: EventListenerOrEventListenerObject,
-  ): void {
+  removeEventListener(target: EventTarget, event: string, listener: EventListenerOrEventListenerObject): void {
     target.removeEventListener(event, listener)
+  },
+  supportsPointerEvents(): boolean {
+    return typeof window !== 'undefined' && 'PointerEvent' in window
+  },
+  setPointerCapture(el: Element, pointerId: number): void {
+    if (!el || typeof el.setPointerCapture !== 'function') return
+    try { el.setPointerCapture(pointerId) } catch {}
+  },
+  releasePointerCapture(el: Element, pointerId: number): void {
+    if (!el || typeof el.releasePointerCapture !== 'function') return
+    try {
+      if (typeof el.hasPointerCapture !== 'function' || el.hasPointerCapture(pointerId)) {
+        el.releasePointerCapture(pointerId)
+      }
+    } catch {}
+  },
+  hasPointerCapture(el: Element, pointerId: number): boolean {
+    return Boolean(el && typeof el.hasPointerCapture === 'function' && el.hasPointerCapture(pointerId))
+  },
+  preventDefault(event: Event): void {
+    if (event && event.cancelable && typeof event.preventDefault === 'function') event.preventDefault()
+  },
+  readPointerEvent(
+    event: PointerEvent,
+    emit: (pointerId: number, pointerType: string, x: number, y: number, pressure: number, timestampMilliseconds: number) => void,
+  ): void {
+    if (!event) return
+    const pointerId = Number.isFinite(event.pointerId) ? Math.trunc(event.pointerId) : 0
+    const pointerType = typeof event.pointerType === 'string' && event.pointerType ? event.pointerType : 'mouse'
+    const pressure = Number.isFinite(event.pressure) ? event.pressure : 0
+    const timestamp = Number.isFinite(event.timeStamp) ? Math.round(event.timeStamp) : Math.round(domHost.now())
+    emit(pointerId, pointerType, event.clientX, event.clientY, pressure, timestamp)
+  },
+  readTouchEvent(
+    event: TouchEvent,
+    emit: (pointerId: number, pointerType: string, x: number, y: number, pressure: number, timestampMilliseconds: number) => void,
+  ): void {
+    if (!event || !event.changedTouches) return
+    const timestamp = Number.isFinite(event.timeStamp) ? Math.round(event.timeStamp) : Math.round(domHost.now())
+    const touches = event.changedTouches
+    for (let i = 0; i < touches.length; i++) {
+      const touch = touches.item(i)
+      if (!touch) continue
+      const pressure = Number.isFinite(touch.force) ? touch.force : 0
+      emit(Math.trunc(touch.identifier), 'touch', touch.clientX, touch.clientY, pressure, timestamp)
+    }
   },
 
   insertBefore(node: any, reference: any): void {
@@ -665,25 +560,10 @@ const domHost = {
 
   createElement(doc: Document, rawTag: string): Element {
     const lower = rawTag.toLowerCase()
-    const svgTags = new Set([
-      'svg', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon',
-      'ellipse', 'g', 'defs', 'use', 'symbol', 'clippath', 'mask',
-      'pattern', 'lineargradient', 'radialgradient', 'stop', 'tspan',
-      'textpath', 'foreignobject', 'marker', 'filter', 'fegaussianblur',
-      'feoffset', 'feblend', 'fecolormatrix', 'femerge', 'femergenode',
-      'desc', 'metadata', 'animate', 'animatetransform',
-    ])
-    const mathTags = new Set([
-      'math', 'mi', 'mn', 'mo', 'ms', 'mtext', 'mrow', 'mfrac', 'msqrt',
-      'mroot', 'msub', 'msup', 'msubsup', 'mover', 'munder', 'munderover',
-      'mtable', 'mtr', 'mtd', 'mspace', 'mpadded', 'mphantom', 'menclose',
-      'mfenced', 'mstyle', 'merror', 'semantics', 'annotation',
-      'annotation-xml', 'mmultiscripts', 'mprescripts',
-    ])
-    if (svgTags.has(lower)) {
+    if (DOM_SVG_TAGS.has(lower)) {
       return doc.createElementNS('http://www.w3.org/2000/svg', rawTag)
     }
-    if (mathTags.has(lower)) {
+    if (DOM_MATH_TAGS.has(lower)) {
       return doc.createElementNS('http://www.w3.org/1998/Math/MathML', rawTag)
     }
     return doc.createElement(rawTag)
@@ -749,13 +629,7 @@ const domHost = {
         nextVal = 'about:blank'
       }
     }
-    const boolAttrs = new Set([
-      'disabled', 'checked', 'selected', 'readonly', 'required', 'hidden',
-      'open', 'multiple', 'novalidate', 'autofocus', 'autoplay', 'controls',
-      'loop', 'muted', 'playsinline', 'defer', 'async', 'ismap', 'reversed',
-      'inert',
-    ])
-    if (boolAttrs.has(lower)) {
+    if (DOM_BOOL_ATTRS.has(lower)) {
       const on = nextVal !== 'false'
       if (on) {
         el.setAttribute(rawName, '')
