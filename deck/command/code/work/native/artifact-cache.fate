@@ -1,0 +1,478 @@
+# Universal content-addressed compiled artifact cache across all
+# Fate backends (`node`, `swift`, `kotlin`, `rust`, `wasm`,
+# `machine`).
+#
+# Layout under
+# `~/.base/@fate/code/artifact-cache/<target>/<sha256>/` (or
+# `$FATE_ARTIFACT_CACHE_DIR/<target>/<sha256>/` when
+# overridden):
+#   - `artifact.bin`: compiled output binary, `.jar`, `.mjs`, or `.wasm`
+#   - `artifact.sha256`: 64-character lowercase SHA-256 hex digest of
+#     `artifact.bin` written strictly AFTER `artifact.bin` is renamed
+#     into place.
+#
+# Security & reliability invariants:
+#   - `target` is restricted to `[a-z0-9_-]` and `cache-key` to 64
+#     lowercase hex characters (zero path-traversal surface).
+#   - `lookup-cached-artifact` is strictly fail-closed: missing
+#     sidecar, invalid hex, corrupt bytes, or `FATE_NO_BUILD_CACHE=1`
+#     / `TERM_NO_BUILD_CACHE=1` returns `false` without touching
+#     `destination-path`.
+#   - `store-cached-artifact` is fail-open on write/permission errors
+#     so a read-only `$HOME` never breaks builds.
+
+load @fate/base/bytes
+  find byte-at-or, name artifact-cache-byte-at-or
+  find from-text, name artifact-cache-bytes-from-text
+  find length, name artifact-cache-bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text, name artifact-cache-sha256-bytes
+  find digest-sha256-text, name artifact-cache-sha256-text
+
+load @fate/base/environment
+  find has-variable, name artifact-cache-has-variable
+  find variable, name artifact-cache-variable
+
+load @fate/base/file/blocking
+  find exists, name artifact-cache-exists
+  find read, name artifact-cache-read
+  find read-bytes, name artifact-cache-read-bytes
+  find rename-path, name artifact-cache-rename-path
+  find write-path, name artifact-cache-write-path
+
+load @fate/base/file/copy
+  find copy-path, name artifact-cache-copy-path
+
+load @fate/base/file/create
+  find make-folder, name artifact-cache-make-folder
+
+load @fate/base/file/remove
+  find remove-all, name artifact-cache-remove-all
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-architecture, name artifact-cache-architecture
+  find read-platform, name artifact-cache-platform
+
+load @fate/base/path
+  find directory, name artifact-cache-path-directory
+  find join, name artifact-cache-path-join
+
+load @fate/base/process/current
+  find read, name artifact-cache-current-process
+
+load @fate/base/process/run-wait
+  find run-wait, name artifact-cache-run-wait
+
+load @fate/base/text
+  find to-lower-case, name artifact-cache-to-lower-case
+  find trim, name artifact-cache-trim
+
+load @fate/command/work/small/home-folder
+  find read-env, name artifact-cache-read-env
+  find user-home, name artifact-cache-user-home
+
+firm artifact-cache-schema-version, 'artifact-cache-v1'
+
+task artifact-cache-noop, mark private
+  back
+
+task artifact-cache-env-true, mark private
+  take name, like text
+  like boolean
+
+  case not(artifact-cache-has-variable(name))
+    back false
+
+  firm raw
+    artifact-cache-to-lower-case
+      artifact-cache-trim(artifact-cache-variable(name))
+
+  back
+    or
+      is-same(raw, '1')
+      is-same(raw, 'true')
+      is-same(raw, 'yes')
+      is-same(raw, 'on')
+
+# Return true when `FATE_NO_BUILD_CACHE` or
+# `TERM_NO_BUILD_CACHE` disables artifact caching (useful for
+# cold benchmark runs).
+task artifact-cache-disabled
+  like boolean
+
+  back
+    or
+      artifact-cache-env-true('FATE_NO_BUILD_CACHE')
+      artifact-cache-env-true('TERM_NO_BUILD_CACHE')
+
+# Root directory for cached compiled artifacts:
+# `$FATE_ARTIFACT_CACHE_DIR` when set, else
+# `~/.base/@fate/code/artifact-cache`.
+task artifact-cache-root
+  # roam-reason: delegates to home-folder user-home directory
+  # settlement
+  mark roam
+  like text
+
+  sift artifact-cache-read-env('ARTIFACT_CACHE_DIR')
+    case some
+      take override-directory
+
+      firm trimmed, artifact-cache-trim(override-directory)
+
+      case is-present(trimmed)
+        back trimmed
+
+    case none
+      artifact-cache-noop()
+
+  flex parts, like list text
+    make list
+
+  parts.push('artifact-cache')
+  back artifact-cache-user-home(parts)
+
+task is-valid-target-segment, mark private
+  take value, like text
+  like boolean
+
+  firm raw, artifact-cache-bytes-from-text(value)
+  firm total, artifact-cache-bytes-length(raw)
+
+  case or(is-same(total, 0), is-above(total, 64))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      artifact-cache-byte-at-or
+        bind value, raw
+        bind index
+        bind fallback, 0
+
+    firm valid-byte
+      or
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-same(code, 45)
+        is-same(code, 95)
+
+    case not(valid-byte)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-valid-sha256-hex, mark private
+  take value, like text
+  like boolean
+
+  firm raw, artifact-cache-bytes-from-text(value)
+  firm total, artifact-cache-bytes-length(raw)
+
+  case is-different(total, 64)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      artifact-cache-byte-at-or
+        bind value, raw
+        bind index
+        bind fallback, 0
+
+    firm valid-hex
+      or
+        and is-minimum(code, 48), is-maximum(code, 57)
+        and is-minimum(code, 97), is-maximum(code, 102)
+
+    case not(valid-hex)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task artifact-cache-remove-quietly, mark private
+  take path, like text
+
+  fork
+    mark unsafe
+    case artifact-cache-exists(path)
+      artifact-cache-remove-all(path)
+
+  halt take
+    take ignored-problem
+
+    artifact-cache-noop()
+
+# Compute a deterministic, domain-separated SHA-256 hex digest
+# keying a compiled artifact over target, emitted source, extra
+# inputs, build flags, toolchain stamp, and host platform/arch.
+task compute-artifact-cache-key
+  take target, like text
+  take emitted-source, like text
+  take extra-inputs, like list text
+  take flags, like list text
+  take toolchain-stamp, like text
+  like text
+
+  firm normalized-target
+    artifact-cache-to-lower-case(artifact-cache-trim(target))
+
+  firm source-digest, artifact-cache-sha256-text(emitted-source)
+  firm toolchain-digest, artifact-cache-sha256-text(toolchain-stamp)
+
+  flex parts, like list text
+    make list
+
+  parts.push(artifact-cache-schema-version)
+  parts.push('platform:{artifact-cache-platform()}')
+  parts.push('arch:{artifact-cache-architecture()}')
+  parts.push('target:{normalized-target}')
+  parts.push('source:{source-digest}')
+  parts.push('toolchain:{toolchain-digest}')
+  parts.push('extra-count:{extra-inputs.length}')
+
+  walk extra-inputs
+    take extra-item
+
+    parts.push('extra:{artifact-cache-sha256-text(extra-item)}')
+
+  parts.push('flag-count:{flags.length}')
+
+  walk flags
+    take flag-item
+
+    parts.push('flag:{artifact-cache-sha256-text(flag-item)}')
+
+  back artifact-cache-sha256-text(parts.join('\n'))
+
+# Look up a verified cached artifact under an explicit
+# `cache-root`, verifying its SHA-256 sidecar before atomically
+# installing it to `destination-path`. Strictly fail-closed on
+# any corruption, invalid key, or I/O error.
+task lookup-cached-artifact-in
+  take cache-root, like text
+  take target, like text
+  take cache-key, like text
+  take destination-path, like text
+  take executable, like boolean
+    fall false
+  like boolean
+
+  case artifact-cache-disabled()
+    back false
+
+  firm normalized-target
+    artifact-cache-to-lower-case(artifact-cache-trim(target))
+
+  firm normalized-key
+    artifact-cache-to-lower-case(artifact-cache-trim(cache-key))
+
+  case
+    or
+      is-absent(artifact-cache-trim(cache-root))
+      is-absent(artifact-cache-trim(destination-path))
+      not(is-valid-target-segment(normalized-target))
+      not(is-valid-sha256-hex(normalized-key))
+
+    back false
+
+  firm target-directory
+    artifact-cache-path-join(cache-root, normalized-target)
+
+  firm entry-directory
+    artifact-cache-path-join(target-directory, normalized-key)
+
+  firm cached-file
+    artifact-cache-path-join(entry-directory, 'artifact.bin')
+
+  firm sidecar-file
+    artifact-cache-path-join(entry-directory, 'artifact.sha256')
+
+  case
+    or
+      not(artifact-cache-exists(cached-file))
+      not(artifact-cache-exists(sidecar-file))
+
+    back false
+
+  fork
+    mark unsafe
+    firm expected-digest
+      artifact-cache-trim(artifact-cache-read(sidecar-file))
+
+    case not(is-valid-sha256-hex(expected-digest))
+      back false
+
+    firm cached-bytes, artifact-cache-read-bytes(cached-file)
+    firm actual-digest, artifact-cache-sha256-bytes(cached-bytes)
+
+    case is-different(actual-digest, expected-digest)
+      back false
+
+    artifact-cache-make-folder
+      artifact-cache-path-directory(destination-path)
+
+    firm process-id, artifact-cache-current-process().id
+    firm temporary-destination, '{destination-path}.tmp.{process-id}'
+
+    artifact-cache-copy-path(cached-file, temporary-destination)
+
+    case
+      and
+        executable
+        is-different(artifact-cache-platform(), 'win32')
+
+      flex chmod-arguments, like list text
+        make list
+
+      chmod-arguments.push('+x')
+      chmod-arguments.push(temporary-destination)
+
+      fork
+        mark unsafe
+        artifact-cache-run-wait
+          bind command, 'chmod'
+          bind argument-list, chmod-arguments
+          bind input, ''
+          bind directory, ''
+
+      halt take
+        take ignored-chmod
+
+        artifact-cache-noop()
+
+    case
+      not(artifact-cache-rename-path(temporary-destination, destination-path))
+      artifact-cache-copy-path(cached-file, destination-path)
+      artifact-cache-remove-quietly(temporary-destination)
+
+    back true
+
+  halt take
+    take ignored-problem
+
+    back false
+
+# Store a compiled artifact and its `.sha256` integrity sidecar
+# atomically under an explicit `cache-root`. Strictly fail-open
+# on write errors so read-only storage never breaks builds.
+task store-cached-artifact-in
+  take cache-root, like text
+  take target, like text
+  take cache-key, like text
+  take artifact-path, like text
+  like boolean
+
+  case artifact-cache-disabled()
+    back false
+
+  firm normalized-target
+    artifact-cache-to-lower-case(artifact-cache-trim(target))
+
+  firm normalized-key
+    artifact-cache-to-lower-case(artifact-cache-trim(cache-key))
+
+  case
+    or
+      is-absent(artifact-cache-trim(cache-root))
+      is-absent(artifact-cache-trim(artifact-path))
+      not(is-valid-target-segment(normalized-target))
+      not(is-valid-sha256-hex(normalized-key))
+      not(artifact-cache-exists(artifact-path))
+
+    back false
+
+  firm target-directory
+    artifact-cache-path-join(cache-root, normalized-target)
+
+  firm entry-directory
+    artifact-cache-path-join(target-directory, normalized-key)
+
+  firm cached-file
+    artifact-cache-path-join(entry-directory, 'artifact.bin')
+
+  firm sidecar-file
+    artifact-cache-path-join(entry-directory, 'artifact.sha256')
+
+  firm process-id, artifact-cache-current-process().id
+  firm temporary-binary, '{cached-file}.tmp.{process-id}'
+  firm temporary-sidecar, '{sidecar-file}.tmp.{process-id}'
+
+  fork
+    mark unsafe
+    firm raw-bytes, artifact-cache-read-bytes(artifact-path)
+    firm digest, artifact-cache-sha256-bytes(raw-bytes)
+
+    artifact-cache-make-folder(entry-directory)
+    artifact-cache-copy-path(artifact-path, temporary-binary)
+
+    case not(artifact-cache-rename-path(temporary-binary, cached-file))
+      artifact-cache-remove-quietly(temporary-binary)
+      back false
+
+    case not(artifact-cache-write-path(temporary-sidecar, '{digest}\n'))
+      artifact-cache-remove-quietly(temporary-sidecar)
+      back false
+
+    case not(artifact-cache-rename-path(temporary-sidecar, sidecar-file))
+      artifact-cache-remove-quietly(temporary-sidecar)
+      back false
+
+    back true
+
+  halt take
+    take ignored-problem
+
+    artifact-cache-remove-quietly(temporary-binary)
+    artifact-cache-remove-quietly(temporary-sidecar)
+
+    back false
+
+# Look up a verified cached artifact under
+# `~/.base/@fate/code/artifact-cache/<target>/<cache-key>/` and
+# atomically install it to `destination-path`.
+task lookup-cached-artifact
+  # roam-reason: resolves user artifact-cache directory
+  mark roam
+  take target, like text
+  take cache-key, like text
+  take destination-path, like text
+  take executable, like boolean
+    fall false
+  like boolean
+
+  back
+    lookup-cached-artifact-in
+      bind cache-root, artifact-cache-root()
+      bind target
+      bind cache-key
+      bind destination-path
+      bind executable
+
+# Atomically store a compiled artifact and its `.sha256` sidecar
+# under
+# `~/.base/@fate/code/artifact-cache/<target>/<cache-key>/`.
+task store-cached-artifact
+  # roam-reason: resolves user artifact-cache directory
+  mark roam
+  take target, like text
+  take cache-key, like text
+  take artifact-path, like text
+  like boolean
+
+  back
+    store-cached-artifact-in
+      bind cache-root, artifact-cache-root()
+      bind target
+      bind cache-key
+      bind artifact-path

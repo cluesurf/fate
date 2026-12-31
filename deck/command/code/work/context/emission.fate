@@ -242,12 +242,21 @@ load @fate/command/work/build/emit-wasm
 load @fate/command/work/cache/compile-store
   find compile-memo-disabled
   find process-cache
+  find process-cache-for-roots
+  find mount-sealed-base-for-emit
   find compiler-version
   find disk-state
   find make-disk-state
   find load-entry
   find save-entry
   find project-cache-dir
+
+load @fate/command/work/serve/daemon-client
+  find daemon-batched-check-result
+  find daemon-check-file-batched
+  find daemon-disabled
+  find daemon-socket-path
+  find read-daemon-info
 
 load @fate/command/work/cache/node-compile-cache
   find compile-cache-state
@@ -333,6 +342,7 @@ load @fate/compiler/parser/diagnostic
   find diagnostic
   find diagnostic-input
   find diagnostic-name
+  find severity
   find span
   find position
 
@@ -973,7 +983,7 @@ task compile-entry-with-graph, mark private
     find-project-root(path-join(find-install-root(), 'host'))
 
   firm reader, make-role-reader(resolver-root)
-  firm host-cache, process-cache(root)
+  firm host-cache, process-cache-for-roots(root, resolver-root)
 
   flex one-shot-memo, like maybe parse-memo
     make none
@@ -4685,6 +4695,203 @@ task build-native, mark private
 
   finish-built(built, target, input, started)
 
+# Result of querying a resident workspace daemon (UDS `.base/@fate/code/daemon.sock`
+# primary, loopback HTTP fallback) prior to target emission across all backends.
+form emit-daemon-preflight
+  link consulted-daemon, like boolean
+  link failed, like boolean
+  link cache-hit, like boolean
+  link diagnostics, like list diagnostic
+
+task empty-emit-daemon-preflight, mark private
+  like emit-daemon-preflight
+
+  flex empty-diagnostics, like list diagnostic
+    make list
+
+  back
+    make emit-daemon-preflight
+      bind consulted-daemon, false
+      bind failed, false
+      bind cache-hit, false
+      bind diagnostics, empty-diagnostics
+
+task is-daemon-resident-at, mark private
+  take root, like text
+  like boolean
+
+  case is-absent(root)
+    back false
+
+  case path-exists(daemon-socket-path(root))
+    back true
+
+  sift read-daemon-info(root)
+    case some
+      take descriptor
+      back is-above(descriptor.port, 0)
+    case none
+      back false
+
+task is-node-emit-target, mark private
+  take target, like text
+  like boolean
+
+  back
+    or
+      is-same(target, 'node')
+      is-same(target, 'typescript')
+
+task is-diagnostic-error-severity, mark private
+  take entry, like diagnostic
+  like boolean
+
+  sift entry.severity
+    case error
+      back true
+    case warning
+      back false
+    case info
+      back false
+
+task is-target-independent-parse-error, mark private
+  take entry, like diagnostic
+  like boolean
+
+  case not(is-diagnostic-error-severity(entry))
+    back false
+
+  back
+    or
+      is-same(entry.name, 'syntax-error')
+      is-same(entry.name, 'invalid-nesting')
+      is-same(entry.name, 'invalid-indentation')
+      is-same(entry.code, 1)
+      is-same(entry.code, 2)
+      is-same(entry.code, 3)
+
+# Query an already-resident workspace daemon (UDS `.base/@fate/code/daemon.sock`
+# primary, loopback HTTP fallback) for fast fail-closed preflight and shared
+# warm cache priming across all emit backends (`rust`, `node`/`typescript`,
+# `swift`, `kotlin`, `wasm`, `llvm`, `machine`, fragments).
+#
+# Strictly respects `FATE_NO_DAEMON=1` / `TERM_NO_DAEMON=1`, never spawns a
+# daemon synchronously during one-shot emit, and falls through transparently to
+# local compilation whenever no daemon is resident or reachable.
+task try-emit-daemon-preflight, mark async
+  take root, like text
+  take file, like text
+  take target, like text
+  like emit-daemon-preflight
+
+  case or(daemon-disabled(), is-absent(file))
+    back empty-emit-daemon-preflight()
+
+  firm resolved-file, resolve-path(root, file)
+
+  case not(path-exists(resolved-file))
+    back empty-emit-daemon-preflight()
+
+  flex daemon-root, ''
+
+  fork
+    case is-daemon-resident-at(root)
+      save daemon-root, root
+    miss
+      firm finder, make-deck-finder()
+
+      firm candidate-root
+        standalone-root-for
+          bind finder
+          bind working-root, root
+          bind target-file, resolved-file
+
+      case is-daemon-resident-at(candidate-root)
+        save daemon-root, candidate-root
+
+  case is-absent(daemon-root)
+    back empty-emit-daemon-preflight()
+
+  fork
+    mark unsafe
+    sift
+      daemon-check-file-batched
+        bind root, daemon-root
+        bind file, resolved-file
+        bind maximum-errors, 50
+        bind show-all, false
+        bind fail-fast, false
+        bind group-by, 'location'
+        wait true
+
+      case none
+        back empty-emit-daemon-preflight()
+
+      case some
+        take checked
+
+        case checked.ok
+          flex clean-diagnostics, like list diagnostic
+            make list
+
+          back
+            make emit-daemon-preflight
+              bind consulted-daemon, true
+              bind failed, false
+              bind cache-hit, checked.cache-hit
+              bind diagnostics, clean-diagnostics
+
+        firm authoritative-for-all-errors, is-node-emit-target(target)
+        flex authoritative, like list diagnostic
+          make list
+
+        walk checked.diagnostics
+          take entry, like diagnostic
+
+          fork
+            case authoritative-for-all-errors
+              case is-diagnostic-error-severity(entry)
+                authoritative.push(entry)
+            miss
+              case is-target-independent-parse-error(entry)
+                authoritative.push(entry)
+
+        case is-above(authoritative.length, 0)
+          back
+            make emit-daemon-preflight
+              bind consulted-daemon, true
+              bind failed, true
+              bind cache-hit, checked.cache-hit
+              bind diagnostics, authoritative
+
+        back
+          make emit-daemon-preflight
+            bind consulted-daemon, true
+            bind failed, false
+            bind cache-hit, checked.cache-hit
+            bind diagnostics, authoritative
+
+  halt take
+    take ignored-daemon-problem
+
+    back empty-emit-daemon-preflight()
+
+task read-entry-source-safe, mark private
+  take file-path, like text
+  like text
+
+  fork
+    mark unsafe
+    case path-exists(file-path)
+      back read-whole(file-path)
+
+  halt take
+    take ignored-read-problem
+
+    back ''
+
+  back ''
+
 # `term make --emit <target> <file.term>`: one program's source
 # for one backend, a fragment target's, direct machine code, or
 # built
@@ -4708,6 +4915,44 @@ task call-emit, mark async
       bind root, input.root
       bind facts
       bind counts, no-tallies()
+
+  # Mount verified sealed `base-store.beam` upfront (including when
+  # `FATE_NO_DAEMON=1`) and consult any resident workspace daemon
+  # across every backend (`rust`, `node`, `swift`, `kotlin`, `wasm`,
+  # `llvm`, `machine`, fragments) with instant local fallback.
+  case is-given(input.file)
+    firm emit-entry-file, resolve-path(input.root, given(input.file))
+    firm emit-finder, make-deck-finder()
+
+    firm emit-resolver-root
+      standalone-root-for
+        bind finder, emit-finder
+        bind working-root, input.root
+        bind target-file, emit-entry-file
+
+    firm sealed-mounted
+      mount-sealed-base-for-emit(input.root, emit-resolver-root)
+
+    case sealed-mounted
+      firm mounted-base-note, 0
+
+    firm daemon-preflight
+      try-emit-daemon-preflight
+        bind root, input.root
+        bind file, emit-entry-file
+        bind target, input.target
+        wait true
+
+    case daemon-preflight.failed
+      firm entry-source, read-entry-source-safe(emit-entry-file)
+
+      firm refused-emit
+        refused
+          bind diagnostics, daemon-preflight.diagnostics
+          bind file, emit-entry-file
+          bind text, entry-source
+
+      fail-refused(refused-emit, input.root)
 
   fork
     case is-machine-emit-mode(input.target)

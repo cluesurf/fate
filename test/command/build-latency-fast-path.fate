@@ -1,0 +1,514 @@
+# Unit tests for direct build latency fast paths and daemon wiring:
+#   - Persisted `~/.base/@fate/code/host-probe.json` cache hit,
+#     invalidation on `PATH` / `rustc` mtime / `rustc` size / linker
+#     override changes, corrupt JSON fail-closed recovery, and
+#     fail-open atomic writes when the parent path is not writable.
+#   - All-backend cached tool paths (`rustc`, `cargo`, `swiftc`,
+#     `kotlinc`, `java`, `jar`, fast linkers).
+#   - `FATE_NO_DAEMON=1` and `TERM_NO_DAEMON=1` strict respect across
+#     all emit targets (`rust`, `node`, `swift`, `kotlin`, `wasm`,
+#     `machine`).
+#   - O(1) `has-project-host-configuration` gate skipping directory
+#     walks when no `host.fate` exists.
+#   - Conditional Swift `import Foundation` elision and pure-compute
+#     entry simplification.
+#   - Guarded fail-open `.rlib` pre-seed hook (`preseed-stdlib-rlib-cache`
+#     and `preseed-install-rlib-cache`).
+
+load @fate/base/environment
+  find has-variable, name latency-test-has-variable
+  find remove-variable, name latency-test-remove-variable
+  find set-variable, name latency-test-set-variable
+  find variable, name latency-test-variable
+
+load @fate/base/environment/path
+  find known-directory, name latency-test-known-directory
+
+load @fate/base/file/blocking
+  find exists, name latency-test-exists
+  find write-path, name latency-test-write-path
+
+load @fate/base/file/create
+  find make-folder, name latency-test-make-folder
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name latency-test-join
+
+load @fate/base/text
+  find contains, name latency-test-contains
+
+load @fate/base/uuid
+  find version4, name latency-test-uuid
+
+load @fate/command/work/cache/seed-rlib
+  find preseed-install-rlib-cache
+
+load @fate/command/work/context/emission
+  find try-emit-daemon-preflight
+
+load @fate/command/work/native/building
+  find has-project-host-configuration
+  find simplify-swift-main-without-foundation
+  find swift-build-needs-foundation
+  find swift-foundation-prefix
+
+load @fate/command/work/native/rlib-cache
+  find decode-host-probe-json
+  find default-preseed-stdlib-crates
+  find encode-host-probe-json
+  find host-probe-context
+  find host-probe-matches-context
+  find host-probe-record
+  find host-probe-schema-version
+  find preseed-stdlib-rlib-cache
+  find read-verified-host-probe
+  find reset-host-probe-memo
+  find write-host-probe-atomic
+
+task make-latency-test-directory, mark private
+  take label, like text
+  like text
+
+  firm temporary-root, latency-test-known-directory('temporary')
+  firm folder, latency-test-join(temporary-root, '{label}-{latency-test-uuid()}')
+
+  latency-test-make-folder(folder)
+  back folder
+
+task make-sample-probe-context, mark private
+  take path-environment, like text
+  take rustc-path, like text
+  take rustc-mtime, like number
+  take rustc-size, like number
+  take linker-override, like text
+  like host-probe-context
+
+  back
+    make host-probe-context
+      bind platform, 'darwin'
+      bind path-environment
+      bind homebrew-prefix, '/opt/homebrew'
+      bind rustup-toolchain, 'stable'
+      bind linker-override
+      bind rustc-path
+      bind rustc-mtime
+      bind rustc-size
+
+task make-sample-probe-record, mark private
+  take context, like host-probe-context
+  take linker-binary, like text
+  take linker-directory, like text
+  like host-probe-record
+
+  back
+    make host-probe-record
+      bind schema-version, host-probe-schema-version
+      bind platform, context.platform
+      bind path-environment, context.path-environment
+      bind homebrew-prefix, context.homebrew-prefix
+      bind rustup-toolchain, context.rustup-toolchain
+      bind linker-override, context.linker-override
+      bind rustc-path, context.rustc-path
+      bind rustc-mtime, context.rustc-mtime
+      bind rustc-size, context.rustc-size
+      bind rustc-version-verbose, 'rustc 1.86.0\nhost: aarch64-apple-darwin'
+      bind fast-linker-kind, 'lld'
+      bind fast-linker-binary, linker-binary
+      bind fast-linker-directory, linker-directory
+      bind swiftc-path, '/usr/bin/swiftc'
+      bind kotlinc-path, '/opt/homebrew/bin/kotlinc'
+      bind java-path, '/usr/bin/java'
+      bind jar-path, '/usr/bin/jar'
+      bind cargo-path, '/opt/cargo/bin/cargo'
+
+task restore-environment-variable, mark private
+  take name, like text
+  take had-previous, like boolean
+  take previous-value, like text
+
+  fork
+    case had-previous
+      latency-test-set-variable(name, previous-value)
+    miss
+      latency-test-remove-variable(name)
+
+test 'host-probe.json round-trips cleanly and hits verified cache across all backends'
+  firm scratch-directory, make-latency-test-directory('host-probe-hit')
+  firm linker-directory, latency-test-join(scratch-directory, 'llvm-bin')
+  firm linker-binary, latency-test-join(linker-directory, 'ld64.lld')
+  firm rustc-binary, latency-test-join(scratch-directory, 'rustc')
+  firm probe-file, latency-test-join(scratch-directory, 'host-probe.json')
+
+  latency-test-make-folder(linker-directory)
+  want latency-test-write-path(linker-binary, 'stub-linker')
+  want latency-test-write-path(rustc-binary, 'stub-rustc')
+
+  firm context
+    make-sample-probe-context
+      bind path-environment, '/opt/homebrew/bin:/usr/bin:/bin'
+      bind rustc-path, rustc-binary
+      bind rustc-mtime, 1735600000
+      bind rustc-size, 4096
+      bind linker-override, ''
+
+  firm expected
+    make-sample-probe-record
+      bind context
+      bind linker-binary
+      bind linker-directory
+
+  reset-host-probe-memo()
+
+  want write-host-probe-atomic(probe-file, expected)
+  want latency-test-exists(probe-file)
+
+  sift read-verified-host-probe(probe-file, context)
+    case some
+      take loaded
+
+      want is-same(loaded.schema-version, host-probe-schema-version)
+      want is-same(loaded.rustc-path, rustc-binary)
+      want is-same(loaded.rustc-version-verbose, expected.rustc-version-verbose)
+      want is-same(loaded.fast-linker-kind, 'lld')
+      want is-same(loaded.fast-linker-binary, linker-binary)
+      want is-same(loaded.fast-linker-directory, linker-directory)
+      want is-same(loaded.swiftc-path, '/usr/bin/swiftc')
+      want is-same(loaded.kotlinc-path, '/opt/homebrew/bin/kotlinc')
+      want is-same(loaded.java-path, '/usr/bin/java')
+      want is-same(loaded.jar-path, '/usr/bin/jar')
+      want is-same(loaded.cargo-path, '/opt/cargo/bin/cargo')
+
+    case none
+      want false
+
+test 'host-probe.json invalidates fail-closed on PATH, rustc mtime, rustc size, and linker changes'
+  firm scratch-directory, make-latency-test-directory('host-probe-invalidate')
+  firm linker-directory, latency-test-join(scratch-directory, 'llvm-bin')
+  firm linker-binary, latency-test-join(linker-directory, 'ld64.lld')
+  firm rustc-binary, latency-test-join(scratch-directory, 'rustc')
+  firm probe-file, latency-test-join(scratch-directory, 'host-probe.json')
+
+  latency-test-make-folder(linker-directory)
+  want latency-test-write-path(linker-binary, 'stub-linker')
+  want latency-test-write-path(rustc-binary, 'stub-rustc')
+
+  firm baseline-context
+    make-sample-probe-context
+      bind path-environment, '/opt/homebrew/bin:/usr/bin:/bin'
+      bind rustc-path, rustc-binary
+      bind rustc-mtime, 1735600000
+      bind rustc-size, 4096
+      bind linker-override, ''
+
+  firm baseline-record
+    make-sample-probe-record
+      bind context, baseline-context
+      bind linker-binary
+      bind linker-directory
+
+  want write-host-probe-atomic(probe-file, baseline-record)
+
+  firm changed-path-context
+    make-sample-probe-context
+      bind path-environment, '/usr/local/bin:/usr/bin:/bin'
+      bind rustc-path, rustc-binary
+      bind rustc-mtime, 1735600000
+      bind rustc-size, 4096
+      bind linker-override, ''
+
+  firm changed-mtime-context
+    make-sample-probe-context
+      bind path-environment, '/opt/homebrew/bin:/usr/bin:/bin'
+      bind rustc-path, rustc-binary
+      bind rustc-mtime, 1735600999
+      bind rustc-size, 4096
+      bind linker-override, ''
+
+  firm changed-size-context
+    make-sample-probe-context
+      bind path-environment, '/opt/homebrew/bin:/usr/bin:/bin'
+      bind rustc-path, rustc-binary
+      bind rustc-mtime, 1735600000
+      bind rustc-size, 8192
+      bind linker-override, ''
+
+  firm changed-override-context
+    make-sample-probe-context
+      bind path-environment, '/opt/homebrew/bin:/usr/bin:/bin'
+      bind rustc-path, rustc-binary
+      bind rustc-mtime, 1735600000
+      bind rustc-size, 4096
+      bind linker-override, 'default'
+
+  want not(host-probe-matches-context(baseline-record, changed-path-context))
+  want not(host-probe-matches-context(baseline-record, changed-mtime-context))
+  want not(host-probe-matches-context(baseline-record, changed-size-context))
+  want not(host-probe-matches-context(baseline-record, changed-override-context))
+
+  sift read-verified-host-probe(probe-file, changed-path-context)
+    case some
+      take unexpected
+      want is-same(unexpected.path-environment, '')
+    case none
+      want true
+
+  sift read-verified-host-probe(probe-file, changed-mtime-context)
+    case some
+      take unexpected
+      want is-same(unexpected.rustc-path, '')
+    case none
+      want true
+
+  sift read-verified-host-probe(probe-file, changed-size-context)
+    case some
+      take unexpected
+      want is-same(unexpected.rustc-path, '')
+    case none
+      want true
+
+  firm missing-linker-record
+    make-sample-probe-record
+      bind context, baseline-context
+      bind linker-binary, latency-test-join(scratch-directory, 'does-not-exist-lld')
+      bind linker-directory, latency-test-join(scratch-directory, 'does-not-exist-dir')
+
+  want not(host-probe-matches-context(missing-linker-record, baseline-context))
+
+test 'host-probe.json recovers fail-closed from corrupt JSON and fail-open on unwritable path'
+  firm scratch-directory, make-latency-test-directory('host-probe-corrupt')
+  firm probe-file, latency-test-join(scratch-directory, 'host-probe.json')
+  firm blocker-file, latency-test-join(scratch-directory, 'not-a-directory')
+
+  want latency-test-write-path(probe-file, '\{ broken json without closing brace')
+  want latency-test-write-path(blocker-file, 'regular-file-blocker')
+
+  firm context
+    make-sample-probe-context
+      bind path-environment, '/usr/bin:/bin'
+      bind rustc-path, ''
+      bind rustc-mtime, 0
+      bind rustc-size, 0
+      bind linker-override, ''
+
+  sift decode-host-probe-json('\{ "schema_version": "host-probe-v0" \}')
+    case some
+      take unexpected
+      want is-same(unexpected.schema-version, '')
+    case none
+      want true
+
+  sift decode-host-probe-json('[]')
+    case some
+      take unexpected
+      want is-same(unexpected.schema-version, '')
+    case none
+      want true
+
+  sift read-verified-host-probe(probe-file, context)
+    case some
+      take unexpected
+      want is-same(unexpected.schema-version, '')
+    case none
+      want true
+
+  firm valid-record
+    make-sample-probe-record
+      bind context
+      bind linker-binary, ''
+      bind linker-directory, ''
+
+  firm encoded, encode-host-probe-json(valid-record)
+  want latency-test-contains(encoded, 'host-probe-v1')
+
+  firm unwritable-probe-path, latency-test-join(blocker-file, 'host-probe.json')
+  want not(write-host-probe-atomic(unwritable-probe-path, valid-record))
+
+test 'try-emit-daemon-preflight strictly respects FATE_NO_DAEMON=1 and TERM_NO_DAEMON=1 across all backends', mark async
+  firm workspace-directory, make-latency-test-directory('emit-no-daemon')
+  firm state-directory, latency-test-join(workspace-directory, '.base/@fate/code')
+  firm fake-socket, latency-test-join(state-directory, 'daemon.sock')
+  firm entry-file, latency-test-join(workspace-directory, 'sample.fate')
+
+  latency-test-make-folder(state-directory)
+  want latency-test-write-path(fake-socket, 'stub-socket-file')
+  want latency-test-write-path(entry-file, 'task run\n  like number\n  back 42\n')
+
+  firm had-fate-flag, latency-test-has-variable('FATE_NO_DAEMON')
+  flex previous-fate-flag, ''
+
+  case had-fate-flag
+    save previous-fate-flag, latency-test-variable('FATE_NO_DAEMON')
+
+  firm had-term-flag, latency-test-has-variable('TERM_NO_DAEMON')
+  flex previous-term-flag, ''
+
+  case had-term-flag
+    save previous-term-flag, latency-test-variable('TERM_NO_DAEMON')
+
+  latency-test-set-variable('FATE_NO_DAEMON', '1')
+  latency-test-remove-variable('TERM_NO_DAEMON')
+
+  firm targets
+    make list
+      'rust'
+      'node'
+      'typescript'
+      'swift'
+      'kotlin'
+      'wasm'
+      'machine'
+
+  walk targets
+    take target
+
+    firm outcome
+      try-emit-daemon-preflight
+        bind root, workspace-directory
+        bind file, entry-file
+        bind target
+        wait true
+
+    want not(outcome.consulted-daemon)
+    want not(outcome.failed)
+    want is-same(outcome.diagnostics.length, 0)
+
+  latency-test-remove-variable('FATE_NO_DAEMON')
+  latency-test-set-variable('TERM_NO_DAEMON', '1')
+
+  firm term-flag-outcome
+    try-emit-daemon-preflight
+      bind root, workspace-directory
+      bind file, entry-file
+      bind target, 'rust'
+      wait true
+
+  want not(term-flag-outcome.consulted-daemon)
+  want not(term-flag-outcome.failed)
+
+  restore-environment-variable
+    bind name, 'FATE_NO_DAEMON'
+    bind had-previous, had-fate-flag
+    bind previous-value, previous-fate-flag
+
+  restore-environment-variable
+    bind name, 'TERM_NO_DAEMON'
+    bind had-previous, had-term-flag
+    bind previous-value, previous-term-flag
+
+test 'has-project-host-configuration skips projects without host.fate and detects root or code host files'
+  firm empty-project, make-latency-test-directory('host-config-empty')
+  firm root-host-project, make-latency-test-directory('host-config-root')
+  firm code-host-project, make-latency-test-directory('host-config-code')
+  firm code-folder, latency-test-join(code-host-project, 'code')
+
+  latency-test-make-folder(code-folder)
+  want latency-test-write-path(latency-test-join(root-host-project, 'host.fate'), 'host api\n')
+  want latency-test-write-path(latency-test-join(code-folder, 'host.fate'), 'host worker\n')
+
+  want not(has-project-host-configuration(''))
+  want not(has-project-host-configuration(empty-project))
+  want has-project-host-configuration(root-host-project)
+  want has-project-host-configuration(code-host-project)
+
+test 'swift Foundation detection omits import Foundation on pure compute and preserves it for Foundation APIs'
+  firm pure-source, 'func run() -> Int \{\n  var total = 0\n  for index in 0..<100 \{ total += index \}\n  return total\n\}\n'
+  firm thread-main, 'final class __FateEntryResult: @unchecked Sendable \{\n  private let lock = NSLock()\n\}\nlet __fateDone = DispatchSemaphore(value: 0)\nlet __fateThread = Thread \{ __fateResult.set("\\(run())"); __fateDone.signal() \}\n__fateThread.stackSize = 16777216\n__fateThread.start()\n__fateDone.wait()\nprint(__fateResult.get(), terminator: "")'
+
+  want not(swift-build-needs-foundation(pure-source, ''))
+  want is-same(swift-foundation-prefix(pure-source, ''), '')
+
+  firm simplified-main
+    simplify-swift-main-without-foundation
+      bind combined-source, pure-source
+      bind main-text, thread-main
+      bind entry-name, 'run'
+
+  want is-same(simplified-main, 'print("\\(run())", terminator: "")')
+  want not(swift-build-needs-foundation(pure-source, simplified-main))
+  want is-same(swift-foundation-prefix(pure-source, simplified-main), '')
+
+  firm foundation-tokens-samples
+    make list
+      'let fm = FileManager.default'
+      'let handle = FileHandle.standardError'
+      'let endpoint = URL(string: "https://example.com")!'
+      'let payload = Data()'
+      'let child = Process()'
+      'let parsed = JSONSerialization.jsonObject'
+      'let decoder = JSONDecoder()'
+      'let encoder = JSONEncoder()'
+      'let lock = NSLock()'
+      'let sem = DispatchSemaphore(value: 0)'
+      'let now = Date()'
+      'let id = UUID()'
+      'let zone = TimeZone.current'
+      'let calendar = Calendar.current'
+      'let locale = Locale.current'
+      'let session = URLSession.shared'
+      'let worker = Thread \{\}'
+      'let loop = RunLoop.current'
+      'let timer = Timer()'
+      'let scanner = Scanner(string: "1")'
+      'let set = CharacterSet.whitespaces'
+      'let money = Decimal(1)'
+      'import Foundation'
+      'autoreleasepool \{\}'
+      'let stamp = CFAbsoluteTimeGetCurrent()'
+
+  walk foundation-tokens-samples
+    take sample-snippet
+
+    want swift-build-needs-foundation(sample-snippet, '')
+    want is-same(swift-foundation-prefix(sample-snippet, ''), 'import Foundation\n')
+
+  firm preserved-main
+    simplify-swift-main-without-foundation
+      bind combined-source, 'let now = Date()\nfunc run() -> Int \{ return 1 \}\n'
+      bind main-text, thread-main
+      bind entry-name, 'run'
+
+  want is-same(preserved-main, thread-main)
+
+test 'rlib pre-seed helpers skip cleanly when disabled by configuration'
+  firm core-crates, default-preseed-stdlib-crates()
+
+  want core-crates.contains('tokio')
+  want core-crates.contains('reqwest')
+  want core-crates.contains('rustls')
+  want core-crates.contains('serde')
+  want core-crates.contains('regex')
+
+  firm had-skip, latency-test-has-variable('FATE_SKIP_RLIB_PRESEED')
+  flex previous-skip, ''
+
+  case had-skip
+    save previous-skip, latency-test-variable('FATE_SKIP_RLIB_PRESEED')
+
+  latency-test-set-variable('FATE_SKIP_RLIB_PRESEED', '1')
+
+  firm direct-summary
+    preseed-stdlib-rlib-cache
+      bind profile, 'release'
+      bind target-triple, ''
+
+  want direct-summary.ok
+  want direct-summary.skipped
+
+  firm install-summary
+    preseed-install-rlib-cache
+      bind profile, 'release'
+      bind target-triple, ''
+
+  want install-summary.ok
+  want install-summary.skipped
+
+  restore-environment-variable
+    bind name, 'FATE_SKIP_RLIB_PRESEED'
+    bind had-previous, had-skip
+    bind previous-value, previous-skip

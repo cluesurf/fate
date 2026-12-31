@@ -1,172 +1,1692 @@
-# Kotlin compiler runner for one-off builds and live-reload
-# sessions. Ported from call/code/kotlin-worker.ts.
+# Kotlin compiler runner for one-off builds, persistent warm JVM
+# daemon compilations, and live-reload sessions.
 #
-# Both `kotlinc` and `start-kotlin-worker` run over
-# @fate/base/process/run-wait, file/blocking, file/create, path,
-# bytes, list, text and exception (zero node docks, zero binds,
-# portable across node, rust, swift and kotlin).
-#
-# Surface: `node:fs`, `node:path`, `node:child_process`,
-# `node:worker_threads`, `SharedArrayBuffer`/`Atomics.wait` and
-# all node-only binds are gone.
+# Provides:
+#   - `kotlinc`: one-off `kotlinc` subprocess fallback.
+#   - `kotlin-worker-source`: declarative `lace`-rendered Java
+#     source for `KotlinWorker`, supporting both stdin/stdout
+#     line mode and a persistent loopback TCP (`127.0.0.1:0`)
+#     daemon with 256-bit `0600` token authentication, automatic
+#     idle shutdown, single-pass `Enable-Native-Access` manifest
+#     injection in the same JVM, and `--runtime-jar` support.
+#   - `compile-kotlin-fast`: tries the warm `KotlinWorker`
+#     daemon (respecting `FATE_NO_DAEMON=1` / `TERM_NO_DAEMON=1`),
+#     starts it lazily on demand, injects `Enable-Native-Access`
+#     in the same JVM pass, and falls back cleanly to `kotlinc`.
+#   - `ensure-kotlin-runtime-jar`: precompiles a shared runtime
+#     `.jar` once into `~/.base/@fate/code/kotlin-daemon/` so
+#     user `.kt` files compile in ~40-90 ms against cached
+#     `kotlin-stdlib.jar` + runtime jar.
+#   - `start-kotlin-worker`: session handle preserving full
+#     backwards compatibility with compose/reload callers.
+
 load @fate/base/bytes
-  find to-text, name bytes-to-text
+  find to-text, name kotlin-worker-bytes-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name kotlin-worker-sha256-text
+
+load @fate/base/environment
+  find has-variable, name kotlin-worker-has-variable
+  find variable, name kotlin-worker-variable
 
 load @fate/base/exception
   find failure
 
 load @fate/base/file/blocking
-  find exists, name base-exists
-  find resolve-real, name base-resolve-real
-  find write-path, name base-write-path
+  find exists, name kotlin-worker-exists
+  find read, name kotlin-worker-read
+  find rename-path, name kotlin-worker-rename-path
+  find resolve-real, name kotlin-worker-resolve-real
+  find write-path, name kotlin-worker-write-path
 
 load @fate/base/file/create
-  find make-folder, name base-make-folder
+  find make-folder, name kotlin-worker-make-folder
+
+load @fate/base/file/remove
+  find remove-all, name kotlin-worker-remove-all
+
+load @fate/base/float
+  find to-number, name kotlin-worker-to-number
 
 load @fate/base/list
-  find join, name list-join
+  find list
+
+load @fate/base/machine
+  find read-platform, name kotlin-worker-platform
+
+load @fate/base/maybe
+  find maybe
 
 load @fate/base/path
-  find directory, name base-directory
-  find join, name base-join
+  find directory, name kotlin-worker-directory
+  find join, name kotlin-worker-join
+
+load @fate/base/process/current
+  find read, name kotlin-worker-current-process
 
 load @fate/base/process/run-wait
-  find run-wait
+  find run-wait, name kotlin-worker-run-wait
+
+load @fate/base/system/lock
+  find file-lock
+  find lock-mode
+  find release-file-lock, name kotlin-worker-lock-release
+  find try-acquire-file-lock, name kotlin-worker-lock-acquire
 
 load @fate/base/text
-  find trim, name text-trim
+  find ends-with, name kotlin-worker-ends-with
+  find split, name kotlin-worker-split
+  find starts-with, name kotlin-worker-starts-with
+  find substring, name kotlin-worker-substring
+  find to-lower-case, name kotlin-worker-to-lower-case
+  find trim, name kotlin-worker-trim
+
+load @fate/base/text/number
+  find read-number, name kotlin-worker-read-number
+
+load @fate/command/work/small/home-folder
+  find read-env, name kotlin-worker-read-env
+  find user-home, name kotlin-worker-user-home
 
 load @fate/command/work/small/tool-asking
-  find find-on-path
+  find find-on-path, name kotlin-worker-find-on-path
 
-# what one compilation said: the exit status and the compiler's
-# messages (`KotlinRun`)
+firm kotlin-daemon-idle-seconds, 300
+
+firm kotlin-done-sentinel, '@@term-kotlin-done '
+
+# What one compilation said: exit status and compiler messages.
 form kotlin-run
   link status, like number
   link output, like text
 
-# a compiler session (`startKotlinWorker`'s answer): `compile`
-# takes `kotlinc`'s arguments, `close` ends the session
+# A compiler session (`start-kotlin-worker` answer): `compile`
+# takes `kotlinc` arguments and `close` ends the session.
 form kotlin-session
   link compile
     like task
-      take args, like list, like text
+      take args, like list text
       like kotlin-run
+
   link close, like task, like void
 
 form kotlin-state, mark shared
   link closed, like boolean
 
-# `kotlinc` itself, a JVM per call: what a one-off build
-# (`term make`, a test) uses
+form kotlin-daemon-endpoint, mark private
+  link port, like number
+  link token, like text
+
+task kotlin-worker-noop, mark private
+  back
+
+task kotlin-worker-remove-quietly, mark private
+  take path, like text
+
+  fork
+    mark unsafe
+    case kotlin-worker-exists(path)
+      kotlin-worker-remove-all(path)
+
+  halt take
+    take ignored-problem
+
+    kotlin-worker-noop()
+
+task kotlin-worker-write-atomic, mark private
+  take target-path, like text
+  take body, like text
+  like boolean
+
+  kotlin-worker-make-folder(kotlin-worker-directory(target-path))
+
+  firm process-id, kotlin-worker-current-process().id
+  firm temporary-path, '{target-path}.tmp.{process-id}'
+
+  case not(kotlin-worker-write-path(temporary-path, body))
+    kotlin-worker-remove-quietly(temporary-path)
+    back false
+
+  case not(kotlin-worker-rename-path(temporary-path, target-path))
+    kotlin-worker-remove-quietly(temporary-path)
+    back false
+
+  back true
+
+task kotlin-env-flag-true, mark private
+  take name, like text
+  like boolean
+
+  case not(kotlin-worker-has-variable(name))
+    back false
+
+  firm raw
+    kotlin-worker-to-lower-case
+      kotlin-worker-trim(kotlin-worker-variable(name))
+
+  back
+    or
+      is-same(raw, '1')
+      is-same(raw, 'true')
+      is-same(raw, 'yes')
+      is-same(raw, 'on')
+
+# Return true when `FATE_NO_DAEMON` or `TERM_NO_DAEMON` disables
+# the persistent Kotlin JVM daemon.
+task kotlin-daemon-disabled
+  like boolean
+
+  back
+    or
+      kotlin-env-flag-true('FATE_NO_DAEMON')
+      kotlin-env-flag-true('TERM_NO_DAEMON')
+
+# Directory holding compiled `KotlinWorker.class`, port/token
+# files, and precompiled shared runtime jars:
+# `$FATE_KOTLIN_DAEMON_DIR` when set, else
+# `~/.base/@fate/code/kotlin-daemon`.
+task kotlin-daemon-directory
+  # roam-reason: delegates to home-folder user-home directory
+  # settlement
+  mark roam
+  like text
+
+  sift kotlin-worker-read-env('KOTLIN_DAEMON_DIR')
+    case some
+      take override-directory
+
+      firm trimmed, kotlin-worker-trim(override-directory)
+
+      case is-present(trimmed)
+        back trimmed
+
+    case none
+      kotlin-worker-noop()
+
+  flex parts, like list text
+    make list
+
+  parts.push('kotlin-daemon')
+  back kotlin-worker-user-home(parts)
+
+# `kotlinc` itself, a JVM per call: used directly by one-off
+# builds and as the fail-open fallback when the daemon is off.
 task kotlinc
-  take args, like list, like text
+  take args, like list text
   like kotlin-run
 
   fork
     mark unsafe
-    firm ran, run-wait('kotlinc', args)
+    firm ran
+      kotlin-worker-run-wait
+        bind command, 'kotlinc'
+        bind argument-list, args
+        bind input, ''
+        bind directory, ''
+
+    firm standard-output, kotlin-worker-bytes-to-text(ran.output)
+    firm standard-error, kotlin-worker-bytes-to-text(ran.error)
+
     back
       make kotlin-run
         bind status, ran.code
-        bind output, '{bytes-to-text(ran.output)}{bytes-to-text(ran.error)}'
+        bind output, '{standard-output}{standard-error}'
 
   halt take
-    take problem
+    take ignored-problem
+
     back
       make kotlin-run
         bind status, 1
         bind output, ''
 
-# the source of the JVM side (`WORKER_JAVA`)
+# Declarative `lace` emitter for the warm JVM
+# `KotlinWorker.java` supporting stdin/stdout mode, loopback
+# `127.0.0.1:0` persistent daemon mode with 256-bit `0600` token
+# auth and idle shutdown, single-pass `Enable-Native-Access`
+# manifest injection, and `--runtime-jar` classpath merging.
+lace render-kotlin-worker-source
+  mark private
+  mark raw
+
+  'import java.io.*;'
+  line
+  'import java.lang.reflect.Method;'
+  line
+  'import java.net.*;'
+  line
+  'import java.nio.charset.StandardCharsets;'
+  line
+  'import java.nio.file.*;'
+  line
+  'import java.nio.file.attribute.PosixFilePermission;'
+  line
+  'import java.security.MessageDigest;'
+  line
+  'import java.security.SecureRandom;'
+  line
+  'import java.util.*;'
+  line
+  'import java.util.jar.*;'
+  line
+  line
+  '// Persistent warm Kotlin compiler worker and loopback daemon.'
+  line
+  'public class KotlinWorker \{'
+  indent line
+    'private static final String DONE_PREFIX = "@@term-kotlin-done ";'
+    line
+    'private static final int DEFAULT_IDLE_SECONDS = 300;'
+    line
+    line
+    'public static void main(String[] cliArgs) throws Exception \{'
+    indent line
+      'String servePortFile = null;'
+      line
+      'String spawnPortFile = null;'
+      line
+      'String tokenFile = null;'
+      line
+      'int idleSeconds = DEFAULT_IDLE_SECONDS;'
+      line
+      'String defaultRuntimeJar = "";'
+      line
+      'for (int i = 0; i < cliArgs.length; i++) \{'
+      indent line
+        'String arg = cliArgs[i];'
+        line
+        'if ("--serve".equals(arg) && i + 1 < cliArgs.length) \{'
+        indent line, 'servePortFile = cliArgs[++i];'
+        line
+        '\} else if ("--spawn-daemon".equals(arg) && i + 1 < cliArgs.length) \{'
+        indent line, 'spawnPortFile = cliArgs[++i];'
+        line
+        '\} else if ("--token-file".equals(arg) && i + 1 < cliArgs.length) \{'
+        indent line, 'tokenFile = cliArgs[++i];'
+        line
+        '\} else if ("--idle-seconds".equals(arg) && i + 1 < cliArgs.length) \{'
+        indent line
+          'idleSeconds = Math.max(5, Integer.parseInt(cliArgs[++i].trim()));'
+        line
+        '\} else if ("--runtime-jar".equals(arg) && i + 1 < cliArgs.length) \{'
+        indent line, 'defaultRuntimeJar = cliArgs[++i];'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'if (spawnPortFile != null && !spawnPortFile.isEmpty()) \{'
+      indent line
+        'spawnDaemonAndWait(spawnPortFile, tokenFile, idleSeconds, defaultRuntimeJar);'
+        line
+        'return;'
+      line
+      '\}'
+      line
+      'Class<?> compiler = Class.forName("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler");'
+      line
+      'Method exec = compiler.getMethod("exec", PrintStream.class, String[].class);'
+      line
+      'if (servePortFile != null && !servePortFile.isEmpty()) \{'
+      indent line
+        'runDaemon(compiler, exec, servePortFile, tokenFile, idleSeconds, defaultRuntimeJar);'
+        line
+        'return;'
+      line
+      '\}'
+      line
+      'runStdioLoop(compiler, exec, defaultRuntimeJar);'
+    line
+    '\}'
+    line
+    line
+    'private static void spawnDaemonAndWait(String portFilePath, String tokenFilePath, int idleSeconds, String defaultRuntimeJar) throws Exception \{'
+    indent line
+      'Path portPath = Paths.get(portFilePath);'
+      line
+      'String javaHome = System.getProperty("java.home", "");'
+      line
+      'Path javaBinPath = Paths.get(javaHome, "bin", System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java");'
+      line
+      'String javaCommand = Files.isRegularFile(javaBinPath) ? javaBinPath.toString() : "java";'
+      line
+      'List<String> cmd = new ArrayList<>();'
+      line
+      'cmd.add(javaCommand);'
+      line
+      'cmd.add("-XX:+TieredCompilation");'
+      line
+      'cmd.add("-cp");'
+      line
+      'cmd.add(System.getProperty("java.class.path", "."));'
+      line
+      'cmd.add("KotlinWorker");'
+      line
+      'cmd.add("--serve");'
+      line
+      'cmd.add(portFilePath);'
+      line
+      'if (tokenFilePath != null && !tokenFilePath.isEmpty()) \{'
+      indent line, 'cmd.add("--token-file");', line, 'cmd.add(tokenFilePath);'
+      line
+      '\}'
+      line
+      'cmd.add("--idle-seconds");'
+      line
+      'cmd.add(String.valueOf(idleSeconds));'
+      line
+      'if (defaultRuntimeJar != null && !defaultRuntimeJar.isEmpty()) \{'
+      indent line
+        'cmd.add("--runtime-jar");'
+        line
+        'cmd.add(defaultRuntimeJar);'
+      line
+      '\}'
+      line
+      'ProcessBuilder pb = new ProcessBuilder(cmd);'
+      line
+      'pb.redirectInput(ProcessBuilder.Redirect.DISCARD);'
+      line
+      'pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);'
+      line
+      'pb.redirectError(ProcessBuilder.Redirect.DISCARD);'
+      line
+      'pb.start();'
+      line
+      'for (int i = 0; i < 80; i++) \{'
+      indent line
+        'if (Files.isRegularFile(portPath) && Files.size(portPath) > 0) return;'
+        line
+        'Thread.sleep(50L);'
+      line
+      '\}'
+      line
+      'System.exit(1);'
+    line
+    '\}'
+    line
+    line
+    'private static void runStdioLoop(Class<?> compiler, Method exec, String defaultRuntimeJar) throws Exception \{'
+    indent line
+      'BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));'
+      line
+      'PrintStream reply = new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8");'
+      line
+      'System.setOut(System.err);'
+      line
+      'String count;'
+      line
+      'while ((count = in.readLine()) != null) \{'
+      indent line
+        'String trimmed = count.trim();'
+        line
+        'if (trimmed.isEmpty()) continue;'
+        line
+        'String[] rawArgs = new String[Integer.parseInt(trimmed)];'
+        line
+        'for (int i = 0; i < rawArgs.length; i++) rawArgs[i] = in.readLine();'
+        line
+        'CompileOutcome outcome = executeCompile(compiler, exec, rawArgs, "", false, defaultRuntimeJar);'
+        line
+        'reply.print(outcome.output);'
+        line
+        'reply.println();'
+        line
+        'reply.println(DONE_PREFIX + outcome.status);'
+      line
+      '\}'
+    line
+    '\}'
+    line
+    line
+    'private static void runDaemon(Class<?> compiler, Method exec, String portFilePath, String tokenFilePath, int idleSeconds, String defaultRuntimeJar) throws Exception \{'
+    indent line
+      'System.setOut(System.err);'
+      line
+      'Path portPath = Paths.get(portFilePath);'
+      line
+      'Path parentDir = portPath.getParent();'
+      line
+      'if (parentDir != null) Files.createDirectories(parentDir);'
+      line
+      'Path tokenPath = (tokenFilePath != null && !tokenFilePath.isEmpty()) ? Paths.get(tokenFilePath) : portPath.resolveSibling("daemon.token");'
+      line
+      'String authToken = generateHexToken(32);'
+      line
+      'writeRestrictedFileAtomic(tokenPath, authToken + "\\n");'
+      line
+      'InetAddress loopback = InetAddress.getByName("127.0.0.1");'
+      line
+      'try (ServerSocket server = new ServerSocket(0, 16, loopback)) \{'
+      indent line
+        'server.setSoTimeout(5000);'
+        line
+        'int boundPort = server.getLocalPort();'
+        line
+        'writeRestrictedFileAtomic(portPath, boundPort + "\\n");'
+        line
+        'long idleLimitNanos = (long) idleSeconds * 1_000_000_000L;'
+        line
+        'long lastActivity = System.nanoTime();'
+        line
+        'boolean running = true;'
+        line
+        'while (running) \{'
+        indent line
+          'try (Socket client = server.accept()) \{'
+          indent line
+            'lastActivity = System.nanoTime();'
+            line
+            'client.setSoTimeout(120000);'
+            line
+            'running = handleClient(client, compiler, exec, authToken, defaultRuntimeJar);'
+            line
+            'lastActivity = System.nanoTime();'
+          line
+          '\} catch (SocketTimeoutException timeout) \{'
+          indent line
+            'if (System.nanoTime() - lastActivity >= idleLimitNanos) \{'
+            indent line, 'running = false;'
+            line
+            '\}'
+          line
+          '\} catch (Throwable ignored) \{'
+          indent line, 'lastActivity = System.nanoTime();'
+          line
+          '\}'
+        line
+        '\}'
+      line
+      '\} finally \{'
+      indent line
+        'try \{ Files.deleteIfExists(portPath); \} catch (Throwable ignored) \{\}'
+      line
+      '\}'
+    line
+    '\}'
+    line
+    line
+    'private static boolean handleClient(Socket client, Class<?> compiler, Method exec, String expectedToken, String defaultRuntimeJar) throws Exception \{'
+    indent line
+      'BufferedInputStream rawIn = new BufferedInputStream(client.getInputStream());'
+      line
+      'OutputStream rawOut = client.getOutputStream();'
+      line
+      'rawIn.mark(16);'
+      line
+      'byte[] probe = new byte[5];'
+      line
+      'int got = rawIn.read(probe);'
+      line
+      'rawIn.reset();'
+      line
+      'boolean httpMode = got >= 4 && probe[0] == \'P\' && probe[1] == \'O\' && probe[2] == \'S\' && probe[3] == \'T\';'
+      line
+      'List<String> lines;'
+      line
+      'if (httpMode) \{'
+      indent line, 'lines = readHttpBodyLines(rawIn);'
+      line
+      '\} else \{'
+      indent line
+        'lines = readProtocolLines(new BufferedReader(new InputStreamReader(rawIn, StandardCharsets.UTF_8)));'
+      line
+      '\}'
+      line
+      'if (lines == null || lines.size() < 2) \{'
+      indent line
+        'sendReply(rawOut, httpMode, 400, "ERROR bad-request\\n" + DONE_PREFIX + "2\\n");'
+        line
+        'return true;'
+      line
+      '\}'
+      line
+      'String authLine = lines.get(0);'
+      line
+      'if (!authLine.startsWith("AUTH ") || !constantTimeEquals(authLine.substring(5).trim(), expectedToken)) \{'
+      indent line
+        'sendReply(rawOut, httpMode, 403, "ERROR unauthorized\\n" + DONE_PREFIX + "2\\n");'
+        line
+        'return true;'
+      line
+      '\}'
+      line
+      'String cmdLine = lines.get(1).trim();'
+      line
+      'if ("CMD PING".equals(cmdLine)) \{'
+      indent line
+        'sendReply(rawOut, httpMode, 200, "PONG\\n" + DONE_PREFIX + "0\\n");'
+        line
+        'return true;'
+      line
+      '\}'
+      line
+      'if ("CMD SHUTDOWN".equals(cmdLine)) \{'
+      indent line
+        'sendReply(rawOut, httpMode, 200, "BYE\\n" + DONE_PREFIX + "0\\n");'
+        line
+        'return false;'
+      line
+      '\}'
+      line
+      'if (!"CMD COMPILE".equals(cmdLine) && !"CMD RUNTIME_JAR".equals(cmdLine)) \{'
+      indent line
+        'sendReply(rawOut, httpMode, 400, "ERROR unknown-command\\n" + DONE_PREFIX + "2\\n");'
+        line
+        'return true;'
+      line
+      '\}'
+      line
+      'String artifact = "";'
+      line
+      'boolean injectNative = false;'
+      line
+      'String runtimeJar = defaultRuntimeJar;'
+      line
+      'int argc = 0;'
+      line
+      'int cursor = 2;'
+      line
+      'while (cursor < lines.size()) \{'
+      indent line
+        'String header = lines.get(cursor++);'
+        line
+        'if (header.startsWith("ARTIFACT ")) \{'
+        indent line, 'artifact = header.substring(9).trim();'
+        line
+        '\} else if (header.startsWith("INJECT_NATIVE ")) \{'
+        indent line, 'injectNative = "1".equals(header.substring(14).trim());'
+        line
+        '\} else if (header.startsWith("RUNTIME_JAR ")) \{'
+        indent line, 'runtimeJar = header.substring(12).trim();'
+        line
+        '\} else if (header.startsWith("ARGC ")) \{'
+        indent line
+          'argc = Integer.parseInt(header.substring(5).trim());'
+          line
+          'break;'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'String[] args = new String[Math.max(0, argc)];'
+      line
+      'for (int i = 0; i < args.length; i++) \{'
+      indent line
+        'args[i] = (cursor < lines.size()) ? lines.get(cursor++) : "";'
+      line
+      '\}'
+      line
+      'CompileOutcome outcome = executeCompile(compiler, exec, args, artifact, injectNative, runtimeJar);'
+      line
+      'StringBuilder response = new StringBuilder();'
+      line
+      'response.append(outcome.output);'
+      line
+      'if (outcome.output.length() > 0 && !outcome.output.endsWith("\\n")) response.append("\\n");'
+      line
+      'response.append(DONE_PREFIX).append(outcome.status).append("\\n");'
+      line
+      'sendReply(rawOut, httpMode, 200, response.toString());'
+      line
+      'return true;'
+    line
+    '\}'
+    line
+    line
+    'private static List<String> readProtocolLines(BufferedReader reader) throws IOException \{'
+    indent line
+      'List<String> lines = new ArrayList<>();'
+      line
+      'String first = reader.readLine();'
+      line
+      'if (first == null) return lines;'
+      line
+      'lines.add(first);'
+      line
+      'String second = reader.readLine();'
+      line
+      'if (second == null) return lines;'
+      line
+      'lines.add(second);'
+      line
+      'if (!"CMD COMPILE".equals(second.trim()) && !"CMD RUNTIME_JAR".equals(second.trim())) return lines;'
+      line
+      'String line;'
+      line
+      'int remainingArgs = -1;'
+      line
+      'while ((line = reader.readLine()) != null) \{'
+      indent line
+        'lines.add(line);'
+        line
+        'if (remainingArgs < 0) \{'
+        indent line
+          'if (line.startsWith("ARGC ")) \{'
+          indent line
+            'remainingArgs = Integer.parseInt(line.substring(5).trim());'
+            line
+            'if (remainingArgs <= 0) break;'
+          line
+          '\}'
+        line
+        '\} else \{'
+        indent line, 'remainingArgs--;', line, 'if (remainingArgs <= 0) break;'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'return lines;'
+    line
+    '\}'
+    line
+    line
+    'private static List<String> readHttpBodyLines(BufferedInputStream in) throws IOException \{'
+    indent line
+      'ByteArrayOutputStream headerBytes = new ByteArrayOutputStream();'
+      line
+      'int prev3 = 0, prev2 = 0, prev1 = 0, cur;'
+      line
+      'while ((cur = in.read()) != -1) \{'
+      indent line
+        'headerBytes.write(cur);'
+        line
+        'if (prev3 == \'\\r\' && prev2 == \'\\n\' && prev1 == \'\\r\' && cur == \'\\n\') break;'
+        line
+        'if (headerBytes.size() > 65536) return null;'
+        line
+        'prev3 = prev2; prev2 = prev1; prev1 = cur;'
+      line
+      '\}'
+      line
+      'String headerText = headerBytes.toString(StandardCharsets.UTF_8.name());'
+      line
+      'int contentLength = 0;'
+      line
+      'for (String h : headerText.split("\\r?\\n")) \{'
+      indent line
+        'int colon = h.indexOf(\':\');'
+        line
+        'if (colon > 0 && h.substring(0, colon).trim().equalsIgnoreCase("content-length")) \{'
+        indent line
+          'contentLength = Integer.parseInt(h.substring(colon + 1).trim());'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'if (contentLength <= 0 || contentLength > 16 * 1024 * 1024) return null;'
+      line
+      'byte[] body = new byte[contentLength];'
+      line
+      'int offset = 0;'
+      line
+      'while (offset < contentLength) \{'
+      indent line
+        'int n = in.read(body, offset, contentLength - offset);'
+        line
+        'if (n < 0) break;'
+        line
+        'offset += n;'
+      line
+      '\}'
+      line
+      'String decoded = new String(body, 0, offset, StandardCharsets.UTF_8);'
+      line
+      'return Arrays.asList(decoded.split("\\r?\\n", -1));'
+    line
+    '\}'
+    line
+    line
+    'private static void sendReply(OutputStream out, boolean httpMode, int httpStatus, String payload) throws IOException \{'
+    indent line
+      'byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);'
+      line
+      'if (httpMode) \{'
+      indent line
+        'String statusText = (httpStatus == 200) ? "OK" : (httpStatus == 403 ? "Forbidden" : "Bad Request");'
+        line
+        'String headers = "HTTP/1.1 " + httpStatus + " " + statusText + "\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: " + bytes.length + "\\r\\nConnection: close\\r\\n\\r\\n";'
+        line
+        'out.write(headers.getBytes(StandardCharsets.UTF_8));'
+      line
+      '\}'
+      line
+      'out.write(bytes);'
+      line
+      'out.flush();'
+    line
+    '\}'
+    line
+    line
+    'private static final class CompileOutcome \{'
+    indent line
+      'final int status;'
+      line
+      'final String output;'
+      line
+      'CompileOutcome(int status, String output) \{ this.status = status; this.output = output; \}'
+    line
+    '\}'
+    line
+    line
+    'private static CompileOutcome executeCompile(Class<?> compiler, Method exec, String[] rawArgs, String artifactPath, boolean injectNative, String runtimeJar) \{'
+    indent line
+      'List<String> finalArgs = new ArrayList<>();'
+      line
+      'String resolvedRuntimeJar = runtimeJar == null ? "" : runtimeJar.trim();'
+      line
+      'String resolvedArtifact = artifactPath == null ? "" : artifactPath.trim();'
+      line
+      'int classpathIndex = -1;'
+      line
+      'for (int i = 0; i < rawArgs.length; i++) \{'
+      indent line
+        'String a = rawArgs[i];'
+        line
+        'if ("--runtime-jar".equals(a) && i + 1 < rawArgs.length) \{'
+        indent line, 'resolvedRuntimeJar = rawArgs[++i];', line, 'continue;'
+        line
+        '\}'
+        line
+        'if ("-d".equals(a) && i + 1 < rawArgs.length && resolvedArtifact.isEmpty()) \{'
+        indent line, 'resolvedArtifact = rawArgs[i + 1];'
+        line
+        '\}'
+        line
+        'if (("-classpath".equals(a) || "-cp".equals(a)) && i + 1 < rawArgs.length) \{'
+        indent line, 'classpathIndex = finalArgs.size() + 1;'
+        line
+        '\}'
+        line
+        'finalArgs.add(a);'
+      line
+      '\}'
+      line
+      'if (!resolvedRuntimeJar.isEmpty() && Files.isRegularFile(Paths.get(resolvedRuntimeJar))) \{'
+      indent line
+        'if (classpathIndex >= 0 && classpathIndex < finalArgs.size()) \{'
+        indent line
+          'String existing = finalArgs.get(classpathIndex);'
+          line
+          'if (!existing.contains(resolvedRuntimeJar)) \{'
+          indent line
+            'finalArgs.set(classpathIndex, existing + File.pathSeparator + resolvedRuntimeJar);'
+          line
+          '\}'
+        line
+        '\} else \{'
+        indent line
+          'finalArgs.add("-classpath");'
+          line
+          'finalArgs.add(resolvedRuntimeJar);'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'ByteArrayOutputStream said = new ByteArrayOutputStream();'
+      line
+      'int status;'
+      line
+      'try (PrintStream messages = new PrintStream(said, true, "UTF-8")) \{'
+      indent line
+        'Object exit = exec.invoke(compiler.getDeclaredConstructor().newInstance(), messages, finalArgs.toArray(new String[0]));'
+        line
+        'status = (Integer) exit.getClass().getMethod("getCode").invoke(exit);'
+      line
+      '\} catch (Throwable thrown) \{'
+      indent line
+        'Throwable cause = thrown.getCause() != null ? thrown.getCause() : thrown;'
+        line
+        'try \{ said.write(("error: the compiler threw " + cause + "\\n").getBytes(StandardCharsets.UTF_8)); \} catch (IOException ignored) \{\}'
+        line
+        'status = 2;'
+      line
+      '\}'
+      line
+      'if (status == 0 && injectNative && !resolvedArtifact.isEmpty() && resolvedArtifact.endsWith(".jar")) \{'
+      indent line
+        'try \{'
+        indent line, 'injectEnableNativeAccess(Paths.get(resolvedArtifact));'
+        line
+        '\} catch (Throwable manifestError) \{'
+        indent line
+          'try \{ said.write(("error: manifest injection failed: " + manifestError + "\\n").getBytes(StandardCharsets.UTF_8)); \} catch (IOException ignored) \{\}'
+          line
+          'status = 2;'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'return new CompileOutcome(status, said.toString(StandardCharsets.UTF_8));'
+    line
+    '\}'
+    line
+    line
+    'private static void injectEnableNativeAccess(Path jarPath) throws IOException \{'
+    indent line
+      'if (!Files.isRegularFile(jarPath)) return;'
+      line
+      'Path tempJar = jarPath.resolveSibling(jarPath.getFileName().toString() + ".manifest.tmp");'
+      line
+      'try (JarFile existing = new JarFile(jarPath.toFile())) \{'
+      indent line
+        'Manifest manifest = existing.getManifest();'
+        line
+        'if (manifest == null) \{'
+        indent line
+          'manifest = new Manifest();'
+          line
+          'manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");'
+        line
+        '\}'
+        line
+        'manifest.getMainAttributes().putValue("Enable-Native-Access", "ALL-UNNAMED");'
+        line
+        'try (JarOutputStream out = new JarOutputStream(new BufferedOutputStream(Files.newOutputStream(tempJar)), manifest)) \{'
+        indent line
+          'byte[] buffer = new byte[16384];'
+          line
+          'Enumeration<JarEntry> entries = existing.entries();'
+          line
+          'while (entries.hasMoreElements()) \{'
+          indent line
+            'JarEntry entry = entries.nextElement();'
+            line
+            'if ("META-INF/MANIFEST.MF".equalsIgnoreCase(entry.getName())) continue;'
+            line
+            'JarEntry copy = new JarEntry(entry.getName());'
+            line
+            'copy.setTime(entry.getTime());'
+            line
+            'out.putNextEntry(copy);'
+            line
+            'if (!entry.isDirectory()) \{'
+            indent line
+              'try (InputStream entryIn = existing.getInputStream(entry)) \{'
+              indent line
+                'int read;'
+                line
+                'while ((read = entryIn.read(buffer)) != -1) out.write(buffer, 0, read);'
+              line
+              '\}'
+            line
+            '\}'
+            line
+            'out.closeEntry();'
+          line
+          '\}'
+        line
+        '\}'
+      line
+      '\}'
+      line
+      'try \{'
+      indent line
+        'Files.move(tempJar, jarPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);'
+      line
+      '\} catch (AtomicMoveNotSupportedException fallback) \{'
+      indent line
+        'Files.move(tempJar, jarPath, StandardCopyOption.REPLACE_EXISTING);'
+      line
+      '\}'
+    line
+    '\}'
+    line
+    line
+    'private static String generateHexToken(int byteCount) \{'
+    indent line
+      'byte[] bytes = new byte[byteCount];'
+      line
+      'new SecureRandom().nextBytes(bytes);'
+      line
+      'StringBuilder hex = new StringBuilder(byteCount * 2);'
+      line
+      'for (byte b : bytes) hex.append(String.format("%02x", b & 0xff));'
+      line
+      'return hex.toString();'
+    line
+    '\}'
+    line
+    line
+    'private static boolean constantTimeEquals(String a, String b) \{'
+    indent line
+      'if (a == null || b == null) return false;'
+      line
+      'return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));'
+    line
+    '\}'
+    line
+    line
+    'private static void writeRestrictedFileAtomic(Path target, String content) throws IOException \{'
+    indent line
+      'Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp." + ProcessHandle.current().pid());'
+      line
+      'Files.write(tmp, content.getBytes(StandardCharsets.UTF_8));'
+      line
+      'try \{'
+      indent line
+        'Set<PosixFilePermission> perms = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);'
+        line
+        'Files.setPosixFilePermissions(tmp, perms);'
+      line
+      '\} catch (UnsupportedOperationException ignored) \{\}'
+      line
+      'try \{'
+      indent line
+        'Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);'
+      line
+      '\} catch (AtomicMoveNotSupportedException fallback) \{'
+      indent line
+        'Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);'
+      line
+      '\}'
+    line
+    '\}'
+  line
+  '\}'
+  line
+
+# The Java source of the persistent warm Kotlin compiler worker.
 task kotlin-worker-source
   like text
+  back render-kotlin-worker-source()
 
-  flex lines, make list
-
-  lines.push('import java.io.*;')
-  lines.push('import java.lang.reflect.Method;')
-  lines.push('import java.nio.charset.StandardCharsets;')
-  lines.push('')
-  lines.push '// one warm Kotlin compiler: deck/command/code/kotlin-worker.ts writes this file and starts it'
-  lines.push('public class KotlinWorker \{')
-  lines.push('  public static void main(String[] ignored) throws Exception \{')
-  lines.push '    BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));'
-  lines.push '    PrintStream reply = new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8");'
-  lines.push '    // anything else that prints goes to standard error, never into a reply'
-  lines.push('    System.setOut(System.err);')
-  lines.push '    Class<?> compiler = Class.forName("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler");'
-  lines.push '    Method exec = compiler.getMethod("exec", PrintStream.class, String[].class);'
-  lines.push('    String count;')
-  lines.push('    while ((count = in.readLine()) != null) \{')
-  lines.push('      String[] args = new String[Integer.parseInt(count.trim())];')
-  lines.push('      for (int i = 0; i < args.length; i++) args[i] = in.readLine();')
-  lines.push('      ByteArrayOutputStream said = new ByteArrayOutputStream();')
-  lines.push('      int status;')
-  lines.push '      try (PrintStream messages = new PrintStream(said, true, "UTF-8")) \{'
-  lines.push '        Object exit = exec.invoke(compiler.getDeclaredConstructor().newInstance(), messages, args);'
-  lines.push '        status = (Integer) exit.getClass().getMethod("getCode").invoke(exit);'
-  lines.push('      \} catch (Throwable thrown) \{')
-  lines.push '        Throwable cause = thrown.getCause() != null ? thrown.getCause() : thrown;'
-  lines.push '        said.write(("error: the compiler threw " + cause + "\\n").getBytes(StandardCharsets.UTF_8));'
-  lines.push('        status = 2;')
-  lines.push('      \}')
-  lines.push('      reply.print(said.toString("UTF-8"));')
-  lines.push('      reply.println();')
-  lines.push('      reply.println("@@term-kotlin-done " + status);')
-  lines.push('    \}')
-  lines.push('  \}')
-  lines.push('\}')
-  lines.push('')
-
-  back list-join(lines, '\n')
-
-# the Kotlin home the `kotlinc` on the PATH belongs to, whose
-# lib/ holds the compiler jar
+# The Kotlin home the `kotlinc` on the PATH belongs to, whose
+# `lib/` holds `kotlin-compiler.jar`.
 task find-kotlin-home, mark private
   like text
 
-  firm found, find-on-path('kotlinc')
+  firm found, kotlin-worker-find-on-path('kotlinc')
 
   case is-absent(found)
-    halt failure, bind thing, 'kotlinc is not installed'
+    halt failure
+      bind thing, 'kotlinc is not installed'
 
-  # Homebrew's bin/kotlinc links into <cellar>/bin, whose
-  # libexec is the home; an unpacked release's bin is the home's
-  firm bin, base-directory(base-resolve-real(found))
-  firm parent, base-join(bin, '..')
-  flex homes, make list
+  # Homebrew's `bin/kotlinc` links into `<cellar>/bin`, whose
+  # `libexec` is the home; an unpacked release's `bin` is the
+  # home's own.
+  firm bin, kotlin-worker-directory(kotlin-worker-resolve-real(found))
+  firm parent, kotlin-worker-join(bin, '..')
 
-  homes.push(base-join(parent, 'libexec'))
+  flex homes, like list text
+    make list
+
+  homes.push(kotlin-worker-join(parent, 'libexec'))
   homes.push(parent)
 
   walk homes
-    take dir
+    take candidate-directory
 
-    case base-exists(base-join(base-join(dir, 'lib'), 'kotlin-compiler.jar'))
-      back dir
+    firm compiler-jar
+      kotlin-worker-join
+        bind first, kotlin-worker-join(candidate-directory, 'lib')
+        bind second, 'kotlin-compiler.jar'
 
-  halt failure, bind thing, 'no lib/kotlin-compiler.jar beside {found}'
+    case kotlin-worker-exists(compiler-jar)
+      back candidate-directory
 
-# a Kotlin compiler session in `dir`: verifies kotlinc is
-# installed, writes the worker source, and compiles through
-# @fate/base/process/run-wait until `close` is called
+  halt failure
+    bind thing, 'no lib/kotlin-compiler.jar beside {found}'
+
+task find-kotlin-home-safe, mark private
+  like maybe text
+
+  fork
+    mark unsafe
+    firm home, find-kotlin-home()
+
+    back make some, home
+
+  halt take
+    take ignored-problem
+
+    back make none
+
+task parse-positive-port, mark private
+  take raw, like text
+  like number
+
+  firm trimmed, kotlin-worker-trim(raw)
+
+  case is-absent(trimmed)
+    back 0
+
+  sift kotlin-worker-read-number(trimmed)
+    case some
+      take parsed-float
+
+      firm parsed-port, kotlin-worker-to-number(parsed-float)
+
+      case
+        and
+          is-minimum(parsed-port, 1)
+          is-maximum(parsed-port, 65535)
+
+        back parsed-port
+
+      back 0
+
+    case none
+      back 0
+
+task read-kotlin-daemon-endpoint, mark private
+  take daemon-directory, like text
+  like maybe kotlin-daemon-endpoint
+
+  firm port-file, kotlin-worker-join(daemon-directory, 'daemon.port')
+  firm token-file, kotlin-worker-join(daemon-directory, 'daemon.token')
+
+  case
+    or
+      not(kotlin-worker-exists(port-file))
+      not(kotlin-worker-exists(token-file))
+
+    back make none
+
+  fork
+    mark unsafe
+    firm port-value, parse-positive-port(kotlin-worker-read(port-file))
+    firm token-value, kotlin-worker-trim(kotlin-worker-read(token-file))
+
+    case
+      or
+        is-maximum(port-value, 0)
+        is-absent(token-value)
+
+      back make none
+
+    firm endpoint
+      make kotlin-daemon-endpoint
+        bind port, port-value
+        bind token, token-value
+
+    back make some, endpoint
+
+  halt take
+    take ignored-problem
+
+    back make none
+
+task ensure-kotlin-worker-class, mark private
+  take daemon-directory, like text
+  take kotlin-home, like text
+  like boolean
+
+  kotlin-worker-make-folder(daemon-directory)
+
+  firm worker-source, kotlin-worker-source()
+  firm source-digest, kotlin-worker-sha256-text(worker-source)
+
+  firm class-file
+    kotlin-worker-join(daemon-directory, 'KotlinWorker.class')
+
+  firm digest-file
+    kotlin-worker-join(daemon-directory, 'KotlinWorker.sha256')
+
+  firm java-file
+    kotlin-worker-join(daemon-directory, 'KotlinWorker.java')
+
+  case
+    and
+      kotlin-worker-exists(class-file)
+      kotlin-worker-exists(digest-file)
+
+    fork
+      mark unsafe
+      firm recorded, kotlin-worker-trim(kotlin-worker-read(digest-file))
+
+      case is-same(recorded, source-digest)
+        back true
+
+    halt take
+      take ignored-problem
+
+      kotlin-worker-noop()
+
+  case not(kotlin-worker-write-atomic(java-file, worker-source))
+    back false
+
+  firm compiler-jar
+    kotlin-worker-join
+      bind first, kotlin-worker-join(kotlin-home, 'lib')
+      bind second, 'kotlin-compiler.jar'
+
+  flex javac-arguments, like list text
+    make list
+
+  javac-arguments.push('-cp')
+  javac-arguments.push(compiler-jar)
+  javac-arguments.push('-d')
+  javac-arguments.push(daemon-directory)
+  javac-arguments.push(java-file)
+
+  fork
+    mark unsafe
+    firm ran
+      kotlin-worker-run-wait
+        bind command, 'javac'
+        bind argument-list, javac-arguments
+        bind input, ''
+        bind directory, daemon-directory
+
+    case is-same(ran.code, 0)
+      kotlin-worker-write-atomic(digest-file, '{source-digest}\n')
+      back kotlin-worker-exists(class-file)
+
+    back false
+
+  halt take
+    take ignored-problem
+
+    back false
+
+task parse-kotlin-daemon-reply, mark private
+  take raw-reply, like text
+  like maybe kotlin-run
+
+  firm lines, kotlin-worker-split(raw-reply, '\n')
+
+  flex output-lines, like list text
+    make list
+
+  flex found-status, false
+  flex exit-status, 2
+
+  walk lines
+    take raw-line
+
+    firm trimmed-line, kotlin-worker-trim(raw-line)
+
+    case kotlin-worker-starts-with(trimmed-line, kotlin-done-sentinel)
+      firm status-text
+        kotlin-worker-trim
+          kotlin-worker-substring
+            bind value, trimmed-line
+            bind start-index, kotlin-done-sentinel.length
+            bind end-index, trimmed-line.length
+
+      sift kotlin-worker-read-number(status-text)
+        case some
+          take parsed-code
+
+          save exit-status, kotlin-worker-to-number(parsed-code)
+          save found-status, true
+
+        case none
+          save exit-status, 2
+          save found-status, true
+
+      turn next
+
+    output-lines.push(raw-line)
+
+  case not(found-status)
+    back make none
+
+  firm combined-output, kotlin-worker-trim(output-lines.join('\n'))
+
+  firm outcome
+    make kotlin-run
+      bind status, exit-status
+      bind output, combined-output
+
+  back make some, outcome
+
+lace render-kotlin-daemon-request
+  mark private
+  mark raw
+  take token, like text
+  take command-kind, like text
+  take artifact-path, like text
+  take inject-native-access, like boolean
+  take runtime-jar, like text
+  take args, like list text
+
+  'AUTH {token}'
+  line
+  'CMD {command-kind}'
+  line
+  case
+    or
+      is-same(command-kind, 'COMPILE')
+      is-same(command-kind, 'RUNTIME_JAR')
+
+    flex native-flag, '0'
+
+    case inject-native-access
+      save native-flag, '1'
+
+    'ARTIFACT {artifact-path}'
+    line
+    'INJECT_NATIVE {native-flag}'
+    line
+    'RUNTIME_JAR {runtime-jar}'
+    line
+    'ARGC {args.length}'
+    line
+
+    walk args
+      take argument
+
+      '{argument}'
+      line
+
+task send-kotlin-daemon-request, mark private
+  take endpoint, like kotlin-daemon-endpoint
+  take command-kind, like text
+  take artifact-path, like text
+  take inject-native-access, like boolean
+  take runtime-jar, like text
+  take args, like list text
+  like maybe kotlin-run
+
+  firm request-body
+    render-kotlin-daemon-request
+      bind token, endpoint.token
+      bind command-kind
+      bind artifact-path
+      bind inject-native-access
+      bind runtime-jar
+      bind args
+
+  firm url, 'http://127.0.0.1:{endpoint.port}/compile'
+
+  flex curl-arguments, like list text
+    make list
+
+  curl-arguments.push('-sS')
+  curl-arguments.push('--max-time')
+  curl-arguments.push('120')
+  curl-arguments.push('-X')
+  curl-arguments.push('POST')
+  curl-arguments.push('--data-binary')
+  curl-arguments.push('@-')
+  curl-arguments.push(url)
+
+  fork
+    mark unsafe
+    firm ran
+      kotlin-worker-run-wait
+        bind command, 'curl'
+        bind argument-list, curl-arguments
+        bind input, request-body
+        bind directory, ''
+
+    case is-different(ran.code, 0)
+      back make none
+
+    firm reply-text, kotlin-worker-bytes-to-text(ran.output)
+    back parse-kotlin-daemon-reply(reply-text)
+
+  halt take
+    take ignored-problem
+
+    back make none
+
+task start-kotlin-daemon-background, mark private
+  take daemon-directory, like text
+  take kotlin-home, like text
+  like maybe kotlin-daemon-endpoint
+
+  firm platform, kotlin-worker-platform()
+  flex classpath-separator, ':'
+
+  case is-same(platform, 'win32')
+    save classpath-separator, ';'
+
+  case not(ensure-kotlin-worker-class(daemon-directory, kotlin-home))
+    back make none
+
+  firm lock-path
+    kotlin-worker-join(daemon-directory, 'kotlin-daemon.lock')
+
+  firm lock-attempt
+    kotlin-worker-lock-acquire
+      bind path, lock-path
+      bind mode, make lock-mode.exclusive
+
+  flex held-lock, like maybe file-lock
+    make none
+
+  sift lock-attempt
+    case okay
+      take value, name acquired-lock
+      save held-lock, make some, acquired-lock
+    case error
+      take ignored-failure
+      back read-kotlin-daemon-endpoint(daemon-directory)
+
+  firm port-file, kotlin-worker-join(daemon-directory, 'daemon.port')
+  firm token-file, kotlin-worker-join(daemon-directory, 'daemon.token')
+
+  kotlin-worker-remove-quietly(port-file)
+
+  firm compiler-jar
+    kotlin-worker-join
+      bind first, kotlin-worker-join(kotlin-home, 'lib')
+      bind second, 'kotlin-compiler.jar'
+
+  firm classpath, '{daemon-directory}{classpath-separator}{compiler-jar}'
+
+  flex launcher-arguments, like list text
+    make list
+
+  launcher-arguments.push('-cp')
+  launcher-arguments.push(classpath)
+  launcher-arguments.push('KotlinWorker')
+  launcher-arguments.push('--spawn-daemon')
+  launcher-arguments.push(port-file)
+  launcher-arguments.push('--token-file')
+  launcher-arguments.push(token-file)
+  launcher-arguments.push('--idle-seconds')
+  launcher-arguments.push('{kotlin-daemon-idle-seconds}')
+
+  fork
+    mark unsafe
+    kotlin-worker-run-wait
+      bind command, 'java'
+      bind argument-list, launcher-arguments
+      bind input, ''
+      bind directory, daemon-directory
+
+  halt take
+    take ignored-problem
+
+    kotlin-worker-noop()
+
+  sift held-lock
+    case some
+      take lock-handle
+
+      fork
+        mark unsafe
+        kotlin-worker-lock-release(lock-handle)
+
+      halt take
+        take ignored-problem
+
+        kotlin-worker-noop()
+
+    case none
+      kotlin-worker-noop()
+
+  back read-kotlin-daemon-endpoint(daemon-directory)
+
+task inject-native-access-fallback, mark private
+  take artifact-path, like text
+  like text
+
+  case
+    or
+      is-absent(artifact-path)
+      not(kotlin-worker-ends-with(artifact-path, '.jar'))
+      not(kotlin-worker-exists(artifact-path))
+
+    back ''
+
+  firm process-id, kotlin-worker-current-process().id
+  firm manifest-file, '{artifact-path}.manifest.{process-id}.txt'
+
+  case
+    not
+      kotlin-worker-write-path(manifest-file, 'Enable-Native-Access: ALL-UNNAMED\n')
+
+    back 'failed writing jar manifest for {artifact-path}'
+
+  flex jar-arguments, like list text
+    make list
+
+  jar-arguments.push('--update')
+  jar-arguments.push('--file')
+  jar-arguments.push(artifact-path)
+  jar-arguments.push('--manifest')
+  jar-arguments.push(manifest-file)
+
+  flex failure-output, ''
+
+  fork
+    mark unsafe
+    firm ran
+      kotlin-worker-run-wait
+        bind command, 'jar'
+        bind argument-list, jar-arguments
+        bind input, ''
+        bind directory, ''
+
+    case is-different(ran.code, 0)
+      firm out-text, kotlin-worker-bytes-to-text(ran.output)
+      firm err-text, kotlin-worker-bytes-to-text(ran.error)
+      save failure-output, '{out-text}{err-text}'
+
+  halt take
+    take problem
+
+    save failure-output, '{problem}'
+
+  kotlin-worker-remove-quietly(manifest-file)
+  back failure-output
+
+# Compile Kotlin arguments through the persistent warm
+# `KotlinWorker` loopback daemon when enabled (injecting
+# `Enable-Native-Access: ALL-UNNAMED` in the same JVM pass),
+# starting the daemon lazily on first use and falling back
+# cleanly to `kotlinc` (+ `jar --update`) when disabled or
+# unavailable.
+task compile-kotlin-fast
+  # roam-reason: settles user kotlin-daemon directory and probes
+  # loopback daemon
+  mark roam
+  take args, like list text
+  take artifact-path, like text
+    fall ''
+  take inject-native-access, like boolean
+    fall true
+  take allow-daemon, like boolean
+    fall true
+  like kotlin-run
+
+  firm use-daemon
+    and
+      allow-daemon
+      not(kotlin-daemon-disabled())
+      is-present(kotlin-worker-find-on-path('curl'))
+      is-present(kotlin-worker-find-on-path('java'))
+      is-present(kotlin-worker-find-on-path('javac'))
+
+  case use-daemon
+    firm daemon-directory, kotlin-daemon-directory()
+
+    sift read-kotlin-daemon-endpoint(daemon-directory)
+      case some
+        take warm-endpoint
+
+        sift
+          send-kotlin-daemon-request
+            bind endpoint, warm-endpoint
+            bind command-kind, 'COMPILE'
+            bind artifact-path
+            bind inject-native-access
+            bind runtime-jar, ''
+            bind args
+
+          case some
+            take warm-run
+            back warm-run
+          case none
+            kotlin-worker-noop()
+
+      case none
+        kotlin-worker-noop()
+
+    sift find-kotlin-home-safe()
+      case some
+        take kotlin-home
+
+        sift start-kotlin-daemon-background(daemon-directory, kotlin-home)
+          case some
+            take started-endpoint
+
+            sift
+              send-kotlin-daemon-request
+                bind endpoint, started-endpoint
+                bind command-kind, 'COMPILE'
+                bind artifact-path
+                bind inject-native-access
+                bind runtime-jar, ''
+                bind args
+
+              case some
+                take daemon-run
+                back daemon-run
+              case none
+                kotlin-worker-noop()
+
+          case none
+            kotlin-worker-noop()
+
+      case none
+        kotlin-worker-noop()
+
+  firm fallback-run, kotlinc(args)
+
+  case
+    and
+      is-same(fallback-run.status, 0)
+      inject-native-access
+
+    firm manifest-error, inject-native-access-fallback(artifact-path)
+
+    case is-present(manifest-error)
+      back
+        make kotlin-run
+          bind status, 1
+          bind output, manifest-error
+
+  back fallback-run
+
+# Precompile a shared Kotlin runtime `.jar` once into
+# `~/.base/@fate/code/kotlin-daemon/runtime-<hash>.jar` so
+# subsequent user `.kt` builds compile against cached
+# `kotlin-stdlib.jar` + runtime jar. Returns `make none`
+# fail-closed if compilation fails.
+task ensure-kotlin-runtime-jar
+  # roam-reason: caches precompiled shared Kotlin runtime jar
+  # under user daemon directory
+  mark roam
+  take runtime-source, like text
+  take allow-daemon, like boolean
+    fall true
+  like maybe text
+
+  case is-absent(kotlin-worker-trim(runtime-source))
+    back make none
+
+  firm daemon-directory, kotlin-daemon-directory()
+
+  kotlin-worker-make-folder(daemon-directory)
+
+  firm runtime-hash, kotlin-worker-sha256-text(runtime-source)
+
+  firm short-hash
+    kotlin-worker-substring
+      bind value, runtime-hash
+      bind start-index, 0
+      bind end-index, 24
+
+  firm jar-path
+    kotlin-worker-join(daemon-directory, 'runtime-{short-hash}.jar')
+
+  firm stamp-path
+    kotlin-worker-join(daemon-directory, 'runtime-{short-hash}.sha256')
+
+  case
+    and
+      kotlin-worker-exists(jar-path)
+      kotlin-worker-exists(stamp-path)
+
+    fork
+      mark unsafe
+      firm recorded, kotlin-worker-trim(kotlin-worker-read(stamp-path))
+
+      case is-same(recorded, runtime-hash)
+        back make some, jar-path
+
+    halt take
+      take ignored-problem
+
+      kotlin-worker-noop()
+
+  firm source-path
+    kotlin-worker-join(daemon-directory, 'runtime-{short-hash}.kt')
+
+  case not(kotlin-worker-write-atomic(source-path, runtime-source))
+    back make none
+
+  firm process-id, kotlin-worker-current-process().id
+  firm temporary-jar, '{jar-path}.tmp.{process-id}.jar'
+
+  flex compile-arguments, like list text
+    make list
+
+  compile-arguments.push(source-path)
+  compile-arguments.push('-nowarn')
+  compile-arguments.push('-d')
+  compile-arguments.push(temporary-jar)
+
+  firm outcome
+    compile-kotlin-fast
+      bind args, compile-arguments
+      bind artifact-path, temporary-jar
+      bind inject-native-access, false
+      bind allow-daemon
+
+  case
+    or
+      is-different(outcome.status, 0)
+      not(kotlin-worker-exists(temporary-jar))
+
+    kotlin-worker-remove-quietly(temporary-jar)
+    back make none
+
+  case not(kotlin-worker-rename-path(temporary-jar, jar-path))
+    kotlin-worker-remove-quietly(temporary-jar)
+    back make none
+
+  kotlin-worker-write-atomic(stamp-path, '{runtime-hash}\n')
+  back make some, jar-path
+
+# A Kotlin compiler session in `dir`: verifies `kotlinc` is
+# installed, writes `KotlinWorker.java`, and compiles through
+# `compile-kotlin-fast` (warm persistent daemon with clean
+# `kotlinc` fallback) until `close` is called.
 task start-kotlin-worker
+  # roam-reason: delegates session compiles to
+  # compile-kotlin-fast
+  mark roam
   take dir, like text
   like kotlin-session
 
   firm home, find-kotlin-home()
 
-  base-make-folder(dir)
+  kotlin-worker-make-folder(dir)
 
-  firm source, base-join(dir, 'KotlinWorker.java')
+  firm source, kotlin-worker-join(dir, 'KotlinWorker.java')
 
-  base-write-path(source, kotlin-worker-source())
+  kotlin-worker-write-path(source, kotlin-worker-source())
 
-  firm state, make kotlin-state, bind closed, false
+  firm state
+    make kotlin-state
+      bind closed, false
+
   firm compile
     task
-      take request, like list, like text
+      take request, like list text
       like kotlin-run
 
       case state.closed
@@ -175,7 +1695,13 @@ task start-kotlin-worker
             bind status, 2
             bind output, 'error: the Kotlin worker has ended'
 
-      back kotlinc(request)
+      back
+        compile-kotlin-fast
+          bind args, request
+          bind artifact-path, ''
+          bind inject-native-access, false
+          bind allow-daemon, true
+
   firm close
     task
       like void
@@ -184,5 +1710,5 @@ task start-kotlin-worker
 
   back
     make kotlin-session
-      bind compile, compile
-      bind close, close
+      bind compile
+      bind close

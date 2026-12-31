@@ -1,0 +1,897 @@
+# End-to-end verification for surface `need` / `feed` capability
+# syntax lowering, AST-discovered capability layer graphs
+# (topological ordering, LIFO cleanup, middleware stacking,
+# transitive layer dependencies, cycle rejection, duplicate layer
+# rejection, scoped escape confinement), and deterministic pure-Fate
+# `@fate/base/layer` test providers (`memory-file-system`,
+# `fixed-clock-provider`, `loopback-http-provider`).
+
+load @fate/base/bytes
+  find from-text, name test-bytes-from-text
+  find to-text, name test-bytes-to-text
+
+load @fate/base/effect
+  find effect-http-request
+  find effect-http-response
+
+load @fate/base/layer
+  find fixed-clock-provider
+  find loopback-http-provider
+  find make-fixed-clock-provider
+  find make-loopback-http-provider
+  find make-loopback-request
+  find make-loopback-response
+  find make-memory-file-system
+  find make-test-capability-layers
+  find memory-file-system
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/check/effects/exact
+  find check-exact-effects
+
+load @fate/compiler/check/effects/layers
+  find capability-layer-spec
+  find check-capability-layers
+  find plan-capability-monomorphization
+  find program-declares-capability-layers
+
+load @fate/compiler/compile/minting
+  find mill, name mill-tree
+  find mill-result
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+task try-mill-surface, mark private
+  take source-text, like text
+  take file-name, like text
+  like mill-result
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-name}'
+
+  firm no-role, like maybe, like text
+    make none
+
+  back
+    mill-tree
+      bind tree, parsed.tree
+      bind file, file-name
+      bind role, no-role
+      bind lean, true
+
+task mill-surface-ok, mark private
+  take source-text, like text
+  take file-name, like text
+  like list statement
+
+  firm milled, try-mill-surface(source-text, file-name)
+
+  case not(milled.ok)
+    halt 'mill failed for {file-name}'
+
+  back milled.program
+
+task empty-layer-specs, mark private
+  like list capability-layer-spec
+
+  flex out, like list capability-layer-spec
+    make list
+
+  back out
+
+task empty-entry-names, mark private
+  like list text
+
+  flex out, like list text
+    make list
+
+  back out
+
+task index-of-name, mark private
+  take items, like list text
+  take target, like text
+  like number
+
+  flex index, 0
+
+  walk items
+    take item
+
+    case is-same(item, target)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task has-diagnostic-name, mark private
+  take diagnostics, like list, like text
+  take expected, like text
+  like boolean
+
+  walk diagnostics
+    take item
+
+    case is-same(item, expected)
+      back true
+
+  back false
+
+# ---- 1. Surface `need` (multi-cap) + declarative `feed` blocks + `need false` intact ----
+
+firm surface-feed-block-source
+  role fate
+    form user-record
+      link identifier, like text
+      link nickname, like text
+        need false
+
+    mask database
+      task query
+        take self
+        take key, like text
+        like text
+
+    mask clock
+      task now
+        take self
+        like number
+
+    task load-and-stamp
+      need database, clock
+      take key, like text
+      like text
+
+      back key
+
+    task handle-user
+      take key, like text
+      like text
+
+      back load-and-stamp(key)
+
+    task main
+      like text
+
+      feed database, memory-database
+        feed clock, fixed-clock-provider
+          back handle-user('user-42')
+
+test 'declarative feed blocks and multi-capability need lower cleanly while preserving need false on link fields'
+  firm program, mill-surface-ok(surface-feed-block-source, 'surface-valid.fate')
+
+  # Verify `need false` on `user-record.nickname` stays optional.
+  flex saw-optional-nickname, false
+
+  walk program
+    take top
+
+    sift top
+      case record-type
+        take name, name record-name
+        take fields, name record-fields
+
+        case is-same(record-name, 'user-record')
+          walk record-fields
+            take field
+
+            case is-same(field.name, 'nickname')
+              want field.optional
+              save saw-optional-nickname, true
+
+      miss 0
+
+  want saw-optional-nickname
+  want program-declares-capability-layers(program)
+
+  firm plan
+    plan-capability-monomorphization
+      bind program
+      bind file, 'surface-valid.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-same(plan.diagnostics.length, 0)
+  want is-same(plan.cut-wires.length, 0)
+
+  flex found-specialized, false
+
+  walk plan.entries
+    take entry
+
+    case is-same(entry.task-name, 'load-and-stamp')
+      want entry.zero-vtable
+      want entry.reachable-from-entry
+      want is-same(entry.slots.length, 2)
+      want is-same(entry.slots.get(0).capability, 'clock')
+      want is-same(entry.slots.get(0).provider-layer, 'fixed-clock-provider')
+      want is-same(entry.slots.get(1).capability, 'database')
+      want is-same(entry.slots.get(1).provider-layer, 'memory-database')
+      save found-specialized, true
+
+  want found-specialized
+
+# ---- 2. AST-discovered layers: topological init, LIFO cleanup, single-arg feed, exact-effects clean ----
+
+firm layered-forms-source
+  role fate
+    mask logger
+      task write-entry
+        take self
+        take message, like text
+        like text
+
+    mask database
+      task query
+        take self
+        take key, like text
+        like text
+
+    form console-logger
+      task close
+        take self
+        like number
+
+        back 0
+
+      wear logger
+        task write-entry
+          take self
+          take message, like text
+          like text
+
+          back message
+
+    form memory-database
+      need logger
+
+      task close
+        take self
+        like number
+
+        back 0
+
+      wear database
+        task query
+          take self
+          take key, like text
+          like text
+
+          back key
+
+    task fetch-profile
+      need database
+      take key, like text
+      like text
+
+      back key
+
+    task main
+      like text
+
+      feed console-logger
+        feed memory-database
+          fetch-profile('profile-7')
+
+test 'form layers auto-discover topological init order, LIFO cleanup, single-arg feed, and stay clean under exact-effects'
+  firm program, mill-surface-ok(layered-forms-source, 'layered-forms.fate')
+
+  want program-declares-capability-layers(program)
+
+  firm plan
+    plan-capability-monomorphization
+      bind program
+      bind file, 'layered-forms.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-same(plan.diagnostics.length, 0)
+  want is-same(plan.layer-initialization-order.length, 2)
+
+  firm logger-init, index-of-name(plan.layer-initialization-order, 'console-logger')
+  firm db-init, index-of-name(plan.layer-initialization-order, 'memory-database')
+
+  want is-below(logger-init, db-init)
+
+  # Cleanup runs in exact LIFO reverse of initialization order.
+  want is-same(plan.layer-cleanup-order.length, 2)
+  want is-same(plan.layer-cleanup-order.get(0), 'memory-database')
+  want is-same(plan.layer-cleanup-order.get(1), 'console-logger')
+
+  # Exact-effects must not emit false `effect/unused-need` on lifted form metadata.
+  firm exact-diagnostics, check-exact-effects(program, 'layered-forms.fate')
+
+  flex saw-metadata-diagnostic, false
+
+  walk exact-diagnostics
+    take diag
+
+    case text-contains(diag.message, '__layer-needs')
+      save saw-metadata-diagnostic, true
+
+  want not(saw-metadata-diagnostic)
+
+# ---- 3. Declarative `feed host` and slashed capability `feed file/read, make-memory-file-system()` ----
+
+firm host-and-slashed-feed-source
+  role fate
+    task read-settings
+      need file/read
+      like text
+
+      back 'settings'
+
+    task unused-shell
+      need host/process
+      like text
+
+      back 'unused'
+
+    task main
+      like text
+
+      feed host
+        back read-settings()
+
+firm slashed-provider-call-source
+  role fate
+    task read-settings
+      need file/read
+      like text
+
+      back 'settings'
+
+    task main
+      like text
+
+      feed file/read, make-memory-file-system()
+        back read-settings()
+
+test 'declarative feed host charges lazily and slashed capability names lower cleanly'
+  firm host-program, mill-surface-ok(host-and-slashed-feed-source, 'host-block.fate')
+  firm host-plan
+    plan-capability-monomorphization
+      bind program, host-program
+      bind file, 'host-block.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-same(host-plan.diagnostics.length, 0)
+  want is-same(host-plan.charged-host-capabilities.length, 1)
+  want is-same(host-plan.charged-host-capabilities.get(0), 'file/read')
+
+  firm slashed-program, mill-surface-ok(slashed-provider-call-source, 'slashed.fate')
+  firm slashed-plan
+    plan-capability-monomorphization
+      bind program, slashed-program
+      bind file, 'slashed.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-same(slashed-plan.diagnostics.length, 0)
+
+  flex saw-constructor-provider, false
+
+  walk slashed-plan.entries
+    take entry
+
+    case is-same(entry.task-name, 'read-settings')
+      want is-same(entry.slots.length, 1)
+      want is-same(entry.slots.get(0).capability, 'file/read')
+      want is-same(entry.slots.get(0).provider-layer, 'make-memory-file-system')
+      save saw-constructor-provider, true
+
+  want saw-constructor-provider
+
+# ---- 4. Negative controls: missing need, missing layer dependency, cycle, duplicate layer, scoped escape ----
+
+firm missing-transitive-layer-dep-source
+  role fate
+    mask logger
+      task write-entry
+        take self
+        take message, like text
+        like text
+
+    mask database
+      task query
+        take self
+        take key, like text
+        like text
+
+    form memory-database
+      need logger
+
+      wear database
+        task query
+          take self
+          take key, like text
+          like text
+
+          back key
+
+    task load-item
+      need database
+      take key, like text
+      like text
+
+      back key
+
+    task main
+      like text
+
+      feed memory-database
+        back load-item('k1')
+
+firm cyclic-surface-layers-source
+  role fate
+    mask auth-service
+      task verify
+        take self
+        like boolean
+
+    mask session-store
+      task lookup
+        take self
+        like text
+
+    form auth-layer
+      need session-store
+
+      wear auth-service
+        task verify
+          take self
+          like boolean
+
+          back true
+
+    form session-layer
+      need auth-service
+
+      wear session-store
+        task lookup
+          take self
+          like text
+
+          back 'ok'
+
+    task run-auth
+      need auth-service
+      like boolean
+
+      back true
+
+    task main
+      like boolean
+
+      feed session-layer
+        feed auth-layer
+          back run-auth()
+
+firm duplicate-surface-layer-source
+  role fate
+    mask database
+      task query
+        take self
+        take key, like text
+        like text
+
+    form memory-database
+      wear database
+        task query
+          take self
+          take key, like text
+          like text
+
+          back key
+
+      wear database
+        task query
+          take self
+          take key, like text
+          like text
+
+          back key
+
+    task load-item
+      need database
+      like text
+
+      back 'item'
+
+    task main
+      like text
+
+      feed memory-database
+        back load-item()
+
+firm middleware-stack-surface-source
+  role fate
+    mask http
+      task dispatch
+        take self
+        take path, like text
+        like text
+
+    form base-http
+      wear http
+        task dispatch
+          take self
+          take path, like text
+          like text
+
+          back path
+
+    form logging-http
+      need http
+
+      wear http
+        task dispatch
+          take self
+          take path, like text
+          like text
+
+          back path
+
+    task call-endpoint
+      need http
+      like text
+
+      back '/health'
+
+    task main
+      like text
+
+      feed base-http
+        feed logging-http
+          back call-endpoint()
+
+firm scoped-escape-block-source
+  role fate
+    task main
+      like number
+
+      feed arena, local-arena-layer
+        take local-arena
+        back local-arena
+
+test 'negative controls reject missing transitive layer dependency, cyclic surface layers, duplicate layer names, and scoped escapes'
+  # Missing transitive layer dependency fails closed.
+  firm missing-dep-program
+    mill-surface-ok(missing-transitive-layer-dep-source, 'missing-dep.fate')
+
+  firm missing-dep-diags
+    check-capability-layers
+      bind program, missing-dep-program
+      bind file, 'missing-dep.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-above(missing-dep-diags.length, 0)
+  want is-same(missing-dep-diags.get(0).name, 'effect/missing-need')
+  want text-contains(missing-dep-diags.get(0).message, 'logger')
+
+  # Cyclic surface layers detected directly from parsed `.fate` AST.
+  firm cyclic-program, mill-surface-ok(cyclic-surface-layers-source, 'cyclic-surface.fate')
+  firm cyclic-diags
+    check-capability-layers
+      bind program, cyclic-program
+      bind file, 'cyclic-surface.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  flex cyclic-names, like list text
+    make list
+
+  walk cyclic-diags
+    take diag
+    cyclic-names.push(diag.name)
+
+  want has-diagnostic-name(cyclic-names, 'effect/provider-cycle')
+
+  # Duplicate layer provider name fails closed.
+  firm dup-program, mill-surface-ok(duplicate-surface-layer-source, 'dup-layer.fate')
+  firm dup-diags
+    check-capability-layers
+      bind program, dup-program
+      bind file, 'dup-layer.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  flex dup-names, like list text
+    make list
+
+  walk dup-diags
+    take diag
+    dup-names.push(diag.name)
+
+  want has-diagnostic-name(dup-names, 'effect/duplicate-layer')
+
+  # Paired positive control: distinct middleware layers providing the same
+  # capability (`base-http` -> `logging-http`) pass cleanly in topological order.
+  firm mw-program, mill-surface-ok(middleware-stack-surface-source, 'middleware.fate')
+  firm mw-plan
+    plan-capability-monomorphization
+      bind program, mw-program
+      bind file, 'middleware.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-same(mw-plan.diagnostics.length, 0)
+
+  firm base-http-position, index-of-name(mw-plan.layer-initialization-order, 'base-http')
+  firm logging-http-position, index-of-name(mw-plan.layer-initialization-order, 'logging-http')
+
+  want is-below(base-http-position, logging-http-position)
+
+  # Scoped escape inside declarative `feed` block (no `task` wrapper) fails closed.
+  firm escape-program, mill-surface-ok(scoped-escape-block-source, 'scoped-block.fate')
+  firm escape-diags
+    check-capability-layers
+      bind program, escape-program
+      bind file, 'scoped-block.fate'
+      bind explicit-layers, empty-layer-specs()
+      bind explicit-entries, empty-entry-names()
+
+  want is-same(escape-diags.length, 1)
+  want is-same(escape-diags.get(0).name, 'effect/scoped-escape')
+
+# ---- 5. Negative controls for malformed surface syntax at mill time ----
+
+firm empty-need-source
+  role fate
+    task broken
+      need
+      like number
+
+      back 1
+
+firm form-boolean-need-source
+  role fate
+    form broken-record
+      need false
+      link name, like text
+
+firm headerless-feed-source
+  role fate
+    task broken-feed
+      like number
+
+      feed
+        back 1
+
+test 'malformed need and feed surface syntax fails closed with diagnostics during milling'
+  firm empty-need-result, try-mill-surface(empty-need-source, 'empty-need.fate')
+  want not(empty-need-result.ok)
+  want is-above(empty-need-result.diagnostics.length, 0)
+
+  firm form-bool-result, try-mill-surface(form-boolean-need-source, 'form-bool.fate')
+  want not(form-bool-result.ok)
+  want is-above(form-bool-result.diagnostics.length, 0)
+
+  firm headerless-result, try-mill-surface(headerless-feed-source, 'headerless-feed.fate')
+  want not(headerless-result.ok)
+  want is-above(headerless-result.diagnostics.length, 0)
+
+# ---- 6. Pure-Fate `@fate/base/layer` deterministic test layers ----
+
+task health-handler
+  take incoming, like effect-http-request
+  like effect-http-response
+
+  back make-loopback-response(200, 'ok:{incoming.path}')
+
+task submit-handler
+  take incoming, like effect-http-request
+  like effect-http-response
+
+  back make-loopback-response(201, 'stored:{incoming.body}')
+
+test 'memory-file-system supports text and binary operations, traversal refusal, listing, removal, and sorted path snapshots'
+  firm file-system, make-memory-file-system()
+
+  want file-system.write-text('notes/beta.txt', 'second').is-okay()
+  want file-system.write-text('notes/alpha.txt', 'first').is-okay()
+  want file-system.write-bytes('bin/data.bin', test-bytes-from-text('raw-bytes')).is-okay()
+
+  want file-system.exists('notes/alpha.txt')
+  want file-system.exists('notes')
+  want not(file-system.exists('notes/missing.txt'))
+  want is-same(file-system.read-text('notes/alpha.txt').unwrap-or(''), 'first')
+  want is-same(file-system.read-text('bin/data.bin').unwrap-or(''), 'raw-bytes')
+
+  firm binary-read, file-system.read-bytes('notes/beta.txt')
+  want binary-read.is-okay()
+
+  sift binary-read
+    case okay
+      take payload
+      want is-same(test-bytes-to-text(payload), 'second')
+    case error
+      want false
+
+  # Negative controls: traversal and null-byte paths fail closed.
+  want file-system.write-text('../escape.txt', 'denied').is-error()
+  want file-system.read-text('../escape.txt').is-error()
+  want file-system.write-text('bad\0path.txt', 'denied').is-error()
+  want not(file-system.exists('../escape.txt'))
+
+  firm directory-listing, file-system.list-directory('notes')
+  want directory-listing.is-okay()
+
+  firm entries, directory-listing.unwrap-or(make list)
+  want is-same(entries.length, 2)
+  want is-same(entries.get(0), 'alpha.txt')
+  want is-same(entries.get(1), 'beta.txt')
+
+  firm paths, file-system.snapshot-paths()
+  want is-same(paths.length, 3)
+  want is-same(paths.get(0), 'bin/data.bin')
+  want is-same(paths.get(1), 'notes/alpha.txt')
+  want is-same(paths.get(2), 'notes/beta.txt')
+
+  want file-system.remove-file('notes/alpha.txt').unwrap-or(false)
+  want not(file-system.remove-file('notes/alpha.txt').unwrap-or(true))
+  want not(file-system.exists('notes/alpha.txt'))
+
+  file-system.reset()
+  want is-same(file-system.snapshot-paths().length, 0)
+
+test 'fixed-clock-provider advances deterministically and preserves monotonic nanoseconds'
+  firm clock
+    make-fixed-clock-provider
+      bind start-milliseconds, 1000
+      bind start-nanoseconds, 5000000
+
+  want is-same(clock.now-milliseconds(), 1000)
+  want is-same(clock.now-nanoseconds(), 5000000)
+
+  clock.advance-milliseconds(250)
+  want is-same(clock.now-milliseconds(), 1250)
+  want is-same(clock.now-nanoseconds(), 255000000)
+
+  clock.advance-nanoseconds(2500000)
+  want is-same(clock.now-milliseconds(), 1252)
+  want is-same(clock.now-nanoseconds(), 257500000)
+
+  # Negative steps are ignored to keep monotonicity intact.
+  clock.advance-milliseconds(-500)
+  clock.advance-nanoseconds(-100)
+  want is-same(clock.now-milliseconds(), 1252)
+  want is-same(clock.now-nanoseconds(), 257500000)
+
+  clock.set-milliseconds(2000)
+  want is-same(clock.now-milliseconds(), 2000)
+  want is-above(clock.now-nanoseconds(), 257500000)
+
+  firm mono-before-backset, clock.now-nanoseconds()
+  clock.set-milliseconds(1500)
+  want is-same(clock.now-milliseconds(), 1500)
+  want is-same(clock.now-nanoseconds(), mono-before-backset)
+
+test 'loopback-http-provider routes deterministically, records every request, and resets cleanly'
+  firm router, make-loopback-http-provider()
+
+  router.register-route
+    bind method, 'GET'
+    bind path-pattern, '/health/*'
+    bind handler, health-handler
+
+  router.register-route
+    bind method, 'POST'
+    bind path-pattern, '/items'
+    bind handler, submit-handler
+
+  firm health-request
+    make-loopback-request
+      bind method, 'GET'
+      bind path, '/health/live'
+      bind body, ''
+
+  firm health-response, router.request(health-request)
+  want is-same(health-response.status, 200)
+  want is-same(health-response.body, 'ok:/health/live')
+
+  firm post-request
+    make-loopback-request
+      bind method, 'POST'
+      bind path, '/items'
+      bind body, 'alpha'
+
+  firm post-response, router.request(post-request)
+  want is-same(post-response.status, 201)
+  want is-same(post-response.body, 'stored:alpha')
+
+  firm miss-request
+    make-loopback-request
+      bind method, 'DELETE'
+      bind path, '/unknown'
+      bind body, ''
+
+  firm miss-response, router.request(miss-request)
+  want is-same(miss-response.status, 404)
+
+  firm history, router.recorded-requests()
+  want is-same(history.length, 3)
+  want is-same(history.get(0).sequence, 1)
+  want is-same(history.get(0).method, 'GET')
+  want is-same(history.get(0).path, '/health/live')
+  want is-same(history.get(0).response-status, 200)
+  want is-same(history.get(1).sequence, 2)
+  want is-same(history.get(1).body, 'alpha')
+  want is-same(history.get(2).response-status, 404)
+
+  router.reset-requests()
+  want is-same(router.recorded-requests().length, 0)
+
+  # Registered routes remain intact after `reset-requests`.
+  firm ready-request
+    make-loopback-request
+      bind method, 'GET'
+      bind path, '/health/ready'
+      bind body, ''
+
+  firm after-reset, router.request(ready-request)
+  want is-same(after-reset.status, 200)
+  want is-same(router.recorded-requests().length, 1)
+
+task run-bundled-layer-scenario, mark private
+  like text
+
+  firm bundle
+    make-test-capability-layers
+      bind start-milliseconds, 1700000000000
+      bind start-nanoseconds, 1000
+
+  bundle.http.register-route
+    bind method, 'POST'
+    bind path-pattern, '/items'
+    bind handler, submit-handler
+
+  bundle.clock.advance-milliseconds(42)
+
+  firm item-request
+    make-loopback-request
+      bind method, 'POST'
+      bind path, '/items'
+      bind body, 'payload'
+
+  firm response, bundle.http.request(item-request)
+
+  firm write-outcome
+    bundle.file-system.write-text
+      bind path, 'out/result.txt'
+      bind content, '{response.body}@{bundle.clock.now-milliseconds()}'
+
+  case not(write-outcome.is-okay())
+    back 'failed'
+
+  back bundle.file-system.read-text('out/result.txt').unwrap-or('')
+
+test 'make-test-capability-layers produces bit-identical deterministic replay across independent runs'
+  firm first-run, run-bundled-layer-scenario()
+  firm second-run, run-bundled-layer-scenario()
+
+  want is-same(first-run, second-run)
+  want is-same(first-run, 'stored:payload@1700000000042')

@@ -1,0 +1,3089 @@
+# Zero-`esbuild` direct runnable `.mjs` fast path for
+# `--emit node --compile`.
+#
+# Performs a strictly O(N) byte-level tokenization, O(N) bracket
+# matching, and single-pass TypeScript type erasure tuned to
+# Fate's emitted TypeScript subset (interfaces, type aliases,
+# `import type`, class field declarations, generic parameter and
+# call/constructor type argument lists, parameter/return/local
+# `: Type` annotations, `as Type` assertions, and safe postfix
+# non-null `!`), while preserving strings, template literals
+# (including nested `${...}` expressions), regex literals, and
+# line structure verbatim.
+#
+# Strictly fail-closed: any non-`node:` runtime import or
+# re-export, unsupported TypeScript construct (`enum`,
+# `namespace`, `abstract`, `implements`, `satisfies`, top-level
+# `declare`, parameter properties, decorators), unclosed
+# literal, or unbalanced output returns `make none` so the
+# caller falls back seamlessly to `esbuild`.
+
+load @fate/base/bytes
+  find byte-at-or, name node-direct-byte-at-or
+  find decode-utf8-lossy, name node-direct-bytes-to-text
+  find from-text, name node-direct-bytes-from-text
+  find length, name node-direct-bytes-length
+  find slice, name node-direct-bytes-slice
+
+load @fate/base/file/blocking
+  find exists, name node-direct-file-exists
+  find read, name node-direct-read-file
+  find rename-path, name node-direct-rename-path
+  find write-path, name node-direct-write-path
+
+load @fate/base/file/create
+  find make-folder, name node-direct-make-folder
+
+load @fate/base/file/remove
+  find remove-all, name node-direct-remove-all
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name node-direct-path-directory
+
+load @fate/base/process/current
+  find read, name node-direct-current-process
+
+load @fate/base/text
+  find starts-with, name node-direct-starts-with
+  find trim, name node-direct-trim
+
+form ts-token, mark private
+  link kind, like text
+  link text, like text
+  link space-before, like boolean
+  link newline-before, like boolean
+
+form ts-lex-result, mark private
+  link ok, like boolean
+  link tokens, like list ts-token
+
+form ts-match-result, mark private
+  link ok, like boolean
+  link matches, like list number
+
+task node-direct-noop, mark private
+  back
+
+task is-ascii-letter, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+
+task is-ascii-digit, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-ident-start, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-letter(code)
+      is-same(code, 95)
+      is-same(code, 36)
+      is-minimum(code, 128)
+
+task is-ident-part, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ident-start(code), is-ascii-digit(code))
+
+task is-hex-digit, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-digit(code)
+      and is-minimum(code, 65), is-maximum(code, 70)
+      and is-minimum(code, 97), is-maximum(code, 102)
+
+task slice-text, mark private
+  take raw, like bytes
+  take start-byte, like number
+  take end-byte, like number
+  like text
+
+  firm sliced
+    node-direct-bytes-slice
+      bind value, raw
+      bind start, start-byte
+      bind end, end-byte
+
+  back node-direct-bytes-to-text(sliced)
+
+task can-start-regex-after, mark private
+  take tokens, like list ts-token
+  like boolean
+
+  case is-same(tokens.length, 0)
+    back true
+
+  firm previous, tokens.get(subtract(tokens.length, 1))
+  firm previous-kind, previous.kind
+  firm previous-text, previous.text
+
+  case
+    or
+      is-same(previous-kind, 'number')
+      is-same(previous-kind, 'string')
+      is-same(previous-kind, 'regex')
+      is-same(previous-kind, 'template-full')
+      is-same(previous-kind, 'template-tail')
+
+    back false
+
+  case is-same(previous-kind, 'ident')
+    back
+      or
+        is-same(previous-text, 'return')
+        is-same(previous-text, 'throw')
+        is-same(previous-text, 'case')
+        is-same(previous-text, 'typeof')
+        is-same(previous-text, 'void')
+        is-same(previous-text, 'delete')
+        is-same(previous-text, 'in')
+        is-same(previous-text, 'of')
+        is-same(previous-text, 'instanceof')
+        is-same(previous-text, 'new')
+        is-same(previous-text, 'await')
+        is-same(previous-text, 'yield')
+        is-same(previous-text, 'else')
+        is-same(previous-text, 'do')
+
+  case
+    or
+      is-same(previous-text, ')')
+      is-same(previous-text, ']')
+      is-same(previous-text, '}')
+      is-same(previous-text, '++')
+      is-same(previous-text, '--')
+
+    back false
+
+  back true
+
+# Strictly O(N) byte-level TypeScript lexer preserving strings,
+# template literals with nested `${...}`, and regex literals.
+task lex-typescript-tokens, mark private
+  take source, like text
+  like ts-lex-result
+
+  firm raw, node-direct-bytes-from-text(source)
+  firm total, node-direct-bytes-length(raw)
+
+  flex tokens, like list ts-token
+    make list
+
+  flex brace-modes, like list text
+    make list
+
+  flex cursor, 0
+  flex saw-space, false
+  flex saw-newline, false
+
+  walk case, is-below(cursor, total)
+    firm code
+      node-direct-byte-at-or
+        bind value, raw
+        bind index, cursor
+        bind fallback, -1
+
+    # Whitespace
+    case
+      or
+        is-same(code, 32)
+        is-same(code, 9)
+        is-same(code, 11)
+        is-same(code, 12)
+        is-same(code, 13)
+
+      save saw-space, true
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    case is-same(code, 10)
+      save saw-space, true
+      save saw-newline, true
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    # Comments or slash / regex
+    case is-same(code, 47)
+      firm next-code
+        node-direct-byte-at-or
+          bind value, raw
+          bind index, add(cursor, 1)
+          bind fallback, -1
+
+      # Line comment `//...`
+      case is-same(next-code, 47)
+        save saw-space, true
+        save cursor, add(cursor, 2)
+
+        walk case, is-below(cursor, total)
+          firm comment-code
+            node-direct-byte-at-or
+              bind value, raw
+              bind index, cursor
+              bind fallback, -1
+
+          case is-same(comment-code, 10)
+            save saw-newline, true
+            save cursor, add(cursor, 1)
+
+            halt
+
+          save cursor, add(cursor, 1)
+
+        turn next
+
+      # Block comment `/*...*/`
+      case is-same(next-code, 42)
+        save saw-space, true
+        save cursor, add(cursor, 2)
+        flex closed-comment, false
+
+        walk case, is-below(cursor, total)
+          firm block-code
+            node-direct-byte-at-or
+              bind value, raw
+              bind index, cursor
+              bind fallback, -1
+
+          case is-same(block-code, 10)
+            save saw-newline, true
+
+          case
+            and
+              is-same(block-code, 42)
+              is-same
+                node-direct-byte-at-or
+                  bind value, raw
+                  bind index, add(cursor, 1)
+                  bind fallback, -1
+                47
+
+            save cursor, add(cursor, 2)
+            save closed-comment, true
+
+            halt
+
+          save cursor, add(cursor, 1)
+
+        case not(closed-comment)
+          back
+            make ts-lex-result
+              bind ok, false
+              bind tokens
+
+        turn next
+
+      # Regex literal `/pattern/flags`
+      case can-start-regex-after(tokens)
+        firm regex-start, cursor
+        save cursor, add(cursor, 1)
+        flex in-char-class, false
+        flex closed-regex, false
+
+        walk case, is-below(cursor, total)
+          firm regex-code
+            node-direct-byte-at-or
+              bind value, raw
+              bind index, cursor
+              bind fallback, -1
+
+          case
+            or
+              is-same(regex-code, 10)
+              is-same(regex-code, 13)
+
+            halt
+
+          case is-same(regex-code, 92)
+            save cursor, add(cursor, 2)
+            turn next
+
+          case is-same(regex-code, 91)
+            save in-char-class, true
+            save cursor, add(cursor, 1)
+
+            turn next
+
+          case is-same(regex-code, 93)
+            save in-char-class, false
+            save cursor, add(cursor, 1)
+
+            turn next
+
+          case and(not(in-char-class), is-same(regex-code, 47))
+            save cursor, add(cursor, 1)
+            save closed-regex, true
+
+            halt
+
+          save cursor, add(cursor, 1)
+
+        case not(closed-regex)
+          back
+            make ts-lex-result
+              bind ok, false
+              bind tokens
+
+        walk case, is-below(cursor, total)
+          firm flag-code
+            node-direct-byte-at-or
+              bind value, raw
+              bind index, cursor
+              bind fallback, -1
+
+          case not(is-ascii-letter(flag-code))
+            halt
+
+          save cursor, add(cursor, 1)
+
+        firm regex-text
+          slice-text
+            bind raw
+            bind start-byte, regex-start
+            bind end-byte, cursor
+
+        tokens.push
+          make ts-token
+            bind kind, 'regex'
+            bind text, regex-text
+            bind space-before, saw-space
+            bind newline-before, saw-newline
+
+        save saw-space, false
+        save saw-newline, false
+
+        turn next
+
+    # Single or double quoted string literal
+    case or(is-same(code, 34), is-same(code, 39))
+      firm quote-code, code
+      firm string-start, cursor
+      save cursor, add(cursor, 1)
+      flex closed-string, false
+
+      walk case, is-below(cursor, total)
+        firm inner-code
+          node-direct-byte-at-or
+            bind value, raw
+            bind index, cursor
+            bind fallback, -1
+
+        case is-same(inner-code, 92)
+          save cursor, add(cursor, 2)
+          turn next
+
+        case is-same(inner-code, quote-code)
+          save cursor, add(cursor, 1)
+          save closed-string, true
+
+          halt
+
+        case
+          or
+            is-same(inner-code, 10)
+            is-same(inner-code, 13)
+
+          halt
+
+        save cursor, add(cursor, 1)
+
+      case not(closed-string)
+        back
+          make ts-lex-result
+            bind ok, false
+            bind tokens
+
+      firm string-text
+        slice-text
+          bind raw
+          bind start-byte, string-start
+          bind end-byte, cursor
+
+      tokens.push
+        make ts-token
+          bind kind, 'string'
+          bind text, string-text
+          bind space-before, saw-space
+          bind newline-before, saw-newline
+
+      save saw-space, false
+      save saw-newline, false
+
+      turn next
+
+    # Template literal start `` ` ``
+    case is-same(code, 96)
+      firm template-start, cursor
+      save cursor, add(cursor, 1)
+      flex closed-template, false
+      flex opened-expression, false
+
+      walk case, is-below(cursor, total)
+        firm template-code
+          node-direct-byte-at-or
+            bind value, raw
+            bind index, cursor
+            bind fallback, -1
+
+        case is-same(template-code, 92)
+          save cursor, add(cursor, 2)
+          turn next
+
+        case is-same(template-code, 96)
+          save cursor, add(cursor, 1)
+          save closed-template, true
+
+          halt
+
+        case
+          and
+            is-same(template-code, 36)
+            is-same
+              node-direct-byte-at-or
+                bind value, raw
+                bind index, add(cursor, 1)
+                bind fallback, -1
+              123
+
+          save cursor, add(cursor, 2)
+          save opened-expression, true
+
+          halt
+
+        save cursor, add(cursor, 1)
+
+      case and(not(closed-template), not(opened-expression))
+        back
+          make ts-lex-result
+            bind ok, false
+            bind tokens
+
+      firm template-text
+        slice-text
+          bind raw
+          bind start-byte, template-start
+          bind end-byte, cursor
+
+      flex template-kind, 'template-full'
+
+      case opened-expression
+        save template-kind, 'template-head'
+
+        brace-modes.push('template')
+
+      tokens.push
+        make ts-token
+          bind kind, template-kind
+          bind text, template-text
+          bind space-before, saw-space
+          bind newline-before, saw-newline
+
+      save saw-space, false
+      save saw-newline, false
+
+      turn next
+
+    # Closing brace inside a template interpolation `${...}`
+    case
+      and
+        is-same(code, 125)
+        is-above(brace-modes.length, 0)
+        is-same(brace-modes.get(subtract(brace-modes.length, 1)), 'template')
+
+      brace-modes.pop()
+
+      firm resume-start, cursor
+      save cursor, add(cursor, 1)
+      flex closed-tail, false
+      flex next-expression, false
+
+      walk case, is-below(cursor, total)
+        firm resume-code
+          node-direct-byte-at-or
+            bind value, raw
+            bind index, cursor
+            bind fallback, -1
+
+        case is-same(resume-code, 92)
+          save cursor, add(cursor, 2)
+          turn next
+
+        case is-same(resume-code, 96)
+          save cursor, add(cursor, 1)
+          save closed-tail, true
+
+          halt
+
+        case
+          and
+            is-same(resume-code, 36)
+            is-same
+              node-direct-byte-at-or
+                bind value, raw
+                bind index, add(cursor, 1)
+                bind fallback, -1
+              123
+
+          save cursor, add(cursor, 2)
+          save next-expression, true
+
+          halt
+
+        save cursor, add(cursor, 1)
+
+      case and(not(closed-tail), not(next-expression))
+        back
+          make ts-lex-result
+            bind ok, false
+            bind tokens
+
+      firm tail-text
+        slice-text
+          bind raw
+          bind start-byte, resume-start
+          bind end-byte, cursor
+
+      flex tail-kind, 'template-tail'
+
+      case next-expression
+        save tail-kind, 'template-middle'
+
+        brace-modes.push('template')
+
+      tokens.push
+        make ts-token
+          bind kind, tail-kind
+          bind text, tail-text
+          bind space-before, saw-space
+          bind newline-before, saw-newline
+
+      save saw-space, false
+      save saw-newline, false
+
+      turn next
+
+    # Identifier or keyword
+    case is-ident-start(code)
+      firm ident-start, cursor
+      save cursor, add(cursor, 1)
+
+      walk case, is-below(cursor, total)
+        firm part-code
+          node-direct-byte-at-or
+            bind value, raw
+            bind index, cursor
+            bind fallback, -1
+
+        case not(is-ident-part(part-code))
+          halt
+
+        save cursor, add(cursor, 1)
+
+      firm ident-text
+        slice-text
+          bind raw
+          bind start-byte, ident-start
+          bind end-byte, cursor
+
+      tokens.push
+        make ts-token
+          bind kind, 'ident'
+          bind text, ident-text
+          bind space-before, saw-space
+          bind newline-before, saw-newline
+
+      save saw-space, false
+      save saw-newline, false
+
+      turn next
+
+    # Number literal (including BigInt `123n`, hex/bin/oct,
+    # decimals, exponents)
+    case
+      or
+        is-ascii-digit(code)
+        and
+          is-same(code, 46)
+          is-ascii-digit
+            node-direct-byte-at-or
+              bind value, raw
+              bind index, add(cursor, 1)
+              bind fallback, -1
+
+      firm number-start, cursor
+      save cursor, add(cursor, 1)
+
+      walk case, is-below(cursor, total)
+        firm num-code
+          node-direct-byte-at-or
+            bind value, raw
+            bind index, cursor
+            bind fallback, -1
+
+        case
+          or
+            is-hex-digit(num-code)
+            is-same(num-code, 95)
+            is-same(num-code, 46)
+            is-same(num-code, 120)
+            is-same(num-code, 88)
+            is-same(num-code, 111)
+            is-same(num-code, 79)
+            is-same(num-code, 110)
+
+          save cursor, add(cursor, 1)
+          turn next
+
+        case
+          and
+            or is-same(num-code, 43), is-same(num-code, 45)
+            is-above(cursor, number-start)
+
+          firm previous-num
+            node-direct-byte-at-or
+              bind value, raw
+              bind index, subtract(cursor, 1)
+              bind fallback, -1
+
+          case
+            or
+              is-same(previous-num, 101)
+              is-same(previous-num, 69)
+
+            save cursor, add(cursor, 1)
+            turn next
+
+          halt
+
+        halt
+
+      firm number-text
+        slice-text
+          bind raw
+          bind start-byte, number-start
+          bind end-byte, cursor
+
+      tokens.push
+        make ts-token
+          bind kind, 'number'
+          bind text, number-text
+          bind space-before, saw-space
+          bind newline-before, saw-newline
+
+      save saw-space, false
+      save saw-newline, false
+
+      turn next
+
+    # Track regular braces for nested `${...}` template literals
+    case is-same(code, 123)
+      brace-modes.push('brace')
+
+    case
+      and
+        is-same(code, 125)
+        is-above(brace-modes.length, 0)
+        is-same(brace-modes.get(subtract(brace-modes.length, 1)), 'brace')
+
+      brace-modes.pop()
+
+    # Multi-character punctuation and operators
+    firm second
+      node-direct-byte-at-or
+        bind value, raw
+        bind index, add(cursor, 1)
+        bind fallback, -1
+
+    firm third
+      node-direct-byte-at-or
+        bind value, raw
+        bind index, add(cursor, 2)
+        bind fallback, -1
+
+    flex width, 1
+
+    case
+      or
+        and
+          is-same(code, 61)
+          is-same(second, 61)
+          is-same(third, 61)
+        and
+          is-same(code, 33)
+          is-same(second, 61)
+          is-same(third, 61)
+        and
+          is-same(code, 46)
+          is-same(second, 46)
+          is-same(third, 46)
+        and
+          is-same(code, 62)
+          is-same(second, 62)
+          is-same(third, 62)
+        and
+          is-same(code, 63)
+          is-same(second, 63)
+          is-same(third, 61)
+        and
+          is-same(code, 38)
+          is-same(second, 38)
+          is-same(third, 61)
+        and
+          is-same(code, 124)
+          is-same(second, 124)
+          is-same(third, 61)
+        and
+          is-same(code, 60)
+          is-same(second, 60)
+          is-same(third, 61)
+        and
+          is-same(code, 62)
+          is-same(second, 62)
+          is-same(third, 61)
+        and
+          is-same(code, 42)
+          is-same(second, 42)
+          is-same(third, 61)
+
+      save width, 3
+
+    case
+      and
+        is-same(width, 1)
+        or
+          and is-same(code, 61), is-same(second, 62)
+          and is-same(code, 61), is-same(second, 61)
+          and is-same(code, 33), is-same(second, 61)
+          and is-same(code, 60), is-same(second, 61)
+          and is-same(code, 62), is-same(second, 61)
+          and is-same(code, 38), is-same(second, 38)
+          and is-same(code, 124), is-same(second, 124)
+          and is-same(code, 63), is-same(second, 63)
+          and is-same(code, 63), is-same(second, 46)
+          and is-same(code, 43), is-same(second, 43)
+          and is-same(code, 45), is-same(second, 45)
+          and is-same(code, 43), is-same(second, 61)
+          and is-same(code, 45), is-same(second, 61)
+          and is-same(code, 42), is-same(second, 61)
+          and is-same(code, 47), is-same(second, 61)
+          and is-same(code, 37), is-same(second, 61)
+          and is-same(code, 38), is-same(second, 61)
+          and is-same(code, 124), is-same(second, 61)
+          and is-same(code, 94), is-same(second, 61)
+          and is-same(code, 42), is-same(second, 42)
+          and is-same(code, 60), is-same(second, 60)
+
+      save width, 2
+
+    firm punct-text
+      slice-text
+        bind raw
+        bind start-byte, cursor
+        bind end-byte, add(cursor, width)
+
+    tokens.push
+      make ts-token
+        bind kind, 'punct'
+        bind text, punct-text
+        bind space-before, saw-space
+        bind newline-before, saw-newline
+
+    save cursor, add(cursor, width)
+    save saw-space, false
+    save saw-newline, false
+
+  case is-above(brace-modes.length, 0)
+    back
+      make ts-lex-result
+        bind ok, false
+        bind tokens
+
+  back
+    make ts-lex-result
+      bind ok, true
+      bind tokens
+
+# Strictly O(N) stack pass computing matching bracket indices
+# for `()`, `[]`, `{}`, and template `${...}` pairs.
+task compute-bracket-matches, mark private
+  take tokens, like list ts-token
+  like ts-match-result
+
+  firm total, tokens.length
+
+  flex matches, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    matches.push(-1)
+
+    save index, add(index, 1)
+
+  flex open-indices, like list number
+    make list
+
+  flex open-kinds, like list text
+    make list
+
+  save index, 0
+
+  walk case, is-below(index, total)
+    firm token, tokens.get(index)
+    firm token-kind, token.kind
+    firm token-text, token.text
+
+    case
+      or
+        is-same(token-text, '(')
+        is-same(token-text, '[')
+        is-same(token-text, '\{')
+        is-same(token-kind, 'template-head')
+
+      open-indices.push(index)
+
+      fork
+        case is-same(token-kind, 'template-head')
+          open-kinds.push('template')
+        miss
+          open-kinds.push(token-text)
+
+      save index, add(index, 1)
+      turn next
+
+    case is-same(token-kind, 'template-middle')
+      case is-same(open-kinds.length, 0)
+        back
+          make ts-match-result
+            bind ok, false
+            bind matches
+
+      firm top-kind, open-kinds.pop()
+      firm top-index, open-indices.pop()
+
+      case is-different(top-kind, 'template')
+        back
+          make ts-match-result
+            bind ok, false
+            bind matches
+
+      matches.set(top-index, index)
+      matches.set(index, top-index)
+      open-indices.push(index)
+      open-kinds.push('template')
+
+      save index, add(index, 1)
+      turn next
+
+    case is-same(token-kind, 'template-tail')
+      case is-same(open-kinds.length, 0)
+        back
+          make ts-match-result
+            bind ok, false
+            bind matches
+
+      firm top-kind, open-kinds.pop()
+      firm top-index, open-indices.pop()
+
+      case is-different(top-kind, 'template')
+        back
+          make ts-match-result
+            bind ok, false
+            bind matches
+
+      matches.set(top-index, index)
+      matches.set(index, top-index)
+
+      save index, add(index, 1)
+      turn next
+
+    case
+      or
+        is-same(token-text, ')')
+        is-same(token-text, ']')
+        is-same(token-text, '\}')
+
+      case is-same(open-kinds.length, 0)
+        back
+          make ts-match-result
+            bind ok, false
+            bind matches
+
+      firm top-kind, open-kinds.pop()
+      firm top-index, open-indices.pop()
+      firm expected-open, is-same(token-text, ')')
+      flex expected-text, '\{'
+
+      fork
+        case expected-open
+          save expected-text, '('
+        case is-same(token-text, ']')
+          save expected-text, '['
+        miss
+          save expected-text, '\{'
+
+      case is-different(top-kind, expected-text)
+        back
+          make ts-match-result
+            bind ok, false
+            bind matches
+
+      matches.set(top-index, index)
+      matches.set(index, top-index)
+
+    save index, add(index, 1)
+
+  case is-above(open-indices.length, 0)
+    back
+      make ts-match-result
+        bind ok, false
+        bind matches
+
+  back
+    make ts-match-result
+      bind ok, true
+      bind matches
+
+task is-node-specifier, mark private
+  take quoted, like text
+  like boolean
+
+  back
+    or
+      node-direct-starts-with(quoted, '"node:')
+      node-direct-starts-with(quoted, '\'node:')
+
+task is-forbidden-ts-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-same(word, 'enum')
+      is-same(word, 'namespace')
+      is-same(word, 'abstract')
+      is-same(word, 'implements')
+      is-same(word, 'satisfies')
+
+task is-parameter-property-modifier, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-same(word, 'public')
+      is-same(word, 'private')
+      is-same(word, 'protected')
+      is-same(word, 'readonly')
+      is-same(word, 'override')
+
+task is-statement-start-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-same(word, 'import')
+      is-same(word, 'export')
+      is-same(word, 'function')
+      is-same(word, 'async')
+      is-same(word, 'const')
+      is-same(word, 'let')
+      is-same(word, 'var')
+      is-same(word, 'class')
+      is-same(word, 'interface')
+      is-same(word, 'type')
+      is-same(word, 'if')
+      is-same(word, 'for')
+      is-same(word, 'while')
+      is-same(word, 'switch')
+      is-same(word, 'try')
+      is-same(word, 'return')
+      is-same(word, 'throw')
+      is-same(word, 'break')
+      is-same(word, 'continue')
+      is-same(word, 'do')
+
+task is-value-ending-token, mark private
+  take token, like ts-token
+  like boolean
+
+  firm token-kind, token.kind
+  firm token-text, token.text
+
+  case
+    or
+      is-same(token-kind, 'number')
+      is-same(token-kind, 'string')
+      is-same(token-kind, 'regex')
+      is-same(token-kind, 'template-full')
+      is-same(token-kind, 'template-tail')
+
+    back true
+
+  case
+    or
+      is-same(token-text, ')')
+      is-same(token-text, ']')
+      is-same(token-text, '\}')
+
+    back true
+
+  case is-same(token-kind, 'ident')
+    case
+      or
+        is-same(token-text, 'return')
+        is-same(token-text, 'throw')
+        is-same(token-text, 'case')
+        is-same(token-text, 'const')
+        is-same(token-text, 'let')
+        is-same(token-text, 'var')
+        is-same(token-text, 'import')
+        is-same(token-text, 'export')
+        is-same(token-text, 'new')
+        is-same(token-text, 'typeof')
+        is-same(token-text, 'void')
+        is-same(token-text, 'delete')
+        is-same(token-text, 'in')
+        is-same(token-text, 'of')
+        is-same(token-text, 'await')
+        is-same(token-text, 'yield')
+        is-same(token-text, 'else')
+        is-same(token-text, 'extends')
+        is-same(token-text, 'from')
+        is-same(token-text, 'as')
+
+      back false
+
+    back true
+
+  back false
+
+# Skip balanced angle brackets `<...>` starting at
+# `start-index`. Returns index immediately after matching `>`,
+# or `-1` on mismatch.
+task skip-angle-brackets, mark private
+  take tokens, like list ts-token
+  take matches, like list number
+  take start-index, like number
+  take require-type-tokens, like boolean
+  like number
+
+  firm total, tokens.length
+
+  case
+    or
+      is-minimum(start-index, total)
+      is-different(tokens.get(start-index).text, '<')
+
+    back -1
+
+  flex depth, 0
+  flex cursor, start-index
+
+  walk case, is-below(cursor, total)
+    firm token, tokens.get(cursor)
+    firm token-text, token.text
+
+    case
+      or
+        is-same(token-text, '(')
+        is-same(token-text, '[')
+        is-same(token-text, '\{')
+
+      firm close-at, matches.get(cursor)
+
+      case is-below(close-at, 0)
+        back -1
+
+      save cursor, add(close-at, 1)
+      turn next
+
+    case is-same(token-text, '<')
+      save depth, add(depth, 1)
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    case is-same(token-text, '>')
+      save depth, subtract(depth, 1)
+      save cursor, add(cursor, 1)
+
+      case is-same(depth, 0)
+        back cursor
+
+      turn next
+
+    case is-same(token-text, '>>')
+      save depth, subtract(depth, 2)
+      save cursor, add(cursor, 1)
+
+      case is-maximum(depth, 0)
+        back cursor
+
+      turn next
+
+    case is-same(token-text, '>>>')
+      save depth, subtract(depth, 3)
+      save cursor, add(cursor, 1)
+
+      case is-maximum(depth, 0)
+        back cursor
+
+      turn next
+
+    case require-type-tokens
+      case
+        or
+          is-same(token-text, ';')
+          is-same(token-text, '&&')
+          is-same(token-text, '||')
+          is-same(token-text, '===')
+          is-same(token-text, '!==')
+          is-same(token-text, '==')
+          is-same(token-text, '!=')
+          is-same(token-text, '<=')
+          is-same(token-text, '>=')
+          is-same(token-text, '+=')
+          is-same(token-text, '-=')
+          is-same(token-text, '++')
+          is-same(token-text, '--')
+          is-same(token-text, 'return')
+          is-same(token-text, 'if')
+          is-same(token-text, 'for')
+          is-same(token-text, 'while')
+          is-same(token-text, 'throw')
+
+        back -1
+
+    save cursor, add(cursor, 1)
+
+  back -1
+
+# Skip a single TypeScript type expression starting at
+# `start-index`. `stop-mode` is one of:
+#   - `'annotation'`: stops before `=`, `;`, `,`, `)`, `]`, `}`, `{`, `=>`,
+#     or a newline followed by a non-continuation token.
+#   - `'assertion'`: expression-level `as <Type>` stopping before operators,
+#     delimiters, statement boundaries, or newlines unless `|`/`&` continues.
+#   - `'return'`: function/arrow return type stopping before `{`, `=>`, `;`.
+#   - `'alias'`: `type X = <Type>` stopping before `;` or a newline not
+#     starting with `|`/`&`.
+task skip-type-expression, mark private
+  take tokens, like list ts-token
+  take matches, like list number
+  take start-index, like number
+  take stop-mode, like text
+  like number
+
+  firm total, tokens.length
+  flex cursor, start-index
+
+  # Leading `|` or `&` for multi-line unions/intersections
+  walk case, is-below(cursor, total)
+    firm lead, tokens.get(cursor).text
+
+    case or(is-same(lead, '|'), is-same(lead, '&'))
+      save cursor, add(cursor, 1)
+      turn next
+
+    halt
+
+  # Handle type predicates in return position: `value is Type`
+  # or `asserts value is Type`
+  case
+    and
+      is-same(stop-mode, 'return')
+      is-below(add(cursor, 1), total)
+
+    firm first-token, tokens.get(cursor)
+    firm second-token, tokens.get(add(cursor, 1))
+
+    case
+      and
+        is-same(first-token.kind, 'ident')
+        is-same(second-token.text, 'is')
+
+      save cursor, add(cursor, 2)
+
+    case
+      and
+        is-same(first-token.text, 'asserts')
+        is-same(second-token.kind, 'ident')
+
+      save cursor, add(cursor, 2)
+
+      case
+        and
+          is-below(cursor, total)
+          is-same(tokens.get(cursor).text, 'is')
+
+        save cursor, add(cursor, 1)
+
+  flex consumed-any, false
+
+  walk case, is-below(cursor, total)
+    firm token, tokens.get(cursor)
+    firm token-kind, token.kind
+    firm token-text, token.text
+
+    # Primary type expression alternatives
+    fork
+      # Prefix type modifiers
+      case
+        or
+          is-same(token-text, 'readonly')
+          is-same(token-text, 'keyof')
+          is-same(token-text, 'typeof')
+          is-same(token-text, 'unique')
+          is-same(token-text, 'infer')
+          is-same(token-text, 'new')
+          is-same(token-text, 'abstract')
+
+        save consumed-any, true
+        save cursor, add(cursor, 1)
+
+        turn next
+      # Parenthesized type or function type `(a: T) => R`
+      case is-same(token-text, '(')
+        firm close-paren, matches.get(cursor)
+
+        case is-below(close-paren, 0)
+          back -1
+
+        save consumed-any, true
+        save cursor, add(close-paren, 1)
+
+        case
+          and
+            is-below(cursor, total)
+            is-same(tokens.get(cursor).text, '=>')
+
+          save cursor, add(cursor, 1)
+          turn next
+      # Object type `{ a: number; b?: string }` or tuple
+      # `[A, B]`
+      case
+        or
+          is-same(token-text, '\{')
+          is-same(token-text, '[')
+
+        firm close-group, matches.get(cursor)
+
+        case is-below(close-group, 0)
+          back -1
+
+        save consumed-any, true
+        save cursor, add(close-group, 1)
+      # Generic function type `<T>(x: T) => T`
+      case is-same(token-text, '<')
+        firm after-generic
+          skip-angle-brackets
+            bind tokens
+            bind matches
+            bind start-index, cursor
+            bind require-type-tokens, true
+
+        case is-below(after-generic, 0)
+          back -1
+
+        save consumed-any, true
+        save cursor, after-generic
+
+        turn next
+      # Named type, primitive, literal type (`"none"`, `1`,
+      # `true`, `null`, `-1`)
+      case
+        or
+          is-same(token-kind, 'ident')
+          is-same(token-kind, 'string')
+          is-same(token-kind, 'number')
+          is-same(token-kind, 'template-full')
+
+        save consumed-any, true
+        save cursor, add(cursor, 1)
+
+        # Dotted qualified type `Foo.Bar.Baz`
+        walk case
+          and
+            is-below(add(cursor, 1), total)
+            is-same(tokens.get(cursor).text, '.')
+            is-same(tokens.get(add(cursor, 1)).kind, 'ident')
+
+          save cursor, add(cursor, 2)
+
+        # Optional generic type arguments
+        # `Record<string, unknown>`
+        case
+          and
+            is-below(cursor, total)
+            is-same(tokens.get(cursor).text, '<')
+
+          firm after-args
+            skip-angle-brackets
+              bind tokens
+              bind matches
+              bind start-index, cursor
+              bind require-type-tokens, true
+
+          case is-below(after-args, 0)
+            back -1
+
+          save cursor, after-args
+      case is-same(token-text, '-')
+        fork
+          case
+            and
+              is-below(add(cursor, 1), total)
+              is-same(tokens.get(add(cursor, 1)).kind, 'number')
+
+            save consumed-any, true
+            save cursor, add(cursor, 2)
+          miss back -1
+      miss
+        case not(consumed-any)
+          back -1
+
+        halt
+
+    # Postfix array/indexed-access suffixes `[]` or `[K]`
+    walk case, is-below(cursor, total)
+      firm suffix-token, tokens.get(cursor)
+
+      case
+        and
+          not(suffix-token.newline-before)
+          is-same(suffix-token.text, '[')
+
+        firm close-bracket, matches.get(cursor)
+
+        case is-below(close-bracket, 0)
+          back -1
+
+        save cursor, add(close-bracket, 1)
+        turn next
+
+      halt
+
+    # Union / intersection continuation (`|` / `&`)
+    case is-below(cursor, total)
+      firm next-token, tokens.get(cursor)
+
+      case
+        or
+          is-same(next-token.text, '|')
+          is-same(next-token.text, '&')
+
+        save cursor, add(cursor, 1)
+        turn next
+
+      # Conditional type `T extends U ? X : Y` inside
+      # alias/annotation/return
+      case
+        and
+          is-different(stop-mode, 'assertion')
+          is-same(next-token.text, 'extends')
+
+        save cursor, add(cursor, 1)
+        turn next
+
+    halt
+
+  case not(consumed-any)
+    back -1
+
+  back cursor
+
+# Determine whether `(` at `open-index` begins an arrow function
+# parameter list (ending in `=>` or `: ReturnType =>`). Returns
+# `-1` when not an arrow, or the index of the `=>` token.
+task find-arrow-token-after-paren, mark private
+  take tokens, like list ts-token
+  take matches, like list number
+  take open-index, like number
+  like number
+
+  firm total, tokens.length
+  firm close-index, matches.get(open-index)
+
+  case
+    or
+      is-below(close-index, 0)
+      is-minimum(add(close-index, 1), total)
+
+    back -1
+
+  firm after-close, add(close-index, 1)
+  firm after-token, tokens.get(after-close)
+
+  case is-same(after-token.text, '=>')
+    back after-close
+
+  case is-same(after-token.text, ':')
+    firm after-return
+      skip-type-expression
+        bind tokens
+        bind matches
+        bind start-index, add(after-close, 1)
+        bind stop-mode, 'return'
+
+    case
+      and
+        is-minimum(after-return, 0)
+        is-below(after-return, total)
+        is-same(tokens.get(after-return).text, '=>')
+
+      back after-return
+
+  back -1
+
+task needs-word-separator, mark private
+  take previous-text, like text
+  take next-text, like text
+  like boolean
+
+  case
+    or
+      is-absent(previous-text)
+      is-absent(next-text)
+
+    back false
+
+  firm prev-bytes, node-direct-bytes-from-text(previous-text)
+  firm next-bytes, node-direct-bytes-from-text(next-text)
+  firm prev-len, node-direct-bytes-length(prev-bytes)
+  firm next-len, node-direct-bytes-length(next-bytes)
+
+  case or(is-same(prev-len, 0), is-same(next-len, 0))
+    back false
+
+  firm last-code
+    node-direct-byte-at-or
+      bind value, prev-bytes
+      bind index, subtract(prev-len, 1)
+      bind fallback, 0
+
+  firm first-code
+    node-direct-byte-at-or
+      bind value, next-bytes
+      bind index, 0
+      bind fallback, 0
+
+  case
+    and
+      is-ident-part(last-code)
+      is-ident-part(first-code)
+
+    back true
+
+  case
+    or
+      and
+        is-same(last-code, 43)
+        is-same(first-code, 43)
+      and
+        is-same(last-code, 45)
+        is-same(first-code, 45)
+      and
+        is-same(last-code, 47)
+        is-same(first-code, 47)
+      and
+        is-same(last-code, 61)
+        is-same(first-code, 61)
+      and
+        is-same(last-code, 33)
+        is-same(first-code, 61)
+
+    back true
+
+  back false
+
+form emit-buffer, mark private
+  link pieces, like list text
+  link last-emitted, like text
+  link last-token, like maybe ts-token
+  link pending-newline, like boolean
+
+task push-emitted-token, mark private
+  take buffer, like emit-buffer
+  take token, like ts-token
+
+  case is-above(buffer.pieces.length, 0)
+    fork
+      case or(buffer.pending-newline, token.newline-before)
+        buffer.pieces.push('\n')
+      case
+        or
+          token.space-before
+          needs-word-separator(buffer.last-emitted, token.text)
+
+        buffer.pieces.push(' ')
+
+  buffer.pieces.push(token.text)
+
+  save buffer.last-emitted, token.text
+  save buffer.last-token, make some, token
+  save buffer.pending-newline, false
+
+# Strip parameter type annotations (`?`, `: Type`) inside a
+# balanced parameter list `(...)`, while preserving default
+# value initializers (recursively stripping `as Type` inside
+# defaults). Returns `false` fail-closed on parameter properties
+# (`public x`) or malformed annotations.
+task emit-stripped-parameter-list, mark private
+  take tokens, like list ts-token
+  take matches, like list number
+  take open-index, like number
+  take close-index, like number
+  take is-constructor, like boolean
+  take buffer, like emit-buffer
+  like boolean
+
+  push-emitted-token(buffer, tokens.get(open-index))
+
+  flex cursor, add(open-index, 1)
+  flex at-param-start, true
+
+  walk case, is-below(cursor, close-index)
+    firm token, tokens.get(cursor)
+    firm token-text, token.text
+
+    case is-same(token-text, ',')
+      push-emitted-token(buffer, token)
+
+      save at-param-start, true
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    # Fail closed on TypeScript constructor parameter properties
+    # (`constructor(public x: number)`) which emit runtime
+    # writes.
+    case
+      and
+        at-param-start
+        is-constructor
+        is-parameter-property-modifier(token-text)
+
+      back false
+
+    # Rest parameter `...rest: Type`
+    case and(at-param-start, is-same(token-text, '...'))
+      push-emitted-token(buffer, token)
+
+      save cursor, add(cursor, 1)
+      turn next
+
+    # Simple parameter identifier `name?: Type = default`
+    case and(at-param-start, is-same(token.kind, 'ident'))
+      push-emitted-token(buffer, token)
+
+      save at-param-start, false
+      save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, close-index)
+          is-same(tokens.get(cursor).text, '?')
+
+        save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, close-index)
+          is-same(tokens.get(cursor).text, ':')
+
+        firm after-type
+          skip-type-expression
+            bind tokens
+            bind matches
+            bind start-index, add(cursor, 1)
+            bind stop-mode, 'annotation'
+
+        case
+          or
+            is-below(after-type, 0)
+            is-above(after-type, close-index)
+
+          back false
+
+        save cursor, after-type
+
+      turn next
+
+    # Destructured parameter `{ a, b }: Type = default` or
+    # `[a, b]: Type`
+    case
+      and
+        at-param-start
+        or
+          is-same(token-text, '\{')
+          is-same(token-text, '[')
+
+      firm group-close, matches.get(cursor)
+
+      case
+        or
+          is-below(group-close, 0)
+          is-minimum(group-close, close-index)
+
+        back false
+
+      flex inner, cursor
+
+      walk case, is-maximum(inner, group-close)
+        push-emitted-token(buffer, tokens.get(inner))
+
+        save inner, add(inner, 1)
+
+      save at-param-start, false
+      save cursor, add(group-close, 1)
+
+      case
+        and
+          is-below(cursor, close-index)
+          is-same(tokens.get(cursor).text, '?')
+
+        save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, close-index)
+          is-same(tokens.get(cursor).text, ':')
+
+        firm after-destructured
+          skip-type-expression
+            bind tokens
+            bind matches
+            bind start-index, add(cursor, 1)
+            bind stop-mode, 'annotation'
+
+        case
+          or
+            is-below(after-destructured, 0)
+            is-above(after-destructured, close-index)
+
+          back false
+
+        save cursor, after-destructured
+
+      turn next
+
+    # Default value expression after `=` (strip `as Type` /
+    # generics inside)
+    case is-same(token-text, '=')
+      push-emitted-token(buffer, token)
+
+      save cursor, add(cursor, 1)
+      flex default-end, cursor
+
+      walk case, is-below(default-end, close-index)
+        firm scan-text, tokens.get(default-end).text
+
+        case
+          or
+            is-same(scan-text, '(')
+            is-same(scan-text, '[')
+            is-same(scan-text, '\{')
+
+          firm nested-close, matches.get(default-end)
+
+          case
+            or
+              is-below(nested-close, 0)
+              is-minimum(nested-close, close-index)
+
+            back false
+
+          save default-end, add(nested-close, 1)
+          turn next
+
+        case is-same(scan-text, ',')
+          halt
+
+        save default-end, add(default-end, 1)
+
+      firm default-ok
+        emit-stripped-range
+          bind tokens
+          bind matches
+          bind start-index, cursor
+          bind end-index, default-end
+          bind class-body-mode, false
+          bind buffer
+
+      case not(default-ok)
+        back false
+
+      save cursor, default-end
+      turn next
+
+    back false
+
+  push-emitted-token(buffer, tokens.get(close-index))
+  back true
+
+# Single-pass O(N) fail-closed emitter over
+# `tokens[start-index..end-index)`.
+task emit-stripped-range, mark private
+  take tokens, like list ts-token
+  take matches, like list number
+  take start-index, like number
+  take end-index, like number
+  take class-body-mode, like boolean
+  take buffer, like emit-buffer
+  like boolean
+
+  flex cursor, start-index
+  flex at-statement-start, true
+
+  walk case, is-below(cursor, end-index)
+    firm token, tokens.get(cursor)
+    firm token-kind, token.kind
+    firm token-text, token.text
+    flex previous-is-dot, false
+    flex previous-value-end, false
+
+    sift buffer.last-token
+      case some
+        take prior-token
+
+        save previous-is-dot, is-same(prior-token.text, '.')
+        save previous-value-end, is-value-ending-token(prior-token)
+
+      case none
+        node-direct-noop()
+
+    case token.newline-before
+      save buffer.pending-newline, true
+
+    # Reject decorators
+    case is-same(token-text, '@')
+      back false
+
+    # Statement separators reset statement-start tracking
+    case is-same(token-text, ';')
+      push-emitted-token(buffer, token)
+
+      save at-statement-start, true
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    # Class-body field declarations (`host!: string`,
+    # `mark?: number`, `declare kind: string`) and methods
+    # (`constructor(...)`, `foo<T>(...): R`)
+    case and(class-body-mode, at-statement-start)
+      # `declare prop: Type` inside class body -> erase
+      # completely
+      case is-same(token-text, 'declare')
+        case
+          and
+            is-below(add(cursor, 2), end-index)
+            is-same(tokens.get(add(cursor, 1)).kind, 'ident')
+            is-same(tokens.get(add(cursor, 2)).text, ':')
+
+          firm after-declare
+            skip-type-expression
+              bind tokens
+              bind matches
+              bind start-index, add(cursor, 3)
+              bind stop-mode, 'annotation'
+
+          case
+            or
+              is-below(after-declare, 0)
+              is-above(after-declare, end-index)
+
+            back false
+
+          save cursor, after-declare
+
+          case
+            and
+              is-below(cursor, end-index)
+              is-same(tokens.get(cursor).text, ';')
+
+            save cursor, add(cursor, 1)
+
+          save buffer.pending-newline, true
+          turn next
+
+        back false
+
+      # Reject visibility/modifier keywords on class members in
+      # direct mode
+      case is-parameter-property-modifier(token-text)
+        back false
+
+      # Uninitialized typed class field `name(!|?)?: Type` or
+      # initialized `name: Type = expr`
+      case is-same(token-kind, 'ident')
+        flex probe, add(cursor, 1)
+
+        case
+          and
+            is-below(probe, end-index)
+            or
+              is-same(tokens.get(probe).text, '!')
+              is-same(tokens.get(probe).text, '?')
+
+          save probe, add(probe, 1)
+
+        case
+          and
+            is-below(probe, end-index)
+            is-same(tokens.get(probe).text, ':')
+
+          firm after-field-type
+            skip-type-expression
+              bind tokens
+              bind matches
+              bind start-index, add(probe, 1)
+              bind stop-mode, 'annotation'
+
+          case
+            or
+              is-below(after-field-type, 0)
+              is-above(after-field-type, end-index)
+
+            back false
+
+          case
+            and
+              is-below(after-field-type, end-index)
+              is-same(tokens.get(after-field-type).text, '=')
+
+            push-emitted-token(buffer, token)
+
+            save cursor, after-field-type
+            save at-statement-start, false
+
+            turn next
+
+          # Uninitialized type-only field declaration -> strip
+          # completely
+          save cursor, after-field-type
+
+          case
+            and
+              is-below(cursor, end-index)
+              is-same(tokens.get(cursor).text, ';')
+
+            save cursor, add(cursor, 1)
+
+          save buffer.pending-newline, true
+          turn next
+
+        # Class method / constructor:
+        # `async? name<...>? (params): Return? { ... }`
+        flex method-cursor, cursor
+        flex is-async-method, false
+
+        case
+          and
+            is-same(token-text, 'async')
+            is-below(add(cursor, 1), end-index)
+            is-same(tokens.get(add(cursor, 1)).kind, 'ident')
+
+          save is-async-method, true
+          save method-cursor, add(cursor, 1)
+
+        firm method-name-token, tokens.get(method-cursor)
+        flex after-name, add(method-cursor, 1)
+
+        case
+          and
+            is-below(after-name, end-index)
+            is-same(tokens.get(after-name).text, '<')
+
+          firm skipped-generic
+            skip-angle-brackets
+              bind tokens
+              bind matches
+              bind start-index, after-name
+              bind require-type-tokens, true
+
+          case is-minimum(skipped-generic, 0)
+            save after-name, skipped-generic
+
+        case
+          and
+            is-below(after-name, end-index)
+            is-same(tokens.get(after-name).text, '(')
+
+          firm paren-close, matches.get(after-name)
+
+          case
+            or
+              is-below(paren-close, 0)
+              is-minimum(paren-close, end-index)
+
+            back false
+
+          case is-async-method
+            push-emitted-token(buffer, token)
+
+          push-emitted-token(buffer, method-name-token)
+
+          firm params-ok
+            emit-stripped-parameter-list
+              bind tokens
+              bind matches
+              bind open-index, after-name
+              bind close-index, paren-close
+              bind is-constructor, is-same(method-name-token.text, 'constructor')
+              bind buffer
+
+          case not(params-ok)
+            back false
+
+          save cursor, add(paren-close, 1)
+
+          case
+            and
+              is-below(cursor, end-index)
+              is-same(tokens.get(cursor).text, ':')
+
+            firm after-ret
+              skip-type-expression
+                bind tokens
+                bind matches
+                bind start-index, add(cursor, 1)
+                bind stop-mode, 'return'
+
+            case
+              or
+                is-below(after-ret, 0)
+                is-above(after-ret, end-index)
+
+              back false
+
+            save cursor, after-ret
+
+          case
+            and
+              is-below(cursor, end-index)
+              is-same(tokens.get(cursor).text, '\{')
+
+            firm body-close, matches.get(cursor)
+
+            case
+              or
+                is-below(body-close, 0)
+                is-minimum(body-close, end-index)
+
+              back false
+
+            push-emitted-token(buffer, tokens.get(cursor))
+
+            firm body-ok
+              emit-stripped-range
+                bind tokens
+                bind matches
+                bind start-index, add(cursor, 1)
+                bind end-index, body-close
+                bind class-body-mode, false
+                bind buffer
+
+            case not(body-ok)
+              back false
+
+            push-emitted-token(buffer, tokens.get(body-close))
+
+            save cursor, add(body-close, 1)
+            save at-statement-start, true
+            save buffer.pending-newline, true
+
+            turn next
+
+          back false
+
+    # Forbidden TS constructs outside property access / object
+    # keys
+    case
+      and
+        not(previous-is-dot)
+        is-forbidden-ts-keyword(token-text)
+
+      firm followed-by-colon
+        and
+          is-below(add(cursor, 1), end-index)
+          is-same(tokens.get(add(cursor, 1)).text, ':')
+
+      case not(followed-by-colon)
+        back false
+
+    # Top-level `declare` outside class body -> fail closed
+    case
+      and
+        not(class-body-mode)
+        not(previous-is-dot)
+        is-same(token-text, 'declare')
+
+      firm followed-by-colon
+        and
+          is-below(add(cursor, 1), end-index)
+          is-same(tokens.get(add(cursor, 1)).text, ':')
+
+      case not(followed-by-colon)
+        back false
+
+    # `import` statement or dynamic `import(...)`
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'import')
+
+      # Dynamic `import("node:...")`
+      case
+        and
+          is-below(add(cursor, 1), end-index)
+          is-same(tokens.get(add(cursor, 1)).text, '(')
+
+        firm dyn-close, matches.get(add(cursor, 1))
+
+        case
+          or
+            is-below(dyn-close, 0)
+            is-minimum(dyn-close, end-index)
+
+          back false
+
+        case
+          or
+            is-different(subtract(dyn-close, add(cursor, 1)), 2)
+            is-different(tokens.get(add(cursor, 2)).kind, 'string')
+            not(is-node-specifier(tokens.get(add(cursor, 2)).text))
+
+          back false
+
+        push-emitted-token(buffer, token)
+        push-emitted-token(buffer, tokens.get(add(cursor, 1)))
+        push-emitted-token(buffer, tokens.get(add(cursor, 2)))
+        push-emitted-token(buffer, tokens.get(dyn-close))
+
+        save cursor, add(dyn-close, 1)
+        save at-statement-start, false
+
+        turn next
+
+      # `import type ...` -> erase whole import statement
+      case
+        and
+          is-below(add(cursor, 1), end-index)
+          is-same(tokens.get(add(cursor, 1)).text, 'type')
+
+        flex scan-import, add(cursor, 2)
+        flex found-specifier, false
+
+        walk case, is-below(scan-import, end-index)
+          firm scan-token, tokens.get(scan-import)
+
+          case is-same(scan-token.kind, 'string')
+            save scan-import, add(scan-import, 1)
+            save found-specifier, true
+
+            halt
+
+          save scan-import, add(scan-import, 1)
+
+        case not(found-specifier)
+          back false
+
+        case
+          and
+            is-below(scan-import, end-index)
+            is-same(tokens.get(scan-import).text, ';')
+
+          save scan-import, add(scan-import, 1)
+
+        save cursor, scan-import
+        save at-statement-start, true
+        save buffer.pending-newline, true
+
+        turn next
+
+      # Runtime `import ... from "node:..."` or
+      # `import "node:..."`
+      flex scan-runtime, add(cursor, 1)
+      flex specifier-text, ''
+      flex has-inline-type, false
+
+      walk case, is-below(scan-runtime, end-index)
+        firm import-token, tokens.get(scan-runtime)
+
+        case is-same(import-token.text, '=')
+          back false
+
+        case is-same(import-token.text, 'type')
+          save has-inline-type, true
+
+        case is-same(import-token.kind, 'string')
+          save specifier-text, import-token.text
+          save scan-runtime, add(scan-runtime, 1)
+
+          halt
+
+        save scan-runtime, add(scan-runtime, 1)
+
+      case
+        or
+          has-inline-type
+          is-absent(specifier-text)
+          not(is-node-specifier(specifier-text))
+
+        back false
+
+      flex emit-import, cursor
+
+      walk case, is-below(emit-import, scan-runtime)
+        push-emitted-token(buffer, tokens.get(emit-import))
+
+        save emit-import, add(emit-import, 1)
+
+      case
+        and
+          is-below(scan-runtime, end-index)
+          is-same(tokens.get(scan-runtime).text, ';')
+
+        push-emitted-token(buffer, tokens.get(scan-runtime))
+
+        save scan-runtime, add(scan-runtime, 1)
+
+      save cursor, scan-runtime
+      save at-statement-start, true
+      save buffer.pending-newline, true
+
+      turn next
+
+    # `export` declarations
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'export')
+
+      case is-minimum(add(cursor, 1), end-index)
+        back false
+
+      firm next-after-export, tokens.get(add(cursor, 1))
+
+      # Reject `export =`
+      case is-same(next-after-export.text, '=')
+        back false
+
+      # `export interface ...` -> let `interface` handler skip
+      # it
+      case is-same(next-after-export.text, 'interface')
+        save cursor, add(cursor, 1)
+        save at-statement-start, true
+
+        turn next
+
+      # `export type ...`
+      case is-same(next-after-export.text, 'type')
+        # `export type { ... } (from "...")?`
+        case
+          and
+            is-below(add(cursor, 2), end-index)
+            is-same(tokens.get(add(cursor, 2)).text, '\{')
+
+          firm export-brace-close, matches.get(add(cursor, 2))
+
+          case
+            or
+              is-below(export-brace-close, 0)
+              is-minimum(export-brace-close, end-index)
+
+            back false
+
+          save cursor, add(export-brace-close, 1)
+
+          case
+            and
+              is-below(add(cursor, 1), end-index)
+              is-same(tokens.get(cursor).text, 'from')
+              is-same(tokens.get(add(cursor, 1)).kind, 'string')
+
+            save cursor, add(cursor, 2)
+
+          case
+            and
+              is-below(cursor, end-index)
+              is-same(tokens.get(cursor).text, ';')
+
+            save cursor, add(cursor, 1)
+
+          save at-statement-start, true
+          save buffer.pending-newline, true
+
+          turn next
+
+        # `export type Foo = ...` -> let `type` handler skip it
+        save cursor, add(cursor, 1)
+        save at-statement-start, true
+
+        turn next
+
+      # `export * from "..."` or `export { ... } from "..."`
+      case is-same(next-after-export.text, '*')
+        flex scan-star, add(cursor, 2)
+        flex star-specifier, ''
+
+        walk case, is-below(scan-star, end-index)
+          case is-same(tokens.get(scan-star).kind, 'string')
+            save star-specifier, tokens.get(scan-star).text
+            save scan-star, add(scan-star, 1)
+
+            halt
+
+          save scan-star, add(scan-star, 1)
+
+        case
+          or
+            is-absent(star-specifier)
+            not(is-node-specifier(star-specifier))
+
+          back false
+
+      case is-same(next-after-export.text, '\{')
+        firm export-close, matches.get(add(cursor, 1))
+
+        case
+          or
+            is-below(export-close, 0)
+            is-minimum(export-close, end-index)
+
+          back false
+
+        case
+          and
+            is-below(add(export-close, 2), end-index)
+            is-same(tokens.get(add(export-close, 1)).text, 'from')
+
+          firm reexport-token, tokens.get(add(export-close, 2))
+
+          case
+            or
+              is-different(reexport-token.kind, 'string')
+              not(is-node-specifier(reexport-token.text))
+
+            back false
+
+        # Emit `export { ... }` verbatim (preserving `as`
+        # aliases inside export list)
+        flex emit-export, cursor
+
+        walk case, is-maximum(emit-export, export-close)
+          push-emitted-token(buffer, tokens.get(emit-export))
+
+          save emit-export, add(emit-export, 1)
+
+        save cursor, add(export-close, 1)
+        save at-statement-start, false
+
+        turn next
+
+      push-emitted-token(buffer, token)
+
+      save cursor, add(cursor, 1)
+      save at-statement-start, true
+
+      turn next
+
+    # `interface Foo<T> { ... }` -> erase completely
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'interface')
+        is-below(add(cursor, 1), end-index)
+        is-same(tokens.get(add(cursor, 1)).kind, 'ident')
+
+      flex scan-interface, add(cursor, 2)
+
+      walk case, is-below(scan-interface, end-index)
+        case is-same(tokens.get(scan-interface).text, '\{')
+          firm iface-close, matches.get(scan-interface)
+
+          case
+            or
+              is-below(iface-close, 0)
+              is-minimum(iface-close, end-index)
+
+            back false
+
+          save cursor, add(iface-close, 1)
+          save at-statement-start, true
+          save buffer.pending-newline, true
+
+          halt
+
+        save scan-interface, add(scan-interface, 1)
+
+      case is-same(scan-interface, end-index)
+        back false
+
+      turn next
+
+    # `type Foo<T = any> = ...` -> erase completely
+    case
+      and
+        at-statement-start
+        not(previous-is-dot)
+        is-same(token-text, 'type')
+        is-below(add(cursor, 1), end-index)
+        is-same(tokens.get(add(cursor, 1)).kind, 'ident')
+
+      flex scan-type, add(cursor, 2)
+
+      case
+        and
+          is-below(scan-type, end-index)
+          is-same(tokens.get(scan-type).text, '<')
+
+        firm after-type-params
+          skip-angle-brackets
+            bind tokens
+            bind matches
+            bind start-index, scan-type
+            bind require-type-tokens, true
+
+        case is-below(after-type-params, 0)
+          back false
+
+        save scan-type, after-type-params
+
+      case
+        and
+          is-below(scan-type, end-index)
+          is-same(tokens.get(scan-type).text, '=')
+
+        firm after-alias
+          skip-type-expression
+            bind tokens
+            bind matches
+            bind start-index, add(scan-type, 1)
+            bind stop-mode, 'alias'
+
+        case
+          or
+            is-below(after-alias, 0)
+            is-above(after-alias, end-index)
+
+          back false
+
+        save cursor, after-alias
+
+        case
+          and
+            is-below(cursor, end-index)
+            is-same(tokens.get(cursor).text, ';')
+
+          save cursor, add(cursor, 1)
+
+        save at-statement-start, true
+        save buffer.pending-newline, true
+
+        turn next
+
+    # `class Name<T> extends Base<U> { ... }`
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'class')
+
+      push-emitted-token(buffer, token)
+
+      save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).kind, 'ident')
+
+        push-emitted-token(buffer, tokens.get(cursor))
+
+        save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).text, '<')
+
+        firm after-class-gen
+          skip-angle-brackets
+            bind tokens
+            bind matches
+            bind start-index, cursor
+            bind require-type-tokens, true
+
+        case is-below(after-class-gen, 0)
+          back false
+
+        save cursor, after-class-gen
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).text, 'extends')
+
+        push-emitted-token(buffer, tokens.get(cursor))
+
+        save cursor, add(cursor, 1)
+
+        walk case, is-below(cursor, end-index)
+          firm ext-token, tokens.get(cursor)
+
+          case is-same(ext-token.text, '\{')
+            halt
+          case is-same(ext-token.text, 'implements')
+            back false
+
+          case is-same(ext-token.text, '<')
+            firm after-ext-gen
+              skip-angle-brackets
+                bind tokens
+                bind matches
+                bind start-index, cursor
+                bind require-type-tokens, true
+
+            case is-below(after-ext-gen, 0)
+              back false
+
+            save cursor, after-ext-gen
+            turn next
+
+          push-emitted-token(buffer, ext-token)
+
+          save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).text, 'implements')
+
+        back false
+
+      case
+        or
+          is-minimum(cursor, end-index)
+          is-different(tokens.get(cursor).text, '\{')
+
+        back false
+
+      firm class-close, matches.get(cursor)
+
+      case
+        or
+          is-below(class-close, 0)
+          is-minimum(class-close, end-index)
+
+        back false
+
+      push-emitted-token(buffer, tokens.get(cursor))
+
+      firm class-body-ok
+        emit-stripped-range
+          bind tokens
+          bind matches
+          bind start-index, add(cursor, 1)
+          bind end-index, class-close
+          bind class-body-mode, true
+          bind buffer
+
+      case not(class-body-ok)
+        back false
+
+      push-emitted-token(buffer, tokens.get(class-close))
+
+      save cursor, add(class-close, 1)
+      save at-statement-start, true
+      save buffer.pending-newline, true
+
+      turn next
+
+    # `function name<T>(params): ReturnType { ... }`
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'function')
+
+      push-emitted-token(buffer, token)
+
+      save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).text, '*')
+
+        push-emitted-token(buffer, tokens.get(cursor))
+
+        save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).kind, 'ident')
+
+        push-emitted-token(buffer, tokens.get(cursor))
+
+        save cursor, add(cursor, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).text, '<')
+
+        firm after-fn-gen
+          skip-angle-brackets
+            bind tokens
+            bind matches
+            bind start-index, cursor
+            bind require-type-tokens, true
+
+        case is-below(after-fn-gen, 0)
+          back false
+
+        save cursor, after-fn-gen
+
+      case
+        or
+          is-minimum(cursor, end-index)
+          is-different(tokens.get(cursor).text, '(')
+
+        back false
+
+      firm fn-paren-close, matches.get(cursor)
+
+      case
+        or
+          is-below(fn-paren-close, 0)
+          is-minimum(fn-paren-close, end-index)
+
+        back false
+
+      firm fn-params-ok
+        emit-stripped-parameter-list
+          bind tokens
+          bind matches
+          bind open-index, cursor
+          bind close-index, fn-paren-close
+          bind is-constructor, false
+          bind buffer
+
+      case not(fn-params-ok)
+        back false
+
+      save cursor, add(fn-paren-close, 1)
+
+      case
+        and
+          is-below(cursor, end-index)
+          is-same(tokens.get(cursor).text, ':')
+
+        firm after-fn-return
+          skip-type-expression
+            bind tokens
+            bind matches
+            bind start-index, add(cursor, 1)
+            bind stop-mode, 'return'
+
+        case
+          or
+            is-below(after-fn-return, 0)
+            is-above(after-fn-return, end-index)
+
+          back false
+
+        save cursor, after-fn-return
+
+      save at-statement-start, false
+      turn next
+
+    # Variable declarations `const|let|var name: Type = ...`
+    case
+      and
+        not(previous-is-dot)
+        or
+          is-same(token-text, 'const')
+          is-same(token-text, 'let')
+          is-same(token-text, 'var')
+
+      # Reject `const enum`
+      case
+        and
+          is-same(token-text, 'const')
+          is-below(add(cursor, 1), end-index)
+          is-same(tokens.get(add(cursor, 1)).text, 'enum')
+
+        back false
+
+      push-emitted-token(buffer, token)
+
+      save cursor, add(cursor, 1)
+      save at-statement-start, false
+
+      case is-below(cursor, end-index)
+        firm binding-token, tokens.get(cursor)
+
+        case is-same(binding-token.kind, 'ident')
+          push-emitted-token(buffer, binding-token)
+
+          save cursor, add(cursor, 1)
+
+          case
+            and
+              is-below(add(cursor, 1), end-index)
+              is-same(tokens.get(cursor).text, '!')
+              is-same(tokens.get(add(cursor, 1)).text, ':')
+
+            save cursor, add(cursor, 1)
+
+          case
+            and
+              is-below(cursor, end-index)
+              is-same(tokens.get(cursor).text, ':')
+
+            firm after-var-type
+              skip-type-expression
+                bind tokens
+                bind matches
+                bind start-index, add(cursor, 1)
+                bind stop-mode, 'annotation'
+
+            case
+              or
+                is-below(after-var-type, 0)
+                is-above(after-var-type, end-index)
+
+              back false
+
+            save cursor, after-var-type
+
+          turn next
+
+        case
+          or
+            is-same(binding-token.text, '\{')
+            is-same(binding-token.text, '[')
+
+          firm destruct-close, matches.get(cursor)
+
+          case
+            and
+              is-minimum(destruct-close, 0)
+              is-below(destruct-close, end-index)
+
+            flex emit-destruct, cursor
+
+            walk case, is-maximum(emit-destruct, destruct-close)
+              push-emitted-token(buffer, tokens.get(emit-destruct))
+
+              save emit-destruct, add(emit-destruct, 1)
+
+            save cursor, add(destruct-close, 1)
+
+            case
+              and
+                is-below(cursor, end-index)
+                is-same(tokens.get(cursor).text, ':')
+
+              firm after-destruct-type
+                skip-type-expression
+                  bind tokens
+                  bind matches
+                  bind start-index, add(cursor, 1)
+                  bind stop-mode, 'annotation'
+
+              case
+                or
+                  is-below(after-destruct-type, 0)
+                  is-above(after-destruct-type, end-index)
+
+                back false
+
+              save cursor, after-destruct-type
+
+            turn next
+
+      turn next
+
+    # Arrow function `(params): ReturnType => ...`
+    case is-same(token-text, '(')
+      firm arrow-index
+        find-arrow-token-after-paren
+          bind tokens
+          bind matches
+          bind open-index, cursor
+
+      case
+        and
+          is-minimum(arrow-index, 0)
+          is-below(arrow-index, end-index)
+
+        firm arrow-paren-close, matches.get(cursor)
+
+        firm arrow-params-ok
+          emit-stripped-parameter-list
+            bind tokens
+            bind matches
+            bind open-index, cursor
+            bind close-index, arrow-paren-close
+            bind is-constructor, false
+            bind buffer
+
+        case not(arrow-params-ok)
+          back false
+
+        push-emitted-token(buffer, tokens.get(arrow-index))
+
+        save cursor, add(arrow-index, 1)
+        save at-statement-start, false
+
+        turn next
+
+    # Generic call / constructor type args `new Map<K, V>()` /
+    # `fn<T>(x)`
+    case
+      and
+        is-same(token-text, '<')
+        not(token.space-before)
+        previous-value-end
+
+      firm after-call-gen
+        skip-angle-brackets
+          bind tokens
+          bind matches
+          bind start-index, cursor
+          bind require-type-tokens, true
+
+      case
+        and
+          is-minimum(after-call-gen, 0)
+          is-below(after-call-gen, end-index)
+          is-same(tokens.get(after-call-gen).text, '(')
+
+        save cursor, after-call-gen
+        save at-statement-start, false
+
+        turn next
+
+    # Type assertion `expr as Type` (including `as const`)
+    case
+      and
+        is-same(token-text, 'as')
+        not(previous-is-dot)
+        previous-value-end
+        not(token.newline-before)
+        is-below(add(cursor, 1), end-index)
+
+      firm after-as-token, tokens.get(add(cursor, 1))
+
+      firm looks-like-assertion
+        not
+          or
+            is-same(after-as-token.text, ':')
+            is-same(after-as-token.text, '=')
+            is-same(after-as-token.text, ',')
+            is-same(after-as-token.text, ';')
+            is-same(after-as-token.text, ')')
+            is-same(after-as-token.text, ']')
+            is-same(after-as-token.text, '\}')
+
+      case looks-like-assertion
+        case is-same(after-as-token.text, 'const')
+          save cursor, add(cursor, 2)
+          save at-statement-start, false
+
+          turn next
+
+        firm after-assertion
+          skip-type-expression
+            bind tokens
+            bind matches
+            bind start-index, add(cursor, 1)
+            bind stop-mode, 'assertion'
+
+        case
+          or
+            is-below(after-assertion, 0)
+            is-above(after-assertion, end-index)
+
+          back false
+
+        save cursor, after-assertion
+        save at-statement-start, false
+
+        turn next
+
+    # Postfix non-null assertion `expr!` immediately adjacent to
+    # value token
+    case
+      and
+        is-same(token-text, '!')
+        not(token.space-before)
+        not(token.newline-before)
+        previous-value-end
+
+      save cursor, add(cursor, 1)
+      save at-statement-start, false
+
+      turn next
+
+    # Track statement-start state across braces
+    case
+      or
+        is-same(token-text, '\{')
+        is-same(token-text, '\}')
+
+      push-emitted-token(buffer, token)
+
+      save at-statement-start, true
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    push-emitted-token(buffer, token)
+
+    save at-statement-start, false
+    save cursor, add(cursor, 1)
+
+  back true
+
+# Fail-closed post-strip sanity verifier on the emitted `.mjs`
+# text: confirms lexing, balanced delimiters, and absence of
+# residual TypeScript-only syntax outside literals/comments.
+task validate-stripped-mjs, mark private
+  take mjs-source, like text
+  like boolean
+
+  firm lexed, lex-typescript-tokens(mjs-source)
+
+  case not(lexed.ok)
+    back false
+
+  firm matched, compute-bracket-matches(lexed.tokens)
+
+  case not(matched.ok)
+    back false
+
+  firm tokens, lexed.tokens
+  firm total, tokens.length
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm token, tokens.get(index)
+    firm token-text, token.text
+    flex previous-is-dot, false
+
+    case is-above(index, 0)
+      save previous-is-dot, is-same(tokens.get(subtract(index, 1)).text, '.')
+
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'interface')
+
+      case
+        and
+          is-below(add(index, 1), total)
+          is-same(tokens.get(add(index, 1)).kind, 'ident')
+
+        back false
+
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'import')
+
+      case
+        and
+          is-below(add(index, 1), total)
+          is-same(tokens.get(add(index, 1)).text, 'type')
+
+        back false
+
+    case
+      and
+        not(previous-is-dot)
+        is-same(token-text, 'export')
+
+      case
+        and
+          is-below(add(index, 1), total)
+          is-same(tokens.get(add(index, 1)).text, 'type')
+
+        back false
+
+    case
+      and
+        not(previous-is-dot)
+        is-forbidden-ts-keyword(token-text)
+
+      firm followed-by-colon
+        and
+          is-below(add(index, 1), total)
+          is-same(tokens.get(add(index, 1)).text, ':')
+
+      case not(followed-by-colon)
+        back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Strip Fate-emitted TypeScript into directly runnable Node ESM
+# (`.mjs`) in a single O(N) pass with zero `esbuild` subprocess.
+# Returns `make none` (fail-closed) whenever external
+# non-`node:` imports or unsupported/ambiguous TypeScript syntax
+# appear.
+task strip-emitted-typescript-to-mjs
+  take typescript-source, like text
+  like maybe text
+
+  firm lexed, lex-typescript-tokens(typescript-source)
+
+  case not(lexed.ok)
+    back make none
+
+  firm matched, compute-bracket-matches(lexed.tokens)
+
+  case not(matched.ok)
+    back make none
+
+  flex empty-pieces, like list text
+    make list
+
+  flex empty-token, like maybe ts-token
+    make none
+
+  firm buffer
+    make emit-buffer
+      bind pieces, empty-pieces
+      bind last-emitted, ''
+      bind last-token, empty-token
+      bind pending-newline, false
+
+  firm ok
+    emit-stripped-range
+      bind tokens, lexed.tokens
+      bind matches, matched.matches
+      bind start-index, 0
+      bind end-index, lexed.tokens.length
+      bind class-body-mode, false
+      bind buffer
+
+  case not(ok)
+    back make none
+
+  firm stripped, '{buffer.pieces.join('')}\n'
+
+  case not(validate-stripped-mjs(stripped))
+    back make none
+
+  back make some, stripped
+
+# Return true ONLY when `typescript-source` is a self-contained
+# single-file Node program with zero external non-`node:`
+# imports that strips cleanly to directly runnable `.mjs`
+# without `esbuild`.
+task can-emit-direct-node-mjs
+  take typescript-source, like text
+  like boolean
+
+  sift strip-emitted-typescript-to-mjs(typescript-source)
+    case some
+      take ignored-mjs
+      back true
+    case none
+      back false
+
+# Strip `typescript-source` and atomically write `.mjs` directly
+# to `destination-path` when eligible. Returns `true` on
+# fast-path write hit and `false` on miss so callers fall back
+# to `esbuild`.
+task write-direct-node-mjs
+  take typescript-source, like text
+  take destination-path, like text
+  like boolean
+
+  sift strip-emitted-typescript-to-mjs(typescript-source)
+    case none
+      back false
+
+    case some
+      take mjs-source
+
+      case node-direct-file-exists(destination-path)
+        flex unchanged, false
+
+        fork
+          mark unsafe
+          save unchanged
+            is-same(node-direct-read-file(destination-path), mjs-source)
+
+        halt take
+          take ignored-problem
+
+          save unchanged, false
+
+        case unchanged
+          back true
+
+      node-direct-make-folder(node-direct-path-directory(destination-path))
+
+      firm process-id, node-direct-current-process().id
+      firm temporary-path, '{destination-path}.tmp.{process-id}'
+
+      case not(node-direct-write-path(temporary-path, mjs-source))
+        fork
+          mark unsafe
+          node-direct-remove-all(temporary-path)
+
+        halt take
+          take ignored-problem
+
+          node-direct-noop()
+
+        back false
+
+      case not(node-direct-rename-path(temporary-path, destination-path))
+        fork
+          mark unsafe
+          node-direct-remove-all(temporary-path)
+
+        halt take
+          take ignored-problem
+
+          node-direct-noop()
+
+        back false
+
+      back true
