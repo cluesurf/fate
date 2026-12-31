@@ -1,0 +1,1457 @@
+# Intra-task async/await/tick discipline (`check-effects`) and top-level
+# outside-task async call checks (`check-calls-outside-tasks`).
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find dock-argument
+  find dock-call
+  find dock-route
+  find dock-send
+  find expression
+  find expression-type
+  find field-value
+  find statement
+  find statement-span
+  find type
+  find view-node
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find add-text-list
+
+load ./state
+  find effects-declared-effects
+  find effects-effect-error
+  find effects-is-function-type
+  find effects-param-names
+  find effects-written-name
+
+form effect-state
+  mark shared
+  link file, like text
+  link in-async, like boolean
+  link async-functions
+    like hash
+      like text
+      like boolean
+  link all-functions
+    like hash
+      like text
+      like boolean
+  link async-params, like list, like text
+  link function-params, like list, like text
+  link shadowed, like list, like text
+  link diagnostics, like list, like diagnostic
+
+task is-async-name
+  take state, like effect-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or and(state.async-functions.has(name), not(has-text(state.shadowed, name)))
+      has-text(state.async-params, name)
+
+task is-known-sync-name
+  take state, like effect-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  # a parameter or local of a task's name is the value it holds, never that task: an
+  # async callback parameter `work`
+  # beside a synchronous task `work` (a file's own, or one a loaded module brought
+  # in) was refused as not async
+  # (term-self-host-001-1983)
+  case
+    and and(state.all-functions.has(name), not(state.async-functions.has(name)))
+      not(has-text(state.shadowed, name))
+
+    back true
+  back
+    and has-text(state.function-params, name)
+      not(has-text(state.async-params, name))
+
+# a call to an async task, not waited for, from a place that is not async
+task async-from-sync
+  take file, like text
+  take at, like span
+  take called, like text
+
+  like diagnostic
+
+  mark private
+
+  flex name, effects-written-name(called)
+
+  back
+    effects-effect-error file
+      at
+      '"{name}" is async, and this call is in a task that is not: mark the task `mark async`, or write `tick {name}` to start it without waiting'
+
+# `tick` on a task that is not async
+task tick-on-sync
+  take file, like text
+  take at, like span
+  take called, like text
+
+  like diagnostic
+
+  mark private
+
+  flex name, effects-written-name(called)
+
+  back
+    effects-effect-error file
+      at
+      '`tick` starts an async task and goes on, and "{name}" is not async: call it without `tick`'
+
+task effect-expression
+  take state, like effect-state
+  take node, like expression
+  take awaited, like boolean
+  mark private
+
+  sift node
+    case await
+      flex await-at, span
+
+      case not(state.in-async)
+        state.diagnostics.push
+          effects-effect-error
+            bind file, state.file
+            bind at, await-at
+            bind message, 'await is only allowed inside an async task (mark this task `mark async`)'
+
+      flex inner, expr
+
+      sift inner
+        case call
+          sift callee
+            case variable
+              case is-known-sync-name(state, name)
+                state.diagnostics.push
+                  effects-effect-error
+                    bind file, state.file
+                    bind at, await-at
+                    bind message, '"{name}" is not async, so it cannot be awaited'
+            # miss-safe: only direct variable callees check known-sync task names; expression still descends below
+            miss
+              flex nothing, 0
+        # miss-safe: non-call awaited expressions still descend into effect-expression below
+        miss
+          flex nothing, 0
+
+      effect-expression
+        bind state, state
+        bind node, inner
+        bind awaited, true
+    case call
+      # `tick f(x)` (and the older `wait false`) is fire-and-forget: an async call
+      # deliberately left un-awaited, so
+      # it is exempt. Otherwise a leftover un-awaited async call in a sync context
+      # is an error only when not ticked
+      flex ticked, background
+      flex call-at, span
+
+      sift callee
+        case variable
+          # a local holding an async task is async by its type
+          # (check/async-resolve.tree calls-async, term-compiler-0062)
+          flex typed-async, false
+
+          sift expression-type(callee)
+            case some
+              take callee-type
+              sift callee-type
+                case function
+                  walk effects
+                    take effect
+                    case is-equal(effect, 'async')
+                      save typed-async, true
+                # miss-safe: only function types carry an async effect annotation
+                miss
+                  flex nothing, 0
+            case none
+              flex nothing, 0
+
+          case
+            and and(not(awaited), not(state.in-async))
+              and(not(ticked), or(is-async-name(state, name), typed-async))
+
+            state.diagnostics.push
+              async-from-sync
+                bind file, state.file
+                bind at, call-at
+                bind called, name
+          # `tick` on a task that is not async starts nothing: the call runs to its
+          # end before the next line
+          case and(ticked, is-known-sync-name(state, name))
+            state.diagnostics.push
+              tick-on-sync
+                bind file, state.file
+                bind at, call-at
+                bind called, name
+        # miss-safe: every non-variable callee falls through to function-type async/sync checking via expression-type(callee)
+        miss
+          flex callee-typed-async, false
+          flex callee-known-sync-fn, false
+          flex callee-label, 'expression'
+
+          sift callee
+            case member
+              take name, name member-callee-name
+              save callee-label, member-callee-name
+            # miss-safe: diagnostic label extractor; non-member callees use default label 'expression'
+            miss
+              flex nothing, 0
+
+          sift expression-type(callee)
+            case some
+              take callee-type
+              sift callee-type
+                case function
+                  flex has-async-effect, false
+                  walk effects
+                    take effect
+                    case is-equal(effect, 'async')
+                      save has-async-effect, true
+                  fork
+                    case has-async-effect
+                      save callee-typed-async, true
+                    miss
+                      save callee-known-sync-fn, true
+                # miss-safe: only function types declare async/sync call discipline
+                miss
+                  flex nothing, 0
+            case none
+              flex nothing, 0
+
+          case
+            and and(not(awaited), not(state.in-async))
+              and(not(ticked), callee-typed-async)
+
+            state.diagnostics.push
+              async-from-sync
+                bind file, state.file
+                bind at, call-at
+                bind called, callee-label
+
+          case and(ticked, callee-known-sync-fn)
+            state.diagnostics.push
+              tick-on-sync
+                bind file, state.file
+                bind at, call-at
+                bind called, callee-label
+
+      effect-expression
+        bind state, state
+        bind node, callee
+        bind awaited, false
+
+      walk args
+        take arg
+        effect-expression
+          bind state, state
+          bind node, arg
+          bind awaited, false
+
+      sift lace-into
+        case some
+          take sink-expression
+          effect-expression
+            bind state, state
+            bind node, sink-expression
+            bind awaited, false
+        case none
+          flex nothing, 0
+    case binary
+      effect-expression
+        bind state, state
+        bind node, left
+        bind awaited, false
+      effect-expression
+        bind state, state
+        bind node, right
+        bind awaited, false
+    case unary
+      effect-expression
+        bind state, state
+        bind node, operand
+        bind awaited, false
+    case member
+      effect-expression
+        bind state, state
+        bind node, target
+        bind awaited, false
+
+      sift index
+        case some
+          take key
+          effect-expression
+            bind state, state
+            bind node, key
+            bind awaited, false
+        case none
+          flex nothing, 0
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            effect-expression
+              bind state, state
+              bind node, inner
+              bind awaited, false
+          case chunk
+            flex nothing, 0
+    case array
+      walk items
+        take item
+        effect-expression
+          bind state, state
+          bind node, item
+          bind awaited, false
+    case map
+      walk entries
+        take entry
+        effect-expression
+          bind state, state
+          bind node, entry.key
+          bind awaited, false
+        effect-expression
+          bind state, state
+          bind node, entry.value
+          bind awaited, false
+    case record
+      walk fields
+        take field
+        effect-expression
+          bind state, state
+          bind node, field.value
+          bind awaited, false
+
+      walk positional
+        take item
+        effect-expression
+          bind state, state
+          bind node, item
+          bind awaited, false
+
+      sift base
+        case some
+          take base-expression
+          effect-expression
+            bind state, state
+            bind node, base-expression
+            bind awaited, false
+        case none
+          flex nothing, 0
+    case closure
+      flex outer-in-async, state.in-async
+      flex outer-async-params, state.async-params
+      flex outer-function-params, state.function-params
+      flex outer-shadowed, state.shadowed
+      flex inner-names, make list
+
+      walk params
+        take param
+        inner-names.push(param.name)
+
+      flex inner-bound, lets-in(body, inner-names)
+      flex next-async-params, make list
+      flex next-function-params, make list
+
+      walk outer-function-params
+        take inherited
+        case not(has-text(inner-bound, inherited))
+          next-function-params.push(inherited)
+
+      walk outer-async-params
+        take inherited
+        case not(has-text(inner-bound, inherited))
+          next-async-params.push(inherited)
+
+      walk params
+        take param
+        case effects-is-function-type(param.type)
+          save next-function-params, add-text-list(next-function-params, param.name)
+
+          case has-text(effects-declared-effects(param.type), 'async')
+            save next-async-params, add-text-list(next-async-params, param.name)
+
+      flex next-shadowed, make list
+
+      walk outer-shadowed
+        take existing
+        next-shadowed.push(existing)
+
+      walk inner-bound
+        take local-name
+        save next-shadowed, add-text-list(next-shadowed, local-name)
+
+      save state.in-async, async
+      save state.async-params, next-async-params
+      save state.function-params, next-function-params
+      save state.shadowed, next-shadowed
+      effect-body(state, body)
+      save state.in-async, outer-in-async
+      save state.async-params, outer-async-params
+      save state.function-params, outer-function-params
+      save state.shadowed, outer-shadowed
+    case conditional
+      walk branches
+        take branch
+        effect-expression
+          bind state, state
+          bind node, branch.cond
+          bind awaited, false
+        effect-expression
+          bind state, state
+          bind node, branch.value
+          bind awaited, false
+
+      sift otherwise
+        case some
+          take other
+          effect-expression
+            bind state, state
+            bind node, other
+            bind awaited, false
+        case none
+          flex nothing, 0
+    case integer
+      flex nothing, 0
+    case float
+      flex nothing, 0
+    case boolean
+      flex nothing, 0
+    case string
+      flex nothing, 0
+    case unit
+      flex nothing, 0
+    case null
+      flex nothing, 0
+    case variable
+      flex nothing, 0
+    case hole
+      flex nothing, 0
+
+# a body's statements, as the original's checker visited them: a guard's bodies are
+# not entered
+task effect-body
+  take state, like effect-state
+  take body, like list, like statement
+  mark private
+
+  walk body
+    take node
+    sift node
+      case let
+        effect-expression
+          bind state, state
+          bind node, init
+          bind awaited, false
+      case assign
+        effect-expression
+          bind state, state
+          bind node, target
+          bind awaited, false
+        effect-expression
+          bind state, state
+          bind node, value
+          bind awaited, false
+      case expression
+        effect-expression
+          bind state, state
+          bind node, expr
+          bind awaited, false
+      case return
+        sift value
+          case some
+            take given
+            effect-expression
+              bind state, state
+              bind node, given
+              bind awaited, false
+          case none
+            flex nothing, 0
+      case throw
+        effect-expression
+          bind state, state
+          bind node, value
+          bind awaited, false
+      case hold
+        effect-expression
+          bind state, state
+          bind node, expr
+          bind awaited, false
+      case while
+        effect-expression
+          bind state, state
+          bind node, cond
+          bind awaited, false
+        effect-body(state, body)
+      case for-each
+        effect-expression
+          bind state, state
+          bind node, iterable
+          bind awaited, false
+        effect-body(state, body)
+      case if
+        walk branches
+          take branch
+          effect-expression
+            bind state, state
+            bind node, branch.cond
+            bind awaited, false
+          effect-body(state, branch.body)
+
+        sift otherwise
+          case some
+            take other
+            effect-body(state, other)
+          case none
+            flex nothing, 0
+      case match
+        effect-expression
+          bind state, state
+          bind node, subject
+          bind awaited, false
+
+        walk cases
+          take arm
+
+          sift arm.guard
+            case some
+              take guard-expression
+              effect-expression
+                bind state, state
+                bind node, guard-expression
+                bind awaited, false
+            case none
+              flex nothing, 0
+
+          effect-body(state, arm.body)
+
+        sift otherwise
+          case some
+            take other
+            effect-body(state, other)
+          case none
+            flex nothing, 0
+      case guard
+        effect-body(state, body)
+
+        walk catches
+          take clause
+          flex outer-shadowed, state.shadowed
+          flex next-shadowed, make list
+
+          walk outer-shadowed
+            take existing
+            next-shadowed.push(existing)
+
+          case is-present(clause.name)
+            save next-shadowed, add-text-list(next-shadowed, clause.name)
+
+          save state.shadowed, next-shadowed
+          effect-body(state, clause.body)
+          save state.shadowed, outer-shadowed
+
+        sift finally
+          case some
+            take finally-body
+            effect-body(state, finally-body)
+          case none
+            flex nothing, 0
+      case function
+        walk params
+          take param
+
+          sift param.fallback
+            case some
+              take fallback-expression
+              effect-expression
+                bind state, state
+                bind node, fallback-expression
+                bind awaited, false
+            case none
+              flex nothing, 0
+
+        flex outer-in-async, state.in-async
+        flex outer-async-params, state.async-params
+        flex outer-function-params, state.function-params
+        flex outer-shadowed, state.shadowed
+        flex inner-names, make list
+
+        walk params
+          take param
+          inner-names.push(param.name)
+
+        flex inner-bound, lets-in(body, inner-names)
+        flex next-async-params, make list
+        flex next-function-params, make list
+
+        walk outer-function-params
+          take inherited
+          case not(has-text(inner-bound, inherited))
+            next-function-params.push(inherited)
+
+        walk outer-async-params
+          take inherited
+          case not(has-text(inner-bound, inherited))
+            next-async-params.push(inherited)
+
+        walk params
+          take param
+          case effects-is-function-type(param.type)
+            save next-function-params, add-text-list(next-function-params, param.name)
+
+            case has-text(effects-declared-effects(param.type), 'async')
+              save next-async-params, add-text-list(next-async-params, param.name)
+
+        flex next-shadowed, make list
+
+        walk outer-shadowed
+          take existing
+          next-shadowed.push(existing)
+
+        walk inner-bound
+          take local-name
+          save next-shadowed, add-text-list(next-shadowed, local-name)
+
+        save state.in-async, async
+        save state.async-params, next-async-params
+        save state.function-params, next-function-params
+        save state.shadowed, next-shadowed
+        effect-body(state, body)
+        save state.in-async, outer-in-async
+        save state.async-params, outer-async-params
+        save state.function-params, outer-function-params
+        save state.shadowed, outer-shadowed
+      case break
+        flex nothing, 0
+      case continue
+        flex nothing, 0
+      case exit
+        flex nothing, 0
+      case debug
+        flex nothing, 0
+      case probe
+        flex nothing, 0
+      case record-type
+        flex nothing, 0
+      case mask
+        flex nothing, 0
+      case instance
+        flex nothing, 0
+      case native
+        flex nothing, 0
+      case
+        bind
+        flex nothing, 0
+      case view
+        flex nothing, 0
+      case dock
+        flex nothing, 0
+      case roll
+        flex nothing, 0
+      case tell
+        flex nothing, 0
+
+# every let a body binds, through every nested block but a closure's: no expression
+# holds a statement but a closure.
+# A SET: its order is never read
+task lets-in
+  take body, like list, like statement
+  take into, like list, like text
+
+  like list, like text
+
+  mark private
+
+  flex out, into
+
+  walk body
+    take node
+    sift node
+      case let
+        save out, add-text-list(out, name)
+      case if
+        walk branches
+          take branch
+          save out, lets-in(branch.body, out)
+        sift otherwise
+          case some
+            take other
+            save out, lets-in(other, out)
+          case none
+            flex nothing, 0
+      case while
+        save out, lets-in(body, out)
+      case for-each
+        save out, lets-in(body, out)
+      case match
+        walk cases
+          take arm
+          save out, lets-in(arm.body, out)
+        sift otherwise
+          case some
+            take other
+            save out, lets-in(other, out)
+          case none
+            flex nothing, 0
+      case guard
+        save out, lets-in(body, out)
+        walk catches
+          take clause
+          save out, lets-in(clause.body, out)
+        sift finally
+          case some
+            take finally-body
+            save out, lets-in(finally-body, out)
+          case none
+            flex nothing, 0
+      # never a stub's carried shape or body: another unit's code, in its names
+      # (decision 103)
+      case function
+        save out, add-text-list(out, name)
+      case assign
+        flex nothing, 0
+      case expression
+        flex nothing, 0
+      case break
+        flex nothing, 0
+      case continue
+        flex nothing, 0
+      case return
+        flex nothing, 0
+      case exit
+        flex nothing, 0
+      case debug
+        flex nothing, 0
+      case probe
+        flex nothing, 0
+      case throw
+        flex nothing, 0
+      case hold
+        flex nothing, 0
+      case record-type
+        flex nothing, 0
+      case mask
+        flex nothing, 0
+      case instance
+        flex nothing, 0
+      case native
+        flex nothing, 0
+      case
+        bind
+        flex nothing, 0
+      case view
+        flex nothing, 0
+      case dock
+        flex nothing, 0
+      case roll
+        flex nothing, 0
+      case tell
+        flex nothing, 0
+  back out
+
+task check-effects
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex state
+    make effect-state
+      bind file, file
+      bind in-async, false
+      bind async-functions, make hash
+      bind all-functions, make hash
+      bind async-params, make list
+      bind function-params, make list
+      bind shadowed, make list
+      bind diagnostics, make list
+
+  walk program
+    take one
+    sift one
+      case function
+        save state.all-functions.{name}, true
+
+        case async
+          save state.async-functions.{name}, true
+      case
+        bind
+        case async
+          save state.async-functions.{name}, true
+      # miss-safe: top-level declaration index collecting only function and bind async signatures
+      miss
+        flex nothing, 0
+
+  walk program
+    take one
+    sift one
+      case function
+        save state.in-async, async
+        # callback parameters annotated async: calling one is an async call too
+        flex async-params, make list
+        flex function-params, make list
+
+        walk params
+          take param
+          case effects-is-function-type(param.type)
+            function-params.push(param.name)
+            flex effects-of, effects-declared-effects(param.type)
+
+            case has-text(effects-of, 'async')
+              async-params.push(param.name)
+
+        save state.async-params, async-params
+        save state.function-params, function-params
+        # a parameter or local of a task's name shadows it, the way async resolution
+        # reads it: a call to a callback
+        # named `test` is a call to the callback, never to the stdlib's async `test`
+        save state.shadowed, lets-in(body, effects-param-names(one))
+        walk params
+          take param
+
+          sift param.fallback
+            case some
+              take fallback-expression
+              effect-expression
+                bind state, state
+                bind node, fallback-expression
+                bind awaited, false
+            case none
+              flex nothing, 0
+        effect-body(state, body)
+      # miss-safe: check-effects audits function bodies (outside-task statements are checked by check-calls-outside-tasks)
+      miss
+        flex nothing, 0
+
+  back state.diagnostics
+
+# AWAIT BY DEFAULT. OUTSIDE every task, in a top-level `host` or statement, in a
+# component's body, or in a closure
+# written in either that is not itself `mark async`, nothing can wait, so an
+# un-awaited, un-ticked call to an async
+# task is an error naming `tick`. Runs after async resolution, so a task's own body
+# is already awaited and is not
+# walked here. A closure inside a task is the task's business; a closure outside one
+# is walked, and is exempt only
+# when it is itself async. The caller asks only while the switch is on
+# (compile/compile.ts `awaitsOutsideTasks`).
+form outside-state
+  mark shared
+  link owner, like text
+  link async-functions
+    like hash
+      like text
+      like boolean
+  # inside an async closure, where an awaited call is in place and an un-awaited one
+  # is still the pending value
+  # nobody asked for
+  link waiting, like boolean
+  # the names a closure's parameters and locals bind, which shadow a task
+  link bound, like list, like text
+  link diagnostics, like list, like diagnostic
+
+task check-calls-outside-tasks
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex state
+    make outside-state
+      bind owner, file
+      bind async-functions, make hash
+      bind waiting, false
+      bind bound, make list
+      bind diagnostics, make list
+
+  walk program
+    take one
+    sift one
+      case function
+        case async
+          save state.async-functions.{name}, true
+      # a bind marked `mark async` is waited like an async task, so outside every
+      # task it must be ticked too
+      # (decision 053 of term/self-host/change/001-finish-self-host)
+      case
+        bind
+        case async
+          save state.async-functions.{name}, true
+      # miss-safe: top-level declaration index collecting only async function and bind signatures
+      miss
+        flex nothing, 0
+
+  walk program
+    take one
+    sift one
+      case function
+        turn next
+      # miss-safe: every non-function top-level statement proceeds to exhaustive outside-statement checking below
+      miss
+        flex nothing, 0
+
+    # the module the statement came from: a merged program records it on each
+    # top-level statement's span, and an
+    # expression inside carries a position only, so a finding is placed in its own
+    # file rather than the entry's
+    save state.owner, file
+    flex at, statement-span(one)
+
+    sift at.file
+      case some
+        take written
+        save state.owner, written
+      case none
+        flex nothing, 0
+
+    save state.waiting, false
+    flex fresh, make list
+    save state.bound, fresh
+    outside-statement(state, one)
+
+  back state.diagnostics
+
+task outside-call
+  take state, like outside-state
+  take name, like text
+  take at, like span
+
+  mark private
+
+  flex shown, effects-written-name(name)
+
+  flex message
+    '"{shown}" is async, and this call is outside any task, where nothing can wait for it: move it into a task, or write `tick {shown}` to start it without waiting'
+  case state.waiting
+    save message
+      '"{shown}" is async, and a call to it here is not waited for: write `wait {shown}(...)` to wait, or `tick {shown}` to start it and go on'
+  flex placed
+    make span
+      bind start, at.start
+      bind end, at.end
+      bind file, make some, state.owner
+  flex input
+    make diagnostic-input
+      bind file, state.owner
+      bind span, placed
+      bind message, make some, message
+  flex kind, make async-outside-task
+  state.diagnostics.push(diagnose(kind, input))
+
+task outside-list
+  take state, like outside-state
+  take values, like list, like expression
+
+  mark private
+
+  walk values
+    take one
+    outside-expression(state, one)
+
+task outside-maybe
+  take state, like outside-state
+  take given, like maybe, like expression
+
+  mark private
+
+  sift given
+    case some
+      take inner
+      outside-expression(state, inner)
+    case none
+      flex nothing, 0
+
+task outside-block
+  take state, like outside-state
+  take body, like list, like statement
+
+  mark private
+
+  walk body
+    take one
+    outside-statement(state, one)
+
+# a type's expressions: a named type's value arguments. Its `result` is not entered
+task outside-type
+  take state, like outside-state
+  take given, like type
+
+  mark private
+
+  sift given
+    case array
+      outside-type(state, element)
+    case map
+      outside-type(state, key)
+      outside-type(state, value)
+    case named
+      walk args
+        take arg
+        outside-type(state, arg)
+      walk value-args
+        take one
+        outside-expression(state, one)
+    case function
+      walk params
+        take param
+        outside-type(state, param)
+    case variable
+      flex nothing, 0
+    case number
+      flex nothing, 0
+    case float
+      flex nothing, 0
+    case boolean
+      flex nothing, 0
+    case string
+      flex nothing, 0
+    case unit
+      flex nothing, 0
+    case unknown
+      flex nothing, 0
+    case error
+      flex nothing, 0
+    case dynamic
+      flex nothing, 0
+    case bytes
+      flex nothing, 0
+
+task outside-maybe-type
+  take state, like outside-state
+  take given, like maybe, like type
+
+  mark private
+
+  sift given
+    case some
+      take inner
+      outside-type(state, inner)
+    case none
+      flex nothing, 0
+
+task outside-expression
+  take state, like outside-state
+  take node, like expression
+  mark private
+
+  sift node
+    case await
+      # awaited already, by `wait true` or a `wait` prefix. Its arguments are still
+      # walked, then its callee
+      flex inner, expr
+
+      sift inner
+        case call
+          outside-list(state, args)
+          outside-expression(state, callee)
+          outside-maybe(state, lace-into)
+        # miss-safe: every non-call awaited expression delegates to exhaustive outside-expression
+        miss
+          outside-expression(state, inner)
+    case closure
+      flex outer-bound, state.bound
+      flex outer-waiting, state.waiting
+      flex inner-bound, make list
+
+      walk outer-bound
+        take name
+        save inner-bound, add-text-list(inner-bound, name)
+
+      walk params
+        take param
+        save inner-bound, add-text-list(inner-bound, param.name)
+
+      save state.bound, inner-bound
+      save state.waiting, async
+      outside-block(state, body)
+      save state.bound, outer-bound
+      save state.waiting, outer-waiting
+    case call
+      flex call-at, span
+
+      sift callee
+        case variable
+          case
+            and and(not(background), state.async-functions.has(name))
+              not(has-text(state.bound, name))
+
+            outside-call
+              bind state, state
+              bind name, name
+              bind at, call-at
+        # miss-safe: only direct variable callees name top-level async tasks; callee expression still descends below
+        miss
+          flex nothing, 0
+
+      outside-expression(state, callee)
+      outside-list(state, args)
+      outside-maybe-type(state, into)
+      outside-maybe(state, lace-into)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            outside-expression(state, inner)
+          case chunk
+            flex nothing, 0
+    case binary
+      outside-expression(state, left)
+      outside-expression(state, right)
+    case unary
+      outside-expression(state, operand)
+    case array
+      outside-list(state, items)
+    case map
+      walk entries
+        take entry
+        outside-expression(state, entry.key)
+        outside-expression(state, entry.value)
+    case record
+      walk fields
+        take field
+        outside-expression(state, field.value)
+
+      walk positional
+        take one
+        outside-expression(state, one)
+
+      outside-maybe(state, base)
+    case member
+      outside-expression(state, target)
+      outside-maybe(state, index)
+    case conditional
+      walk branches
+        take branch
+        outside-expression(state, branch.cond)
+        outside-expression(state, branch.value)
+
+      outside-maybe(state, otherwise)
+    case integer
+      flex nothing, 0
+    case float
+      flex nothing, 0
+    case boolean
+      flex nothing, 0
+    case string
+      flex nothing, 0
+    case unit
+      flex nothing, 0
+    case null
+      flex nothing, 0
+    case variable
+      flex nothing, 0
+    case hole
+      flex nothing, 0
+
+task outside-field-values
+  take state, like outside-state
+  take values, like list, like field-value
+
+  mark private
+
+  walk values
+    take one
+    outside-expression(state, one.value)
+
+task outside-statement
+  take state, like outside-state
+  take node, like statement
+  mark private
+
+  sift node
+    case let
+      save state.bound, add-text-list(state.bound, name)
+      outside-expression(state, init)
+    case assign
+      outside-expression(state, target)
+      outside-expression(state, value)
+    case expression
+      outside-expression(state, expr)
+    case if
+      walk branches
+        take branch
+        outside-expression(state, branch.cond)
+        outside-block(state, branch.body)
+
+      sift otherwise
+        case some
+          take other
+          outside-block(state, other)
+        case none
+          flex nothing, 0
+    case while
+      outside-expression(state, cond)
+      outside-block(state, body)
+
+      walk
+        read must
+        take one
+        outside-expression(state, one)
+
+      outside-maybe(state, down)
+    case match
+      outside-expression(state, subject)
+
+      walk cases
+        take arm
+        outside-maybe(state, arm.guard)
+        outside-block(state, arm.body)
+
+      sift otherwise
+        case some
+          take other
+          outside-block(state, other)
+        case none
+          flex nothing, 0
+    case for-each
+      outside-expression(state, iterable)
+      outside-block(state, body)
+
+      walk
+        read must
+        take one
+        outside-expression(state, one)
+    case return
+      outside-maybe(state, value)
+    case guard
+      outside-block(state, body)
+
+      walk catches
+        take clause
+        outside-block(state, clause.body)
+
+      sift finally
+        case some
+          take finally-body
+          outside-block(state, finally-body)
+        case none
+          flex nothing, 0
+    case throw
+      outside-expression(state, value)
+    case hold
+      outside-expression(state, expr)
+    case function
+      walk params
+        take param
+        outside-maybe(state, param.fallback)
+
+      outside-block(state, body)
+
+      # never a stub's carried shape or body: another unit's code, checked there
+      # (decision 103)
+      walk universals
+        take universal
+        outside-expression(state, universal.expr)
+
+      walk
+        read have
+        take one
+        outside-expression(state, one)
+
+      walk
+        read must
+        take one
+        outside-expression(state, one)
+
+      outside-maybe(state, down)
+    case record-type
+      walk fields
+        take field
+        outside-maybe(state, field.fallback)
+
+      walk variants
+        take variant
+        walk variant.index-values
+          take one
+          outside-expression(state, one)
+
+      sift alias
+        case some
+          take alias-type
+          outside-type(state, alias-type)
+        case none
+          flex nothing, 0
+
+      sift extend
+        case some
+          take extended
+          outside-type(state, extended.base)
+
+          walk extended.links
+            take one
+            outside-maybe(state, one.fallback)
+
+          outside-field-values(state, extended.pins)
+        case none
+          flex nothing, 0
+
+      walk pins
+        take pin
+        outside-expression(state, pin.value)
+
+      walk lazy-pins
+        take lazy-pin
+        outside-expression(state, lazy-pin.value)
+
+      walk invariants
+        take invariant-expression
+        outside-expression(state, invariant-expression)
+    case view
+      outside-views(state, body)
+    case dock
+      outside-route(state, route)
+    case break
+      flex nothing, 0
+    case continue
+      flex nothing, 0
+    case exit
+      flex nothing, 0
+    case debug
+      flex nothing, 0
+    case probe
+      flex nothing, 0
+    case mask
+      flex nothing, 0
+    case instance
+      flex nothing, 0
+    case native
+      flex nothing, 0
+    case
+      bind
+      flex nothing, 0
+    case roll
+      flex nothing, 0
+    case tell
+      flex nothing, 0
+
+task outside-views
+  take state, like outside-state
+  take nodes, like list, like view-node
+
+  mark private
+
+  walk nodes
+    take one
+    outside-view(state, one)
+
+task outside-view
+  take state, like outside-state
+  take one, like view-node
+  mark private
+
+  sift one
+    case element
+      walk attributes
+        take attribute
+        outside-expression(state, attribute.value)
+
+      outside-field-values(state, props)
+      outside-views(state, children)
+    case read
+      outside-expression(state, value)
+    case fork
+      walk branches
+        take branch
+        outside-expression(state, branch.cond)
+        outside-views(state, branch.body)
+
+      walk otherwise
+        take inner
+        outside-view(state, inner)
+    case walk
+      outside-expression(state, iterable)
+      outside-views(state, body)
+    case save
+      outside-expression(state, value)
+    case call
+      # a view's setup statement, holding its call under `value`, walked through to
+      # that call
+      outside-expression(state, value)
+    case text
+      flex nothing, 0
+    case slot
+      flex nothing, 0
+
+task outside-arguments
+  take state, like outside-state
+  take arguments, like list, like dock-argument
+
+  mark private
+
+  walk arguments
+    take one
+    outside-expression(state, one.value)
+
+task outside-calls
+  take state, like outside-state
+  take calls, like list, like dock-call
+
+  mark private
+
+  walk calls
+    take one-call
+    outside-arguments(state, one-call.args)
+
+task outside-sends
+  take state, like outside-state
+  take sends, like list, like dock-send
+
+  mark private
+
+  walk sends
+    take one
+    outside-maybe(state, one.value)
+
+task outside-route
+  take state, like outside-state
+  take route, like dock-route
+
+  mark private
+
+  walk route.methods
+    take method
+    outside-calls(state, method.calls)
+    outside-sends(state, method.sends)
+  outside-calls(state, route.calls)
+
+  sift route.component
+    case some
+      take component
+      outside-arguments(state, component.props)
+    case none
+      flex nothing, 0
+  outside-sends(state, route.directives)
+  outside-sends(state, route.sends)
+
+  walk route.hooks
+    take one-hook
+    outside-calls(state, one-hook.calls)
+  walk route.children
+    take child
+    outside-route(state, child)

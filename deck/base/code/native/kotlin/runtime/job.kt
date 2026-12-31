@@ -43,8 +43,7 @@ class SeedJob {
     }
 }
 
-// the gate every wait of a job's work resumes through: once the job is cancelled a resume is dropped, so the work stops
-// at its next wait and nothing after that wait runs
+// gate every wait resumes through: once cancelled, unwind via CancellationException so try/finally (hook end) runs
 class SeedJobGate(val job: SeedJob) :
     kotlin.coroutines.AbstractCoroutineContextElement(kotlin.coroutines.ContinuationInterceptor),
     kotlin.coroutines.ContinuationInterceptor {
@@ -52,20 +51,34 @@ class SeedJobGate(val job: SeedJob) :
         object : kotlin.coroutines.Continuation<T> {
             override val context: kotlin.coroutines.CoroutineContext = continuation.context
             override fun resumeWith(result: Result<T>) {
-                if (job.state != "cancelled") continuation.resumeWith(result)
+                if (job.state == "cancelled") {
+                    val err = result.exceptionOrNull()
+                    continuation.resumeWith(
+                        if (err is kotlin.coroutines.cancellation.CancellationException) result
+                        else Result.failure(kotlin.coroutines.cancellation.CancellationException("cancelled"))
+                    )
+                } else {
+                    continuation.resumeWith(result)
+                }
             }
         }
 }
 
 object job {
+    private fun cancelledFailure(): Result<Unit> =
+        Result.failure(kotlin.coroutines.cancellation.CancellationException("cancelled"))
+
+    private suspend fun checkCancelled() {
+        val current = (kotlin.coroutines.coroutineContext[kotlin.coroutines.ContinuationInterceptor] as? SeedJobGate)?.job
+        if (current != null && current.state == "cancelled") {
+            throw kotlin.coroutines.cancellation.CancellationException("cancelled")
+        }
+    }
+
     private fun snapshotUnique(jobs: MutableList<SeedJob>): List<SeedJob> {
         val unique = ArrayList<SeedJob>(jobs.size)
         val seen = LinkedHashSet<SeedJob>(jobs.size)
-        for (item in jobs) {
-            if (seen.add(item)) {
-                unique.add(item)
-            }
-        }
+        for (item in jobs) { if (seen.add(item)) unique.add(item) }
         return unique
     }
 
@@ -75,17 +88,23 @@ object job {
         work.startCoroutine(object : kotlin.coroutines.Continuation<Any?> {
             override val context: kotlin.coroutines.CoroutineContext = SeedJobGate(started)
             override fun resumeWith(result: Result<Any?>) {
-                result.fold({ started.settle("done", it, null) }, { started.settle("failed", null, it) })
+                result.fold(
+                    { started.settle("done", it, null) },
+                    { err ->
+                        if (err is kotlin.coroutines.cancellation.CancellationException) started.settle("cancelled", null, null)
+                        else started.settle("failed", null, err)
+                    },
+                )
             }
         })
         return started
     }
 
     suspend fun settle(job: SeedJob) {
-        if (job.state != "running") return
+        if (job.state != "running") { checkCancelled(); return }
         kotlin.coroutines.suspendCoroutine<Unit> { waiting ->
             val parentJob = (waiting.context[kotlin.coroutines.ContinuationInterceptor] as? SeedJobGate)?.job
-            if (parentJob != null && parentJob.state == "cancelled") return@suspendCoroutine
+            if (parentJob != null && parentJob.state == "cancelled") { waiting.resumeWith(cancelledFailure()); return@suspendCoroutine }
             var woken = false
             var childToken: Long? = null
             var parentToken: Long? = null
@@ -96,18 +115,13 @@ object job {
             if (parentJob != null) {
                 parentToken = parentJob.onSettled {
                     if (!woken && parentJob.state == "cancelled") {
-                        woken = true
-                        detach()
+                        woken = true; detach(); waiting.resumeWith(cancelledFailure())
                     }
                 }
             }
             if (!woken) {
                 childToken = job.onSettled {
-                    if (!woken) {
-                        woken = true
-                        detach()
-                        waiting.resume(Unit)
-                    }
+                    if (!woken) { woken = true; detach(); waiting.resume(Unit) }
                 }
             }
         }
@@ -118,7 +132,7 @@ object job {
         if (job.state == "running") {
             kotlin.coroutines.suspendCoroutine<Unit> { waiting ->
                 val parentJob = (waiting.context[kotlin.coroutines.ContinuationInterceptor] as? SeedJobGate)?.job
-                if (parentJob != null && parentJob.state == "cancelled") return@suspendCoroutine
+                if (parentJob != null && parentJob.state == "cancelled") { waiting.resumeWith(cancelledFailure()); return@suspendCoroutine }
                 var woken = false
                 var childToken: Long? = null
                 var parentToken: Long? = null
@@ -126,28 +140,21 @@ object job {
                     childToken?.let { job.removeWatcher(it); childToken = null }
                     parentToken?.let { parentJob?.removeWatcher(it); parentToken = null }
                 }
-                val wake = {
-                    if (!woken) {
-                        woken = true
-                        detach()
-                        waiting.resume(Unit)
-                    }
-                }
+                val wake = { if (!woken) { woken = true; detach(); waiting.resume(Unit) } }
                 if (parentJob != null) {
                     parentToken = parentJob.onSettled {
                         if (!woken && parentJob.state == "cancelled") {
-                            woken = true
-                            detach()
+                            woken = true; detach(); waiting.resumeWith(cancelledFailure())
                         }
                     }
                 }
                 if (!woken) {
                     childToken = job.onSettled(wake)
-                    if (!woken) {
-                        fateLoop.after(milliseconds, wake)
-                    }
+                    if (!woken) fateLoop.after(milliseconds, wake)
                 }
             }
+        } else {
+            checkCancelled()
         }
         return job.state != "running"
     }
@@ -155,28 +162,25 @@ object job {
     // every job stopped, or the first one failed or was cancelled
     suspend fun settleGroup(jobs: MutableList<SeedJob>) {
         val unique = snapshotUnique(jobs)
-        if (unique.isEmpty() || unique.any { it.state == "failed" || it.state == "cancelled" }) return
+        if (unique.isEmpty() || unique.any { it.state == "failed" || it.state == "cancelled" }) { checkCancelled(); return }
         val running = unique.filter { it.state == "running" }
-        if (running.isEmpty()) return
+        if (running.isEmpty()) { checkCancelled(); return }
         kotlin.coroutines.suspendCoroutine<Unit> { waiting ->
             val parentJob = (waiting.context[kotlin.coroutines.ContinuationInterceptor] as? SeedJobGate)?.job
-            if (parentJob != null && parentJob.state == "cancelled") return@suspendCoroutine
+            if (parentJob != null && parentJob.state == "cancelled") { waiting.resumeWith(cancelledFailure()); return@suspendCoroutine }
             var left = running.size
             var woken = false
             val registrations = ArrayList<Pair<SeedJob, Long>>(running.size)
             var parentToken: Long? = null
             val detachAll = {
-                for (entry in registrations) {
-                    entry.first.removeWatcher(entry.second)
-                }
+                for (entry in registrations) entry.first.removeWatcher(entry.second)
                 registrations.clear()
                 parentToken?.let { parentJob?.removeWatcher(it); parentToken = null }
             }
             if (parentJob != null) {
                 parentToken = parentJob.onSettled {
                     if (!woken && parentJob.state == "cancelled") {
-                        woken = true
-                        detachAll()
+                        woken = true; detachAll(); waiting.resumeWith(cancelledFailure())
                     }
                 }
             }
@@ -185,19 +189,11 @@ object job {
                 val token = item.onSettled {
                     if (!woken) {
                         left--
-                        if (item.state != "done" || left <= 0) {
-                            woken = true
-                            detachAll()
-                            waiting.resume(Unit)
-                        }
+                        if (item.state != "done" || left <= 0) { woken = true; detachAll(); waiting.resume(Unit) }
                     }
                 }
                 if (token != null) {
-                    if (woken) {
-                        item.removeWatcher(token)
-                    } else {
-                        registrations.add(Pair(item, token))
-                    }
+                    if (woken) item.removeWatcher(token) else registrations.add(Pair(item, token))
                 }
             }
         }
@@ -206,43 +202,32 @@ object job {
     // any one job stopped, for any reason
     suspend fun settleAny(jobs: MutableList<SeedJob>) {
         val unique = snapshotUnique(jobs)
-        if (unique.isEmpty() || unique.any { it.state != "running" }) return
+        if (unique.isEmpty() || unique.any { it.state != "running" }) { checkCancelled(); return }
         kotlin.coroutines.suspendCoroutine<Unit> { waiting ->
             val parentJob = (waiting.context[kotlin.coroutines.ContinuationInterceptor] as? SeedJobGate)?.job
-            if (parentJob != null && parentJob.state == "cancelled") return@suspendCoroutine
+            if (parentJob != null && parentJob.state == "cancelled") { waiting.resumeWith(cancelledFailure()); return@suspendCoroutine }
             var woken = false
             val registrations = ArrayList<Pair<SeedJob, Long>>(unique.size)
             var parentToken: Long? = null
             val detachAll = {
-                for (entry in registrations) {
-                    entry.first.removeWatcher(entry.second)
-                }
+                for (entry in registrations) entry.first.removeWatcher(entry.second)
                 registrations.clear()
                 parentToken?.let { parentJob?.removeWatcher(it); parentToken = null }
             }
             if (parentJob != null) {
                 parentToken = parentJob.onSettled {
                     if (!woken && parentJob.state == "cancelled") {
-                        woken = true
-                        detachAll()
+                        woken = true; detachAll(); waiting.resumeWith(cancelledFailure())
                     }
                 }
             }
             for (item in unique) {
                 if (woken) break
                 val token = item.onSettled {
-                    if (!woken) {
-                        woken = true
-                        detachAll()
-                        waiting.resume(Unit)
-                    }
+                    if (!woken) { woken = true; detachAll(); waiting.resume(Unit) }
                 }
                 if (token != null) {
-                    if (woken) {
-                        item.removeWatcher(token)
-                    } else {
-                        registrations.add(Pair(item, token))
-                    }
+                    if (woken) item.removeWatcher(token) else registrations.add(Pair(item, token))
                 }
             }
         }

@@ -206,11 +206,12 @@ enum job {
         let counted = fateLoop.start()
         let body: () async -> Void = {
             await fateLoop.$counted.withValue(counted) {
-                do { started.settle("done", try await work(), nil) } catch { started.settle("failed", (), error) }
+                do { started.settle("done", try await work(), nil) }
+                catch is CancellationError { started.settle("cancelled", (), nil) }
+                catch { started.settle("failed", (), error) }
             }
             fateLoop.end(counted)
         }
-        // on the program's one thread (runtime/loop.swift): it runs at once to its first wait, and is resumed there
         if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
             started.attachTask(Task.immediate(executorPreference: fateLoop.thread) { await body() })
         } else if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
@@ -221,15 +222,13 @@ enum job {
         return started
     }
 
-    // a cancelled job's task stops at its wait: it is never resumed, so nothing after the wait runs
-    private static func stopIfCancelled() async {
-        if Task.isCancelled {
-            fateLoop.end(fateLoop.counted)
-            await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }
-        }
+    // unwind cancelled waits via CancellationError so Swift defer / hook end runs
+    private static func stopIfCancelled() async throws {
+        if Task.isCancelled { throw CancellationError() }
     }
 
-    static func settle(_ job: SeedJob) async {
+    static func settle(_ job: SeedJob) async throws {
+        try await stopIfCancelled()
         if job.state == "running" {
             let cancelBox = SeedJobCancelBox()
             await withTaskCancellationHandler {
@@ -241,17 +240,15 @@ enum job {
                     }
                     _ = fateLoop.leave()
                 }
-            } onCancel: {
-                cancelBox.cancel()
-            }
+            } onCancel: { cancelBox.cancel() }
         }
-        await stopIfCancelled()
+        try await stopIfCancelled()
     }
 
     // true when the job stopped running before `milliseconds` passed
-    static func settleWithin(_ job: SeedJob, _ milliseconds: Int) async -> Bool {
+    static func settleWithin(_ job: SeedJob, _ milliseconds: Int) async throws -> Bool {
         if job.state != "running" {
-            await stopIfCancelled()
+            try await stopIfCancelled()
             return true
         }
         let held = fateLoop.hold()
@@ -269,24 +266,22 @@ enum job {
                 }
                 once.addCleanup { timerTask.cancel() }
             }
-        } onCancel: {
-            cancelBox.cancel()
-        }
+        } onCancel: { cancelBox.cancel() }
         fateLoop.release(held)
-        await stopIfCancelled()
+        try await stopIfCancelled()
         return job.state != "running"
     }
 
     // every job stopped, or the first one failed or was cancelled
-    static func settleGroup(_ jobs: SeedList<SeedJob>) async {
+    static func settleGroup(_ jobs: SeedList<SeedJob>) async throws {
         let unique = snapshotUnique(jobs)
         if unique.isEmpty || unique.contains(where: { $0.state == "failed" || $0.state == "cancelled" }) {
-            await stopIfCancelled()
+            try await stopIfCancelled()
             return
         }
         let running = unique.filter { $0.state == "running" }
         if running.isEmpty {
-            await stopIfCancelled()
+            try await stopIfCancelled()
             return
         }
         let cancelBox = SeedJobCancelBox()
@@ -302,17 +297,15 @@ enum job {
                 }
                 _ = fateLoop.leave()
             }
-        } onCancel: {
-            cancelBox.cancel()
-        }
-        await stopIfCancelled()
+        } onCancel: { cancelBox.cancel() }
+        try await stopIfCancelled()
     }
 
     // any one job stopped, for any reason
-    static func settleAny(_ jobs: SeedList<SeedJob>) async {
+    static func settleAny(_ jobs: SeedList<SeedJob>) async throws {
         let unique = snapshotUnique(jobs)
         if unique.isEmpty || unique.contains(where: { $0.state != "running" }) {
-            await stopIfCancelled()
+            try await stopIfCancelled()
             return
         }
         let cancelBox = SeedJobCancelBox()
@@ -327,10 +320,8 @@ enum job {
                 }
                 _ = fateLoop.leave()
             }
-        } onCancel: {
-            cancelBox.cancel()
-        }
-        await stopIfCancelled()
+        } onCancel: { cancelBox.cancel() }
+        try await stopIfCancelled()
     }
 
     static func state(_ job: SeedJob) -> String { job.state }

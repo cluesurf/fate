@@ -38,15 +38,13 @@ enum clock {
   }
 
   // a wait that blocks nothing: the task is suspended and its thread runs other work meanwhile. A cancelled job's task
-  // (runtime/job.swift) stops here: it is never resumed, so nothing after its wait runs. The timer is pending on the
-  // program's loop while it lasts (runtime/loop.swift), and a task stopped for good leaves it
-  static func pause(_ ms: Int) async {
+  // (runtime/job.swift) throws CancellationError here so `defer` (`hook end`) and `sole-drop` cleanup execute before exit.
+  static func pause(_ ms: Int) async throws {
     let held = fateLoop.hold()
     try? await Task.sleep(nanoseconds: UInt64(max(ms, 0)) * 1_000_000)
     fateLoop.release(held)
     if Task.isCancelled {
-      fateLoop.end(fateLoop.counted)
-      await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }
+      throw CancellationError()
     }
   }
 }

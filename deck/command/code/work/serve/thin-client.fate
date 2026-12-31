@@ -1,0 +1,1397 @@
+# Ultra-minimal freestanding pure-Fate Unix domain socket (UDS)
+# thin client for the resident workspace compiler daemon.
+#
+# Imports ONLY lightweight `@fate/base/*` leaves (zero
+# `@fate/compiler` or full CLI command imports) so it compiles
+# into a tiny fast binary with ~1-2 ms client overhead for
+# `< 20 ms` cold-build parity against a warm resident daemon.
+#
+# Strictly fail-open: when `FATE_NO_DAEMON=1` or
+# `TERM_NO_DAEMON=1` is set, the command is not daemon-routable
+# (`serve`, `install`, `test`, etc.), the UDS socket file is
+# absent or unreachable, or the daemon requests fallback, the
+# client seamlessly delegates to the sibling `fate-core` binary
+# (or `FATE_CORE_BIN`) with exact arguments and exit code.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name thin-client-bytes-from-text
+  find length, name thin-client-bytes-length
+  find to-text, name thin-client-bytes-to-text
+
+load @fate/base/console
+  find error, name thin-client-write-stderr-line
+  find write, name thin-client-write-stdout
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name thin-client-sha256-text
+
+load @fate/base/environment
+  find has-variable, name thin-client-has-variable
+  find variable, name thin-client-variable
+
+load @fate/base/file/blocking
+  find exists, name thin-client-file-exists
+
+load @fate/base/float
+  find to-decimal, name thin-client-to-decimal
+  find to-number, name thin-client-to-number
+
+load @fate/base/json
+  find array-item, name thin-client-json-array-item
+  find array-size, name thin-client-json-array-size
+  find as-boolean, name thin-client-json-as-boolean
+  find as-number, name thin-client-json-as-number
+  find as-text, name thin-client-json-as-text
+  find format, name thin-client-json-stringify
+  find from-boolean, name thin-client-json-from-boolean
+  find from-number, name thin-client-json-from-number
+  find from-text, name thin-client-json-from-text
+  find get-field, name thin-client-json-field
+  find is-array, name thin-client-json-is-array
+  find is-boolean, name thin-client-json-is-boolean
+  find is-object, name thin-client-json-is-object
+  find is-text, name thin-client-json-is-text
+  find json-kind, name thin-client-json-kind
+  find make-object, name thin-client-json-make-object
+  find parse, name thin-client-json-parse
+  find set-field, name thin-client-json-set-field
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name thin-client-path-directory
+  find join, name thin-client-path-join
+  find resolve-path, name thin-client-resolve-path
+
+load @fate/base/process/current
+  find exit, name thin-client-exit
+  find program-file, name thin-client-program-file
+  find read, name thin-client-read-process
+
+load @fate/base/process/run
+  find run-attached, name thin-client-run-attached
+
+load @fate/base/system/ipc
+  find ipc-close-connection
+  find ipc-connect
+  find ipc-receive-frame
+  find ipc-send-frame
+  find make-unix-socket-address
+
+load @fate/base/text
+  find starts-with, name thin-client-starts-with
+  find substring, name thin-client-substring
+  find to-lower-case, name thin-client-to-lower-case
+  find trim, name thin-client-trim
+
+# Maximum POSIX `sun_path` safe byte budget for Unix domain
+# sockets (matches `daemon/transport.fate`).
+firm thin-client-socket-path-byte-limit, 100
+
+# Default client IPC timeout in milliseconds.
+firm thin-client-default-timeout-milliseconds, 2000
+
+# Parsed CLI invocation evaluated for resident daemon routing.
+form thin-cli-invocation
+  link routable, like boolean
+  link command, like text
+  link daemon-action, like text
+  link project-base, like text
+  link target-file, like text
+  link emit-target, like text
+  link output-path, like text
+  link separate, like boolean
+  link platform, like text
+  link units, like boolean
+  link source-map, like boolean
+  link skip-format, like boolean
+  link monolith, like boolean
+  link auto-units, like boolean
+  link machine-target, like text
+  link entry-name, like text
+  link profile, like text
+  link show-all, like boolean
+  link fail-fast, like boolean
+  link json-output, like boolean
+  link maximum-errors, like number
+  link group-by, like text
+  link fallback-reason, like text
+
+# Decoded NDJSON response from the resident compiler daemon.
+form thin-cli-response
+  link valid, like boolean
+  link ok, like boolean
+  link handled, like boolean
+  link request-id, like text
+  link action, like text
+  link exit-code, like number
+  link standard-output, like text
+  link standard-error, like text
+  link error-message, like text
+  link requires-fallback, like boolean
+  link raw-json, like text
+
+# ---- Socket path resolution & daemon opt-out ----
+
+# Compute the exact POSIX-safe Unix domain socket path matching
+# `default-daemon-socket-path` in `daemon/transport.fate`:
+# `<project-base>/.base/@fate/code/daemon.sock` when within the
+# 100-byte `sun_path` budget, otherwise
+# `/tmp/fate-d-<sha256[:16]>.sock`.
+task resolve-thin-client-socket
+  take project-base, like text
+  like text
+
+  firm preferred
+    thin-client-path-join(project-base, '.base/@fate/code/daemon.sock')
+
+  firm preferred-bytes, thin-client-bytes-from-text(preferred)
+  firm byte-size, thin-client-bytes-length(preferred-bytes)
+
+  case is-maximum(byte-size, thin-client-socket-path-byte-limit)
+    back preferred
+
+  firm digest-hex, thin-client-sha256-text(project-base)
+
+  firm digest-prefix
+    thin-client-substring
+      bind value, digest-hex
+      bind start-index, 0
+      bind end-index, 16
+
+  back '/tmp/fate-d-{digest-prefix}.sock'
+
+# Return true when an environment variable value opts out of the
+# resident daemon (`1` or `true`, case-insensitive).
+task is-daemon-opt-out-value
+  take raw-value, like text
+  like boolean
+
+  firm normalized
+    thin-client-to-lower-case(thin-client-trim(raw-value))
+
+  back or(is-same(normalized, '1'), is-same(normalized, 'true'))
+
+# Return true when `FATE_NO_DAEMON=1` or `TERM_NO_DAEMON=1`
+# disables the resident daemon transport.
+task thin-client-daemon-disabled
+  like boolean
+
+  case thin-client-has-variable('FATE_NO_DAEMON')
+    case is-daemon-opt-out-value(thin-client-variable('FATE_NO_DAEMON'))
+      back true
+
+  case thin-client-has-variable('TERM_NO_DAEMON')
+    case is-daemon-opt-out-value(thin-client-variable('TERM_NO_DAEMON'))
+      back true
+
+  back false
+
+# Walk upward from `start-directory` to find the nearest
+# workspace base holding `deck.fate`, `deck.term`, `deck.tree`,
+# or `.base/@fate/code/daemon.sock`.
+task discover-thin-client-project-base
+  take start-directory, like text
+  like text
+
+  flex current, start-directory
+  flex depth, 0
+
+  walk case, is-below(depth, 128)
+    hold is-minimum(depth, 0)
+    fall subtract(128, depth)
+
+    firm has-marker
+      or
+        thin-client-file-exists(thin-client-path-join(current, 'deck.fate'))
+        thin-client-file-exists(thin-client-path-join(current, 'deck.term'))
+        thin-client-file-exists(thin-client-path-join(current, 'deck.tree'))
+        thin-client-file-exists(thin-client-path-join(current, '.base/@fate/code/daemon.sock'))
+
+    case has-marker
+      back current
+
+    firm parent, thin-client-path-directory(current)
+    firm reached-top, or(is-same(parent, current), is-absent(parent))
+
+    case reached-top
+      back start-directory
+
+    save current, parent
+    save depth, add(depth, 1)
+
+  back start-directory
+
+# ---- Command routing filter & argument parsing ----
+
+# Return true only for commands handled natively by the resident
+# UDS compiler daemon (`check`, `build`, `emit`). All lifecycle,
+# package, server, and test commands (`serve`, `install`, `test`,
+# `run`, `prove`, `publish`, etc.) return false so the thin
+# client delegates directly to `fate-core`.
+task is-daemon-routable-command
+  take command-name, like text
+  like boolean
+
+  firm normalized
+    thin-client-to-lower-case(thin-client-trim(command-name))
+
+  sift normalized
+    case 'check'
+      back true
+    case 'build'
+      back true
+    case 'emit'
+      back true
+    miss
+      back false
+
+task is-machine-emit-target, mark private
+  take target-name, like text
+  like boolean
+
+  firm normalized
+    thin-client-to-lower-case(thin-client-trim(target-name))
+
+  back
+    or
+      is-same(normalized, 'machine')
+      is-same(normalized, 'asm')
+      is-same(normalized, 'assembly')
+
+task is-supported-source-emit-target, mark private
+  take target-name, like text
+  like boolean
+
+  firm normalized
+    thin-client-to-lower-case(thin-client-trim(target-name))
+
+  back
+    or
+      is-same(normalized, 'node')
+      is-same(normalized, 'rust')
+      is-same(normalized, 'swift')
+      is-same(normalized, 'kotlin')
+
+task make-unroutable-invocation, mark private
+  take command-name, like text
+  take project-base, like text
+  take reason, like text
+  like thin-cli-invocation
+
+  back
+    make thin-cli-invocation
+      bind routable, false
+      bind command, command-name
+      bind daemon-action, ''
+      bind project-base, project-base
+      bind target-file, ''
+      bind emit-target, ''
+      bind output-path, ''
+      bind separate, true
+      bind platform, 'node'
+      bind units, false
+      bind source-map, false
+      bind skip-format, false
+      bind monolith, false
+      bind auto-units, false
+      bind machine-target, ''
+      bind entry-name, ''
+      bind profile, ''
+      bind show-all, false
+      bind fail-fast, false
+      bind json-output, false
+      bind maximum-errors, 50
+      bind group-by, 'location'
+      bind fallback-reason, reason
+
+# Parse raw CLI `arguments` (`check <file>`,
+# `build --emit <target> ...`, `emit ...`) into a typed
+# `thin-cli-invocation`. Any non-routable command or unsupported
+# flag produces `routable = false` with an explicit fallback
+# reason so the thin client fails open to `fate-core`.
+task parse-thin-cli-arguments
+  take arguments, like list, like text
+  take working-directory, like text
+  like thin-cli-invocation
+
+  firm project-base, discover-thin-client-project-base(working-directory)
+
+  case is-same(arguments.length, 0)
+    back
+      make-unroutable-invocation
+        bind command-name, ''
+        bind project-base, project-base
+        bind reason, 'no command provided'
+
+  flex cursor, 0
+  flex json-output, false
+  flex scanning-globals, true
+
+  walk case, and(scanning-globals, is-below(cursor, arguments.length))
+    hold is-minimum(cursor, 0)
+    fall subtract(arguments.length, cursor)
+
+    firm token, arguments.get(cursor)
+
+    firm is-help-or-version
+      or
+        is-same(token, '--help')
+        is-same(token, '-h')
+        is-same(token, '--version')
+        is-same(token, '-v')
+        is-same(token, '-V')
+
+    case is-help-or-version
+      back
+        make-unroutable-invocation
+          bind command-name, token
+          bind project-base, project-base
+          bind reason, 'help or version flag requires full CLI'
+
+    fork
+      case or(is-same(token, '--quiet'), is-same(token, '-q'))
+        save cursor, add(cursor, 1)
+      case is-same(token, '--json')
+        save json-output, true
+        save cursor, add(cursor, 1)
+      miss
+        save scanning-globals, false
+
+  case is-minimum(cursor, arguments.length)
+    back
+      make-unroutable-invocation
+        bind command-name, ''
+        bind project-base, project-base
+        bind reason, 'no subcommand after global flags'
+
+  firm command-name, arguments.get(cursor)
+
+  case not(is-daemon-routable-command(command-name))
+    back
+      make-unroutable-invocation
+        bind command-name, command-name
+        bind project-base, project-base
+        bind reason, 'command is not daemon-routable: {command-name}'
+
+  flex target-file, ''
+  flex emit-target, ''
+  flex output-path, ''
+  flex separate, true
+  flex platform, 'node'
+  flex units, false
+  flex source-map, false
+  flex skip-format, false
+  flex monolith, false
+  flex auto-units, false
+  flex machine-target, ''
+  flex entry-name, ''
+  flex profile, ''
+  flex show-all, false
+  flex fail-fast, false
+  flex maximum-errors, 50
+  flex group-by, 'location'
+  flex extra-positional-count, 0
+
+  flex index, add(cursor, 1)
+
+  walk case, is-below(index, arguments.length)
+    hold is-minimum(index, 0)
+    fall subtract(arguments.length, index)
+
+    firm item, arguments.get(index)
+    firm next-index, add(index, 1)
+    firm has-next, is-below(next-index, arguments.length)
+
+    firm is-fallback-flag
+      or
+        is-same(item, '--help')
+        is-same(item, '-h')
+        is-same(item, '--version')
+        is-same(item, '-v')
+        is-same(item, '-V')
+        is-same(item, '--watch')
+        is-same(item, '-w')
+        is-same(item, '--strict')
+        is-same(item, '--all')
+
+    case is-fallback-flag
+      back
+        make-unroutable-invocation
+          bind command-name, command-name
+          bind project-base, project-base
+          bind reason, 'flag requires full CLI: {item}'
+
+    fork
+      case or(is-same(item, '--emit'), is-same(item, '--target'), is-same(item, '-t'))
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for {item}'
+
+        save emit-target, thin-client-to-lower-case(arguments.get(next-index))
+        save index, add(index, 2)
+
+      case or(is-same(item, '--output'), is-same(item, '-o'))
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for {item}'
+
+        save output-path, arguments.get(next-index)
+        save index, add(index, 2)
+
+      case is-same(item, '--platform')
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for --platform'
+
+        save platform, thin-client-to-lower-case(arguments.get(next-index))
+        save index, add(index, 2)
+
+      case is-same(item, '--machine-target')
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for --machine-target'
+
+        save machine-target, arguments.get(next-index)
+        save index, add(index, 2)
+
+      case is-same(item, '--entry')
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for --entry'
+
+        save entry-name, arguments.get(next-index)
+        save index, add(index, 2)
+
+      case is-same(item, '--profile')
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for --profile'
+
+        save profile, arguments.get(next-index)
+        save index, add(index, 2)
+
+      case is-same(item, '--group-by')
+        case not(has-next)
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'missing value for --group-by'
+
+        save group-by, arguments.get(next-index)
+        save index, add(index, 2)
+
+      case is-same(item, '--separate')
+        save separate, true
+        save index, next-index
+
+      case is-same(item, '--merged')
+        save separate, false
+        save index, next-index
+
+      case is-same(item, '--units')
+        save units, true
+        save index, next-index
+
+      case is-same(item, '--source-map')
+        save source-map, true
+        save index, next-index
+
+      case is-same(item, '--skip-format')
+        save skip-format, true
+        save index, next-index
+
+      case is-same(item, '--monolith')
+        save monolith, true
+        save index, next-index
+
+      case is-same(item, '--auto-units')
+        save auto-units, true
+        save index, next-index
+
+      case is-same(item, '--show-all')
+        save show-all, true
+        save index, next-index
+
+      case is-same(item, '--fail-fast')
+        save fail-fast, true
+        save index, next-index
+
+      case is-same(item, '--json')
+        save json-output, true
+        save index, next-index
+
+      case or(is-same(item, '--quiet'), is-same(item, '-q'))
+        save index, next-index
+
+      case thin-client-starts-with(item, '-')
+        back
+          make-unroutable-invocation
+            bind command-name, command-name
+            bind project-base, project-base
+            bind reason, 'unrecognized flag requires full CLI: {item}'
+
+      miss
+        fork
+          case is-absent(target-file)
+            save target-file, thin-client-resolve-path(working-directory, item)
+          miss
+            save extra-positional-count, add(extra-positional-count, 1)
+
+        save index, next-index
+
+  case is-above(extra-positional-count, 0)
+    back
+      make-unroutable-invocation
+        bind command-name, command-name
+        bind project-base, project-base
+        bind reason, 'multiple positional files require full CLI'
+
+  flex daemon-action, ''
+
+  sift command-name
+    case 'check'
+      case is-absent(target-file)
+        back
+          make-unroutable-invocation
+            bind command-name, command-name
+            bind project-base, project-base
+            bind reason, 'workspace-wide check without file delegates to full CLI'
+
+      save daemon-action, 'check-file'
+
+    case 'build'
+      fork
+        case is-present(emit-target)
+          case is-absent(target-file)
+            back
+              make-unroutable-invocation
+                bind command-name, command-name
+                bind project-base, project-base
+                bind reason, 'build --emit without file delegates to full CLI'
+
+          fork
+            case is-machine-emit-target(emit-target)
+              save daemon-action, 'emit-machine'
+            case is-supported-source-emit-target(emit-target)
+              save daemon-action, 'emit'
+            miss
+              back
+                make-unroutable-invocation
+                  bind command-name, command-name
+                  bind project-base, project-base
+                  bind reason, 'unsupported daemon emit target: {emit-target}'
+
+        miss
+          case is-present(target-file)
+            back
+              make-unroutable-invocation
+                bind command-name, command-name
+                bind project-base, project-base
+                bind reason, 'single-file build without --emit delegates to full CLI'
+
+          save daemon-action, 'build'
+
+    case 'emit'
+      case is-absent(target-file)
+        back
+          make-unroutable-invocation
+            bind command-name, command-name
+            bind project-base, project-base
+            bind reason, 'emit requires a target file'
+
+      case is-absent(emit-target)
+        save emit-target, 'node'
+
+      fork
+        case is-machine-emit-target(emit-target)
+          save daemon-action, 'emit-machine'
+        case is-supported-source-emit-target(emit-target)
+          save daemon-action, 'emit'
+        miss
+          back
+            make-unroutable-invocation
+              bind command-name, command-name
+              bind project-base, project-base
+              bind reason, 'unsupported daemon emit target: {emit-target}'
+
+    miss
+      back
+        make-unroutable-invocation
+          bind command-name, command-name
+          bind project-base, project-base
+          bind reason, 'command is not daemon-routable: {command-name}'
+
+  back
+    make thin-cli-invocation
+      bind routable, true
+      bind command, command-name
+      bind daemon-action, daemon-action
+      bind project-base, project-base
+      bind target-file, target-file
+      bind emit-target, emit-target
+      bind output-path, output-path
+      bind separate, separate
+      bind platform, platform
+      bind units, units
+      bind source-map, source-map
+      bind skip-format, skip-format
+      bind monolith, monolith
+      bind auto-units, auto-units
+      bind machine-target, machine-target
+      bind entry-name, entry-name
+      bind profile, profile
+      bind show-all, show-all
+      bind fail-fast, fail-fast
+      bind json-output, json-output
+      bind maximum-errors, maximum-errors
+      bind group-by, group-by
+      bind fallback-reason, ''
+
+# ---- JSON helper primitives ----
+
+task thin-put-text, mark private
+  take object, like unknown
+  take key, like text
+  take value, like text
+  like unknown
+
+  back
+    thin-client-json-set-field
+      bind value, object
+      bind key, key
+      bind field, thin-client-json-from-text(value)
+
+task thin-put-boolean, mark private
+  take object, like unknown
+  take key, like text
+  take value, like boolean
+  like unknown
+
+  back
+    thin-client-json-set-field
+      bind value, object
+      bind key, key
+      bind field, thin-client-json-from-boolean(value)
+
+task thin-put-number, mark private
+  take object, like unknown
+  take key, like text
+  take value, like number
+  like unknown
+
+  back
+    thin-client-json-set-field
+      bind value, object
+      bind key, key
+      bind field, thin-client-json-from-number(thin-client-to-decimal(value))
+
+task thin-read-text-or, mark private
+  take object, like unknown
+  take key, like text
+  take fallback, like text
+  like text
+
+  firm raw, thin-client-json-field(object, key)
+
+  case thin-client-json-is-text(raw)
+    back thin-client-json-as-text(raw)
+
+  back fallback
+
+task thin-read-boolean-or, mark private
+  take object, like unknown
+  take key, like text
+  take fallback, like boolean
+  like boolean
+
+  firm raw, thin-client-json-field(object, key)
+
+  case thin-client-json-is-boolean(raw)
+    back thin-client-json-as-boolean(raw)
+
+  back fallback
+
+task thin-read-number-or, mark private
+  take object, like unknown
+  take key, like text
+  take fallback, like number
+  like number
+
+  firm raw, thin-client-json-field(object, key)
+
+  case is-same(thin-client-json-kind(raw), 'number')
+    back thin-client-to-number(thin-client-json-as-number(raw))
+
+  back fallback
+
+# ---- NDJSON wire framing (exact parity with daemon/protocol.fate) ----
+
+# Encode a parsed `thin-cli-invocation` into one newline-terminated
+# NDJSON request line matching `daemon/protocol.fate`.
+task encode-thin-cli-ndjson
+  take invocation, like thin-cli-invocation
+  take request-id, like text
+    fall 'thin-cli-1'
+  like text
+
+  flex payload, thin-client-json-make-object()
+
+  save payload
+    thin-put-text
+      bind object, payload
+      bind key, 'id'
+      bind value, request-id
+
+  save payload
+    thin-put-text
+      bind object, payload
+      bind key, 'action'
+      bind value, invocation.daemon-action
+
+  sift invocation.daemon-action
+    case 'check-file'
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'file'
+          bind value, invocation.target-file
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'include_reverse_dependents'
+          bind value, true
+
+      save payload
+        thin-put-number
+          bind object, payload
+          bind key, 'maximum_errors'
+          bind value, invocation.maximum-errors
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'show_all'
+          bind value, invocation.show-all
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'fail_fast'
+          bind value, invocation.fail-fast
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'group_by'
+          bind value, invocation.group-by
+
+    case 'build'
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'separate'
+          bind value, invocation.separate
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'platform'
+          bind value, invocation.platform
+
+    case 'emit'
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'root'
+          bind value, invocation.project-base
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'file'
+          bind value, invocation.target-file
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'target'
+          bind value, invocation.emit-target
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'units'
+          bind value, invocation.units
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'source_map'
+          bind value, invocation.source-map
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'output_file'
+          bind value, invocation.output-path
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'skip_format'
+          bind value, invocation.skip-format
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'monolith'
+          bind value, invocation.monolith
+
+      save payload
+        thin-put-boolean
+          bind object, payload
+          bind key, 'auto_units'
+          bind value, invocation.auto-units
+
+    case 'emit-machine'
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'root'
+          bind value, invocation.project-base
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'file'
+          bind value, invocation.target-file
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'mode'
+          bind value, invocation.emit-target
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'machine_target'
+          bind value, invocation.machine-target
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'output_path'
+          bind value, invocation.output-path
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'entry_name'
+          bind value, invocation.entry-name
+
+      save payload
+        thin-put-text
+          bind object, payload
+          bind key, 'profile'
+          bind value, invocation.profile
+
+    miss
+      firm ignored-action, invocation.daemon-action
+
+  firm serialized, thin-client-json-stringify(payload)
+
+  back '{serialized}\n'
+
+task format-diagnostic-array, mark private
+  take raw-array, like unknown
+  like text
+
+  case not(thin-client-json-is-array(raw-array))
+    back ''
+
+  firm count, thin-client-json-array-size(raw-array)
+
+  case is-maximum(count, 0)
+    back ''
+
+  flex rendered-items, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    hold is-minimum(index, 0)
+    fall subtract(count, index)
+
+    firm item, thin-client-json-array-item(raw-array, index)
+
+    fork
+      case thin-client-json-is-text(item)
+        rendered-items.push(thin-client-json-as-text(item))
+
+      case thin-client-json-is-object(item)
+        firm file-name
+          thin-read-text-or
+            bind object, item
+            bind key, 'file'
+            bind fallback, ''
+
+        firm line-number
+          thin-read-number-or
+            bind object, item
+            bind key, 'line'
+            bind fallback, 0
+
+        firm column-number
+          thin-read-number-or
+            bind object, item
+            bind key, 'column'
+            bind fallback, 0
+
+        firm severity-text
+          thin-read-text-or
+            bind object, item
+            bind key, 'severity'
+            bind fallback, 'error'
+
+        firm message-text
+          thin-read-text-or
+            bind object, item
+            bind key, 'message'
+            bind fallback, ''
+
+        case is-present(message-text)
+          fork
+            case and(is-present(file-name), is-above(line-number, 0))
+              rendered-items.push('{file-name}:{line-number}:{column-number}: {severity-text}: {message-text}')
+            miss
+              rendered-items.push('{severity-text}: {message-text}')
+
+      miss
+        firm skipped-entry, index
+
+    save index, add(index, 1)
+
+  case is-same(rendered-items.length, 0)
+    back ''
+
+  firm joined, rendered-items.join('\n')
+
+  back '{joined}\n'
+
+task make-invalid-thin-response, mark private
+  take reason, like text
+  take raw-json, like text
+  like thin-cli-response
+
+  back
+    make thin-cli-response
+      bind valid, false
+      bind ok, false
+      bind handled, false
+      bind request-id, ''
+      bind action, ''
+      bind exit-code, 1
+      bind standard-output, ''
+      bind standard-error, reason
+      bind error-message, reason
+      bind requires-fallback, true
+      bind raw-json, raw-json
+
+# Decode one NDJSON response line from the resident compiler
+# daemon. Strictly fail-closed on malformed JSON, non-objects,
+# or missing boolean `ok` field, setting `requires-fallback = true`
+# so the thin client transparently falls back to `fate-core`.
+task decode-thin-cli-ndjson
+  take raw-line, like text
+  like thin-cli-response
+
+  firm trimmed, thin-client-trim(raw-line)
+
+  case is-absent(trimmed)
+    back
+      make-invalid-thin-response
+        bind reason, 'empty NDJSON response line'
+        bind raw-json, ''
+
+  fork
+    mark unsafe
+    firm parsed, thin-client-json-parse(trimmed)
+
+    case not(thin-client-json-is-object(parsed))
+      back
+        make-invalid-thin-response
+          bind reason, 'NDJSON response is not a JSON object'
+          bind raw-json, trimmed
+
+    firm ok-field, thin-client-json-field(parsed, 'ok')
+
+    case not(thin-client-json-is-boolean(ok-field))
+      back
+        make-invalid-thin-response
+          bind reason, 'NDJSON response missing boolean ok field'
+          bind raw-json, trimmed
+
+    firm ok-value, thin-client-json-as-boolean(ok-field)
+
+    firm request-id
+      thin-read-text-or
+        bind object, parsed
+        bind key, 'id'
+        bind fallback, ''
+
+    firm action
+      thin-read-text-or
+        bind object, parsed
+        bind key, 'action'
+        bind fallback, ''
+
+    firm handled
+      thin-read-boolean-or
+        bind object, parsed
+        bind key, 'handled'
+        bind fallback, true
+
+    firm requires-rustc-fallback
+      thin-read-boolean-or
+        bind object, parsed
+        bind key, 'requires_rustc_fallback'
+        bind fallback, false
+
+    firm error-message
+      thin-read-text-or
+        bind object, parsed
+        bind key, 'error'
+        bind fallback, ''
+
+    flex standard-output
+      thin-read-text-or
+        bind object, parsed
+        bind key, 'stdout'
+        bind fallback, ''
+
+    flex standard-error
+      thin-read-text-or
+        bind object, parsed
+        bind key, 'stderr'
+        bind fallback, ''
+
+    case is-absent(standard-output)
+      firm emitted-source
+        thin-read-text-or
+          bind object, parsed
+          bind key, 'source'
+          bind fallback, ''
+
+      firm emitted-assembly
+        thin-read-text-or
+          bind object, parsed
+          bind key, 'assembly'
+          bind fallback, ''
+
+      firm output-file-path
+        thin-read-text-or
+          bind object, parsed
+          bind key, 'output_path'
+          bind fallback, ''
+
+      fork
+        case is-present(emitted-source)
+          save standard-output, emitted-source
+        case is-present(emitted-assembly)
+          save standard-output, emitted-assembly
+        case and(ok-value, is-present(output-file-path))
+          save standard-output, '{output-file-path}\n'
+        miss
+          firm no-synthesized-stdout, 0
+
+    case is-absent(standard-error)
+      firm formatted-diagnostics
+        format-diagnostic-array(thin-client-json-field(parsed, 'diagnostics'))
+
+      firm formatted-errors
+        format-diagnostic-array(thin-client-json-field(parsed, 'errors'))
+
+      firm footer-text
+        thin-read-text-or
+          bind object, parsed
+          bind key, 'footer'
+          bind fallback, ''
+
+      flex error-chunks, like list, like text
+        make list
+
+      case is-present(formatted-diagnostics)
+        error-chunks.push(formatted-diagnostics)
+
+      case is-present(formatted-errors)
+        error-chunks.push(formatted-errors)
+
+      case is-present(footer-text)
+        error-chunks.push('{footer-text}\n')
+
+      case and(is-same(error-chunks.length, 0), is-present(error-message))
+        error-chunks.push('{error-message}\n')
+
+      case is-above(error-chunks.length, 0)
+        save standard-error, error-chunks.join('')
+
+    flex computed-exit-code, 1
+
+    case ok-value
+      save computed-exit-code, 0
+
+    firm explicit-exit-code
+      thin-read-number-or
+        bind object, parsed
+        bind key, 'exit_code'
+        bind fallback, computed-exit-code
+
+    firm needs-fallback
+      or
+        not(handled)
+        requires-rustc-fallback
+
+    back
+      make thin-cli-response
+        bind valid, true
+        bind ok, ok-value
+        bind handled, handled
+        bind request-id, request-id
+        bind action, action
+        bind exit-code, explicit-exit-code
+        bind standard-output, standard-output
+        bind standard-error, standard-error
+        bind error-message, error-message
+        bind requires-fallback, needs-fallback
+        bind raw-json, trimmed
+
+  halt take
+    take problem
+
+    firm detail, problem.note
+
+    back
+      make-invalid-thin-response
+        bind reason, 'malformed JSON response: {detail}'
+        bind raw-json, trimmed
+
+# ---- Sibling fallback binary resolution & live UDS exchange ----
+
+# Resolve the full compiler fallback executable:
+#   1. Explicit `FATE_CORE_BIN` environment override when set
+#   2. Sibling `fate-core` (or `fate-core.exe`) next to the thin
+#      client executable
+#   3. `fate-core` on `PATH`
+task resolve-fallback-compiler-binary
+  take self-executable, like text
+  like text
+
+  case thin-client-has-variable('FATE_CORE_BIN')
+    firm override-path, thin-client-trim(thin-client-variable('FATE_CORE_BIN'))
+
+    case is-present(override-path)
+      back override-path
+
+  case is-present(self-executable)
+    firm sibling-directory, thin-client-path-directory(self-executable)
+    firm unix-sibling, thin-client-path-join(sibling-directory, 'fate-core')
+
+    case thin-client-file-exists(unix-sibling)
+      back unix-sibling
+
+    firm windows-sibling, thin-client-path-join(sibling-directory, 'fate-core.exe')
+
+    case thin-client-file-exists(windows-sibling)
+      back windows-sibling
+
+  back 'fate-core'
+
+# Attempt one fail-open length-prefixed NDJSON round-trip over
+# the Unix domain socket at `socket-path`. Returns `none` on any
+# opt-out, missing socket, connection refusal, or I/O error.
+task try-thin-client-uds-exchange, mark async
+  take socket-path, like text
+  take request-line, like text
+  take timeout-milliseconds, like number
+    fall thin-client-default-timeout-milliseconds
+  like maybe, like text
+
+  case thin-client-daemon-disabled()
+    back make none
+
+  case not(thin-client-file-exists(socket-path))
+    back make none
+
+  firm address, make-unix-socket-address(socket-path)
+
+  firm connected
+    ipc-connect
+      bind address, address
+      bind timeout-milliseconds, timeout-milliseconds
+
+  sift connected
+    case error
+      back make none
+
+    case okay
+      take value, name connection
+
+      firm request-bytes, thin-client-bytes-from-text(request-line)
+
+      firm sent
+        ipc-send-frame
+          bind connection, connection
+          bind payload, request-bytes
+
+      sift sent
+        case error
+          ipc-close-connection(connection)
+          back make none
+
+        case okay
+          firm received
+            ipc-receive-frame
+              bind connection, connection
+              bind timeout-milliseconds, timeout-milliseconds
+
+          ipc-close-connection(connection)
+
+          sift received
+            case error
+              back make none
+
+            case okay
+              take value, name response-bytes
+
+              firm response-text, thin-client-bytes-to-text(response-bytes)
+
+              back make some, response-text
+
+task invoke-fallback-compiler-binary
+  mark async
+  mark private
+  mark unsafe
+  take fallback-binary, like text
+  take arguments, like list, like text
+  take working-directory, like text
+  like number
+
+  fork
+    mark unsafe
+    firm exit-code
+      thin-client-run-attached
+        bind command, fallback-binary
+        bind argument-list, arguments
+        bind directory, working-directory
+
+    back exit-code
+
+  halt take
+    take problem
+
+    thin-client-write-stderr-line('fate thin client failed to invoke {fallback-binary}: {problem.note}')
+    back 127
+
+# Run the thin client against `arguments` in `working-directory`:
+# fast-paths daemon-routable commands over UDS (~1-2 ms overhead)
+# and falls back transparently to `fate-core` with exact
+# arguments and exit code on any bypass or unavailability.
+task run-thin-client, mark async
+  take arguments, like list, like text
+  take working-directory, like text
+  take self-executable, like text
+    fall ''
+  like number
+
+  firm invocation, parse-thin-cli-arguments(arguments, working-directory)
+  firm can-try-daemon
+    and
+      invocation.routable
+      not(thin-client-daemon-disabled())
+
+  case can-try-daemon
+    firm socket-path, resolve-thin-client-socket(invocation.project-base)
+
+    firm request-line
+      encode-thin-cli-ndjson
+        bind invocation, invocation
+        bind request-id, 'thin-cli-1'
+
+    firm reply
+      try-thin-client-uds-exchange
+        bind socket-path, socket-path
+        bind request-line, request-line
+        bind timeout-milliseconds, thin-client-default-timeout-milliseconds
+
+    sift reply
+      case some
+        take raw-response
+
+        firm decoded, decode-thin-cli-ndjson(raw-response)
+        firm accepted, and(decoded.valid, not(decoded.requires-fallback))
+
+        case accepted
+          fork
+            case invocation.json-output
+              thin-client-write-stdout('{decoded.raw-json}\n')
+            miss
+              case is-present(decoded.standard-output)
+                thin-client-write-stdout(decoded.standard-output)
+
+              case is-present(decoded.standard-error)
+                thin-client-write-stderr-line(thin-client-trim(decoded.standard-error))
+
+          back decoded.exit-code
+
+      case none
+        firm fell-through-to-fallback, 0
+
+  firm fallback-binary, resolve-fallback-compiler-binary(self-executable)
+
+  back
+    invoke-fallback-compiler-binary
+      bind fallback-binary, fallback-binary
+      bind arguments, arguments
+      bind working-directory, working-directory
+
+# Freestanding entry point for compiling `thin-client.fate` as a
+# standalone thin CLI binary.
+task thin-client-main, mark async
+  firm current, thin-client-read-process()
+  firm self-path, thin-client-program-file()
+
+  firm exit-code
+    run-thin-client
+      bind arguments, current.arguments
+      bind working-directory, current.directory
+      bind self-executable, self-path
+
+  thin-client-exit(exit-code)

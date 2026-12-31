@@ -9,21 +9,13 @@
 //               itself rather than as a wrapped error
 //   cancelled   cancelled before it settled. Its result, or its raise, is discarded when it arrives
 //
-// WHAT CANCEL DOES HERE. A JavaScript promise cannot be stopped from outside, so a job's work runs inside an
-// AsyncLocalStorage that names its job, and the runtime's waits (the clock's `delay`, and a wait on another job) look at
-// it when they end: a cancelled job's wait never ends, so nothing after it runs, and the work is collected with its
-// promise. Nothing waits on a cancelled job and nothing it raises afterwards surfaces: before this, an unawaited job that
-// raised was an unhandled rejection, which ends the Node process. Reached only through the public task API.
-//
-// A cancel also clears the job's pending sleep (item term-self-host-001-2000). The clock's `delay` sleeps through
-// `__term_job_wait`, which registers its timeout on the job running it, and `cancel` clears every one: a pending
-// setTimeout is a handle that holds the event loop, so a program that cancelled a long timer (a 5-minute login wait)
-// could not end before the timer was due. Rust, Swift and Kotlin drop a cancelled job's wait the same way.
+// WHAT CANCEL DOES HERE. A job's work runs inside an AsyncLocalStorage that names its job, and every runtime wait
+// (clock `delay`, job `settle*`) checks it on entry, on exit, and when `cancel` fires its `stops` callbacks: a
+// cancelled wait rejects with `__FateJobCancelled` so `try/finally` (`hook end` and `sole-drop:`) unwinds cleanly
+// while `job.spawn` settles the job as `cancelled` with zero unhandled rejections and clears any pending timers.
 import { AsyncLocalStorage as JobAsyncLocalStorage } from 'node:async_hooks'
 
-// what this runtime keeps on globalThis: one store of the running job for the whole process, since a bundle that
-// inlines this runtime in several ports holds several copies of this module, and a wait must find a job any copy
-// started; and the two waits native/node/clock.tree reaches without loading this runtime
+// what this runtime keeps on globalThis across bundled copies of this shim
 type JobGlobals = {
   __term_job_current?: JobAsyncLocalStorage<SeedJob>
   __term_job_stop?: () => Promise<void> | undefined
@@ -37,42 +29,40 @@ const __termJobCurrent: JobAsyncLocalStorage<SeedJob> =
   (__termJobGlobals.__term_job_current ??=
     new JobAsyncLocalStorage<SeedJob>())
 
-// a wait that never ends: what a cancelled job's next wait becomes
-const __termJobNever = (): Promise<void> => new Promise<void>(() => {})
+class __FateJobCancelled extends Error {
+  constructor() {
+    super('job cancelled')
+    this.name = '__FateJobCancelled'
+  }
+}
 
-// what every runtime wait does as it ends: stop here when the job running it was cancelled. Kept on globalThis, so the
-// clock's `delay` reaches it without loading this runtime (native/node/clock.tree)
+const __termJobCancel = (): Promise<void> =>
+  Promise.reject(new __FateJobCancelled())
+
+// what every runtime wait does as it ends: unwind when the job running it was cancelled
 const __termJobStop = (): Promise<void> | undefined =>
   __termJobCurrent.getStore()?.state === 'cancelled'
-    ? __termJobNever()
+    ? __termJobCancel()
     : undefined
 
-// the clock's sleep of `ms` milliseconds. Outside a job, a plain timeout. Inside one, the timeout is registered on the
-// job, so a cancel clears it (and the wait then never ends): nothing is left holding the event loop. A job cancelled
-// already never starts one
+// the clock's sleep of `ms` milliseconds, registered on the current job so cancel clears its timer and unwinds
 const __termJobWait = (ms: number): Promise<void> => {
   const self = __termJobCurrent.getStore()
-
   if (self === undefined) {
-    return new Promise<void>(resolve => {
-      setTimeout(resolve, Math.max(0, ms))
-    })
+    return new Promise<void>(resolve => { setTimeout(resolve, Math.max(0, ms)) })
   }
-
   if (self.state === 'cancelled') {
-    return __termJobNever()
+    return __termJobCancel()
   }
-
-  return new Promise<void>(resolve => {
-    const timer = setTimeout(
-      () => {
-        self.stops.delete(stop)
-        resolve()
-      },
-      Math.max(0, ms),
-    )
-    const stop = (): void => clearTimeout(timer)
-
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      self.stops.delete(stop)
+      resolve()
+    }, Math.max(0, ms))
+    const stop = (): void => {
+      clearTimeout(timer)
+      reject(new __FateJobCancelled())
+    }
     self.stops.add(stop)
   })
 }
@@ -169,8 +159,12 @@ const job = {
         },
         error => {
           if (self.state === 'running') {
-            self.state = 'failed'
-            self.error = error
+            if (error instanceof Error && error.name === '__FateJobCancelled') {
+              self.state = 'cancelled'
+            } else {
+              self.state = 'failed'
+              self.error = error
+            }
           }
 
           __termJobRelease(self)
@@ -186,10 +180,10 @@ const job = {
       const caller = __termJobCurrent.getStore()
 
       if (caller !== undefined && caller.state === 'cancelled') {
-        return __termJobNever()
+        return __termJobCancel()
       }
 
-      await new Promise<void>(resolve => {
+      await new Promise<void>((resolve, reject) => {
         let over = false
         let detachParent = (): void => {}
         const wake = (): void => {
@@ -210,6 +204,7 @@ const job = {
 
           over = true
           self.waiting.delete(wake)
+          reject(new __FateJobCancelled())
         })
         self.waiting.add(wake)
       })
@@ -222,37 +217,31 @@ const job = {
   settleWithin: async (self: SeedJob, ms: number): Promise<boolean> => {
     if (self.state !== 'running') {
       await __termJobStop()
-
       return true
     }
 
     const caller = __termJobCurrent.getStore()
 
     if (caller !== undefined && caller.state === 'cancelled') {
-      await __termJobNever()
-
-      return false
+      throw new __FateJobCancelled()
     }
 
-    const settled = await new Promise<boolean>(resolve => {
+    const settled = await new Promise<boolean>((resolve, reject) => {
       let over = false
       let timer: ReturnType<typeof setTimeout> | undefined = undefined
       let detachParent = (): void => {}
       const detach = (): void => {
         self.waiting.delete(wake)
-
         if (timer !== undefined) {
           clearTimeout(timer)
           timer = undefined
         }
-
         detachParent()
       }
       const wake = (): void => {
         if (over) {
           return
         }
-
         over = true
         detach()
         resolve(true)
@@ -262,15 +251,14 @@ const job = {
         if (over) {
           return
         }
-
         over = true
         detach()
+        reject(new __FateJobCancelled())
       })
       timer = setTimeout(() => {
         if (over) {
           return
         }
-
         over = true
         detach()
         resolve(false)
@@ -279,7 +267,6 @@ const job = {
     })
 
     await __termJobStop()
-
     return settled
   },
 
@@ -290,7 +277,6 @@ const job = {
 
     if (unique.length === 0) {
       await __termJobStop()
-
       return
     }
 
@@ -298,13 +284,10 @@ const job = {
 
     for (let i = 0; i < unique.length; i++) {
       const one = unique[i]!
-
       if (one.state === 'failed' || one.state === 'cancelled') {
         await __termJobStop()
-
         return
       }
-
       if (one.state === 'running') {
         pending.push(one)
       }
@@ -312,17 +295,16 @@ const job = {
 
     if (pending.length === 0) {
       await __termJobStop()
-
       return
     }
 
     const caller = __termJobCurrent.getStore()
 
     if (caller !== undefined && caller.state === 'cancelled') {
-      return __termJobNever()
+      return __termJobCancel()
     }
 
-    await new Promise<void>(resolve => {
+    await new Promise<void>((resolve, reject) => {
       let left = pending.length
       let over = false
       let detachParent = (): void => {}
@@ -330,10 +312,8 @@ const job = {
       const detachAll = (): void => {
         for (let i = 0; i < entries.length; i++) {
           const entry = entries[i]!
-
           entry[0].waiting.delete(entry[1])
         }
-
         entries.length = 0
         detachParent()
       }
@@ -341,7 +321,6 @@ const job = {
         if (over) {
           return
         }
-
         over = true
         detachAll()
         void Promise.resolve().then(resolve)
@@ -351,9 +330,9 @@ const job = {
         if (over) {
           return
         }
-
         over = true
         detachAll()
+        reject(new __FateJobCancelled())
       })
 
       for (let i = 0; i < pending.length; i++) {
@@ -362,15 +341,12 @@ const job = {
           if (over) {
             return
           }
-
           one.waiting.delete(onDone)
           left--
-
           if (one.state !== 'done' || left === 0) {
             finish()
           }
         }
-
         entries.push([one, onDone])
         one.waiting.add(onDone)
       }
@@ -389,31 +365,28 @@ const job = {
       unique.some(one => one.state !== 'running')
     ) {
       await __termJobStop()
-
       return
     }
 
     const caller = __termJobCurrent.getStore()
 
     if (caller !== undefined && caller.state === 'cancelled') {
-      return __termJobNever()
+      return __termJobCancel()
     }
 
-    await new Promise<void>(resolve => {
+    await new Promise<void>((resolve, reject) => {
       let over = false
       let detachParent = (): void => {}
       const detachAll = (): void => {
         for (let i = 0; i < unique.length; i++) {
           unique[i]!.waiting.delete(wake)
         }
-
         detachParent()
       }
       const wake = (): void => {
         if (over) {
           return
         }
-
         over = true
         detachAll()
         void Promise.resolve().then(resolve)
@@ -423,9 +396,9 @@ const job = {
         if (over) {
           return
         }
-
         over = true
         detachAll()
+        reject(new __FateJobCancelled())
       })
 
       for (let i = 0; i < unique.length; i++) {
