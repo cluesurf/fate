@@ -65,26 +65,56 @@ fn ensure_deck_links(graphics_deck_root: &Path) {
     }
 }
 
+fn newest_mtime(root: &Path, rels: &[&str]) -> Option<std::time::SystemTime> {
+    rels.iter().filter_map(|r| fs::metadata(root.join(r)).ok()?.modified().ok()).max()
+}
+
 fn emit_shaders_if_dirty(graphics_deck_root: &Path, slang_out_directory: &Path, output_directory: &Path, shader_files: &[&str]) {
     fs::create_dir_all(slang_out_directory).expect("Create generated slang directory");
     let fp_path = output_directory.join("shader_sources.fp");
     let current_fp = fnv1a_files(graphics_deck_root, shader_files);
     let sentinel = slang_out_directory.join("texture_mipgen.wgsl");
-    if sentinel.is_file() && fs::read_to_string(&fp_path).ok().as_deref() == Some(current_fp.as_str()) {
-        return;
+    let scene_sentinel = slang_out_directory.join("scene.slang");
+    if sentinel.is_file() && scene_sentinel.is_file() {
+        if fs::read_to_string(&fp_path).ok().as_deref() == Some(current_fp.as_str()) {
+            return;
+        }
+        if let (Some(src_t), Ok(s_t), Ok(m_t)) = (
+            newest_mtime(graphics_deck_root, shader_files),
+            fs::metadata(&scene_sentinel).and_then(|m| m.modified()),
+            fs::metadata(&sentinel).and_then(|m| m.modified()),
+        ) {
+            if s_t >= src_t && m_t >= src_t {
+                let _ = fs::write(&fp_path, &current_fp);
+                return;
+            }
+        }
     }
 
     let trusted_decks = "untrusted:@fate/base,@fate/base,untrusted:@fate/graphics,@fate/graphics";
     let fate_bin = locate_fate_binary();
-    let output = Command::new(&fate_bin)
-        .args(["run", "--environment", "node", "code/shader/engine/emit.fate"])
+    let emit_mts = output_directory.join("emit_shaders.mts");
+    let build_out = Command::new(&fate_bin)
+        .args(["build", "--emit", "node", "code/shader/engine/emit.fate", "--output"])
+        .arg(&emit_mts)
+        .args(["--color", "never", "--no-progress"])
         .current_dir(graphics_deck_root)
-        .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
         .env("FATE_TRUSTED_FOREIGN_DECKS", trusted_decks)
         .env("FATE_STRICT_FOREIGN_GATE", "0")
+        .output()
+        .unwrap_or_else(|e| panic!("Compile pure-Fate shader emitter via {}: {e}", fate_bin.display()));
+    if !build_out.status.success() {
+        panic!("Pure-Fate shader emitter build failed:\n{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
+    }
+
+    let output = Command::new("node")
+        .args(["-e", "import(process.env.FATE_EMIT_MTS).then(m => m.run())"])
+        .current_dir(graphics_deck_root)
+        .env("FATE_EMIT_MTS", &emit_mts)
+        .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
         .env_remove("FATE_RUST_OUTPUT")
         .output()
-        .unwrap_or_else(|e| panic!("Execute pure-Fate shader emitter via {}: {e}", fate_bin.display()));
+        .expect("Run emitted shader emitter via node");
 
     if !output.status.success() {
         panic!("Pure-Fate shader emission failed:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -96,8 +126,19 @@ fn emit_rust_engine_if_dirty(graphics_deck_root: &Path, output_directory: &Path,
     let rust_out_path = output_directory.join("fate_world_engine.rs");
     let fp_path = output_directory.join("engine_sources.fp");
     let current_fp = fnv1a_files(graphics_deck_root, engine_files);
-    if rust_out_path.is_file() && fs::read_to_string(&fp_path).ok().as_deref() == Some(current_fp.as_str()) {
-        return;
+    if rust_out_path.is_file() {
+        if fs::read_to_string(&fp_path).ok().as_deref() == Some(current_fp.as_str()) {
+            return;
+        }
+        if let (Some(src_t), Ok(out_t)) = (
+            newest_mtime(graphics_deck_root, engine_files),
+            fs::metadata(&rust_out_path).and_then(|m| m.modified()),
+        ) {
+            if out_t >= src_t {
+                let _ = fs::write(&fp_path, &current_fp);
+                return;
+            }
+        }
     }
 
     let trusted_decks = "untrusted:@fate/base,@fate/base,untrusted:@fate/graphics,@fate/graphics";
