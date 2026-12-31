@@ -16,11 +16,17 @@ load @fate/base/text
   find trim, name text-trim
   find ends-with, name text-ends-with
   find replace-all, name text-replace-all
+  find to-lower-case, name text-to-lower-case
 
 load @fate/base/bytes
   find to-text, name bytes-to-text
 
+load @fate/base/environment
+  find has-variable
+  find variable
+
 load @fate/base/machine
+  find count-cores
   find read-platform
 
 load @fate/base/path
@@ -118,6 +124,17 @@ load @fate/compiler/compile/kotlin/program
   find emit-kotlin
   find hoist-kotlin-imports
 
+load @fate/compiler/compile/target-source
+  find file-text
+  find plan-rust-module-tree
+  find split-swift-module-tree
+
+load @fate/compiler/compile/kotlin-package
+  find plan-kotlin-module-tree
+
+load @fate/compiler/compile/unit/split
+  find unmarked
+
 load @fate/compiler/compile/program/warnings
   find wake-group
 
@@ -185,10 +202,39 @@ task write-program-file, mark private
   take body, like text
   like void
 
+  firm parent, base-directory(path)
+
+  case is-present(parent)
+    base-make-folder(parent)
+
   case not(base-write(path, body))
     halt command-file-failure
       bind operation, 'write'
       bind path, path
+
+# Write only when disk bytes differ so unchanged module files
+# keep their mtimes across incremental Swift/Rust/Kotlin builds.
+task write-program-file-if-changed, mark private
+  take path, like text
+  take body, like text
+  like boolean
+
+  case base-exists(path)
+    flex same, false
+
+    fork
+      mark unsafe
+      save same, is-equal(base-read(path), body)
+
+    halt take
+      take ignored-read
+      save same, false
+
+    case same
+      back false
+
+  write-program-file(path, body)
+  back true
 
 # the wake an emitter is handed here: none, as the faces handed
 # one when no `wake` was given
@@ -290,20 +336,77 @@ task program-prelude, mark private
       raise-error('unknown native env {env-name}')
       back ''
 
-# the release flags. `-wmo` lets generics specialize across the
-# one module. `-enforce-exclusivity=unchecked` drops the dynamic
-# exclusivity check on every access to a class's stored property,
-# which was about 3x of fannkuch-redux. It is sound for emitted
-# Term code because the emitter never creates an overlapping
-# access (Build)
+task swift-fast-dev-enabled, mark private
+  like boolean
+
+  case has-variable('FATE_SWIFT_FAST')
+    firm fast-value, text-to-lower-case(text-trim(variable('FATE_SWIFT_FAST')))
+
+    case
+      or
+        is-equal(fast-value, '1')
+        is-equal(fast-value, 'true')
+        is-equal(fast-value, 'yes')
+        is-equal(fast-value, 'on')
+
+      back true
+
+  flex optimize-raw, ''
+
+  fork
+    case has-variable('FATE_SWIFT_OPTIMIZE')
+      save optimize-raw, text-to-lower-case(text-trim(variable('FATE_SWIFT_OPTIMIZE')))
+    case has-variable('TERM_SWIFT_OPTIMIZE')
+      save optimize-raw, text-to-lower-case(text-trim(variable('TERM_SWIFT_OPTIMIZE')))
+    miss
+      save optimize-raw, ''
+
+  case
+    or
+      is-equal(optimize-raw, '0')
+      is-equal(optimize-raw, 'false')
+      is-equal(optimize-raw, 'no')
+      is-equal(optimize-raw, 'off')
+
+    back true
+
+  back false
+
+task swift-worker-count, mark private
+  like text
+
+  flex workers, count-cores()
+
+  case is-below(workers, 1)
+    save workers, 1
+
+  back '{workers}'
+
+# Swift compiler flags for a multi-file cask build. Fast dev
+# builds (`FATE_SWIFT_FAST=1` or `FATE_SWIFT_OPTIMIZE=0`) run
+# parallel `-Onone -j <cores>`. Release builds run parallel
+# `-O -wmo -enforce-exclusivity=unchecked -j <cores> -num-threads <cores>`
+# across the split module tree so SIL/LLVM codegen never stalls
+# on a single monolithic file.
 task release-flags, mark private
   like list, like text
 
+  firm workers, swift-worker-count()
   flex flags, make list
 
-  flags.push('-O')
-  flags.push('-wmo')
-  flags.push('-enforce-exclusivity=unchecked')
+  fork
+    case swift-fast-dev-enabled()
+      flags.push('-Onone')
+      flags.push('-j')
+      flags.push(workers)
+    miss
+      flags.push('-O')
+      flags.push('-wmo')
+      flags.push('-enforce-exclusivity=unchecked')
+      flags.push('-j')
+      flags.push(workers)
+      flags.push('-num-threads')
+      flags.push(workers)
 
   back flags
 
@@ -333,9 +436,10 @@ task scrub-swift-paths, mark private
 
   back out
 
-# the cask program compiled to Swift, the cask runtime
-# prepended, and `driver`, the top-level Swift line that calls
-# the program's `boot`
+# the cask program compiled to a Fate-style nested Swift module
+# tree under `<work>/Sources/` (`runtime.swift`, `code/...`,
+# `deck/<package>/code/...`, and `main.swift`), compiled in
+# parallel by `swiftc` with `-j` / `-num-threads`.
 task build-program
   take ask, like swift-ask
   like swift-built
@@ -352,29 +456,55 @@ task build-program
   case is-equal(target, 'ios')
     save env, 'ios'
 
-  firm result, compile-entry(ask.root, ask.entry, env)
-  firm swift, scrub-swift-paths(emit-swift(result.program, no-wake(), false), ask.root)
-  firm prelude, scrub-swift-paths(program-prelude(result.program, env, swift), ask.root)
+  firm result
+    compile-entry
+      bind root, ask.root
+      bind entry, ask.entry
+      bind env, env
+  firm marked-swift
+    scrub-swift-paths
+      bind code
+        emit-swift
+          bind written, result.program
+          bind wake, no-wake()
+          bind units, true
+      bind root, ask.root
+  firm plain-swift, unmarked(marked-swift)
+  firm prelude
+    scrub-swift-paths
+      bind code
+        program-prelude
+          bind program, result.program
+          bind env-name, env
+          bind used-in, plain-swift
+      bind root, ask.root
 
   # a `boot` that can raise is `throws` in Swift, and the
   # top-level line calling it says `try` (2026-10-04)
-  firm line, driver-line(ask.driver, swift)
-  flex parts, make list
+  firm line, driver-line(ask.driver, plain-swift)
+  firm tree
+    split-swift-module-tree
+      bind marked-source, marked-swift
+      bind prelude-source, prelude
+      bind main-driver, line
+      bind unique-basenames, false
 
-  parts.push('import Foundation')
-  parts.push(prelude)
-  parts.push(swift)
-  parts.push(line)
-  parts.push('')
-
-  firm source, join(parts, '\n')
   firm work, ask.work
-  firm file, base-join(work, 'app.swift')
+  firm sources-root, base-join(work, 'Sources')
 
-  base-make-folder(work)
-  write-program-file(file, source)
+  base-make-folder(sources-root)
   base-make-folder(base-directory(ask.exe))
 
+  flex swift-source-paths, like list, like text
+    make list
+
+  walk tree.files
+    take entry-file, like file-text
+    firm destination, base-join(sources-root, entry-file.name)
+    write-program-file-if-changed(destination, entry-file.text)
+    swift-source-paths.push(destination)
+
+  firm main-file, base-join(sources-root, 'main.swift')
   firm release, release-flags()
 
   fork
@@ -406,7 +536,7 @@ task build-program
       case is-truthy(ask.identifier)
         firm entitlements, base-join(work, 'entitlements.plist')
 
-        write-program-file(entitlements, simulator-entitlements(ask.identifier))
+        write-program-file-if-changed(entitlements, simulator-entitlements(ask.identifier))
         section.push('-Xlinker')
         section.push('-sectcreate')
         section.push('-Xlinker')
@@ -438,7 +568,11 @@ task build-program
       args.push(swift-module())
       args.push('-o')
       args.push(ask.exe)
-      args.push(file)
+
+      walk swift-source-paths
+        take source-path, like text
+        args.push(source-path)
+
       run-tool('xcrun', args)
     miss
       flex args, make list
@@ -454,17 +588,21 @@ task build-program
       args.push(swift-module())
       args.push('-o')
       args.push(ask.exe)
-      args.push(file)
+
+      walk swift-source-paths
+        take source-path, like text
+        args.push(source-path)
+
       run-tool('swiftc', args)
 
   flex native-parts, make list
 
   native-parts.push(prelude)
-  native-parts.push(swift)
+  native-parts.push(plain-swift)
 
   back
     make swift-built
-      bind source, file
+      bind source, main-file
       bind native, join(native-parts, '\n')
 
 # the manifest of the app's cargo project: the stdlib's own
@@ -502,22 +640,46 @@ task build-rust-program
   take ask, like rust-ask
   like rust-built
 
-  firm result, compile-entry(ask.root, ask.entry, 'rust')
-  firm rust, emit-rust(result.program, no-wake(), false, emit-refused)
-  firm prelude, program-prelude(result.program, 'rust', rust)
-  flex parts, make list
+  firm result
+    compile-entry
+      bind root, ask.root
+      bind entry, ask.entry
+      bind env, 'rust'
+  firm marked-rust
+    emit-rust
+      bind handed, result.program
+      bind wake, no-wake()
+      bind units, true
+      bind fail, emit-refused
+  firm plain-rust, unmarked(marked-rust)
+  firm prelude
+    program-prelude
+      bind program, result.program
+      bind env-name, 'rust'
+      bind used-in, plain-rust
+  firm rust-tree
+    plan-rust-module-tree
+      bind marked-source, marked-rust
+      bind prelude-source, prelude
+      bind main-suffix, 'fn main() \{\n  {ask.driver}\n\}'
 
-  parts.push(prelude)
-  parts.push(rust)
-  parts.push('fn main() \{\n  {ask.driver}\n\}')
-  parts.push('')
-
-  firm source, join(parts, '\n')
   firm project, base-join(ask.work, 'cargo')
+  firm source-directory, base-join(project, 'src')
 
-  base-make-folder(base-join(project, 'src'))
-  write-program-file(base-join(project, 'src/main.rs'), source)
-  write-program-file base-join(project, 'Cargo.toml'), cargo-manifest(ask.crate, source)
+  base-make-folder(source-directory)
+
+  walk rust-tree.files
+    take entry-file, like file-text
+    write-program-file-if-changed(base-join(source-directory, entry-file.name), entry-file.text)
+
+  flex native-parts, make list
+
+  native-parts.push(prelude)
+  native-parts.push(plain-rust)
+
+  firm native, join(native-parts, '\n')
+
+  write-program-file-if-changed base-join(project, 'Cargo.toml'), cargo-manifest(ask.crate, native)
 
   flex version-args, make list
   version-args.push('--version')
@@ -532,13 +694,6 @@ task build-rust-program
   halt take
     take problem
     save cargo, false
-
-  flex native-parts, make list
-
-  native-parts.push(prelude)
-  native-parts.push(rust)
-
-  firm native, join(native-parts, '\n')
 
   case is-equal(rust-platform(ask.target), read-platform())
     flex build-args, make list
@@ -641,32 +796,55 @@ task build-android-program
   case not(is-truthy(env))
     save env, 'android'
 
-  firm result, compile-entry(ask.root, ask.entry, env)
-  firm kotlin, emit-kotlin(result.program, no-wake(), false, emit-refused)
-  firm prelude, program-prelude(result.program, env, kotlin)
+  firm result
+    compile-entry
+      bind root, ask.root
+      bind entry, ask.entry
+      bind env, env
+  firm marked-kotlin
+    emit-kotlin
+      bind written, result.program
+      bind wake, no-wake()
+      bind units, true
+      bind fail, emit-refused
+  firm plain-kotlin, unmarked(marked-kotlin)
+  firm prelude
+    program-prelude
+      bind program, result.program
+      bind env-name, env
+      bind used-in, plain-kotlin
 
-  # one package, the app's identifier, so the manifest's
-  # `.TermActivity` resolves; imports hoisted above everything
-  flex parts, make list
+  # one package, the app's identifier, split into a clean
+  # Fate-style nested Kotlin module tree (`runtime.kt`,
+  # `code/...`, `deck/<package>/code/...`, `Main.kt`)
+  firm kotlin-tree
+    plan-kotlin-module-tree
+      bind marked-source, marked-kotlin
+      bind prelude-source, prelude
+      bind main-source, ask.driver
+      bind package-name, ask.identifier
 
-  parts.push(prelude)
-  parts.push(kotlin)
-  parts.push(ask.driver)
-
-  firm hoisted, hoist-kotlin-imports(join(parts, '\n'))
-  firm source, 'package {ask.identifier}\n\n{hoisted}\n'
   firm work, ask.work
-  firm file, base-join(work, 'app.kt')
+  firm sources-root, base-join(work, 'Sources')
   firm classes, base-join(work, 'classes')
   firm dex-dir, base-join(work, 'dex')
 
   base-remove-all(classes)
   base-remove-all(dex-dir)
+  base-make-folder(sources-root)
   base-make-folder(classes)
   base-make-folder(dex-dir)
-  write-program-file(file, source)
 
-  # Term's types already rule out a null where a non-null is
+  flex kotlin-source-paths, like list, like text
+    make list
+
+  walk kotlin-tree.files
+    take entry-file, like file-text
+    firm destination, base-join(sources-root, entry-file.name)
+    write-program-file-if-changed(destination, entry-file.text)
+    kotlin-source-paths.push(destination)
+
+  # Fate's types already rule out a null where a non-null is
   # declared, so kotlinc's own null checks are dead weight: the
   # three flags drop them (Build)
   flex kotlin-args, make list
@@ -679,7 +857,11 @@ task build-android-program
   kotlin-args.push('-Xno-param-assertions')
   kotlin-args.push('-Xno-call-assertions')
   kotlin-args.push('-Xno-receiver-assertions')
-  kotlin-args.push(file)
+
+  walk kotlin-source-paths
+    take source-path, like text
+    kotlin-args.push(source-path)
+
   run-tool('kotlinc', kotlin-args)
 
   flex found, make list
@@ -708,7 +890,7 @@ task build-android-program
   flex native-parts, make list
 
   native-parts.push(prelude)
-  native-parts.push(kotlin)
+  native-parts.push(plain-kotlin)
 
   back
     make android-built

@@ -87,6 +87,7 @@ load @fate/base/environment/path
   find known-directory
 
 load @fate/base/machine
+  find count-cores
   find read-runtime
   find read-platform
   find read-architecture
@@ -218,6 +219,7 @@ load ./rlib-cache
   find read-rustc-version-verbose
   find resolve-host-probe-record
   find rlib-direct-plan
+  find should-auto-split-rust-units
   find should-escalate-multi-crate-cargo
 
 load ./artifact-cache
@@ -414,6 +416,11 @@ task write-text-if-changed
     case same
       back false
 
+  firm parent-directory, path-directory(file)
+
+  case is-present(parent-directory)
+    make-folder(parent-directory)
+
   case not(write-path(file, body))
     halt command-file-failure
       bind operation, 'write'
@@ -443,6 +450,11 @@ task write-text-if-changed-atomic
 
     case same
       back false
+
+  firm parent-directory, path-directory(file)
+
+  case is-present(parent-directory)
+    make-folder(parent-directory)
 
   firm temp, '{file}.tmp.{read-process().id}'
 
@@ -2332,29 +2344,106 @@ task lean-crates, mark private
 
   back out
 
-# Strip `include!("u_...");` lines inserted by
-# `emit-target-units` from `main.rs` so the shared
+# Strip unit module wiring lines (`include!("...rs");` or
+# `#[path = "...rs"]` + `mod __unit_...;` + `pub(crate) use __unit_...::*;`)
+# inserted by `emit-target-units` from `main.rs` so the shared
 # runtime/prelude section can be re-combined with unit marks for
 # Tarjan-SCC multi-crate partitioning.
 task strip-unit-includes, mark private
   take main-source, like text
   like text
 
-  flex kept, make list
+  firm lines, split(main-source, '\n')
+  flex kept, like list, like text
+    make list
+  flex line-index, 0
 
-  walk split(main-source, '\n')
-    take line, like text
-
+  walk case, is-below(line-index, lines.length)
+    firm line, lines.get(line-index)
     firm trimmed, trim(line)
 
     case
       and
-        starts-with(trimmed, 'include!("u_')
+        starts-with(trimmed, 'include!("')
         ends-with(trimmed, '.rs");')
 
+      save line-index, add(line-index, 1)
+      turn next
+
+    case
+      and
+        starts-with(trimmed, '#[path = "')
+        ends-with(trimmed, '.rs"]')
+
+      save line-index, add(line-index, 1)
+      turn next
+
+    case
+      and
+        starts-with(trimmed, 'mod __unit_')
+        ends-with(trimmed, ';')
+
+      save line-index, add(line-index, 1)
+      turn next
+
+    case
+      and
+        is-equal(trimmed, '#[allow(unused_imports)]')
+        is-below(add(line-index, 1), lines.length)
+
+      firm next-trimmed, trim(lines.get(add(line-index, 1)))
+      firm is-unit-reexport
+        or
+          starts-with(next-trimmed, 'pub(crate) use __unit_')
+          starts-with(next-trimmed, 'pub use __unit_')
+          starts-with(next-trimmed, 'use __unit_')
+
+      case is-unit-reexport
+        save line-index, add(line-index, 2)
+        turn next
+
+    case
+      or
+        starts-with(trimmed, 'pub(crate) use __unit_')
+        starts-with(trimmed, 'pub use __unit_')
+        starts-with(trimmed, 'use __unit_')
+
+      save line-index, add(line-index, 1)
       turn next
 
     kept.push(line)
+    save line-index, add(line-index, 1)
+
+  back join(kept, '\n')
+
+task strip-unit-super-header, mark private
+  take unit-source, like text
+  like text
+
+  firm lines, split(unit-source, '\n')
+  flex kept, like list, like text
+    make list
+  flex line-index, 0
+
+  walk case, is-below(line-index, lines.length)
+    firm line, lines.get(line-index)
+    firm trimmed, trim(line)
+
+    case
+      and
+        is-equal(trimmed, '#[allow(unused_imports)]')
+        is-below(add(line-index, 1), lines.length)
+        is-equal(trim(lines.get(add(line-index, 1))), 'use super::*;')
+
+      save line-index, add(line-index, 2)
+      turn next
+
+    case is-equal(trimmed, 'use super::*;')
+      save line-index, add(line-index, 1)
+      turn next
+
+    kept.push(line)
+    save line-index, add(line-index, 1)
 
   back join(kept, '\n')
 
@@ -2379,7 +2468,7 @@ task marked-source-from-units
       case is-equal(entry.name, ordered-units.main)
         save shared, strip-unit-includes(entry.text)
       miss
-        sections.push(mark-unit(entry.name, entry.text))
+        sections.push(mark-unit(entry.name, strip-unit-super-header(entry.text)))
 
   case is-equal(sections.length, 0)
     back shared
@@ -4976,11 +5065,56 @@ task count-swift-user-units, mark private
           is-equal(lowered, 'term.swift')
           is-equal(lowered, 'runtime.swift')
           ends-with(lowered, '/term.swift')
+          ends-with(lowered, '/runtime.swift')
 
       case not(is-runtime-file)
         save user-count, add(user-count, 1)
 
   back user-count
+
+task swift-parallel-workers, mark private
+  like text
+
+  flex workers, count-cores()
+
+  case is-below(workers, 1)
+    save workers, 1
+
+  back '{workers}'
+
+task is-stdlib-or-main-rust-unit, mark private
+  take unit-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(unit-name, 'main.rs')
+      starts-with(unit-name, 'deck/base/code/')
+      starts-with(unit-name, 'u_base_')
+      starts-with(unit-name, 'u_fate_base_')
+      starts-with(unit-name, 'u_term_base_')
+      text-holds(unit-name, '_deck_base_')
+
+task should-escalate-multi-crate-units, mark private
+  take ordered-unit-files, like list list(text)
+  take force-multi-crate, like boolean
+  like boolean
+
+  case force-multi-crate
+    back is-above(ordered-unit-files.length, 1)
+
+  flex user-count, 0
+
+  walk ordered-unit-files
+    take one, like list text
+
+    case is-above(one.length, 0)
+      firm unit-name, one.get(0)
+
+      case and(is-present(unit-name), not(is-stdlib-or-main-rust-unit(unit-name)))
+        save user-count, add(user-count, 1)
+
+  back should-auto-split-rust-units(user-count, false)
 
 # Materialize a multi-target SwiftPM package workspace
 # (`Package.swift` + `Sources/<Target>/<Path>.swift`) via
@@ -5720,7 +5854,7 @@ task build-native-typed
         and
           has-units
           use-workspace-runtime
-          should-escalate-multi-crate-cargo(ordered-unit-files, force-multi-crate)
+          should-escalate-multi-crate-units(ordered-unit-files, force-multi-crate)
           not(single-crate-mode)
 
       firm needs-cargo-check
@@ -6468,7 +6602,7 @@ task build-native-typed
             flex swift-unit-main, input.unit-main
 
             case is-equal(swift-unit-main, '')
-              save swift-unit-main, 'Term.swift'
+              save swift-unit-main, 'runtime.swift'
 
             firm typed-swift-units
               unit-files-from-pairs(swift-unit-main, ordered-unit-files)
@@ -6501,9 +6635,10 @@ task build-native-typed
           walk ordered-unit-files
             take one, like list text
 
-            firm out-swift, path-join(units-dir, get(one, 0))
+            firm out-swift, path-join(units-dir, one.get(0))
 
-            write-text-if-changed(out-swift, get(one, 1))
+            make-folder(path-directory(out-swift))
+            write-text-if-changed(out-swift, one.get(1))
             swift-files.push(out-swift)
         miss
           firm file, '{stem}.swift'
@@ -6651,11 +6786,23 @@ task build-native-typed
 
         args.push(swiftc-link-arg)
 
-      fork test, swift-unoptimized
-        hold
+      firm workers, swift-parallel-workers()
+
+      fork
+        case swift-unoptimized
           args.push('-Onone')
+          args.push('-j')
+          args.push(workers)
         miss
           args.push('-O')
+
+          case is-above(swift-files.length, 1)
+            args.push('-wmo')
+            args.push('-enforce-exclusivity=unchecked')
+            args.push('-j')
+            args.push(workers)
+            args.push('-num-threads')
+            args.push(workers)
 
       args.push('-o')
       args.push(tmp-bin)
@@ -6702,7 +6849,7 @@ task build-native-typed
         flex kotlin-unit-main, input.unit-main
 
         case is-equal(kotlin-unit-main, '')
-          save kotlin-unit-main, 'Term.kt'
+          save kotlin-unit-main, 'runtime.kt'
 
         firm typed-kotlin-units
           unit-files-from-pairs(kotlin-unit-main, ordered-unit-files)
@@ -6734,9 +6881,10 @@ task build-native-typed
       walk ordered-unit-files
         take one, like list text
 
-        firm out-kt, path-join(units-dir, get(one, 0))
+        firm out-kt, path-join(units-dir, one.get(0))
 
-        write-text-if-changed(out-kt, get(one, 1))
+        make-folder(path-directory(out-kt))
+        write-text-if-changed(out-kt, one.get(1))
         kt-files.push(out-kt)
 
       save kt-main-stem, 'Main'

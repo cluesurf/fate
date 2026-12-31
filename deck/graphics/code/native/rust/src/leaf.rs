@@ -5,17 +5,47 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub trait AsI64 { fn to_i64_vec(&self) -> Vec<i64>; }
-impl AsI64 for Vec<i64> { fn to_i64_vec(&self) -> Vec<i64> { self.clone() } }
-impl AsI64 for [i64] { fn to_i64_vec(&self) -> Vec<i64> { self.to_vec() } }
-impl AsI64 for Rc<RefCell<Vec<i64>>> { fn to_i64_vec(&self) -> Vec<i64> { self.borrow().clone() } }
-impl<T: AsI64 + ?Sized> AsI64 for &T { fn to_i64_vec(&self) -> Vec<i64> { (*self).to_i64_vec() } }
+pub trait AsI64 {
+    fn to_i64_vec(&self) -> Vec<i64>;
+    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(&self.to_i64_vec()) }
+}
+impl AsI64 for Vec<i64> {
+    fn to_i64_vec(&self) -> Vec<i64> { self.clone() }
+    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(self.as_slice()) }
+}
+impl AsI64 for [i64] {
+    fn to_i64_vec(&self) -> Vec<i64> { self.to_vec() }
+    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(self) }
+}
+impl AsI64 for Rc<RefCell<Vec<i64>>> {
+    fn to_i64_vec(&self) -> Vec<i64> { self.borrow().clone() }
+    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(self.borrow().as_slice()) }
+}
+impl<T: AsI64 + ?Sized> AsI64 for &T {
+    fn to_i64_vec(&self) -> Vec<i64> { (*self).to_i64_vec() }
+    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { (*self).with_i64_slice(f) }
+}
 
-pub trait AsF64 { fn to_f64_vec(&self) -> Vec<f64>; }
-impl AsF64 for Vec<f64> { fn to_f64_vec(&self) -> Vec<f64> { self.clone() } }
-impl AsF64 for [f64] { fn to_f64_vec(&self) -> Vec<f64> { self.to_vec() } }
-impl AsF64 for Rc<RefCell<Vec<f64>>> { fn to_f64_vec(&self) -> Vec<f64> { self.borrow().clone() } }
-impl<T: AsF64 + ?Sized> AsF64 for &T { fn to_f64_vec(&self) -> Vec<f64> { (*self).to_f64_vec() } }
+pub trait AsF64 {
+    fn to_f64_vec(&self) -> Vec<f64>;
+    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(&self.to_f64_vec()) }
+}
+impl AsF64 for Vec<f64> {
+    fn to_f64_vec(&self) -> Vec<f64> { self.clone() }
+    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(self.as_slice()) }
+}
+impl AsF64 for [f64] {
+    fn to_f64_vec(&self) -> Vec<f64> { self.to_vec() }
+    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(self) }
+}
+impl AsF64 for Rc<RefCell<Vec<f64>>> {
+    fn to_f64_vec(&self) -> Vec<f64> { self.borrow().clone() }
+    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(self.borrow().as_slice()) }
+}
+impl<T: AsF64 + ?Sized> AsF64 for &T {
+    fn to_f64_vec(&self) -> Vec<f64> { (*self).to_f64_vec() }
+    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { (*self).with_f64_slice(f) }
+}
 
 pub trait AsStrVec { fn to_str_vec(&self) -> Vec<String>; }
 impl AsStrVec for Vec<String> { fn to_str_vec(&self) -> Vec<String> { self.clone() } }
@@ -46,7 +76,19 @@ pub mod gpu_leaf {
     use std::cell::RefCell;
     use std::sync::{Mutex, OnceLock};
 
-    struct DevSlot { device: wgpu::Device, queue: Option<wgpu::Queue> }
+    struct DevSlot { device: wgpu::Device, queue: Option<wgpu::Queue>, has_ts: bool, ts_period: f32 }
+    struct EncProfile {
+        query_set: wgpu::QuerySet,
+        resolve_buf: wgpu::Buffer,
+        staging_buf: wgpu::Buffer,
+        passes: Vec<(String, u32, u32)>,
+        next_slot: u32,
+    }
+    struct EncSlot { encoder: wgpu::CommandEncoder, profile: Option<EncProfile> }
+    fn gpu_profile_enabled() -> bool {
+        static E: OnceLock<bool> = OnceLock::new();
+        *E.get_or_init(|| std::env::var("CLUESURF_GPU_PROFILE").map(|v| v == "1" || v == "true").unwrap_or(false))
+    }
     thread_local! { static SCOPES: RefCell<Vec<wgpu::ErrorScopeGuard>> = const { RefCell::new(Vec::new()) }; }
 
     #[derive(Default)]
@@ -61,7 +103,7 @@ pub mod gpu_leaf {
         bgs: SlotTable<wgpu::BindGroup>,
         cpipes: SlotTable<wgpu::ComputePipeline>,
         rpipes: SlotTable<wgpu::RenderPipeline>,
-        encoders: SlotTable<wgpu::CommandEncoder>,
+        encoders: SlotTable<EncSlot>,
         blases: SlotTable<wgpu::Blas>,
         tlases: SlotTable<wgpu::Tlas>,
     }
@@ -121,6 +163,10 @@ pub mod gpu_leaf {
     pub fn request_device_for_adapter(adapter: &wgpu::Adapter, label: &str) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
         let lim = adapter.limits();
         let has_rt = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let has_ts = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let mut req_features = wgpu::Features::empty();
+        if has_rt { req_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY; }
+        if has_ts { req_features |= wgpu::Features::TIMESTAMP_QUERY; }
         let mut req_lim = wgpu::Limits {
             max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size, max_buffer_size: lim.max_buffer_size,
             max_texture_dimension_2d: lim.max_texture_dimension_2d, max_texture_array_layers: lim.max_texture_array_layers,
@@ -128,13 +174,17 @@ pub mod gpu_leaf {
         };
         if has_rt { req_lim = req_lim.using_acceleration_structure_values(lim); }
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some(label), required_features: if has_rt { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
+            label: Some(label), required_features: req_features,
             required_limits: req_lim, experimental_features: if has_rt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
             memory_hints: wgpu::MemoryHints::Performance, trace: wgpu::Trace::Off,
         })).map_err(|e| anyhow::anyhow!("Creating wgpu device: {e}"))
     }
 
-    pub fn register_device_queue(device: wgpu::Device, queue: wgpu::Queue) -> i64 { store().lock().unwrap().devices.push(DevSlot { device, queue: Some(queue) }) }
+    pub fn register_device_queue(device: wgpu::Device, queue: wgpu::Queue) -> i64 {
+        let has_ts = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let ts_period = queue.get_timestamp_period();
+        store().lock().unwrap().devices.push(DevSlot { device, queue: Some(queue), has_ts, ts_period })
+    }
     pub fn register_texture_view(view: wgpu::TextureView) -> i64 { store().lock().unwrap().views.push(view) }
     pub fn clone_device_queue_view(dev: i64, view: i64) -> Option<(wgpu::Device, wgpu::Queue, wgpu::TextureView)> {
         let s = store().lock().unwrap();
@@ -168,19 +218,28 @@ pub mod gpu_leaf {
         s.buffers.push(b)
     }
     pub fn write_buffer_f32<S: AsF64>(dev: i64, buf: i64, off: i64, vals: S) {
-        let raw: Vec<f32> = vals.to_f64_vec().into_iter().map(|v| v as f32).collect();
+        let raw: Vec<f32> = vals.with_f64_slice(|sl| sl.iter().map(|&v| v as f32).collect());
         let s = store().lock().unwrap();
         if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytemuck::cast_slice(&raw)); }
     }
     pub fn write_buffer_u32<S: AsI64>(dev: i64, buf: i64, off: i64, vals: S) {
-        let raw: Vec<u32> = vals.to_i64_vec().into_iter().map(|v| v as u32).collect();
+        let raw: Vec<u32> = vals.with_i64_slice(|sl| sl.iter().map(|&v| v as u32).collect());
         let s = store().lock().unwrap();
         if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytemuck::cast_slice(&raw)); }
     }
     pub fn write_buffer_mixed<K: AsI64, F: AsF64, U: AsI64>(dev: i64, buf: i64, off: i64, kinds: K, fvals: F, uvals: U) {
-        let (ks, fs, us) = (kinds.to_i64_vec(), fvals.to_f64_vec(), uvals.to_i64_vec());
-        let (mut fi, mut ui, mut bytes) = (0usize, 0usize, Vec::with_capacity(ks.len() * 4));
-        for k in ks { if k == 0 { bytes.extend_from_slice(&(fs.get(fi).copied().unwrap_or(0.0) as f32).to_le_bytes()); fi += 1; } else { bytes.extend_from_slice(&(us.get(ui).copied().unwrap_or(0) as u32).to_le_bytes()); ui += 1; } }
+        let bytes = kinds.with_i64_slice(|ks| {
+            fvals.with_f64_slice(|fs| {
+                uvals.with_i64_slice(|us| {
+                    let (mut fi, mut ui, mut bytes) = (0usize, 0usize, Vec::with_capacity(ks.len() * 4));
+                    for &k in ks {
+                        if k == 0 { bytes.extend_from_slice(&(fs.get(fi).copied().unwrap_or(0.0) as f32).to_le_bytes()); fi += 1; }
+                        else { bytes.extend_from_slice(&(us.get(ui).copied().unwrap_or(0) as u32).to_le_bytes()); ui += 1; }
+                    }
+                    bytes
+                })
+            })
+        });
         let s = store().lock().unwrap();
         if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, &bytes); }
     }
@@ -345,7 +404,7 @@ pub mod gpu_leaf {
                 vertex: wgpu::VertexState { module: sh, entry_point: Some(&vs), buffers: &vbufs, compilation_options: Default::default() },
                 fragment: (!fs.is_empty()).then(|| wgpu::FragmentState { module: sh, entry_point: Some(&fs), targets: &targets, compilation_options: Default::default() }),
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: match cull { 1 => Some(wgpu::Face::Back), 2 => Some(wgpu::Face::Front), _ => None }, ..Default::default() },
-                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3), depth_compare: Some(if depth_mode == 2 || depth_mode == 3 { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
+                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3 && depth_mode != 7 && depth_mode != 8), depth_compare: Some(match depth_mode { 2 | 3 => wgpu::CompareFunction::LessEqual, 5 => wgpu::CompareFunction::Greater, 6 | 7 => wgpu::CompareFunction::GreaterEqual, 8 => wgpu::CompareFunction::Always, _ => wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else { Default::default() } }),
                 multisample: Default::default(), multiview_mask: None, cache: None,
             })
         };
@@ -354,86 +413,128 @@ pub mod gpu_leaf {
     pub fn begin_encoder(dev: i64, label: String) -> i64 {
         let mut s = store().lock().unwrap();
         let Some(ds) = s.devices.get(dev) else { return -1; };
-        let e = ds.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(&label) });
-        s.encoders.push(e)
+        let encoder = ds.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(&label) });
+        let profile = if gpu_profile_enabled() && ds.has_ts {
+            let max_slots = 64u32;
+            let bytes = (max_slots as u64) * 8;
+            let query_set = ds.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("gpu.ts_queries"), ty: wgpu::QueryType::Timestamp, count: max_slots,
+            });
+            let resolve_buf = ds.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gpu.ts_resolve"), size: bytes,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+            });
+            let staging_buf = ds.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gpu.ts_staging"), size: bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+            });
+            Some(EncProfile { query_set, resolve_buf, staging_buf, passes: Vec::new(), next_slot: 0 })
+        } else { None };
+        s.encoders.push(EncSlot { encoder, profile })
     }
     pub fn run_compute_pass<S: AsI64>(enc: i64, label: String, ops_in: S) {
-        let ops = ops_in.to_i64_vec();
-        let mut s = store().lock().unwrap();
-        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
-        {
-            let mut cp = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: None });
-            let mut i = 0;
-            while i < ops.len() {
-                match ops[i] {
-                    1 if i + 1 < ops.len() => { if let Some(p) = s.cpipes.get(ops[i + 1]) { cp.set_pipeline(p); } i += 2; }
-                    2 if i + 2 < ops.len() => { if let Some(bg) = s.bgs.get(ops[i + 2]) { cp.set_bind_group(ops[i + 1] as u32, bg, &[]); } i += 3; }
-                    3 if i + 3 < ops.len() => { cp.dispatch_workgroups(ops[i + 1] as u32, ops[i + 2] as u32, ops[i + 3] as u32); i += 4; }
-                    _ => break,
+        ops_in.with_i64_slice(|ops| {
+            let mut s = store().lock().unwrap();
+            let Some(mut slot) = s.encoders.take_in_place(enc) else { return; };
+            let ts_writes = slot.profile.as_mut().and_then(|p| {
+                if p.next_slot + 2 <= 64 {
+                    let b = p.next_slot;
+                    p.next_slot += 2;
+                    p.passes.push((label.clone(), b, b + 1));
+                    Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &p.query_set,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(b + 1),
+                    })
+                } else { None }
+            });
+            {
+                let mut cp = slot.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: ts_writes });
+                let mut i = 0;
+                while i < ops.len() {
+                    match ops[i] {
+                        1 if i + 1 < ops.len() => { if let Some(p) = s.cpipes.get(ops[i + 1]) { cp.set_pipeline(p); } i += 2; }
+                        2 if i + 2 < ops.len() => { if let Some(bg) = s.bgs.get(ops[i + 2]) { cp.set_bind_group(ops[i + 1] as u32, bg, &[]); } i += 3; }
+                        3 if i + 3 < ops.len() => { cp.dispatch_workgroups(ops[i + 1] as u32, ops[i + 2] as u32, ops[i + 3] as u32); i += 4; }
+                        _ => break,
+                    }
                 }
             }
-        }
-        s.encoders.set(enc, e);
+            s.encoders.set(enc, slot);
+        });
     }
     pub fn run_render_pass<C: AsI64, D: AsI64, F: AsF64, O: AsI64>(enc: i64, label: String, color_in: C, depth_in: D, clear_in: F, ops_in: O) {
-        let (cs, ds, clr, ops) = (color_in.to_i64_vec(), depth_in.to_i64_vec(), clear_in.to_f64_vec(), ops_in.to_i64_vec());
-        let mut s = store().lock().unwrap();
-        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
-        {
-            let color_atts: Vec<Option<wgpu::RenderPassColorAttachment>> = cs.chunks_exact(2).enumerate().map(|(idx, c)| {
-                let b = if clr.len() >= (idx + 1) * 4 { idx * 4 } else { 0 };
-                s.views.get(c[0]).map(|view| wgpu::RenderPassColorAttachment {
-                    view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: if c[1] == 1 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color { r: clr.get(b).copied().unwrap_or(0.0), g: clr.get(b + 1).copied().unwrap_or(0.0), b: clr.get(b + 2).copied().unwrap_or(0.0), a: clr.get(b + 3).copied().unwrap_or(1.0) }) }, store: wgpu::StoreOp::Store },
-                })
-            }).collect();
-            let depth_att = if ds.len() >= 3 && ds[0] >= 0 {
-                s.views.get(ds[0]).map(|view| wgpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(wgpu::Operations { load: if ds[1] == 1 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) }, store: if ds[2] == 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } }), stencil_ops: None,
-                })
-            } else { None };
-            let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some(&label), color_attachments: &color_atts, depth_stencil_attachment: depth_att, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None });
-            let mut i = 0;
-            while i < ops.len() {
-                match ops[i] {
-                    1 if i + 1 < ops.len() => { if let Some(p) = s.rpipes.get(ops[i + 1]) { rp.set_pipeline(p); } i += 2; }
-                    2 if i + 2 < ops.len() => { if let Some(bg) = s.bgs.get(ops[i + 2]) { rp.set_bind_group(ops[i + 1] as u32, bg, &[]); } i += 3; }
-                    3 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 2]) { rp.set_vertex_buffer(ops[i + 1] as u32, b.slice(..)); } i += 3; }
-                    4 if i + 4 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 2]) { rp.set_vertex_buffer(ops[i + 1] as u32, b.slice(ops[i + 3].max(0) as u64..ops[i + 4].max(0) as u64)); } i += 5; }
-                    5 if i + 1 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.set_index_buffer(b.slice(..), wgpu::IndexFormat::Uint32); } i += 2; }
-                    6 if i + 4 < ops.len() => { rp.draw(ops[i + 1] as u32..ops[i + 2] as u32, ops[i + 3] as u32..ops[i + 4] as u32); i += 5; }
-                    7 if i + 5 < ops.len() => { rp.draw_indexed(ops[i + 1] as u32..ops[i + 2] as u32, ops[i + 3] as i32, ops[i + 4] as u32..ops[i + 5] as u32); i += 6; }
-                    8 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.draw_indirect(b, ops[i + 2].max(0) as u64); } i += 3; }
-                    9 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.draw_indexed_indirect(b, ops[i + 2].max(0) as u64); } i += 3; }
-                    10 if i + 4 < ops.len() => { rp.set_viewport(ops[i + 1] as f32, ops[i + 2] as f32, ops[i + 3] as f32, ops[i + 4] as f32, 0.0, 1.0); rp.set_scissor_rect(ops[i + 1] as u32, ops[i + 2] as u32, ops[i + 3] as u32, ops[i + 4] as u32); i += 5; }
-                    _ => break,
+        color_in.with_i64_slice(|cs| depth_in.with_i64_slice(|ds| clear_in.with_f64_slice(|clr| ops_in.with_i64_slice(|ops| {
+            let mut s = store().lock().unwrap();
+            let Some(mut slot) = s.encoders.take_in_place(enc) else { return; };
+            let ts_writes = slot.profile.as_mut().and_then(|p| {
+                if p.next_slot + 2 <= 64 {
+                    let b = p.next_slot;
+                    p.next_slot += 2;
+                    p.passes.push((label.clone(), b, b + 1));
+                    Some(wgpu::RenderPassTimestampWrites {
+                        query_set: &p.query_set,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(b + 1),
+                    })
+                } else { None }
+            });
+            {
+                let color_atts: Vec<Option<wgpu::RenderPassColorAttachment>> = cs.chunks_exact(2).enumerate().map(|(idx, c)| {
+                    let b = if clr.len() >= (idx + 1) * 4 { idx * 4 } else { 0 };
+                    s.views.get(c[0]).map(|view| wgpu::RenderPassColorAttachment {
+                        view, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations { load: if c[1] == 1 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color { r: clr.get(b).copied().unwrap_or(0.0), g: clr.get(b + 1).copied().unwrap_or(0.0), b: clr.get(b + 2).copied().unwrap_or(0.0), a: clr.get(b + 3).copied().unwrap_or(1.0) }) }, store: wgpu::StoreOp::Store },
+                    })
+                }).collect();
+                let depth_att = if ds.len() >= 3 && ds[0] >= 0 {
+                    s.views.get(ds[0]).map(|view| wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations { load: match ds[1] { 1 => wgpu::LoadOp::Load, 2 => wgpu::LoadOp::Clear(0.0), _ => wgpu::LoadOp::Clear(1.0) }, store: if ds[2] == 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } }), stencil_ops: None,
+                    })
+                } else { None };
+                let mut rp = slot.encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some(&label), color_attachments: &color_atts, depth_stencil_attachment: depth_att, timestamp_writes: ts_writes, occlusion_query_set: None, multiview_mask: None });
+                let mut i = 0;
+                while i < ops.len() {
+                    match ops[i] {
+                        1 if i + 1 < ops.len() => { if let Some(p) = s.rpipes.get(ops[i + 1]) { rp.set_pipeline(p); } i += 2; }
+                        2 if i + 2 < ops.len() => { if let Some(bg) = s.bgs.get(ops[i + 2]) { rp.set_bind_group(ops[i + 1] as u32, bg, &[]); } i += 3; }
+                        3 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 2]) { rp.set_vertex_buffer(ops[i + 1] as u32, b.slice(..)); } i += 3; }
+                        4 if i + 4 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 2]) { rp.set_vertex_buffer(ops[i + 1] as u32, b.slice(ops[i + 3].max(0) as u64..ops[i + 4].max(0) as u64)); } i += 5; }
+                        5 if i + 1 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.set_index_buffer(b.slice(..), wgpu::IndexFormat::Uint32); } i += 2; }
+                        6 if i + 4 < ops.len() => { rp.draw(ops[i + 1] as u32..ops[i + 2] as u32, ops[i + 3] as u32..ops[i + 4] as u32); i += 5; }
+                        7 if i + 5 < ops.len() => { rp.draw_indexed(ops[i + 1] as u32..ops[i + 2] as u32, ops[i + 3] as i32, ops[i + 4] as u32..ops[i + 5] as u32); i += 6; }
+                        8 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.draw_indirect(b, ops[i + 2].max(0) as u64); } i += 3; }
+                        9 if i + 2 < ops.len() => { if let Some(b) = s.buffers.get(ops[i + 1]) { rp.draw_indexed_indirect(b, ops[i + 2].max(0) as u64); } i += 3; }
+                        10 if i + 4 < ops.len() => { rp.set_viewport(ops[i + 1] as f32, ops[i + 2] as f32, ops[i + 3] as f32, ops[i + 4] as f32, 0.0, 1.0); rp.set_scissor_rect(ops[i + 1] as u32, ops[i + 2] as u32, ops[i + 3] as u32, ops[i + 4] as u32); i += 5; }
+                        _ => break,
+                    }
                 }
             }
-        }
-        s.encoders.set(enc, e);
+            s.encoders.set(enc, slot);
+        }))));
     }
     pub fn copy_texture(enc: i64, src: i64, dst: i64, w: i64, h: i64) {
         let mut s = store().lock().unwrap();
-        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        let Some(mut slot) = s.encoders.take_in_place(enc) else { return; };
         if let (Some(st), Some(dt)) = (s.textures.get(src), s.textures.get(dst)) {
-            e.copy_texture_to_texture(st.as_image_copy(), dt.as_image_copy(), wgpu::Extent3d { width: w.max(0) as u32, height: h.max(0) as u32, depth_or_array_layers: 1 });
+            slot.encoder.copy_texture_to_texture(st.as_image_copy(), dt.as_image_copy(), wgpu::Extent3d { width: w.max(0) as u32, height: h.max(0) as u32, depth_or_array_layers: 1 });
         }
-        s.encoders.set(enc, e);
+        s.encoders.set(enc, slot);
     }
     pub fn copy_buffer(enc: i64, src: i64, soff: i64, dst: i64, doff: i64, size: i64) {
         let mut s = store().lock().unwrap();
-        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
+        let Some(mut slot) = s.encoders.take_in_place(enc) else { return; };
         if let (Some(sb), Some(db)) = (s.buffers.get(src), s.buffers.get(dst)) {
-            e.copy_buffer_to_buffer(sb, soff.max(0) as u64, db, doff.max(0) as u64, size.max(0) as u64);
+            slot.encoder.copy_buffer_to_buffer(sb, soff.max(0) as u64, db, doff.max(0) as u64, size.max(0) as u64);
         }
-        s.encoders.set(enc, e);
+        s.encoders.set(enc, slot);
     }
     pub fn clear_buffer(enc: i64, buf: i64, off: i64, size: i64) {
         let mut s = store().lock().unwrap();
-        let Some(mut e) = s.encoders.take_in_place(enc) else { return; };
-        if let Some(b) = s.buffers.get(buf) { e.clear_buffer(b, off.max(0) as u64, (size > 0).then_some(size as u64)); }
-        s.encoders.set(enc, e);
+        let Some(mut slot) = s.encoders.take_in_place(enc) else { return; };
+        if let Some(b) = s.buffers.get(buf) { slot.encoder.clear_buffer(b, off.max(0) as u64, (size > 0).then_some(size as u64)); }
+        s.encoders.set(enc, slot);
     }
     pub fn build_rt_as<S: AsF64>(dev: i64, verts: S) -> Vec<i64> {
         let raw: Vec<f32> = verts.to_f64_vec().into_iter().map(|v| v as f32).collect();
@@ -462,14 +563,48 @@ pub mod gpu_leaf {
         vec![bi, ti, vi, (vc / 3) as i64]
     }
     pub fn submit_encoder(dev: i64, enc: i64, wait: bool) {
-        let (e, d, q) = {
+        let (mut slot, d, q, ts_period) = {
             let mut s = store().lock().unwrap();
-            let Some(e) = s.encoders.take(enc) else { return; };
+            let Some(slot) = s.encoders.take(enc) else { return; };
             let Some(ds) = s.devices.get(dev) else { return; };
-            (e, ds.device.clone(), ds.queue.clone())
+            (slot, ds.device.clone(), ds.queue.clone(), ds.ts_period)
         };
-        if let Some(q) = q { q.submit(Some(e.finish())); }
+        let profile = if wait {
+            if let Some(p) = slot.profile.take() {
+                if p.next_slot > 0 {
+                    slot.encoder.resolve_query_set(&p.query_set, 0..p.next_slot, &p.resolve_buf, 0);
+                    slot.encoder.copy_buffer_to_buffer(&p.resolve_buf, 0, &p.staging_buf, 0, (p.next_slot as u64) * 8);
+                    Some(p)
+                } else { None }
+            } else { None }
+        } else { None };
+        if let Some(q) = q { q.submit(Some(slot.encoder.finish())); }
         if wait { let _ = d.poll(wgpu::PollType::wait_indefinitely()); }
+        if let Some(p) = profile {
+            let byte_len = (p.next_slot as u64) * 8;
+            let sl = p.staging_buf.slice(..byte_len);
+            let (tx, rx) = std::sync::mpsc::channel();
+            sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            let _ = d.poll(wgpu::PollType::wait_indefinitely());
+            if matches!(rx.recv().ok(), Some(Ok(()))) {
+                if let Ok(data) = sl.get_mapped_range() {
+                    let ticks: &[u64] = bytemuck::cast_slice(&data);
+                    let mut total_ms = 0.0f64;
+                    let mut parts = Vec::with_capacity(p.passes.len());
+                    for (name, b, e) in &p.passes {
+                        let t0 = ticks.get(*b as usize).copied().unwrap_or(0);
+                        let t1 = ticks.get(*e as usize).copied().unwrap_or(0);
+                        let ms = (t1.saturating_sub(t0) as f64) * (ts_period as f64) * 1e-6;
+                        total_ms += ms;
+                        if ms >= 0.05 { parts.push(format!("{name}={ms:.2}ms")); }
+                    }
+                    if total_ms >= 0.5 {
+                        println!("[gpu-profile] total={total_ms:.2}ms | {}", parts.join(" "));
+                    }
+                }
+                p.staging_buf.unmap();
+            }
+        }
     }
     pub fn readback_texture_rgba8(dev: i64, tex: i64, w: i64, h: i64) -> Vec<i64> {
         if w <= 0 || h <= 0 { return Vec::new(); }
@@ -637,15 +772,18 @@ pub mod host_leaf {
 }
 
 pub mod asset_leaf {
-    use super::{AsF64, AsI64, SlotTable};
+    use super::{AsF64, AsI64, AsStrVec, SlotTable};
     use image::codecs::hdr::HdrDecoder;
     use image::{ImageBuffer, ImageDecoder, ImageFormat, Rgb, Rgb32FImage, RgbImage, Rgba};
+    use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use std::io::{BufReader, Cursor};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     struct GltfDoc { doc: gltf::Document, bufs: Vec<gltf::buffer::Data>, imgs: Vec<gltf::image::Data> }
-    fn gltfs() -> &'static Mutex<SlotTable<GltfDoc>> { static S: OnceLock<Mutex<SlotTable<GltfDoc>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
+    fn gltfs() -> &'static Mutex<SlotTable<Arc<GltfDoc>>> { static S: OnceLock<Mutex<SlotTable<Arc<GltfDoc>>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
+    fn gltf_prefetch_cache() -> &'static Mutex<HashMap<String, Arc<GltfDoc>>> { static S: OnceLock<Mutex<HashMap<String, Arc<GltfDoc>>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }
     fn decoded_images() -> &'static Mutex<SlotTable<image::RgbaImage>> { static S: OnceLock<Mutex<SlotTable<image::RgbaImage>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
 
     pub fn open_image_handle(path: String) -> Vec<i64> {
@@ -741,9 +879,49 @@ pub mod asset_leaf {
         out.extend(bytes.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as f64));
         out
     }
+    pub fn gltf_prefetch<S: AsStrVec>(paths: S) -> i64 {
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = paths.to_str_vec().into_iter().filter(|p| !p.is_empty() && seen.insert(p.clone())).collect();
+        if unique.is_empty() { return 0; }
+        let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(unique.len()).clamp(1, 12);
+        let cursor = AtomicUsize::new(0);
+        let results: Mutex<Vec<(String, Arc<GltfDoc>)>> = Mutex::new(Vec::with_capacity(unique.len()));
+        std::thread::scope(|sc| {
+            for _ in 0..n_workers {
+                let unique_ref = &unique;
+                let cursor_ref = &cursor;
+                let results_ref = &results;
+                sc.spawn(move || {
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= unique_ref.len() { break; }
+                        let p = &unique_ref[idx];
+                        if let Ok((doc, bufs, mut imgs)) = gltf::import(p) {
+                            for img in &mut imgs {
+                                if !matches!(img.format, gltf::image::Format::R8G8B8A8) {
+                                    img.pixels = gltf_image_to_rgba(img);
+                                    img.format = gltf::image::Format::R8G8B8A8;
+                                }
+                            }
+                            results_ref.lock().unwrap().push((p.clone(), Arc::new(GltfDoc { doc, bufs, imgs })));
+                        }
+                    }
+                });
+            }
+        });
+        let loaded = results.into_inner().unwrap();
+        let count = loaded.len() as i64;
+        let mut cache = gltf_prefetch_cache().lock().unwrap();
+        for (k, v) in loaded { cache.insert(k, v); }
+        count
+    }
+    pub fn gltf_clear_prefetch() { gltf_prefetch_cache().lock().unwrap().clear(); }
     pub fn gltf_open(path: String) -> i64 {
+        if let Some(cached) = gltf_prefetch_cache().lock().unwrap().get(&path).cloned() {
+            return gltfs().lock().unwrap().push(cached);
+        }
         let Ok((doc, bufs, imgs)) = gltf::import(&path) else { return -1; };
-        gltfs().lock().unwrap().push(GltfDoc { doc, bufs, imgs })
+        gltfs().lock().unwrap().push(Arc::new(GltfDoc { doc, bufs, imgs }))
     }
     pub fn gltf_drop(id: i64) { gltfs().lock().unwrap().take(id); }
     pub fn gltf_material_count(id: i64) -> i64 { gltfs().lock().unwrap().get(id).map(|d| d.doc.materials().len() as i64).unwrap_or(0) }
