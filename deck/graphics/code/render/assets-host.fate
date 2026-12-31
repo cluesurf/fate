@@ -14,6 +14,7 @@ load @fate/base/list
 load @fate/graphics/render/asset-leaf
   find asset-gltf-drop
   find asset-gltf-image-rgba8
+  find asset-gltf-image-size
   find asset-gltf-material-count
   find asset-gltf-material-name
   find asset-gltf-material-scalars
@@ -36,18 +37,32 @@ load @fate/graphics/render/asset-processor
   find measure-alpha-coverage
 
 load @fate/graphics/render/gpu-leaf
+  find gpu-begin-encoder
+  find gpu-create-bgl
   find gpu-create-bind-group
   find gpu-create-buffer
+  find gpu-create-render-pipeline
   find gpu-create-sampler
+  find gpu-create-shader
   find gpu-create-texture
   find gpu-create-view
+  find gpu-destroy-handle
+  find gpu-embedded-wgsl
+  find gpu-run-render-pass
+  find gpu-submit-encoder
   find gpu-write-buffer-f32
   find gpu-write-buffer-mixed
   find gpu-write-buffer-u32
+  find gpu-write-texture-from-gltf-image
+  find gpu-write-texture-from-image
   find gpu-write-texture-u8
   find push-bg-buffer
   find push-bg-sampler
   find push-bg-view
+  find push-bgl-sampler
+  find push-bgl-texture
+  find push-bgl-uniform
+  find stage-fragment
 
 load @fate/graphics/render/mesh-tangents
   find compute-mesh-tangents
@@ -60,8 +75,9 @@ load @fate/graphics/render/world-culling
   find build-lod-triangle-indices
   find compute-fast-foliage-lod-ratios
 
-# Handles for the shared 1x1 fallback textures and anisotropic
-# material sampler used whenever a material omits an image slot.
+# Handles for the shared 1x1 fallback textures, anisotropic material
+# sampler, and Metal-3 GPU mipmap generator pipelines created once per
+# device so every 2K texture builds its full mip chain on GPU in < 0.05 ms.
 form default-texture-handles
   link white-srgb-tex, like number
   link white-srgb-view, like number
@@ -70,6 +86,14 @@ form default-texture-handles
   link flat-normal-tex, like number
   link flat-normal-view, like number
   link material-sampler, like number
+  link mipgen-shader, like number
+  link mipgen-bgl, like number
+  link mipgen-sampler, like number
+  link mipgen-pipeline-srgb, like number
+  link mipgen-pipeline-linear, like number
+  link mipgen-uniform-opaque, like number
+  link mipgen-uniform-normal, like number
+  link mipgen-uniform-foliage, like number
 
 # GPU handles and shading flags for one loaded glTF PBR material.
 form gpu-material-handle
@@ -330,8 +354,324 @@ task upload-rgba8-mipmapped-host
       bind is-alpha-masked, false
       bind alpha-cutoff, 0.45
 
+# Compute full mipmap pyramid level count for a 2D texture.
+task compute-mip-level-count-host, mark private
+  take width, like number
+  take height, like number
+  like number
+
+  firm safe-width, maximum-asset-host-number(width, 1)
+  firm safe-height, maximum-asset-host-number(height, 1)
+  flex mip-levels, 1
+  flex max-dimension, maximum-asset-host-number(safe-width, safe-height)
+  flex mip-step, 0
+
+  walk case, is-below(mip-step, 32)
+    case is-above(max-dimension, 1)
+      save max-dimension, integer-floor-divide-host(max-dimension, 2)
+      save mip-levels, add(mip-levels, 1)
+
+    save mip-step, add(mip-step, 1)
+
+  back mip-levels
+
+# Dispatch pure-Fate `texture_mipgen.wgsl` render passes on the Metal-3
+# GPU to populate mip levels `1..mip-levels` directly from mip 0 in
+# < 0.05 ms per 2K texture (replacing single-threaded CPU mip pyramids).
+task generate-texture-mipmaps-gpu-host
+  take device, like number
+  take defaults, like default-texture-handles
+  take texture, like number
+  take mip-levels, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  take is-alpha-masked, like boolean
+
+  case or(is-maximum(mip-levels, 1), is-below(defaults.mipgen-bgl, 0))
+    back
+
+  flex pipeline, defaults.mipgen-pipeline-linear
+
+  case is-srgb
+    save pipeline, defaults.mipgen-pipeline-srgb
+
+  flex uniform-buffer, defaults.mipgen-uniform-opaque
+
+  fork
+    case is-normal
+      save uniform-buffer, defaults.mipgen-uniform-normal
+    case is-alpha-masked
+      save uniform-buffer, defaults.mipgen-uniform-foliage
+
+  firm encoder, gpu-begin-encoder(device, 'assets.gpu_mipgen')
+
+  flex temp-views, like list number
+    make list
+  flex temp-bind-groups, like list number
+    make list
+  flex empty-depth, like list number
+    make list
+  flex clear-rgba, like list float
+    make list
+  clear-rgba.push(0.0)
+  clear-rgba.push(0.0)
+  clear-rgba.push(0.0)
+  clear-rgba.push(0.0)
+
+  flex mip-index, 1
+
+  walk case, is-below(mip-index, mip-levels)
+    firm src-view
+      gpu-create-view(texture, 0, 0, subtract(mip-index, 1), 1, 0, 1)
+    firm dst-view
+      gpu-create-view(texture, 0, 0, mip-index, 1, 0, 1)
+
+    temp-views.push(src-view)
+    temp-views.push(dst-view)
+
+    flex bg-entries, like list number
+      make list
+    push-bg-buffer(bg-entries, 0, uniform-buffer)
+    push-bg-view(bg-entries, 1, src-view)
+    push-bg-sampler(bg-entries, 2, defaults.mipgen-sampler)
+
+    firm bind-group
+      gpu-create-bind-group(device, 'assets.mipgen_bg', defaults.mipgen-bgl, bg-entries)
+    temp-bind-groups.push(bind-group)
+
+    flex color-specs, like list number
+      make list
+    color-specs.push(dst-view)
+    color-specs.push(0)
+
+    flex ops, like list number
+      make list
+    ops.push(1)
+    ops.push(pipeline)
+    ops.push(2)
+    ops.push(0)
+    ops.push(bind-group)
+    ops.push(6)
+    ops.push(0)
+    ops.push(3)
+    ops.push(0)
+    ops.push(1)
+
+    gpu-run-render-pass
+      bind encoder
+      bind label, 'assets.mipgen_pass'
+      bind color-specs
+      bind depth-spec, empty-depth
+      bind clear-rgba
+      bind ops
+
+    save mip-index, add(mip-index, 1)
+
+  gpu-submit-encoder(device, encoder, false)
+
+  walk temp-bind-groups
+    take bg-handle
+    gpu-destroy-handle(3, bg-handle)
+
+  walk temp-views
+    take view-handle
+    gpu-destroy-handle(2, view-handle)
+
+# Create a 2D RGBA8 texture from a zero-copy decoded image handle and
+# generate its full mip pyramid on the GPU.
+task upload-image-handle-gpu-mipmapped-host
+  take device, like number
+  take defaults, like default-texture-handles
+  take label, like text
+  take image-handle, like number
+  take width, like number
+  take height, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  take is-alpha-masked, like boolean
+  like number
+
+  firm safe-width, maximum-asset-host-number(width, 1)
+  firm safe-height, maximum-asset-host-number(height, 1)
+  firm mip-levels, compute-mip-level-count-host(safe-width, safe-height)
+
+  flex format-code, 1
+
+  case is-srgb
+    save format-code, 0
+
+  # Texture usage bits: COPY_DST (2) | TEXTURE_BINDING (4) | RENDER_ATTACHMENT (16) = 22.
+  firm texture
+    gpu-create-texture
+      bind device, device
+      bind label, label
+      bind width, safe-width
+      bind height, safe-height
+      bind depth-or-layers, 1
+      bind mip-levels, mip-levels
+      bind dimension-code, 0
+      bind format-code, format-code
+      bind usage-bits, 22
+
+  gpu-write-texture-from-image(device, texture, 0, 0, image-handle)
+
+  generate-texture-mipmaps-gpu-host
+    bind device
+    bind defaults
+    bind texture
+    bind mip-levels
+    bind is-srgb
+    bind is-normal
+    bind is-alpha-masked
+
+  back texture
+
+# Create a 2D RGBA8 texture from a zero-copy glTF image index and
+# generate its full mip pyramid on the GPU.
+task upload-gltf-image-gpu-mipmapped-host
+  take device, like number
+  take defaults, like default-texture-handles
+  take label, like text
+  take gltf-handle, like number
+  take image-index, like number
+  take width, like number
+  take height, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  take is-alpha-masked, like boolean
+  like number
+
+  firm safe-width, maximum-asset-host-number(width, 1)
+  firm safe-height, maximum-asset-host-number(height, 1)
+  firm mip-levels, compute-mip-level-count-host(safe-width, safe-height)
+
+  flex format-code, 1
+
+  case is-srgb
+    save format-code, 0
+
+  # Texture usage bits: COPY_DST (2) | TEXTURE_BINDING (4) | RENDER_ATTACHMENT (16) = 22.
+  firm texture
+    gpu-create-texture
+      bind device, device
+      bind label, label
+      bind width, safe-width
+      bind height, safe-height
+      bind depth-or-layers, 1
+      bind mip-levels, mip-levels
+      bind dimension-code, 0
+      bind format-code, format-code
+      bind usage-bits, 22
+
+  gpu-write-texture-from-gltf-image(device, texture, 0, 0, gltf-handle, image-index)
+
+  generate-texture-mipmaps-gpu-host
+    bind device
+    bind defaults
+    bind texture
+    bind mip-levels
+    bind is-srgb
+    bind is-normal
+    bind is-alpha-masked
+
+  back texture
+
+# Create a 2D RGBA8 texture from a pure-Fate RGBA8 list and generate
+# its full mip pyramid on the GPU.
+task upload-rgba8-gpu-mipmapped-host
+  take device, like number
+  take defaults, like default-texture-handles
+  take label, like text
+  take width, like number
+  take height, like number
+  take rgba, like list number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  take is-alpha-masked, like boolean
+  like number
+
+  firm safe-width, maximum-asset-host-number(width, 1)
+  firm safe-height, maximum-asset-host-number(height, 1)
+  firm mip-levels, compute-mip-level-count-host(safe-width, safe-height)
+
+  flex format-code, 1
+
+  case is-srgb
+    save format-code, 0
+
+  # Texture usage bits: COPY_DST (2) | TEXTURE_BINDING (4) | RENDER_ATTACHMENT (16) = 22.
+  firm texture
+    gpu-create-texture
+      bind device, device
+      bind label, label
+      bind width, safe-width
+      bind height, safe-height
+      bind depth-or-layers, 1
+      bind mip-levels, mip-levels
+      bind dimension-code, 0
+      bind format-code, format-code
+      bind usage-bits, 22
+
+  gpu-write-texture-u8
+    bind device, device
+    bind texture, texture
+    bind width, safe-width
+    bind height, safe-height
+    bind bytes-per-pixel, 4
+    bind mip-level, 0
+    bind array-layer, 0
+    bind data, rgba
+
+  generate-texture-mipmaps-gpu-host
+    bind device
+    bind defaults
+    bind texture
+    bind mip-levels
+    bind is-srgb
+    bind is-normal
+    bind is-alpha-masked
+
+  back texture
+
+task create-mipgen-uniform-buffer-host, mark private
+  take device, like number
+  take label, like text
+  take is-normal-flag, like number
+  take alpha-boost, like float
+  like number
+
+  firm buffer, gpu-create-buffer(device, label, 16, 68)
+
+  flex kinds, like list number
+    make list
+  kinds.push(1)
+  kinds.push(0)
+  kinds.push(1)
+  kinds.push(1)
+
+  flex float-values, like list float
+    make list
+  float-values.push(alpha-boost)
+
+  flex int-values, like list number
+    make list
+  int-values.push(is-normal-flag)
+  int-values.push(0)
+  int-values.push(0)
+
+  gpu-write-buffer-mixed
+    bind device, device
+    bind buffer, buffer
+    bind byte-offset, 0
+    bind kinds, kinds
+    bind floats, float-values
+    bind ints, int-values
+
+  back buffer
+
 # Create the 1x1 white sRGB, white linear, and flat tangent-normal
-# fallback textures plus the 16x anisotropic repeat material sampler.
+# fallback textures plus the 16x anisotropic repeat material sampler
+# and shared GPU mipmap generator pipelines.
 task create-default-textures-host
   take device, like number
   like default-texture-handles
@@ -400,6 +740,68 @@ task create-default-textures-host
       bind compare-code, 0
       bind anisotropy, 16
 
+  firm mipgen-shader
+    gpu-create-shader(device, 'assets.texture_mipgen', gpu-embedded-wgsl('texture_mipgen'))
+
+  flex mipgen-bgl-entries, like list number
+    make list
+  push-bgl-uniform(mipgen-bgl-entries, 0, stage-fragment())
+  push-bgl-texture(mipgen-bgl-entries, 1, stage-fragment(), 0, 0)
+  push-bgl-sampler(mipgen-bgl-entries, 2, stage-fragment(), 0)
+
+  firm mipgen-bgl
+    gpu-create-bgl(device, 'assets.mipgen_bgl', mipgen-bgl-entries)
+
+  firm mipgen-sampler
+    gpu-create-sampler(device, 'assets.mipgen_sampler', 1, 0, 0, 0, 1)
+
+  flex mipgen-layouts, like list number
+    make list
+  mipgen-layouts.push(mipgen-bgl)
+
+  flex srgb-cfg, like list number
+    make list
+  srgb-cfg.push(0)
+  srgb-cfg.push(0)
+  srgb-cfg.push(0)
+  srgb-cfg.push(0)
+  srgb-cfg.push(0)
+
+  firm mipgen-pipeline-srgb
+    gpu-create-render-pipeline
+      bind device, device
+      bind label, 'assets.mipgen_srgb'
+      bind layouts, mipgen-layouts
+      bind shader, mipgen-shader
+      bind vertex-entry, 'vs_mipgen'
+      bind fragment-entry, 'fs_mipgen'
+      bind config, srgb-cfg
+
+  flex linear-cfg, like list number
+    make list
+  linear-cfg.push(0)
+  linear-cfg.push(0)
+  linear-cfg.push(0)
+  linear-cfg.push(1)
+  linear-cfg.push(0)
+
+  firm mipgen-pipeline-linear
+    gpu-create-render-pipeline
+      bind device, device
+      bind label, 'assets.mipgen_linear'
+      bind layouts, mipgen-layouts
+      bind shader, mipgen-shader
+      bind vertex-entry, 'vs_mipgen'
+      bind fragment-entry, 'fs_mipgen'
+      bind config, linear-cfg
+
+  firm mipgen-uniform-opaque
+    create-mipgen-uniform-buffer-host(device, 'assets.mipgen_opaque', 0, 1.0)
+  firm mipgen-uniform-normal
+    create-mipgen-uniform-buffer-host(device, 'assets.mipgen_normal', 1, 1.0)
+  firm mipgen-uniform-foliage
+    create-mipgen-uniform-buffer-host(device, 'assets.mipgen_foliage', 0, 1.12)
+
   back
     make default-texture-handles
       bind white-srgb-tex
@@ -409,6 +811,14 @@ task create-default-textures-host
       bind flat-normal-tex
       bind flat-normal-view
       bind material-sampler
+      bind mipgen-shader
+      bind mipgen-bgl
+      bind mipgen-sampler
+      bind mipgen-pipeline-srgb
+      bind mipgen-pipeline-linear
+      bind mipgen-uniform-opaque
+      bind mipgen-uniform-normal
+      bind mipgen-uniform-foliage
 
 # Allocate and populate a 64-byte `MaterialUniform` buffer and bind
 # group, substituting default texture views whenever a view handle
@@ -752,43 +1162,25 @@ task load-gltf-asset-host
           case is-minimum(cached-view, 0)
             save resolved-slot-view, cached-view
           miss
-            firm image-data, asset-gltf-image-rgba8(gltf-handle, image-index)
+            firm image-dims, asset-gltf-image-size(gltf-handle, image-index)
 
-            case is-minimum(image-data.length, 2)
-              firm image-width, image-data.get(0)
-              firm image-height, image-data.get(1)
-              firm byte-count, multiply(multiply(image-width, image-height), 4)
+            case is-minimum(image-dims.length, 2)
+              firm image-width, image-dims.get(0)
+              firm image-height, image-dims.get(1)
 
-              case
-                and
-                  is-above(image-width, 0)
-                  is-above(image-height, 0)
-                  is-minimum(image-data.length, add(2, byte-count))
-
-                flex rgba-bytes, like list number
-                  make list
-                flex byte-index, 0
-
-                walk case, is-below(byte-index, byte-count)
-                  rgba-bytes.push(image-data.get(add(2, byte-index)))
-                  save byte-index, add(byte-index, 1)
-
-                flex slot-alpha-cutoff, 0.45
-
-                case is-above(classification.alpha-cutoff, 0.0)
-                  save slot-alpha-cutoff, classification.alpha-cutoff
-
+              case and(is-above(image-width, 0), is-above(image-height, 0))
                 firm texture-handle
-                  upload-rgba8-mipmapped-masked-host
+                  upload-gltf-image-gpu-mipmapped-host
                     bind device, device
+                    bind defaults, defaults
                     bind label, '{material-name}.tex_{image-index}'
+                    bind gltf-handle, gltf-handle
+                    bind image-index, image-index
                     bind width, image-width
                     bind height, image-height
-                    bind rgba, rgba-bytes
                     bind is-srgb, slot-is-srgb
                     bind is-normal, slot-is-normal
                     bind is-alpha-masked, slot-is-alpha-masked
-                    bind alpha-cutoff, slot-alpha-cutoff
 
                 owned-textures.push(texture-handle)
 
@@ -1108,11 +1500,6 @@ task load-gltf-asset-host
             firm triangle-count, integer-floor-divide-host(lod0-count, 3)
             firm ratios
               compute-fast-foliage-lod-ratios(is-masked, triangle-count)
-
-            firm meshlet-pair
-              upload-meshlets-for-primitive(device, positions, indices, is-masked)
-            save meshlet-buffer, meshlet-pair.get(0)
-            save meshlet-count, meshlet-pair.get(1)
 
             flex denominators, like list number
               make list

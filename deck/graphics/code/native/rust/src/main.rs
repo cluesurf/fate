@@ -156,7 +156,7 @@ impl ApplicationHandler for InteractiveApp {
                         }
                         Some(Ok(Err(msg))) => { eprintln!("Scene load failed: {msg}"); self.loader_rx = None; event_loop.exit(); return; }
                         Some(Err(mpsc::TryRecvError::Disconnected)) => { eprintln!("Scene loader thread exited unexpectedly"); self.loader_rx = None; event_loop.exit(); return; }
-                        Some(Err(mpsc::TryRecvError::Empty)) => { self.render_loading_frame(); std::thread::sleep(Duration::from_millis(16)); if let Some(ref w) = self.window { w.request_redraw(); } return; }
+                        Some(Err(mpsc::TryRecvError::Empty)) => { std::thread::sleep(Duration::from_millis(25)); if let Some(ref w) = self.window { w.request_redraw(); } return; }
                         None => {}
                     }
                 }

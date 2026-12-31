@@ -1,4 +1,4 @@
-// TCP runtime over std::net with real TLS via rustls (`tokio_rustls::rustls` + `rustls_pemfile`). The opaque handle
+// TCP runtime over std::net with real TLS via rustls (`tokio_rustls::rustls`). The opaque handle
 // a seed connection / listener holds is `tcp::Connection` / `tcp::Listener` (Clone via internal Arc). Reached only
 // through the public TCP API.
 //
@@ -131,13 +131,14 @@ mod tcp {
                 if !trimmed.is_empty() {
                     let bytes = std::fs::read(trimmed)
                         .map_err(|error| format!("connect tls: {} ({}): {}", env_name, trimmed, error))?;
-                    let certs: Vec<_> = rustls_pemfile::certs(&mut bytes.as_slice())
+                    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+                    let certs: Vec<_> = CertificateDer::pem_slice_iter(&bytes)
                         .filter_map(|res| res.ok())
                         .collect();
                     if !certs.is_empty() {
                         store.add_parsable_certificates(certs);
                     } else if !bytes.is_empty() {
-                        let _ = store.add(tokio_rustls::rustls::pki_types::CertificateDer::from(bytes));
+                        let _ = store.add(CertificateDer::from(bytes));
                     }
                     if !store.is_empty() {
                         return Ok(store);
@@ -159,18 +160,23 @@ mod tcp {
     }
 
     fn build_server_tls(certificate: &str, key: &str) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, String> {
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         if certificate.trim().is_empty() || key.trim().is_empty() {
             return Err("listen tls: certificate and key are required when secure is true".to_string());
         }
-        let chain = rustls_pemfile::certs(&mut certificate.as_bytes())
+        let chain = CertificateDer::pem_slice_iter(certificate.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("listen tls: invalid certificate: {}", error))?;
         if chain.is_empty() {
             return Err("listen tls: certificate chain is empty".to_string());
         }
-        let private = rustls_pemfile::private_key(&mut key.as_bytes())
-            .map_err(|error| format!("listen tls: invalid private key: {}", error))?
-            .ok_or_else(|| "listen tls: private key not found".to_string())?;
+        let private = match PrivateKeyDer::from_pem_slice(key.as_bytes()) {
+            Ok(private) => private,
+            Err(tokio_rustls::rustls::pki_types::pem::Error::NoItemsFound) => {
+                return Err("listen tls: private key not found".to_string());
+            }
+            Err(error) => return Err(format!("listen tls: invalid private key: {}", error)),
+        };
         let config = tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(chain, private)

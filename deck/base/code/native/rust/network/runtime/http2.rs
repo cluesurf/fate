@@ -309,10 +309,11 @@ mod http2 {
 
     // a rustls acceptor that ADVERTISES h2 over ALPN, which is the whole difference from the HTTP/1.1 one
     fn acceptor(certificate: &str, key: &str) -> Option<tokio_rustls::TlsAcceptor> {
-        let chain = rustls_pemfile::certs(&mut certificate.as_bytes())
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let chain = CertificateDer::pem_slice_iter(certificate.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        let private = rustls_pemfile::private_key(&mut key.as_bytes()).ok()??;
+        let private = PrivateKeyDer::from_pem_slice(key.as_bytes()).ok()?;
         let mut config = tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(chain, private)

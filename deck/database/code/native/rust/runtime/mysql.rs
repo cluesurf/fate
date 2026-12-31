@@ -129,7 +129,7 @@ mod mysql {
             st.2.borrow_mut().clear();
             st.3.borrow_mut().clear();
             st.4.borrow_mut().clear();
-            let q = bind_query_params(sqlx::query(&sql), &parameters);
+            let q = bind_query_params(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &parameters);
             let fetched = if let Some(mut conn) = st.1.borrow_mut().take() {
                 let res = q.fetch_all(&mut *conn).await;
                 *st.1.borrow_mut() = Some(conn);
@@ -194,7 +194,7 @@ mod mysql {
             st.2.borrow_mut().clear();
             st.3.borrow_mut().clear();
             st.4.borrow_mut().clear();
-            let q = bind_query_params(sqlx::query(&sql), &parameters);
+            let q = bind_query_params(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &parameters);
             let executed = if let Some(mut conn) = st.1.borrow_mut().take() {
                 let res = q.execute(&mut *conn).await;
                 *st.1.borrow_mut() = Some(conn);
@@ -260,7 +260,7 @@ mod mysql {
         }
     }
 
-    async fn run_tx_command(handle: Rc<dyn Any>, cmd: &str, err_code: &str) {
+    async fn run_tx_command(handle: Rc<dyn Any>, cmd: &'static str, err_code: &str) {
         use sqlx::Executor;
         if let Some(st) = handle.downcast_ref::<MysqlState>() {
             if let Some(mut conn) = st.1.borrow_mut().take() {

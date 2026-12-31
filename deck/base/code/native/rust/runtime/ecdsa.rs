@@ -4,29 +4,33 @@ mod ecdsa {
     pub fn generate_private_pem(curve_name: String) -> String {
         match curve_name.as_str() {
             "p384" => {
+                use p384::elliptic_curve::Generate;
                 use p384::pkcs8::EncodePrivateKey;
-                p384::SecretKey::random(&mut rand::rngs::OsRng)
+                p384::SecretKey::generate()
                     .to_pkcs8_pem(p384::pkcs8::LineEnding::LF)
                     .map(|pem| pem.to_string())
                     .expect("P-384 PKCS#8 encode failed")
             }
             "p521" => {
+                use p521::elliptic_curve::Generate;
                 use p521::pkcs8::EncodePrivateKey;
-                p521::SecretKey::random(&mut rand::rngs::OsRng)
+                p521::SecretKey::generate()
                     .to_pkcs8_pem(p521::pkcs8::LineEnding::LF)
                     .map(|pem| pem.to_string())
                     .expect("P-521 PKCS#8 encode failed")
             }
             "secp256k1" => {
+                use k256::elliptic_curve::Generate;
                 use k256::pkcs8::EncodePrivateKey;
-                k256::SecretKey::random(&mut rand::rngs::OsRng)
+                k256::SecretKey::generate()
                     .to_pkcs8_pem(k256::pkcs8::LineEnding::LF)
                     .map(|pem| pem.to_string())
                     .expect("secp256k1 PKCS#8 encode failed")
             }
             _ => {
+                use p256::elliptic_curve::Generate;
                 use p256::pkcs8::EncodePrivateKey;
-                p256::SecretKey::random(&mut rand::rngs::OsRng)
+                p256::SecretKey::generate()
                     .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
                     .map(|pem| pem.to_string())
                     .expect("P-256 PKCS#8 encode failed")

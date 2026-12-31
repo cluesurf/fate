@@ -32,12 +32,17 @@ load @fate/graphics/engine/camera-controller
   find camera-preset
 
 load @fate/graphics/render/asset-leaf
+  find asset-drop-image-handle
+  find asset-open-image-handle
   find asset-open-image-luma8
   find asset-open-image-rgba8
+  find asset-save-png-rgba8
 
 load @fate/graphics/render/assets-host
   find default-texture-handles
   find load-gltf-asset-host
+  find upload-image-handle-gpu-mipmapped-host
+  find upload-rgba8-gpu-mipmapped-host
   find upload-rgba8-mipmapped-host
   find upload-rgba8-mipmapped-masked-host
 
@@ -78,10 +83,13 @@ load @fate/graphics/render/host-leaf
   find host-json-len
   find host-json-parse
   find host-json-text
+  find host-mkdir-all
+  find host-now-milliseconds
   find host-path-exists
   find host-print-line
   find host-read-bytes
   find host-read-text
+  find host-write-text
 
 load @fate/graphics/render/pbr-displacement-sampler
   find parse-dem-heightfield-bytes
@@ -2093,14 +2101,17 @@ task upload-dem-r32f-texture-host, mark private
   handles.push(view-handle)
   back handles
 
-# Decode an image file on disk into RGBA8 via `asset-leaf` and upload
-# a full mipmapped GPU texture via `upload-rgba8-mipmapped-host`.
+# Decode an image file on disk into a zero-copy native handle via
+# `asset-leaf` and upload a full GPU-mipmapped texture via
+# `upload-image-handle-gpu-mipmapped-host`.
 # Returns `-1` when the image cannot be opened or decoded.
 task load-image-rgba8-host, mark roam
   take device, like number
+  take defaults, like default-texture-handles
   take file-path, like text
   take is-srgb, like boolean
   take is-normal, like boolean
+  take is-alpha-masked, like boolean
   like number
 
   case is-same(file-path.length, 0)
@@ -2109,41 +2120,33 @@ task load-image-rgba8-host, mark roam
   case not(host-path-exists(file-path))
     back -1
 
-  firm decoded, asset-open-image-rgba8(file-path)
+  firm opened, asset-open-image-handle(file-path)
 
-  case is-below(decoded.length, 6)
+  case is-below(opened.length, 3)
     back -1
 
-  firm width, decoded.get(0)
-  firm height, decoded.get(1)
-  firm pixel-bytes, multiply(multiply(width, height), 4)
+  firm image-handle, opened.get(0)
+  firm width, opened.get(1)
+  firm height, opened.get(2)
 
-  case
-    or
-      is-maximum(width, 0)
-      is-maximum(height, 0)
-      is-below(decoded.length, add(2, pixel-bytes))
-
+  case or(is-below(image-handle, 0), is-maximum(width, 0), is-maximum(height, 0))
     back -1
 
-  flex rgba, like list number
-    make list
-
-  flex byte-index, 0
-
-  walk case, is-below(byte-index, pixel-bytes)
-    rgba.push(decoded.get(add(2, byte-index)))
-    save byte-index, add(byte-index, 1)
-
-  back
-    upload-rgba8-mipmapped-host
+  firm texture-handle
+    upload-image-handle-gpu-mipmapped-host
       bind device
+      bind defaults
       bind label, file-path
+      bind image-handle
       bind width
       bind height
-      bind rgba
       bind is-srgb
       bind is-normal
+      bind is-alpha-masked
+
+  asset-drop-image-handle(image-handle)
+
+  back texture-handle
 
 # Resolve a PBR texture directory against direct paths, manifest
 # Polyhaven roots, `$HOME/base/land/asset/polyhaven/textures`, and
@@ -2365,25 +2368,26 @@ task fractional-positive-uv, mark private
   back fractional
 
 task load-pbr-pack-textures
-  # roam-reason: loads up to 4 optional PBR textures from disk and uploads mipmapped GPU textures
+  # roam-reason: loads up to 4 optional PBR textures from disk and uploads GPU-mipmapped textures
   mark private
   mark roam
   take device, like number
+  take defaults, like default-texture-handles
   take pbr-directory, like text
   take stem, like text
   like pbr-pack-textures-result
 
   firm diffuse-texture
-    load-image-rgba8-host(device, '{pbr-directory}/{stem}_diff_2k.jpg', true, false)
+    load-image-rgba8-host(device, defaults, '{pbr-directory}/{stem}_diff_2k.jpg', true, false, false)
 
   firm normal-texture
-    load-image-rgba8-host(device, '{pbr-directory}/{stem}_nor_gl_2k.jpg', false, true)
+    load-image-rgba8-host(device, defaults, '{pbr-directory}/{stem}_nor_gl_2k.jpg', false, true, false)
 
   firm roughness-texture
-    load-image-rgba8-host(device, '{pbr-directory}/{stem}_rough_2k.jpg', false, false)
+    load-image-rgba8-host(device, defaults, '{pbr-directory}/{stem}_rough_2k.jpg', false, false, false)
 
   firm occlusion-texture
-    load-image-rgba8-host(device, '{pbr-directory}/{stem}_ao_2k.jpg', false, false)
+    load-image-rgba8-host(device, defaults, '{pbr-directory}/{stem}_ao_2k.jpg', false, false, false)
 
   flex views, like list number
     make list
@@ -2539,6 +2543,7 @@ task build-manifest-terrain-host, mark roam
   firm pack-textures
     load-pbr-pack-textures
       bind device
+      bind defaults
       bind pbr-directory
       bind stem
 
@@ -2590,12 +2595,14 @@ task build-manifest-terrain-host, mark roam
       bind owned-samplers
 
 # Build and upload the 9 km x 9 km outer Cascade valley skirt mesh and
-# its 2K PBR material, matching `build_manifest_valley_skirt`.
+# its 2K PBR material, reusing terrain PBR views when available so
+# `forest_ground_04` is never decoded twice at startup.
 task build-manifest-valley-skirt-host, mark roam
   take device, like number
   take material-bgl, like number
   take defaults, like default-texture-handles
   take manifest, like world-manifest-data
+  take shared-terrain-views, like list number
   like built-world-surface-host
 
   firm terrain-settings, manifest.terrain
@@ -2624,16 +2631,26 @@ task build-manifest-valley-skirt-host, mark roam
 
   flex owned-samplers, like list number
     make list
+  flex texture-views, like list number
+    make list
+  flex owned-textures, like list number
+    make list
+  flex owned-views, like list number
+    make list
 
-  firm pack-textures
-    load-pbr-pack-textures
-      bind device
-      bind pbr-directory
-      bind stem
-
-  firm texture-views, pack-textures.views
-  firm owned-textures, pack-textures.owned-textures
-  firm owned-views, pack-textures.owned-views
+  fork
+    case is-minimum(shared-terrain-views.length, 4)
+      save texture-views, shared-terrain-views
+    miss
+      firm pack-textures
+        load-pbr-pack-textures
+          bind device
+          bind defaults
+          bind pbr-directory
+          bind stem
+      save texture-views, pack-textures.views
+      save owned-textures, pack-textures.owned-textures
+      save owned-views, pack-textures.owned-views
 
   flex uniform-floats, like list float
     make list
@@ -2859,7 +2876,7 @@ task build-manifest-massif-host, mark roam
 
   case is-above(massif.ortho-path.length, 0)
     firm resolved-ortho, resolve-asset-path-host(massif.ortho-path)
-    firm ortho-texture, load-image-rgba8-host(device, resolved-ortho, true, false)
+    firm ortho-texture, load-image-rgba8-host(device, defaults, resolved-ortho, true, false, false)
 
     case is-minimum(ortho-texture, 0)
       firm created-ortho-view, gpu-create-view(ortho-texture, -1, 0, 0, 0, 0, 0)
@@ -2871,7 +2888,7 @@ task build-manifest-massif-host, mark roam
 
   case is-above(massif.normal-path.length, 0)
     firm resolved-normal, resolve-asset-path-host(massif.normal-path)
-    firm normal-texture, load-image-rgba8-host(device, resolved-normal, false, true)
+    firm normal-texture, load-image-rgba8-host(device, defaults, resolved-normal, false, true, false)
 
     case is-minimum(normal-texture, 0)
       firm created-normal-view, gpu-create-view(normal-texture, -1, 0, 0, 0, 0, 0)
@@ -3259,6 +3276,7 @@ task build-world-scene-host, mark roam
   take manifest-path, like text
   like world-scene-host
 
+  firm scene-start-ms, host-now-milliseconds()
   firm manifest, load-world-manifest-json-host(manifest-path)
 
   case not(manifest.valid)
@@ -3267,36 +3285,88 @@ task build-world-scene-host, mark roam
   firm tracker, make-world-handle-tracker()
   firm math-terrain, manifest-terrain-from-world(manifest)
 
-  # 1. Bake 512x512 Ponderosa bark + 512x512 PROSPECT-D foliage maps
-  firm bark-maps, bake-shasta-ponderosa-bark-maps(512, 0.14, 0.0, 2026)
-  firm foliage-maps, bake-shasta-ponderosa-foliage-maps(512, 68.0, 0.14, 2026)
-  firm bark-width, maximum-world-number(bark-maps.width, 1)
-  firm bark-height, maximum-world-number(bark-maps.height, 1)
-  firm foliage-width, maximum-world-number(foliage-maps.width, 1)
-  firm foliage-height, maximum-world-number(foliage-maps.height, 1)
+  # 1. Load cached (or bake once + cache) 512x512 Ponderosa bark + PROSPECT-D foliage maps
+  firm home-directory, host-env-var('HOME')
+  firm botanical-cache-dir, '{home-directory}/.cache/cluesurf-graphics/shasta-botanical-512-v1'
+  firm cache-bark-albedo, '{botanical-cache-dir}/bark_albedo.png'
+  firm cache-bark-normal, '{botanical-cache-dir}/bark_normal.png'
+  firm cache-bark-rough-ao, '{botanical-cache-dir}/bark_roughness_ao.png'
+  firm cache-foliage-albedo, '{botanical-cache-dir}/foliage_albedo.png'
+  firm cache-foliage-normal, '{botanical-cache-dir}/foliage_normal.png'
+  firm cache-foliage-rough-ao, '{botanical-cache-dir}/foliage_roughness_ao.png'
+  firm cache-meta-path, '{botanical-cache-dir}/meta.json'
 
-  firm bark-albedo-texture
-    upload-rgba8-mipmapped-host(device, 'world.botanical.ponderosa_bark_albedo', bark-width, bark-height, bark-maps.albedo-rgba, true, false)
-  firm bark-normal-texture
-    upload-rgba8-mipmapped-host(device, 'world.botanical.ponderosa_bark_normal', bark-width, bark-height, bark-maps.normal-rgba, false, true)
-  firm bark-roughness-ao-texture
-    upload-rgba8-mipmapped-host(device, 'world.botanical.ponderosa_bark_roughness_ao', bark-width, bark-height, bark-maps.roughness-ao-rgba, false, false)
+  firm botanical-cache-ready
+    and
+      is-above(home-directory.length, 0)
+      host-path-exists(cache-bark-albedo)
+      host-path-exists(cache-bark-normal)
+      host-path-exists(cache-bark-rough-ao)
+      host-path-exists(cache-foliage-albedo)
+      host-path-exists(cache-foliage-normal)
+      host-path-exists(cache-foliage-rough-ao)
+      host-path-exists(cache-meta-path)
 
-  firm foliage-albedo-texture
-    upload-rgba8-mipmapped-masked-host
-      bind device, device
-      bind label, 'world.botanical.ponderosa_foliage_albedo'
-      bind width, foliage-width
-      bind height, foliage-height
-      bind rgba, foliage-maps.albedo-rgba
-      bind is-srgb, true
-      bind is-normal, false
-      bind is-alpha-masked, true
-      bind alpha-cutoff, 0.45
-  firm foliage-normal-texture
-    upload-rgba8-mipmapped-host(device, 'world.botanical.ponderosa_foliage_normal', foliage-width, foliage-height, foliage-maps.normal-rgba, false, true)
-  firm foliage-roughness-ao-texture
-    upload-rgba8-mipmapped-host(device, 'world.botanical.ponderosa_foliage_roughness_ao', foliage-width, foliage-height, foliage-maps.roughness-ao-rgba, false, false)
+  flex bark-width, 512
+  flex bark-height, 512
+  flex foliage-width, 512
+  flex foliage-height, 512
+  flex bark-species-name, 'Shasta Ponderosa Pine'
+  flex foliage-prospect-t-green, 0.072
+  flex bark-albedo-texture, -1
+  flex bark-normal-texture, -1
+  flex bark-roughness-ao-texture, -1
+  flex foliage-albedo-texture, -1
+  flex foliage-normal-texture, -1
+  flex foliage-roughness-ao-texture, -1
+
+  fork
+    case botanical-cache-ready
+      save bark-albedo-texture, load-image-rgba8-host(device, defaults, cache-bark-albedo, true, false, false)
+      save bark-normal-texture, load-image-rgba8-host(device, defaults, cache-bark-normal, false, true, false)
+      save bark-roughness-ao-texture, load-image-rgba8-host(device, defaults, cache-bark-rough-ao, false, false, false)
+      save foliage-albedo-texture, load-image-rgba8-host(device, defaults, cache-foliage-albedo, true, false, true)
+      save foliage-normal-texture, load-image-rgba8-host(device, defaults, cache-foliage-normal, false, true, false)
+      save foliage-roughness-ao-texture, load-image-rgba8-host(device, defaults, cache-foliage-rough-ao, false, false, false)
+      firm meta-json, host-json-parse(host-read-text(cache-meta-path))
+      case is-minimum(meta-json, 0)
+        save foliage-prospect-t-green, host-json-float(meta-json, 'prospect_t_green', 0.072)
+        save bark-species-name, host-json-text(meta-json, 'species_name', 'Shasta Ponderosa Pine')
+        host-json-drop(meta-json)
+    miss
+      firm bark-maps, bake-shasta-ponderosa-bark-maps(512, 0.14, 0.0, 2026)
+      firm foliage-maps, bake-shasta-ponderosa-foliage-maps(512, 68.0, 0.14, 2026)
+      save bark-width, maximum-world-number(bark-maps.width, 1)
+      save bark-height, maximum-world-number(bark-maps.height, 1)
+      save foliage-width, maximum-world-number(foliage-maps.width, 1)
+      save foliage-height, maximum-world-number(foliage-maps.height, 1)
+      save bark-species-name, bark-maps.species-name
+      save foliage-prospect-t-green, foliage-maps.prospect-transmittance-green
+
+      case is-above(home-directory.length, 0)
+        host-mkdir-all(botanical-cache-dir)
+        asset-save-png-rgba8(cache-bark-albedo, bark-width, bark-height, bark-maps.albedo-rgba)
+        asset-save-png-rgba8(cache-bark-normal, bark-width, bark-height, bark-maps.normal-rgba)
+        asset-save-png-rgba8(cache-bark-rough-ao, bark-width, bark-height, bark-maps.roughness-ao-rgba)
+        asset-save-png-rgba8(cache-foliage-albedo, foliage-width, foliage-height, foliage-maps.albedo-rgba)
+        asset-save-png-rgba8(cache-foliage-normal, foliage-width, foliage-height, foliage-maps.normal-rgba)
+        asset-save-png-rgba8(cache-foliage-rough-ao, foliage-width, foliage-height, foliage-maps.roughness-ao-rgba)
+        host-write-text(cache-meta-path, '{"species_name":"{bark-species-name}","prospect_t_green":{foliage-prospect-t-green}}')
+
+      save bark-albedo-texture
+        upload-rgba8-gpu-mipmapped-host(device, defaults, 'world.botanical.ponderosa_bark_albedo', bark-width, bark-height, bark-maps.albedo-rgba, true, false, false)
+      save bark-normal-texture
+        upload-rgba8-gpu-mipmapped-host(device, defaults, 'world.botanical.ponderosa_bark_normal', bark-width, bark-height, bark-maps.normal-rgba, false, true, false)
+      save bark-roughness-ao-texture
+        upload-rgba8-gpu-mipmapped-host(device, defaults, 'world.botanical.ponderosa_bark_roughness_ao', bark-width, bark-height, bark-maps.roughness-ao-rgba, false, false, false)
+      save foliage-albedo-texture
+        upload-rgba8-gpu-mipmapped-host(device, defaults, 'world.botanical.ponderosa_foliage_albedo', foliage-width, foliage-height, foliage-maps.albedo-rgba, true, false, true)
+      save foliage-normal-texture
+        upload-rgba8-gpu-mipmapped-host(device, defaults, 'world.botanical.ponderosa_foliage_normal', foliage-width, foliage-height, foliage-maps.normal-rgba, false, true, false)
+      save foliage-roughness-ao-texture
+        upload-rgba8-gpu-mipmapped-host(device, defaults, 'world.botanical.ponderosa_foliage_roughness_ao', foliage-width, foliage-height, foliage-maps.roughness-ao-rgba, false, false, false)
+
+  firm after-botanical-ms, host-now-milliseconds()
 
   track-texture(tracker, bark-albedo-texture)
   track-texture(tracker, bark-normal-texture)
@@ -3408,6 +3478,7 @@ task build-world-scene-host, mark roam
         bind mesh-range-ends, gltf-result.mesh-range-ends
         bind mesh-minimum-y, gltf-result.mesh-min-y
 
+  firm after-gltf-ms, host-now-milliseconds()
   firm procedural-tree-base-index, loaded-assets.length
 
   flex procedural-species-kinds, like list number
@@ -3439,7 +3510,7 @@ task build-world-scene-host, mark roam
         bind seed-value, procedural-species-seeds.get(procedural-index)
         bind bark-views
         bind foliage-views
-        bind prospect-t-green, foliage-maps.prospect-transmittance-green
+        bind prospect-t-green, foliage-prospect-t-green
 
     track-buffer(tracker, uploaded-tree.wood-primitive.vertex-buffer)
     track-buffer(tracker, uploaded-tree.wood-primitive.index-buffer)
@@ -3489,13 +3560,14 @@ task build-world-scene-host, mark roam
   firm procedural-summaries
     '{procedural-summary-items.get(0)}, {procedural-summary-items.get(1)}, {procedural-summary-items.get(2)}'
 
+  firm after-trees-ms, host-now-milliseconds()
   # 3. Build terrain, valley skirt, optional water, massif, and campfire
   firm terrain-surface
     build-manifest-terrain-host(device, material-bgl, defaults, manifest)
   track-surface-handles(tracker, terrain-surface)
 
   firm valley-skirt-surface
-    build-manifest-valley-skirt-host(device, material-bgl, defaults, manifest)
+    build-manifest-valley-skirt-host(device, material-bgl, defaults, manifest, terrain-surface.owned-views)
   track-surface-handles(tracker, valley-skirt-surface)
 
   flex has-water, false
@@ -4182,8 +4254,15 @@ task build-world-scene-host, mark roam
       bind batches
       bind species-assets
 
+  firm after-scene-ms, host-now-milliseconds()
+  firm botanical-ms, to-number(round-down(add(subtract(after-botanical-ms, scene-start-ms), 0.5)))
+  firm gltf-ms, to-number(round-down(add(subtract(after-gltf-ms, after-botanical-ms), 0.5)))
+  firm trees-ms, to-number(round-down(add(subtract(after-trees-ms, after-gltf-ms), 0.5)))
+  firm geo-ms, to-number(round-down(add(subtract(after-scene-ms, after-trees-ms), 0.5)))
+  firm scene-total-ms, to-number(round-down(add(subtract(after-scene-ms, scene-start-ms), 0.5)))
+
   firm botanical-summary
-    '{bark-maps.species-name} {bark-width}x{bark-height} bark + PROSPECT-D {foliage-width}x{foliage-height} foliage | Live Procedural Trees: {procedural-summaries} | MetalRT shadow TLAS={rt-shadow-triangles} tris'
+    '{bark-species-name} {bark-width}x{bark-height} bark + PROSPECT-D {foliage-width}x{foliage-height} foliage | Live Procedural Trees: {procedural-summaries} | MetalRT shadow TLAS={rt-shadow-triangles} tris | boot={scene-total-ms}ms (bot={botanical-ms}ms gltf={gltf-ms}ms trees={trees-ms}ms geo+rt={geo-ms}ms)'
 
   host-print-line('Botanical & Wave 3 RT scene init: {botanical-summary}')
 

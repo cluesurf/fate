@@ -1,5 +1,5 @@
 // Bounded PostgreSQL connection pool runtime over Rust `tokio_postgres` + `tokio_rustls`.
-// minimal-shim-ok: tokio_postgres ToSql/FromSql binary OID traits and rustls_pemfile CA loading
+// minimal-shim-ok: tokio_postgres ToSql/FromSql binary OID traits and rustls pki_types CA loading
 // Reached through `native/rust/database/postgres.term`.
 mod postgres {
     use std::any::Any;
@@ -328,9 +328,9 @@ mod postgres {
         } else {
             return Ok(());
         };
-        let mut cursor = std::io::Cursor::new(pem_bytes);
+        use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
         let mut loaded = 0usize;
-        for cert_res in rustls_pemfile::certs(&mut cursor) {
+        for cert_res in CertificateDer::pem_slice_iter(&pem_bytes) {
             let cert = cert_res.map_err(|err| format!("invalid ssl-ca-pem certificate: {}", err))?;
             roots
                 .add(cert)

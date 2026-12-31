@@ -213,6 +213,24 @@ pub mod gpu_leaf {
             q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, &raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
         }
     }
+    pub fn write_texture_from_image(dev: i64, tex: i64, mip: i64, layer: i64, img_id: i64) -> bool {
+        super::asset_leaf::with_image_rgba(img_id, |w, h, raw| {
+            let s = store().lock().unwrap();
+            if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
+                q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+                true
+            } else { false }
+        }).unwrap_or(false)
+    }
+    pub fn write_texture_from_gltf_image(dev: i64, tex: i64, mip: i64, layer: i64, gltf_id: i64, img_idx: i64) -> bool {
+        super::asset_leaf::with_gltf_image_rgba(gltf_id, img_idx, |w, h, raw| {
+            let s = store().lock().unwrap();
+            if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
+                q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+                true
+            } else { false }
+        }).unwrap_or(false)
+    }
     pub fn write_texture_u16<S: AsI64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
         let raw: Vec<u16> = data.to_i64_vec().into_iter().map(|v| v as u16).collect();
         let s = store().lock().unwrap();
@@ -628,6 +646,36 @@ pub mod asset_leaf {
 
     struct GltfDoc { doc: gltf::Document, bufs: Vec<gltf::buffer::Data>, imgs: Vec<gltf::image::Data> }
     fn gltfs() -> &'static Mutex<SlotTable<GltfDoc>> { static S: OnceLock<Mutex<SlotTable<GltfDoc>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
+    fn decoded_images() -> &'static Mutex<SlotTable<image::RgbaImage>> { static S: OnceLock<Mutex<SlotTable<image::RgbaImage>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
+
+    pub fn open_image_handle(path: String) -> Vec<i64> {
+        let Ok(img) = image::open(&path) else { return vec![-1, 0, 0]; };
+        let rgba = img.to_rgba8();
+        let (w, h) = (rgba.width() as i64, rgba.height() as i64);
+        let id = decoded_images().lock().unwrap().push(rgba);
+        vec![id, w, h]
+    }
+    pub fn drop_image_handle(id: i64) { decoded_images().lock().unwrap().take(id); }
+    pub(crate) fn with_image_rgba<R>(id: i64, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
+        let s = decoded_images().lock().unwrap();
+        let img = s.get(id)?;
+        Some(f(img.width(), img.height(), img.as_raw()))
+    }
+    pub fn gltf_image_size(id: i64, ii: i64) -> Vec<i64> {
+        let Ok(ii_u) = usize::try_from(ii) else { return vec![0, 0]; };
+        gltfs().lock().unwrap().get(id).and_then(|d| d.imgs.get(ii_u)).map(|img| vec![img.width as i64, img.height as i64]).unwrap_or_else(|| vec![0, 0])
+    }
+    pub(crate) fn with_gltf_image_rgba<R>(id: i64, ii: i64, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
+        let ii_u = usize::try_from(ii).ok()?;
+        let s = gltfs().lock().unwrap();
+        let img = s.get(id)?.imgs.get(ii_u)?;
+        if matches!(img.format, gltf::image::Format::R8G8B8A8) {
+            Some(f(img.width, img.height, &img.pixels))
+        } else {
+            let rgba = gltf_image_to_rgba(img);
+            Some(f(img.width, img.height, &rgba))
+        }
+    }
 
     fn gltf_image_to_rgba(d: &gltf::image::Data) -> Vec<u8> {
         match d.format {

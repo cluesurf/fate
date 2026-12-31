@@ -1,0 +1,12 @@
+/Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/deck/base/code/native/rust/target/debug/deps/serde-f7fcad6b82a21618.d: /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/deck/base/code/native/rust/target/debug/build/serde-25eaa7d6e34fd67c/out/private.rs
+
+/Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/deck/base/code/native/rust/target/debug/deps/libserde-f7fcad6b82a21618.rmeta: /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/deck/base/code/native/rust/target/debug/build/serde-25eaa7d6e34fd67c/out/private.rs
+
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs:
+/Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/deck/base/code/native/rust/target/debug/build/serde-25eaa7d6e34fd67c/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/deck/base/code/native/rust/target/debug/build/serde-25eaa7d6e34fd67c/out

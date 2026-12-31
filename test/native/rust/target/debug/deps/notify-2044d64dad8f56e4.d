@@ -1,0 +1,10 @@
+/Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/test/native/rust/target/debug/deps/notify-2044d64dad8f56e4.d: /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/lib.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/fsevent.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/null.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/poll.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/config.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/error.rs
+
+/Users/lancepollard/base/crew/cluesurf/deck/fate/deck/fate/test/native/rust/target/debug/deps/libnotify-2044d64dad8f56e4.rmeta: /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/lib.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/fsevent.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/null.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/poll.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/config.rs /Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/error.rs
+
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/lib.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/fsevent.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/null.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/poll.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/config.rs:
+/Users/lancepollard/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/notify-7.0.0/src/error.rs:
