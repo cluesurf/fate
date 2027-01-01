@@ -43,8 +43,12 @@ load @fate/graphics/render/audit-runner-host
   find run-visual-audit-on-scene-host
 
 load @fate/graphics/render/gpu-leaf
+  find gpu-begin-encoder
   find gpu-create-headless-device
+  find gpu-create-texture
+  find gpu-create-view
   find gpu-destroy-handle
+  find gpu-submit-encoder
 
 load @fate/graphics/render/host-leaf
   find host-cli-args
@@ -110,6 +114,7 @@ load @fate/graphics/render/world-host
   find build-world-scene-host
   find destroy-world-scene-host
   find resolve-scene-camera-collision-host
+  find resolve-scene-camera-collision-swept-host
   find resolve-scene-surface-height-host
   find world-scene-host
 
@@ -1478,6 +1483,68 @@ task init-interactive-session-host, mark roam
   firm vello-handle, init-vello-overlay-host(device, resolved-font-path)
   firm after-vello-milliseconds, host-now-milliseconds()
 
+  # Pre-warm 2 silent offscreen frames on the loader thread so Metal PSO
+  # JIT compilation, 4x 3072^2 impostor atlas baking, 1M forest generation,
+  # forest shadow grid, 48-substep SWE water, clouds, shadow cascades, and
+  # TAA history finish BEFORE Frame 0 opens (silky-smooth from moment 0!).
+  firm warmup-texture
+    gpu-create-texture
+      bind device
+      bind label, 'interactive.warmup_surface'
+      bind width, safe-width
+      bind height, safe-height
+      bind depth-or-layers, 1
+      bind mip-levels, 1
+      bind dimension-code, 0
+      bind format-code, surface-format
+      bind usage-bits, 16
+
+  firm warmup-view
+    gpu-create-view
+      bind texture, warmup-texture
+      bind dimension-code, -1
+      bind aspect-code, 0
+      bind base-mip, 0
+      bind mip-count, 1
+      bind base-layer, 0
+      bind layer-count, 1
+
+  firm warmup-wind-state
+    with-renderer-wind-beaufort(renderer-frame-state, 3.2)
+
+  firm warmup-state-0
+    encode-and-submit-renderer-3d-frame-host
+      bind device
+      bind gpu-state, renderer-gpu-state
+      bind frame-state, warmup-wind-state
+      bind targets
+      bind ibl
+      bind scene, world-scene.scene-handles
+      bind camera, initial-camera
+      bind time-seconds, 0.0
+      bind hud-enabled, false
+      bind surface-target-view, warmup-view
+
+  firm warmed-frame-state
+    encode-and-submit-renderer-3d-frame-host
+      bind device
+      bind gpu-state, renderer-gpu-state
+      bind frame-state, warmup-state-0
+      bind targets
+      bind ibl
+      bind scene, world-scene.scene-handles
+      bind camera, initial-camera
+      bind time-seconds, 0.0167
+      bind hud-enabled, false
+      bind surface-target-view, warmup-view
+
+  firm warmup-sync-encoder, gpu-begin-encoder(device, 'interactive.warmup_sync')
+  gpu-submit-encoder(device, warmup-sync-encoder, true)
+  gpu-destroy-handle(2, warmup-view)
+  gpu-destroy-handle(1, warmup-texture)
+
+  firm after-warmup-milliseconds, host-now-milliseconds()
+
   firm renderer-milliseconds
     to-number(round-down(add(subtract(after-renderer-milliseconds, boot-start-milliseconds), 0.5)))
 
@@ -1490,12 +1557,15 @@ task init-interactive-session-host, mark roam
   firm vello-milliseconds
     to-number(round-down(add(subtract(after-vello-milliseconds, after-ibl-milliseconds), 0.5)))
 
+  firm warmup-milliseconds
+    to-number(round-down(add(subtract(after-warmup-milliseconds, after-vello-milliseconds), 0.5)))
+
   firm total-milliseconds
-    to-number(round-down(add(subtract(after-vello-milliseconds, boot-start-milliseconds), 0.5)))
+    to-number(round-down(add(subtract(after-warmup-milliseconds, boot-start-milliseconds), 0.5)))
 
   host-print-line
     bind message
-      'startup telemetry: renderer-3d={renderer-milliseconds}ms world-scene={world-scene-milliseconds}ms ibl={ibl-milliseconds}ms vello={vello-milliseconds}ms total={total-milliseconds}ms'
+      'startup telemetry: renderer-3d={renderer-milliseconds}ms world-scene={world-scene-milliseconds}ms ibl={ibl-milliseconds}ms vello={vello-milliseconds}ms warmup={warmup-milliseconds}ms total={total-milliseconds}ms'
 
   back
     make interactive-session-state
@@ -1505,7 +1575,7 @@ task init-interactive-session-host, mark roam
       bind height, safe-height
       bind default-textures, defaults
       bind renderer-gpu-state
-      bind renderer-frame-state
+      bind renderer-frame-state, warmed-frame-state
       bind targets
       bind vello-handle
       bind ibl
@@ -1526,13 +1596,13 @@ task init-interactive-session-host, mark roam
       bind has-last-cursor, false
       bind last-cursor-x, 0.0
       bind last-cursor-y, 0.0
-      bind last-hud-ms, subtract(after-vello-milliseconds, 1000.0)
+      bind last-hud-ms, subtract(after-warmup-milliseconds, 1000.0)
       bind last-hud-yaw, -999.0
       bind last-hud-preset, ''
       bind last-hud-sun-hour, -999.0
       bind last-hud-wind-beaufort, -999.0
-      bind start-ms, after-vello-milliseconds
-      bind last-frame-ms, after-vello-milliseconds
+      bind start-ms, after-warmup-milliseconds
+      bind last-frame-ms, after-warmup-milliseconds
       bind smoothed-frame-ms, 16.6667
       bind error-message, ''
 
@@ -1738,10 +1808,28 @@ task scroll-interactive-session-host
   take scroll-delta, like float
   like interactive-session-state
 
-  firm zoomed, camera-zoom(session.camera, scroll-delta)
-  firm resolved
-    resolve-scene-camera-collision-host
+  firm scroll-ground-y
+    resolve-scene-surface-height-host
       bind scene, session.world-scene
+      bind x, session.camera.position-x
+      bind z, session.camera.position-z
+
+  firm scroll-altitude
+    maximum-host-float(subtract(session.camera.position-y, scroll-ground-y), 0.0)
+
+  firm scroll-altitude-boost
+    clamp-host-float
+      bind value, add(1.0, multiply(scroll-altitude, 0.08))
+      bind minimum-value, 1.0
+      bind maximum-value, 45.0
+
+  firm zoomed, camera-zoom(session.camera, multiply(scroll-delta, scroll-altitude-boost))
+  firm resolved
+    resolve-scene-camera-collision-swept-host
+      bind scene, session.world-scene
+      bind previous-x, session.camera.position-x
+      bind previous-y, session.camera.position-y
+      bind previous-z, session.camera.position-z
       bind camera-x, zoomed.position-x
       bind camera-y, zoomed.position-y
       bind camera-z, zoomed.position-z
@@ -1927,8 +2015,11 @@ task step-and-render-interactive-session-host, mark roam
           bind minimum-ground-height, ground-height
 
       firm resolved
-        resolve-scene-camera-collision-host
+        resolve-scene-camera-collision-swept-host
           bind scene, session.world-scene
+          bind previous-x, session.camera.position-x
+          bind previous-y, session.camera.position-y
+          bind previous-z, session.camera.position-z
           bind camera-x, stepped.position-x
           bind camera-y, stepped.position-y
           bind camera-z, stepped.position-z
@@ -1960,7 +2051,7 @@ task step-and-render-interactive-session-host, mark roam
       session.hud-enabled
       is-minimum(session.vello-handle, 0)
       or
-        is-minimum(elapsed-since-hud, 100.0)
+        is-minimum(elapsed-since-hud, 500.0)
         is-above(yaw-delta, 0.008)
         preset-changed
         is-above(sun-hour-delta, 0.005)

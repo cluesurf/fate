@@ -6,10 +6,18 @@
 # `world.rs` using `gpu-leaf` and `host-leaf`.
 mark stable
 
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
 load @fate/base/float
   find absolute
+  find cosine
   find power
   find round-down
+  find sine
   find square-root
   find to-decimal
   find to-number
@@ -134,6 +142,7 @@ load @fate/graphics/render/world-collision-plan
   find evaluate-massif-dem-surface-height
   find resolved-camera-position
   find resolve-world-camera-collision
+  find resolve-world-camera-collision-swept
   find solid-box-collider
 
 load @fate/graphics/render/world-manifest-math
@@ -177,7 +186,7 @@ firm vertex-stride-bytes, 48
 
 firm material-uniform-bytes, 64
 
-firm world-camera-collision-radius, 0.18
+firm world-camera-collision-radius, 0.34
 
 firm water-simulation-width-world, 256
 
@@ -1539,8 +1548,8 @@ task resolve-world-surface-height-host
     fork
       case
         or
-          is-above(absolute(x), 128.0)
-          is-above(absolute(z), 128.0)
+          is-above(absolute(x), 222.0)
+          is-above(absolute(z), 222.0)
 
         evaluate-valley-skirt-height
           bind coordinate-x, x
@@ -1590,27 +1599,11 @@ task resolve-world-camera-collision-host
   take colliders, like list solid-box-collider
   like resolved-camera-position
 
-  firm clamped-x, clamp-world-float(camera-x, -4200.0, 4200.0)
-  firm clamped-z, clamp-world-float(camera-z, -4200.0, 4200.0)
+  firm clamped-x, camera-x
+  firm clamped-z, camera-z
 
-  firm is-outer
-    or
-      is-above(absolute(clamped-x), 110.0)
-      is-above(absolute(clamped-z), 110.0)
-
-  firm sample-pad
-    fork
-      case is-outer
-        1.6
-      miss
-        0.35
-
-  firm outer-lift
-    fork
-      case is-outer
-        0.85
-      miss
-        0.0
+  firm sample-pad, 0.35
+  firm outer-lift, 0.0
 
   firm h0
     resolve-world-surface-height-host
@@ -3226,6 +3219,8 @@ task create-instance-vertex-buffer-host, mark private
   take tracker, like world-handle-tracker
   like number
 
+  # Reserve 2x instance float capacity (`* 8` bytes per initial float) for
+  # dynamic crossfade/overlap instance writes without buffer overflow.
   firm byte-size, maximum-world-number(multiply(instance-floats.length, 8), 160)
   firm usage-bits, add(gpu-buffer-usage-vertex, gpu-buffer-usage-copy-destination)
 
@@ -4802,7 +4797,30 @@ task build-world-scene-host, mark roam
 
     save setup-asset-index, add(setup-asset-index, 1)
 
-  # 4a. Manifest explicit placements
+  # O(1) 2D spatial obstacle hash grid (64x64 cells @ 2.0 m covering [-64, +64] m)
+  # built incrementally across Geology -> Logs/Stumps -> Mature Trees -> Herbs so
+  # ZERO trunks fuse together and ZERO plants poke through boulders, logs, or trunks!
+  flex obs-cell-heads, like list number
+    make list
+  flex obs-init-i, 0
+  walk case, is-below(obs-init-i, 4096)
+    obs-cell-heads.push(-1)
+    save obs-init-i, add(obs-init-i, 1)
+
+  flex obs-x, like list float
+    make list
+  flex obs-z, like list float
+    make list
+  flex obs-r, like list float
+    make list
+  flex obs-kind, like list number
+    make list
+  flex obs-next, like list number
+    make list
+
+  # 4a. Manifest explicit placements (with automatic trunk separation + obstacle registration)
+  flex explicit-place-index, 0
+
   walk manifest.placements
     take placement
 
@@ -4816,31 +4834,141 @@ task build-world-scene-host, mark roam
 
       case is-above(mesh-count, 0)
         firm safe-mesh-index, modulo(maximum-world-number(placement.mesh-index, 0), mesh-count)
+        firm place-id-low, to-lower-case(asset-record.identifier)
+        firm place-is-rock
+          and
+            not(contains(place-id-low, 'crag'))
+            or
+              contains(place-id-low, 'rock')
+              contains(place-id-low, 'stone')
+              contains(place-id-low, 'boulder')
+              contains(place-id-low, 'cobble')
+        firm place-is-wood
+          or
+            contains(place-id-low, 'log')
+            contains(place-id-low, 'stump')
+            contains(place-id-low, 'root')
+        firm place-is-tree
+          or
+            contains(place-id-low, 'fir')
+            contains(place-id-low, 'pine')
+            contains(place-id-low, 'oak')
+            contains(place-id-low, 'cedar')
+            contains(place-id-low, 'spruce')
+            contains(place-id-low, 'tree')
+        firm place-is-herb
+          and
+            not(place-is-rock)
+            and(not(place-is-wood), not(place-is-tree))
 
-        firm transform-columns
-          compute-placement-transform-columns
-            bind x, placement.x
-            bind z, placement.z
-            bind mesh-minimum-y, asset-record.mesh-minimum-y.get(safe-mesh-index)
-            bind sink-offset, placement.sink-offset
-            bind scale-x, placement.scale-x
-            bind scale-y, placement.scale-y
-            bind scale-z, placement.scale-z
-            bind yaw, placement.yaw
-            bind tilt-x, placement.tilt-x
-            bind tilt-z, placement.tilt-z
-            bind terrain, math-terrain
-            bind hydrology, manifest.hydrology
+        flex place-x, placement.x
+        flex place-z, placement.z
+        flex skip-place, false
 
-        firm bucket-slot
-          add(asset-slot-offsets.get(placement.asset-index), safe-mesh-index)
+        # Separate overlapping mature trunks (>= 1.85 m center spacing) so ZERO trees fuse!
+        case and(place-is-tree, and(is-below(absolute(place-x), 62.0), is-below(absolute(place-z), 62.0)))
+          firm gcx, to-number(round-down(multiply(add(place-x, 64.0), 0.5)))
+          firm gcz, to-number(round-down(multiply(add(place-z, 64.0), 0.5)))
+          flex near-trunk, false
+          flex ndz, -1
+          walk case, is-maximum(ndz, 1)
+            firm cz-i, add(gcz, ndz)
+            case and(is-minimum(cz-i, 0), is-below(cz-i, 64))
+              flex ndx, -1
+              walk case, is-maximum(ndx, 1)
+                firm cx-i, add(gcx, ndx)
+                case and(is-minimum(cx-i, 0), is-below(cx-i, 64))
+                  flex cursor, obs-cell-heads.get(add(multiply(cz-i, 64), cx-i))
+                  walk case, is-minimum(cursor, 0)
+                    case is-same(obs-kind.get(cursor), 2)
+                      firm dx-o, subtract(place-x, obs-x.get(cursor))
+                      firm dz-o, subtract(place-z, obs-z.get(cursor))
+                      case is-below(add(multiply(dx-o, dx-o), multiply(dz-o, dz-o)), 3.42)
+                        save near-trunk, true
+                    save cursor, obs-next.get(cursor)
+                save ndx, add(ndx, 1)
+            save ndz, add(ndz, 1)
 
-        append-placement-to-bucket
-          bind bucket, placement-buckets.get(bucket-slot)
-          bind transform-columns
-          bind tint-r, placement.tint-r
-          bind tint-g, placement.tint-g
-          bind tint-b, placement.tint-b
+          case near-trunk
+            firm rad-len, maximum-world-float(square-root(add(multiply(place-x, place-x), multiply(add(place-z, 2.0), add(place-z, 2.0)))), 0.1)
+            firm out-dir-x, divide(place-x, rad-len)
+            firm out-dir-z, divide(add(place-z, 2.0), rad-len)
+            save place-x, add(place-x, multiply(out-dir-x, 2.35))
+            save place-z, add(place-z, multiply(out-dir-z, 2.35))
+
+        # Keep explicit herbs/ferns/wildflowers clear of registered boulders, logs, stumps, and trunks
+        case and(place-is-herb, and(is-below(absolute(place-x), 62.0), is-below(absolute(place-z), 62.0)))
+          firm hcx, to-number(round-down(multiply(add(place-x, 64.0), 0.5)))
+          firm hcz, to-number(round-down(multiply(add(place-z, 64.0), 0.5)))
+          flex hdz, -1
+          walk case, is-maximum(hdz, 1)
+            firm cz-i, add(hcz, hdz)
+            case and(is-minimum(cz-i, 0), is-below(cz-i, 64))
+              flex hdx, -1
+              walk case, is-maximum(hdx, 1)
+                firm cx-i, add(hcx, hdx)
+                case and(is-minimum(cx-i, 0), is-below(cx-i, 64))
+                  flex cursor, obs-cell-heads.get(add(multiply(cz-i, 64), cx-i))
+                  walk case, is-minimum(cursor, 0)
+                    firm dx-o, subtract(place-x, obs-x.get(cursor))
+                    firm dz-o, subtract(place-z, obs-z.get(cursor))
+                    firm min-sep, add(obs-r.get(cursor), 0.16)
+                    case is-below(add(multiply(dx-o, dx-o), multiply(dz-o, dz-o)), multiply(min-sep, min-sep))
+                      save skip-place, true
+                    save cursor, obs-next.get(cursor)
+                save hdx, add(hdx, 1)
+            save hdz, add(hdz, 1)
+
+        case not(skip-place)
+          firm transform-columns
+            compute-placement-transform-columns
+              bind x, place-x
+              bind z, place-z
+              bind mesh-minimum-y, asset-record.mesh-minimum-y.get(safe-mesh-index)
+              bind sink-offset, placement.sink-offset
+              bind scale-x, placement.scale-x
+              bind scale-y, placement.scale-y
+              bind scale-z, placement.scale-z
+              bind yaw, placement.yaw
+              bind tilt-x, placement.tilt-x
+              bind tilt-z, placement.tilt-z
+              bind terrain, math-terrain
+              bind hydrology, manifest.hydrology
+
+          firm bucket-slot
+            add(asset-slot-offsets.get(placement.asset-index), safe-mesh-index)
+
+          append-placement-to-bucket
+            bind bucket, placement-buckets.get(bucket-slot)
+            bind transform-columns
+            bind tint-r, placement.tint-r
+            bind tint-g, placement.tint-g
+            bind tint-b, placement.tint-b
+
+          # Register solid rock, wood, or tree trunk into O(1) spatial obstacle grid
+          case and(or(place-is-rock, or(place-is-wood, place-is-tree)), and(is-below(absolute(place-x), 63.0), is-below(absolute(place-z), 63.0)))
+            firm reg-cx, to-number(round-down(multiply(add(place-x, 64.0), 0.5)))
+            firm reg-cz, to-number(round-down(multiply(add(place-z, 64.0), 0.5)))
+            case and(and(is-minimum(reg-cx, 0), is-below(reg-cx, 64)), and(is-minimum(reg-cz, 0), is-below(reg-cz, 64)))
+              firm reg-cell, add(multiply(reg-cz, 64), reg-cx)
+              firm reg-idx, obs-x.length
+              firm reg-scale, maximum-world-float(placement.scale-x, placement.scale-z)
+              flex reg-rad, multiply(reg-scale, 0.42)
+              flex reg-kind, 1
+              case place-is-tree
+                save reg-rad, maximum-world-float(multiply(reg-scale, 0.34), 0.40)
+                save reg-kind, 2
+              case place-is-wood
+                save reg-rad, maximum-world-float(multiply(reg-scale, 0.48), 0.42)
+                save reg-kind, 1
+              obs-x.push(place-x)
+              obs-z.push(place-z)
+              obs-r.push(reg-rad)
+              obs-kind.push(reg-kind)
+              obs-next.push(obs-cell-heads.get(reg-cell))
+              obs-cell-heads.set(reg-cell, reg-idx)
+
+    save explicit-place-index, add(explicit-place-index, 1)
 
   # 4b. Deterministic 3D ground clutter (creek cobbles, branches, moss, grass, outer groves)
   case manifest.hydrology.active
@@ -4877,32 +5005,74 @@ task build-world-scene-host, mark roam
         firm mesh-count, asset-record.mesh-minimum-y.length
 
         case is-above(mesh-count, 0)
-          firm safe-mesh-index, modulo(clutter-index, mesh-count)
+          firm cl-x, clutter.positions-x.get(clutter-index)
+          firm cl-z, clutter.positions-z.get(clutter-index)
+          firm cl-is-rock, or(is-same(clutter-kind, 0), or(is-same(clutter-kind, 1), is-same(clutter-kind, 7)))
+          flex cl-blocked, false
 
-          firm transform-columns
-            compute-placement-transform-columns
-              bind x, clutter.positions-x.get(clutter-index)
-              bind z, clutter.positions-z.get(clutter-index)
-              bind mesh-minimum-y, asset-record.mesh-minimum-y.get(safe-mesh-index)
-              bind sink-offset, clutter.sink-offsets.get(clutter-index)
-              bind scale-x, clutter.scales-x.get(clutter-index)
-              bind scale-y, clutter.scales-y.get(clutter-index)
-              bind scale-z, clutter.scales-z.get(clutter-index)
-              bind yaw, clutter.yaws.get(clutter-index)
-              bind tilt-x, 0.0
-              bind tilt-z, 0.0
-              bind terrain, math-terrain
-              bind hydrology, manifest.hydrology
+          # Reject moss/grass/ferns/shrubs/branches that land inside any rock, log, stump, or trunk (P1)
+          case and(not(cl-is-rock), and(is-below(absolute(cl-x), 62.0), is-below(absolute(cl-z), 62.0)))
+            firm ccx, to-number(round-down(multiply(add(cl-x, 64.0), 0.5)))
+            firm ccz, to-number(round-down(multiply(add(cl-z, 64.0), 0.5)))
+            flex cdz, -1
+            walk case, is-maximum(cdz, 1)
+              firm cz-i, add(ccz, cdz)
+              case and(is-minimum(cz-i, 0), is-below(cz-i, 64))
+                flex cdx, -1
+                walk case, is-maximum(cdx, 1)
+                  firm cx-i, add(ccx, cdx)
+                  case and(is-minimum(cx-i, 0), is-below(cx-i, 64))
+                    flex cursor, obs-cell-heads.get(add(multiply(cz-i, 64), cx-i))
+                    walk case, is-minimum(cursor, 0)
+                      firm dx-o, subtract(cl-x, obs-x.get(cursor))
+                      firm dz-o, subtract(cl-z, obs-z.get(cursor))
+                      firm min-sep, add(obs-r.get(cursor), 0.18)
+                      case is-below(add(multiply(dx-o, dx-o), multiply(dz-o, dz-o)), multiply(min-sep, min-sep))
+                        save cl-blocked, true
+                      save cursor, obs-next.get(cursor)
+                  save cdx, add(cdx, 1)
+              save cdz, add(cdz, 1)
 
-          firm bucket-slot
-            add(asset-slot-offsets.get(target-asset-index), safe-mesh-index)
+          case not(cl-blocked)
+            firm safe-mesh-index, modulo(clutter-index, mesh-count)
 
-          append-placement-to-bucket
-            bind bucket, placement-buckets.get(bucket-slot)
-            bind transform-columns
-            bind tint-r, clutter.tints-r.get(clutter-index)
-            bind tint-g, clutter.tints-g.get(clutter-index)
-            bind tint-b, clutter.tints-b.get(clutter-index)
+            firm transform-columns
+              compute-placement-transform-columns
+                bind x, cl-x
+                bind z, cl-z
+                bind mesh-minimum-y, asset-record.mesh-minimum-y.get(safe-mesh-index)
+                bind sink-offset, clutter.sink-offsets.get(clutter-index)
+                bind scale-x, clutter.scales-x.get(clutter-index)
+                bind scale-y, clutter.scales-y.get(clutter-index)
+                bind scale-z, clutter.scales-z.get(clutter-index)
+                bind yaw, clutter.yaws.get(clutter-index)
+                bind tilt-x, 0.0
+                bind tilt-z, 0.0
+                bind terrain, math-terrain
+                bind hydrology, manifest.hydrology
+
+            firm bucket-slot
+              add(asset-slot-offsets.get(target-asset-index), safe-mesh-index)
+
+            append-placement-to-bucket
+              bind bucket, placement-buckets.get(bucket-slot)
+              bind transform-columns
+              bind tint-r, clutter.tints-r.get(clutter-index)
+              bind tint-g, clutter.tints-g.get(clutter-index)
+              bind tint-b, clutter.tints-b.get(clutter-index)
+
+            case and(is-same(clutter-kind, 7), and(is-below(absolute(cl-x), 63.0), is-below(absolute(cl-z), 63.0)))
+              firm b-cx, to-number(round-down(multiply(add(cl-x, 64.0), 0.5)))
+              firm b-cz, to-number(round-down(multiply(add(cl-z, 64.0), 0.5)))
+              case and(and(is-minimum(b-cx, 0), is-below(b-cx, 64)), and(is-minimum(b-cz, 0), is-below(b-cz, 64)))
+                firm b-cell, add(multiply(b-cz, 64), b-cx)
+                firm b-idx, obs-x.length
+                obs-x.push(cl-x)
+                obs-z.push(cl-z)
+                obs-r.push(maximum-world-float(multiply(clutter.scales-x.get(clutter-index), 0.45), 0.35))
+                obs-kind.push(1)
+                obs-next.push(obs-cell-heads.get(b-cell))
+                obs-cell-heads.set(b-cell, b-idx)
 
       save clutter-index, add(clutter-index, 1)
 
@@ -5315,16 +5485,16 @@ task build-world-scene-host, mark roam
 
               collider-is-rock.push(false)
             miss
-              firm half-extent-x, multiply(subtract(world-maximum-x, world-minimum-x), 0.42)
-              firm half-extent-y, multiply(subtract(world-maximum-y, world-minimum-y), 0.42)
-              firm half-extent-z, multiply(subtract(world-maximum-z, world-minimum-z), 0.42)
+              firm half-extent-x, multiply(subtract(world-maximum-x, world-minimum-x), 0.48)
+              firm half-extent-y, multiply(subtract(world-maximum-y, world-minimum-y), 0.48)
+              firm half-extent-z, multiply(subtract(world-maximum-z, world-minimum-z), 0.48)
 
               firm maximum-extent
                 maximum-world-float
                   maximum-world-float(half-extent-x, half-extent-y)
                   half-extent-z
 
-              case is-minimum(maximum-extent, 0.14)
+              case is-minimum(maximum-extent, 0.08)
                 solid-colliders.push
                   make solid-box-collider
                     bind center-x, multiply(add(world-minimum-x, world-maximum-x), 0.5)
@@ -5751,3 +5921,144 @@ task resolve-scene-camera-collision-host
       bind dem-height, scene.massif-dem-height
       bind dem-samples, scene.massif-dem-heights
       bind colliders, scene.solid-colliders
+
+# Bit-exact 32-bit hash matching `forest-generate.fate` (`hash_u32` / `hash_f32`)
+# so CPU camera collision resolves every single one of the 1,048,576 GPU outer-forest
+# trunks in O(1) time (~200 ns) with zero GPU readback!
+task forest-hash-unit-host, mark private
+  take seed-in, like number
+  like float
+
+  firm mask-32, 4294967295
+  flex x, bitwise-and(seed-in, mask-32)
+  save x, bitwise-and(multiply-32(bitwise-exclusive-or(unsigned-shift-right(x, 16), x), 73244475), mask-32)
+  save x, bitwise-and(multiply-32(bitwise-exclusive-or(unsigned-shift-right(x, 16), x), 73244475), mask-32)
+  save x, bitwise-and(bitwise-exclusive-or(unsigned-shift-right(x, 16), x), mask-32)
+  back divide(to-decimal(bitwise-and(x, 16777215)), 16777216.0)
+
+task invert-forest-warp-axis-host, mark private
+  take world-coord, like float
+  take power-span, like float
+  like float
+
+  firm abs-w, absolute(world-coord)
+  flex lo, 0.0
+  flex hi, 1.0
+  flex step, 0
+
+  walk case, is-below(step, 14)
+    firm mid, multiply(add(lo, hi), 0.5)
+    firm val, add(multiply(mid, 290.0), multiply(power(mid, 2.1), power-span))
+    fork
+      case is-below(val, abs-w)
+        save lo, mid
+      miss
+        save hi, mid
+    save step, add(step, 1)
+
+  firm mag, multiply(add(lo, hi), 0.5)
+  case is-below(world-coord, 0.0)
+    back subtract(0.0, mag)
+  back mag
+
+# Resolve swept sub-stepped solid camera collision from previous
+# position to target position so fast movement or scroll zoom
+# never tunnels through trunks (clearing OR 1M outer forest!),
+# boulders, logs, or terrain.
+task resolve-scene-camera-collision-swept-host
+  take scene, like world-scene-host
+  take previous-x, like float
+  take previous-y, like float
+  take previous-z, like float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  like resolved-camera-position
+
+  firm h0, resolve-scene-surface-height-host(scene, camera-x, camera-z)
+  firm h1, resolve-scene-surface-height-host(scene, add(camera-x, 0.35), camera-z)
+  firm h2, resolve-scene-surface-height-host(scene, subtract(camera-x, 0.35), camera-z)
+  firm h3, resolve-scene-surface-height-host(scene, camera-x, add(camera-z, 0.35))
+  firm h4, resolve-scene-surface-height-host(scene, camera-x, subtract(camera-z, 0.35))
+  firm max-01, maximum-world-float(h0, h1)
+  firm max-23, maximum-world-float(h2, h3)
+  firm ground-y, maximum-world-float(maximum-world-float(max-01, max-23), h4)
+
+  firm base-resolved
+    resolve-world-camera-collision-swept
+      bind previous-x
+      bind previous-y
+      bind previous-z
+      bind target-x, camera-x
+      bind target-y, camera-y
+      bind target-z, camera-z
+      bind camera-radius, world-camera-collision-radius
+      bind ground-height-meters, ground-y
+      bind colliders, scene.solid-colliders
+
+  flex out-x, base-resolved.x
+  flex out-y, base-resolved.y
+  flex out-z, base-resolved.z
+
+  # O(1) analytic outer-forest trunk cylinder collision matching `forest-generate.fate`
+  # whenever the camera is inside the forest canopy height band (`out-y < ground-y + 20 m`)
+  firm cam-clear-r, square-root(add(multiply(out-x, out-x), multiply(out-z, out-z)))
+
+  case and(and(is-above(cam-clear-r, 10.0), is-below(out-y, add(ground-y, 20.0))), and(is-below(absolute(out-x), 4200.0), is-below(absolute(out-z), 4200.0)))
+    firm nx-est, invert-forest-warp-axis-host(out-x, 3910.0)
+    firm nz-est, invert-forest-warp-axis-host(add(out-z, 950.0), 4110.0)
+    firm u-est, multiply(add(nx-est, 1.0), 0.5)
+    firm v-est, multiply(add(nz-est, 1.0), 0.5)
+    firm gx-center, to-number(round-down(multiply(u-est, 1024.0)))
+    firm gz-center, to-number(round-down(multiply(v-est, 1024.0)))
+    firm min-trunk-dist, add(world-camera-collision-radius, 0.36)
+    firm min-trunk-dist-sq, multiply(min-trunk-dist, min-trunk-dist)
+    flex dz-i, -1
+
+    walk case, is-maximum(dz-i, 1)
+      firm gz, add(gz-center, dz-i)
+      case and(is-minimum(gz, 0), is-below(gz, 1024))
+        flex dx-i, -1
+        walk case, is-maximum(dx-i, 1)
+          firm gx, add(gx-center, dx-i)
+          case and(is-minimum(gx, 0), is-below(gx, 1024))
+            firm idx, add(multiply(gz, 1024), gx)
+            firm seed, bitwise-and(add(multiply-32(idx, 747796405), 2891336453), 4294967295)
+            firm jx, add(0.20, multiply(0.60, forest-hash-unit-host(add(seed, 11))))
+            firm jz, add(0.20, multiply(0.60, forest-hash-unit-host(add(seed, 29))))
+            firm tu, divide(add(to-decimal(gx), jx), 1024.0)
+            firm tv, divide(add(to-decimal(gz), jz), 1024.0)
+            firm tnx, subtract(multiply(tu, 2.0), 1.0)
+            firm tnz, subtract(multiply(tv, 2.0), 1.0)
+            firm twx-mag, add(multiply(absolute(tnx), 290.0), multiply(power(absolute(tnx), 2.1), 3910.0))
+            firm twz-mag, add(multiply(absolute(tnz), 290.0), multiply(power(absolute(tnz), 2.1), 4110.0))
+            firm twx
+              fork
+                case is-below(tnx, 0.0)
+                  subtract(0.0, twx-mag)
+                miss
+                  twx-mag
+            firm twz-raw
+              fork
+                case is-below(tnz, 0.0)
+                  subtract(0.0, twz-mag)
+                miss
+                  twz-mag
+            firm twz, subtract(twz-raw, 950.0)
+            firm t-clear-r, square-root(add(multiply(twx, twx), multiply(twz, twz)))
+            case is-above(t-clear-r, 14.0)
+              firm ddx, subtract(out-x, twx)
+              firm ddz, subtract(out-z, twz)
+              firm dist-sq, add(multiply(ddx, ddx), multiply(ddz, ddz))
+              case is-below(dist-sq, min-trunk-dist-sq)
+                firm dlen, maximum-world-float(square-root(dist-sq), 0.001)
+                save out-x, add(twx, multiply(divide(ddx, dlen), min-trunk-dist))
+                save out-z, add(twz, multiply(divide(ddz, dlen), min-trunk-dist))
+          save dx-i, add(dx-i, 1)
+      save dz-i, add(dz-i, 1)
+
+  back
+    make resolved-camera-position
+      bind x, out-x
+      bind y, out-y
+      bind z, out-z

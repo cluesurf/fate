@@ -995,8 +995,7 @@ pub mod asset_leaf {
                             let mut prepacked = HashMap::new();
                             for (mi, mesh) in doc.meshes().enumerate() {
                                 for (pi, pr) in mesh.primitives().enumerate() {
-                                    let is_masked = matches!(pr.material().alpha_mode(), gltf::material::AlphaMode::Mask);
-                                    let needs_t = !is_masked && pr.material().normal_texture().is_some();
+                                    let needs_t = pr.material().normal_texture().is_some();
                                     if let Some(pp) = prepack_gltf_primitive(&bufs, pr, needs_t) {
                                         prepacked.insert((mi, pi), pp);
                                     }
