@@ -109,7 +109,7 @@ mod runtime {
                 Rc::new(RefCell::new(Running {
                     halt: None,
                     closed: None,
-                    port,
+                    port: 0,
                 }))
             }
         }
