@@ -1,0 +1,913 @@
+# Structure-of-Arrays (SoA) styled double-buffered terminal cell
+# framebuffer with O(1) buffer pointer swap, wide-glyph
+# half-blanking, control-rune sanitization, clip stack,
+# box/sparkline/meter drawing, and deterministic FNV-1a screen
+# digests (`@fate/display/terminal/surface/base`).
+mark stable
+
+load @fate/base/bit
+  find bit-multiply-32
+  find bitwise-and
+  find bitwise-exclusive-or
+
+load @fate/base/list
+  find list
+
+load @fate/base/math
+  find round-down
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/display/view/cells/grid
+  find cluster-width
+  find to-clusters
+
+load @fate/display/terminal/exception
+  find terminal-limit-refusal
+
+load ./limits
+  find default-terminal-render-limits
+  find terminal-render-limits
+
+# Axis-aligned cell rectangle.
+form terminal-rectangle
+  link column, like number
+  link row, like number
+  link width, like number
+  link height, like number
+
+# Box-drawing border glyph set.
+form terminal-border-kind
+  case border-single
+  case border-rounded
+  case border-double
+  case border-heavy
+  case border-ascii
+
+# Single inspected cell snapshot (used by headless tests and
+# agents).
+form terminal-cell-snapshot
+  link text, like text
+  link style-identifier, like number
+  link width, like number
+
+# Flat Structure-of-Arrays cell plane. Multi-rune grapheme
+# clusters encode `cluster-index-flag + cluster-index` in
+# `runes`. Width `0` marks the trailing continuation column of a
+# width-2 glyph.
+form cell-plane, mark shared
+  link columns, like number
+  link rows, like number
+  link runes, like list number
+  link styles, like list number
+  link widths, like list number
+  link clusters, like list text
+  link dirty-rows, like list boolean
+  link clip-stack, like list terminal-rectangle
+
+# Double-buffered terminal surface supporting O(1) front/back
+# swap without copying the cell arrays between frames.
+form double-buffered-surface, mark shared
+  link front, like cell-plane
+  link back, like cell-plane
+  link limits, like terminal-render-limits
+  link frame-number, like number
+  link style-generation, like number
+
+firm cluster-index-flag, 2147483648
+
+firm continuation-rune, 0
+
+firm space-rune, 32
+
+# Sanitize raw control code points into safe Unicode Control
+# Pictures (`U+2400..241F`, `U+2421`, `U+FFFD`) so terminal cell
+# writes can never smuggle raw escape sequences.
+task sanitize-cell-rune
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 0), is-below(code, 32))
+    back add(9216, code)
+  case is-same(code, 127)
+    back 9249
+
+  case
+    or
+      and is-minimum(code, 128), is-maximum(code, 159)
+      and
+        is-minimum(code, 55296)
+        is-maximum(code, 57343)
+      is-below(code, 0)
+      is-above(code, 1114111)
+
+    back 65533
+
+  back code
+
+# Construct one blank `cell-plane` of size `columns x rows`.
+task make-cell-plane
+  take columns, like number
+  take rows, like number
+  take limits, like terminal-render-limits
+    fall default-terminal-render-limits()
+  like cell-plane
+
+  firm total-cells, multiply(columns, rows)
+
+  case is-above(total-cells, limits.maximum-cells)
+    halt terminal-limit-refusal
+      bind resource-name, 'cells'
+      bind requested-count, total-cells
+      bind maximum-count, limits.maximum-cells
+
+  flex runes, like list number
+    make list
+
+  flex styles, like list number
+    make list
+
+  flex widths, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total-cells)
+    runes.push(space-rune)
+    styles.push(0)
+    widths.push(1)
+
+    save index, add(index, 1)
+
+  flex dirty-rows, like list boolean
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, rows)
+    dirty-rows.push(true)
+
+    save row-index, add(row-index, 1)
+
+  flex clip-stack, like list terminal-rectangle
+    make list
+
+  back
+    make cell-plane
+      bind columns
+      bind rows
+      bind runes
+      bind styles
+      bind widths
+      bind clusters, make list
+      bind dirty-rows
+      bind clip-stack
+
+# Construct a double-buffered terminal surface of
+# `columns x rows`.
+task make-double-buffered-surface
+  take columns, like number
+  take rows, like number
+  take limits, like terminal-render-limits
+    fall default-terminal-render-limits()
+  like double-buffered-surface
+
+  firm front-plane
+    make-cell-plane
+      bind columns
+      bind rows
+      bind limits
+      halt kink
+
+  firm back-plane
+    make-cell-plane
+      bind columns
+      bind rows
+      bind limits
+      halt kink
+
+  back
+    make double-buffered-surface
+      bind front, front-plane
+      bind back, back-plane
+      bind limits
+      bind frame-number, 0
+      bind style-generation, 1
+
+# Clear a `cell-plane` in place with spaces and
+# `style-identifier`.
+task clear-cell-plane
+  take plane, like cell-plane
+  take style-identifier, like number, fall 0
+
+  firm total, multiply(plane.columns, plane.rows)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    plane.runes.set(index, space-rune)
+    plane.styles.set(index, style-identifier)
+    plane.widths.set(index, 1)
+
+    save index, add(index, 1)
+
+  save plane.clusters, make list
+  save plane.clip-stack, make list
+  flex row-index, 0
+
+  walk case, is-below(row-index, plane.rows)
+    plane.dirty-rows.set(row-index, true)
+
+    save row-index, add(row-index, 1)
+
+# Swap front and back planes in O(1) without copying cell
+# arrays.
+task swap-surface-buffers
+  take surface, like double-buffered-surface
+
+  firm old-front, surface.front
+
+  save surface.front, surface.back
+  save surface.back, old-front
+  save surface.frame-number, add(surface.frame-number, 1)
+
+# Intersect two rectangles into their shared bounds.
+task intersect-rectangles
+  take first, like terminal-rectangle
+  take second, like terminal-rectangle
+  like terminal-rectangle
+
+  flex left, first.column
+
+  case is-above(second.column, left)
+    save left, second.column
+
+  flex top, first.row
+
+  case is-above(second.row, top)
+    save top, second.row
+
+  firm first-right, add(first.column, first.width)
+  firm second-right, add(second.column, second.width)
+  flex right, first-right
+
+  case is-below(second-right, right)
+    save right, second-right
+
+  firm first-bottom, add(first.row, first.height)
+  firm second-bottom, add(second.row, second.height)
+  flex bottom, first-bottom
+
+  case is-below(second-bottom, bottom)
+    save bottom, second-bottom
+
+  flex width, subtract(right, left)
+
+  case is-below(width, 0)
+    save width, 0
+
+  flex height, subtract(bottom, top)
+
+  case is-below(height, 0)
+    save height, 0
+
+  back
+    make terminal-rectangle
+      bind column, left
+      bind row, top
+      bind width
+      bind height
+
+# Active clip rectangle for `plane` (full plane bounds when
+# stack empty).
+task active-clip-rectangle
+  take plane, like cell-plane
+  like terminal-rectangle
+
+  case is-present(plane.clip-stack)
+    back plane.clip-stack.get(subtract(plane.clip-stack.length, 1))
+
+  back
+    make terminal-rectangle
+      bind column, 0
+      bind row, 0
+      bind width, plane.columns
+      bind height, plane.rows
+
+# Push a clip rectangle intersected with the current active
+# clip.
+task push-clip-rectangle
+  take plane, like cell-plane
+  take bounds, like terminal-rectangle
+  take maximum-depth, like number, fall 64
+
+  case is-minimum(plane.clip-stack.length, maximum-depth)
+    halt terminal-limit-refusal
+      bind resource-name, 'clip-stack'
+      bind requested-count, add(plane.clip-stack.length, 1)
+      bind maximum-count, maximum-depth
+
+  firm current, active-clip-rectangle(plane)
+  firm clipped, intersect-rectangles(current, bounds)
+
+  plane.clip-stack.push(clipped)
+
+# Pop the top clip rectangle if present.
+task pop-clip-rectangle
+  take plane, like cell-plane
+
+  case is-present(plane.clip-stack)
+    plane.clip-stack.pop()
+
+# Blank any orphaned half when overwriting either half of a
+# width-2 glyph.
+task release-wide-neighbor
+  take plane, like cell-plane
+  take row, like number
+  take column, like number
+  take blank-style, like number
+
+  firm row-offset, multiply(row, plane.columns)
+  firm cell-index, add(row-offset, column)
+  firm existing-width, plane.widths.get(cell-index)
+
+  fork
+    case is-same(existing-width, 2)
+      firm next-column, add(column, 1)
+
+      case is-below(next-column, plane.columns)
+        firm next-index, add(row-offset, next-column)
+
+        plane.runes.set(next-index, space-rune)
+        plane.widths.set(next-index, 1)
+        plane.styles.set(next-index, blank-style)
+    case is-same(existing-width, 0)
+      case is-above(column, 0)
+        firm lead-index, subtract(cell-index, 1)
+
+        plane.runes.set(lead-index, space-rune)
+        plane.widths.set(lead-index, 1)
+        plane.styles.set(lead-index, blank-style)
+
+# Write one single-codepoint cell respecting the active clip
+# rectangle.
+task set-plane-cell
+  take plane, like cell-plane
+  take column, like number
+  take row, like number
+  take rune-code, like number
+  take style-identifier, like number
+  take glyph-width, like number, fall 1
+
+  firm clip, active-clip-rectangle(plane)
+
+  firm outside
+    or
+      is-below(column, clip.column)
+      is-minimum(column, add(clip.column, clip.width))
+      is-below(row, clip.row)
+      is-minimum(row, add(clip.row, clip.height))
+
+  case outside
+    back
+
+  case
+    and
+      is-same(glyph-width, 2)
+      is-minimum(add(column, 1), add(clip.column, clip.width))
+
+    back
+
+  release-wide-neighbor
+    bind plane
+    bind row
+    bind column
+    bind blank-style, style-identifier
+
+  firm row-offset, multiply(row, plane.columns)
+  firm cell-index, add(row-offset, column)
+  firm clean-code, sanitize-cell-rune(rune-code)
+
+  plane.runes.set(cell-index, clean-code)
+  plane.styles.set(cell-index, style-identifier)
+  plane.widths.set(cell-index, glyph-width)
+  plane.dirty-rows.set(row, true)
+
+  case is-same(glyph-width, 2)
+    firm trail-column, add(column, 1)
+
+    release-wide-neighbor
+      bind plane
+      bind row
+      bind column, trail-column
+      bind blank-style, style-identifier
+
+    firm trail-index, add(row-offset, trail-column)
+
+    plane.runes.set(trail-index, continuation-rune)
+    plane.styles.set(trail-index, style-identifier)
+    plane.widths.set(trail-index, 0)
+
+# Write one multi-codepoint grapheme cluster cell respecting the
+# active clip.
+task set-plane-cluster
+  take plane, like cell-plane
+  take column, like number
+  take row, like number
+  take cluster, like text
+  take style-identifier, like number
+  take glyph-width, like number
+
+  firm clip, active-clip-rectangle(plane)
+
+  firm outside
+    or
+      is-below(column, clip.column)
+      is-minimum(column, add(clip.column, clip.width))
+      is-below(row, clip.row)
+      is-minimum(row, add(clip.row, clip.height))
+
+  case outside
+    back
+
+  case
+    and
+      is-same(glyph-width, 2)
+      is-minimum(add(column, 1), add(clip.column, clip.width))
+
+    back
+
+  release-wide-neighbor
+    bind plane
+    bind row
+    bind column
+    bind blank-style, style-identifier
+
+  firm cluster-index, plane.clusters.length
+
+  plane.clusters.push(cluster)
+
+  firm row-offset, multiply(row, plane.columns)
+  firm cell-index, add(row-offset, column)
+
+  plane.runes.set(cell-index, add(cluster-index-flag, cluster-index))
+  plane.styles.set(cell-index, style-identifier)
+  plane.widths.set(cell-index, glyph-width)
+  plane.dirty-rows.set(row, true)
+
+  case is-same(glyph-width, 2)
+    firm trail-column, add(column, 1)
+
+    release-wide-neighbor
+      bind plane
+      bind row
+      bind column, trail-column
+      bind blank-style, style-identifier
+
+    firm trail-index, add(row-offset, trail-column)
+
+    plane.runes.set(trail-index, continuation-rune)
+    plane.styles.set(trail-index, style-identifier)
+    plane.widths.set(trail-index, 0)
+
+task runes-to-cluster-text, mark private
+  take runes, like list number
+  like text
+
+  flex pieces, like list text
+    make list
+
+  walk runes
+    take code
+
+    pieces.push(rune-to-text(code))
+
+  back pieces.join('')
+
+# Write a grapheme-aware text run starting at `(column, row)`,
+# returning the number of display columns advanced.
+task write-text-run
+  take plane, like cell-plane
+  take column, like number
+  take row, like number
+  take content, like text
+  take style-identifier, like number
+  like number
+
+  flex safe-runes, like list number
+    make list
+
+  walk to-runes(content)
+    take raw-code
+
+    safe-runes.push(sanitize-cell-rune(raw-code))
+
+  firm clusters, to-clusters(safe-runes)
+  flex cursor, column
+
+  walk clusters
+    take cluster
+
+    firm width, cluster-width(cluster)
+
+    case is-above(width, 0)
+      fork
+        case is-same(cluster.length, 1)
+          set-plane-cell
+            bind plane
+            bind column, cursor
+            bind row
+            bind rune-code, cluster.get(0)
+            bind style-identifier
+            bind glyph-width, width
+        miss
+          set-plane-cluster
+            bind plane
+            bind column, cursor
+            bind row
+            bind cluster, runes-to-cluster-text(cluster)
+            bind style-identifier
+            bind glyph-width, width
+
+      save cursor, add(cursor, width)
+
+  back subtract(cursor, column)
+
+# Fill a rectangle with `fill-rune` and `style-identifier`.
+task fill-rectangle
+  take plane, like cell-plane
+  take bounds, like terminal-rectangle
+  take style-identifier, like number
+  take fill-rune, like number, fall 32
+
+  firm clip, active-clip-rectangle(plane)
+  firm area, intersect-rectangles(clip, bounds)
+  flex row-offset, 0
+
+  walk case, is-below(row-offset, area.height)
+    firm row, add(area.row, row-offset)
+    flex column-offset, 0
+
+    walk case, is-below(column-offset, area.width)
+      set-plane-cell
+        bind plane
+        bind column, add(area.column, column-offset)
+        bind row
+        bind rune-code, fill-rune
+        bind style-identifier
+        bind glyph-width, 1
+
+      save column-offset, add(column-offset, 1)
+
+    save row-offset, add(row-offset, 1)
+
+# Draw a bordered box with an optional header title.
+task draw-box
+  take plane, like cell-plane
+  take bounds, like terminal-rectangle
+  take style-identifier, like number
+  take border-kind, like terminal-border-kind
+    fall make border-rounded
+  take title, like text, fall ''
+
+  case
+    or
+      is-below(bounds.width, 2)
+      is-below(bounds.height, 2)
+
+    back
+
+  firm glyphs, border-glyphs(border-kind)
+  firm top-left, glyphs.get(0)
+  firm top-right, glyphs.get(1)
+  firm bottom-left, glyphs.get(2)
+  firm bottom-right, glyphs.get(3)
+  firm horizontal, glyphs.get(4)
+  firm vertical, glyphs.get(5)
+  firm right-column, subtract(add(bounds.column, bounds.width), 1)
+  firm bottom-row, subtract(add(bounds.row, bounds.height), 1)
+
+  set-plane-cell
+    bind plane
+    bind column, bounds.column
+    bind row, bounds.row
+    bind rune-code, top-left
+    bind style-identifier
+    bind glyph-width, 1
+
+  set-plane-cell
+    bind plane
+    bind column, right-column
+    bind row, bounds.row
+    bind rune-code, top-right
+    bind style-identifier
+    bind glyph-width, 1
+
+  set-plane-cell
+    bind plane
+    bind column, bounds.column
+    bind row, bottom-row
+    bind rune-code, bottom-left
+    bind style-identifier
+    bind glyph-width, 1
+
+  set-plane-cell
+    bind plane
+    bind column, right-column
+    bind row, bottom-row
+    bind rune-code, bottom-right
+    bind style-identifier
+    bind glyph-width, 1
+
+  flex x, add(bounds.column, 1)
+
+  walk case, is-below(x, right-column)
+    set-plane-cell
+      bind plane
+      bind column, x
+      bind row, bounds.row
+      bind rune-code, horizontal
+      bind style-identifier
+      bind glyph-width, 1
+
+    set-plane-cell
+      bind plane
+      bind column, x
+      bind row, bottom-row
+      bind rune-code, horizontal
+      bind style-identifier
+      bind glyph-width, 1
+
+    save x, add(x, 1)
+
+  flex y, add(bounds.row, 1)
+
+  walk case, is-below(y, bottom-row)
+    set-plane-cell
+      bind plane
+      bind column, bounds.column
+      bind row, y
+      bind rune-code, vertical
+      bind style-identifier
+      bind glyph-width, 1
+
+    set-plane-cell
+      bind plane
+      bind column, right-column
+      bind row, y
+      bind rune-code, vertical
+      bind style-identifier
+      bind glyph-width, 1
+
+    save y, add(y, 1)
+
+  case and(is-present(title), is-above(bounds.width, 4))
+    write-text-run
+      bind plane
+      bind column, add(bounds.column, 2)
+      bind row, bounds.row
+      bind content, ' {title} '
+      bind style-identifier
+
+task border-glyphs, mark private
+  take kind, like terminal-border-kind
+  like list number
+
+  sift kind
+    case border-rounded
+      back make list, 9581, 9582, 9584, 9583, 9472, 9474
+    case border-single
+      back make list, 9484, 9488, 9492, 9496, 9472, 9474
+    case border-double
+      back make list, 9556, 9559, 9562, 9565, 9552, 9553
+    case border-heavy
+      back make list, 9487, 9491, 9495, 9499, 9473, 9475
+    case border-ascii
+      back make list, 43, 43, 43, 43, 45, 124
+
+# Draw an 8-level vertical bar sparkline across `bounds` (1
+# row).
+task draw-sparkline
+  take plane, like cell-plane
+  take bounds, like terminal-rectangle
+  take values, like list number
+  take style-identifier, like number
+
+  case
+    or
+      is-absent(values)
+      is-below(bounds.width, 1)
+      is-below(bounds.height, 1)
+
+    back
+
+  firm bars, like list number
+    make list
+      9601, 9602, 9603, 9604
+      9605, 9606, 9607, 9608
+
+  flex minimum-value, values.get(0)
+  flex maximum-value, values.get(0)
+
+  walk values
+    take value
+
+    case is-below(value, minimum-value)
+      save minimum-value, value
+
+    case is-above(value, maximum-value)
+      save maximum-value, value
+
+  firm span, subtract(maximum-value, minimum-value)
+  flex index, 0
+
+  walk case
+    and
+      is-below(index, values.length)
+      is-below(index, bounds.width)
+
+    firm value, values.get(index)
+    flex level, 3
+
+    case is-above(span, 0)
+      save level
+        round-down(divide(multiply(subtract(value, minimum-value), 7), span))
+
+    case is-below(level, 0)
+      save level, 0
+
+    case is-above(level, 7)
+      save level, 7
+
+    set-plane-cell
+      bind plane
+      bind column, add(bounds.column, index)
+      bind row, bounds.row
+      bind rune-code, bars.get(level)
+      bind style-identifier
+      bind glyph-width, 1
+
+    save index, add(index, 1)
+
+# Draw a horizontal progress meter (`ratio` in `[0, 1000]`
+# permille).
+task draw-meter
+  take plane, like cell-plane
+  take bounds, like terminal-rectangle
+  take ratio-permille, like number
+  take fill-style, like number
+  take track-style, like number
+
+  case
+    or
+      is-below(bounds.width, 1)
+      is-below(bounds.height, 1)
+
+    back
+
+  flex clamped, ratio-permille
+
+  case is-below(clamped, 0)
+    save clamped, 0
+
+  case is-above(clamped, 1000)
+    save clamped, 1000
+
+  firm filled-columns
+    round-down(divide(multiply(bounds.width, clamped), 1000))
+
+  flex index, 0
+
+  walk case, is-below(index, bounds.width)
+    fork
+      case is-below(index, filled-columns)
+        set-plane-cell
+          bind plane
+          bind column, add(bounds.column, index)
+          bind row, bounds.row
+          bind rune-code, 9608
+          bind style-identifier, fill-style
+          bind glyph-width, 1
+      miss
+        set-plane-cell
+          bind plane
+          bind column, add(bounds.column, index)
+          bind row, bounds.row
+          bind rune-code, 9617
+          bind style-identifier, track-style
+          bind glyph-width, 1
+
+    save index, add(index, 1)
+
+# Read the rendered text of a single cell (`""` for continuation
+# halves).
+task plane-cell-text
+  take plane, like cell-plane
+  take column, like number
+  take row, like number
+  like text
+
+  firm index, add(multiply(row, plane.columns), column)
+  firm width, plane.widths.get(index)
+
+  case is-same(width, 0)
+    back ''
+
+  firm code, plane.runes.get(index)
+
+  case is-minimum(code, cluster-index-flag)
+    firm cluster-index, subtract(code, cluster-index-flag)
+
+    case is-below(cluster-index, plane.clusters.length)
+      back plane.clusters.get(cluster-index)
+
+    back ' '
+
+  back rune-to-text(code)
+
+# Inspect a single cell as a `terminal-cell-snapshot`.
+task inspect-plane-cell
+  take plane, like cell-plane
+  take column, like number
+  take row, like number
+  like terminal-cell-snapshot
+
+  firm index, add(multiply(row, plane.columns), column)
+
+  firm cell-text
+    plane-cell-text
+      bind plane
+      bind column
+      bind row
+
+  back
+    make terminal-cell-snapshot
+      bind text, cell-text
+      bind style-identifier, plane.styles.get(index)
+      bind width, plane.widths.get(index)
+
+# Extract plain text lines from `plane` (right-trimmed spaces).
+task plane-plain-lines
+  take plane, like cell-plane
+  like list text
+
+  flex lines, like list text
+    make list
+
+  flex row, 0
+
+  walk case, is-below(row, plane.rows)
+    flex pieces, like list text
+      make list
+
+    flex column, 0
+
+    walk case, is-below(column, plane.columns)
+      firm cell-text
+        plane-cell-text
+          bind plane
+          bind column
+          bind row
+
+      pieces.push(cell-text)
+
+      save column, add(column, 1)
+
+    lines.push(pieces.join(''))
+
+    save row, add(row, 1)
+
+  back lines
+
+# Deterministic 32-bit FNV-1a digest over all cell runes,
+# widths, and style identifiers for cross-backend parity
+# testing.
+task plane-fnv1a-digest
+  take plane, like cell-plane
+  like number
+
+  firm total, multiply(plane.columns, plane.rows)
+
+  flex hash-value, 2166136261
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm rune-code, plane.runes.get(index)
+    firm style-code, plane.styles.get(index)
+    firm width-code, plane.widths.get(index)
+
+    save hash-value
+      bit-multiply-32(bitwise-exclusive-or(hash-value, rune-code), 16777619)
+
+    save hash-value
+      bit-multiply-32(bitwise-exclusive-or(hash-value, style-code), 16777619)
+
+    save hash-value
+      bit-multiply-32(bitwise-exclusive-or(hash-value, width-code), 16777619)
+
+    save index, add(index, 1)
+
+  back bitwise-and(hash-value, 4294967295)

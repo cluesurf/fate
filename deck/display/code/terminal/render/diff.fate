@@ -1,0 +1,557 @@
+# DEC 2026 synchronized differential terminal renderer
+# supporting alternate-screen, inline below-cursor, and plain
+# output modes (`@fate/display/terminal/render/diff`).
+mark stable
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/grammar/text/ansi/form
+  find ansi-cursor-shape
+  find ansi-style
+
+load @fate/grammar/text/ansi/lace
+  find lace-ansi-cursor
+  find lace-ansi-cursor-shape
+  find lace-ansi-differential-style
+  find lace-ansi-erase
+  find lace-ansi-private-mode
+  find lace-ansi-reset
+
+load @fate/display/terminal/surface/base
+  find cell-plane
+  find double-buffered-surface
+  find plane-cell-text
+  find plane-plain-lines
+  find swap-surface-buffers
+
+load @fate/display/terminal/surface/style
+  find downgrade-ansi-color
+  find resolve-terminal-style
+  find terminal-color-depth
+  find terminal-style-table
+
+# Rendering mode for frame emission.
+form terminal-output-mode
+  case mode-alternate-screen
+  case mode-inline
+  case mode-plain
+
+# Cursor visibility, coordinates (0-based), and DECSCUSR shape.
+form terminal-cursor-state
+  link visible, like boolean
+    fall false
+
+  link column, like number
+    fall 0
+
+  link row, like number
+    fall 0
+
+  link shape, like ansi-cursor-shape
+    fall make ansi-cursor-default
+
+# Stateful terminal diff renderer retaining previous cursor
+# shape and inline anchor row across frames.
+form terminal-diff-renderer, mark shared
+  link mode, like terminal-output-mode
+  link color-depth, like terminal-color-depth
+  link first-frame, like boolean
+  link last-cursor-shape-rank, like number
+  link inline-anchor-row, like number
+  link gap-lookahead, like number
+
+# Construct a diff renderer for `mode` and `color-depth`.
+task make-terminal-diff-renderer
+  take mode, like terminal-output-mode
+    fall make mode-alternate-screen
+  take color-depth, like terminal-color-depth
+    fall make color-truecolor
+  like terminal-diff-renderer
+
+  back
+    make terminal-diff-renderer
+      bind mode
+      bind color-depth
+      bind first-frame, true
+      bind last-cursor-shape-rank, -1
+      bind inline-anchor-row, 0
+      bind gap-lookahead, 4
+
+task cursor-shape-rank, mark private
+  take shape, like ansi-cursor-shape
+  like number
+
+  sift shape
+    case ansi-cursor-default
+      back 0
+    case ansi-cursor-block-blinking
+      back 1
+    case ansi-cursor-block-steady
+      back 2
+    case ansi-cursor-underline-blinking
+      back 3
+    case ansi-cursor-underline-steady
+      back 4
+    case ansi-cursor-bar-blinking
+      back 5
+    case ansi-cursor-bar-steady
+      back 6
+
+task downgrade-style-for-depth, mark private
+  take style, like ansi-style
+  take depth, like terminal-color-depth
+  like ansi-style
+
+  sift depth
+    case color-truecolor
+      back style
+
+    case color-none
+      back
+        make ansi-style
+          bind bold, style.bold
+          bind dim, style.dim
+          bind italic, style.italic
+          bind underline, style.underline
+          bind blinking, style.blinking
+          bind inverse, style.inverse
+          bind hidden, style.hidden
+          bind strike-through, style.strike-through
+          bind foreground, make none
+          bind background, make none
+          bind underline-style, style.underline-style
+          bind underline-color, make none
+
+    miss
+      back
+        make ansi-style
+          bind bold, style.bold
+          bind dim, style.dim
+          bind italic, style.italic
+          bind underline, style.underline
+          bind blinking, style.blinking
+          bind inverse, style.inverse
+          bind hidden, style.hidden
+          bind strike-through, style.strike-through
+          bind foreground, downgrade-ansi-color(style.foreground, depth)
+          bind background, downgrade-ansi-color(style.background, depth)
+          bind underline-style, style.underline-style
+          bind underline-color, downgrade-ansi-color(style.underline-color, depth)
+
+task cell-unchanged, mark private
+  take previous, like cell-plane
+  take next, like cell-plane
+  take index, like number
+  like boolean
+
+  case is-different(previous.runes.get(index), next.runes.get(index))
+    back false
+  case is-different(previous.styles.get(index), next.styles.get(index))
+    back false
+  case is-different(previous.widths.get(index), next.widths.get(index))
+    back false
+
+  firm rune-code, next.runes.get(index)
+
+  case is-minimum(rune-code, 2147483648)
+    firm cluster-index, subtract(rune-code, 2147483648)
+
+    case
+      and
+        is-below(cluster-index, previous.clusters.length)
+        is-below(cluster-index, next.clusters.length)
+
+      back
+        is-same previous.clusters.get(cluster-index)
+          next.clusters.get(cluster-index)
+
+    back false
+
+  back true
+
+task row-unchanged, mark private
+  take previous, like cell-plane
+  take next, like cell-plane
+  take row, like number
+  like boolean
+
+  firm start, multiply(row, next.columns)
+  flex column, 0
+
+  walk case, is-below(column, next.columns)
+    firm index, add(start, column)
+
+    firm unchanged
+      cell-unchanged
+        bind previous
+        bind next
+        bind index
+
+    case not(unchanged)
+      back false
+
+    save column, add(column, 1)
+
+  back true
+
+task trailing-blank-start, mark private
+  take plane, like cell-plane
+  take row, like number
+  like number
+
+  firm row-offset, multiply(row, plane.columns)
+  flex limit, plane.columns
+
+  walk case, is-above(limit, 0)
+    firm previous-column, subtract(limit, 1)
+    firm index, add(row-offset, previous-column)
+
+    case
+      and
+        is-same(plane.runes.get(index), 32)
+        is-same(plane.styles.get(index), 0)
+        is-same(plane.widths.get(index), 1)
+
+      save limit, previous-column
+      turn next
+
+    back limit
+
+  back limit
+
+task emit-cursor-move, mark private
+  take sink, like text-sink
+  take mode, like terminal-output-mode
+  take target-row, like number
+  take target-column, like number
+  take current-row, like number
+
+  sift mode
+    case mode-inline
+      fork
+        case is-above(target-row, current-row)
+          lace-ansi-cursor
+            bind sink
+            bind action
+              make ansi-cursor-down
+                bind rows, subtract(target-row, current-row)
+        case is-below(target-row, current-row)
+          lace-ansi-cursor
+            bind sink
+            bind action
+              make ansi-cursor-up
+                bind rows, subtract(current-row, target-row)
+        miss
+          write-text(sink, '')
+
+      lace-ansi-cursor
+        bind sink
+        bind action
+          make ansi-cursor-column
+            bind column, add(target-column, 1)
+
+    miss
+      lace-ansi-cursor
+        bind sink
+        bind action
+          make ansi-cursor-position
+            bind line, add(target-row, 1)
+            bind column, add(target-column, 1)
+
+task emit-hyperlink-transition, mark private
+  take sink, like text-sink
+  take table, like terminal-style-table
+  take previous-link, like number
+  take next-link, like number
+
+  case is-same(previous-link, next-link)
+    back
+
+  firm escape, rune-to-text(27)
+
+  fork
+    case is-above(next-link, 0)
+      firm address, table.links.get(next-link)
+
+      write-text(sink, '{escape}]8;;{address}{escape}\\')
+    miss
+      write-text(sink, '{escape}]8;;{escape}\\')
+
+# Diff `surface.back` against `surface.front`, emit a DEC 2026
+# synchronized ANSI byte stream (or plain text in `mode-plain`),
+# and swap the front/back buffers in O(1).
+task flush-terminal-frame
+  take renderer, like terminal-diff-renderer
+  take surface, like double-buffered-surface
+  take styles, like terminal-style-table
+  take cursor, like terminal-cursor-state
+    fall make terminal-cursor-state
+  like text
+
+  firm next-plane, surface.back
+  firm previous-plane, surface.front
+
+  sift renderer.mode
+    case mode-plain
+      firm lines, plane-plain-lines(next-plane)
+
+      swap-surface-buffers(surface)
+
+      save renderer.first-frame, false
+      back lines.join('\n')
+
+    miss
+      firm sink, make-text-sink()
+      firm force-full, renderer.first-frame
+      flex emitted-any, false
+      flex active-style, make ansi-style
+      flex active-link, 0
+      flex cursor-row, renderer.inline-anchor-row
+      flex cursor-column, -1
+      flex placed, false
+      flex row, 0
+
+      walk case, is-below(row, next-plane.rows)
+        firm row-is-clean
+          and
+            not(force-full)
+            row-unchanged
+              bind previous, previous-plane
+              bind next, next-plane
+              bind row
+
+        case not(row-is-clean)
+          case not(emitted-any)
+            lace-ansi-private-mode(sink, make ansi-enable-synchronized-output)
+            lace-ansi-private-mode(sink, make ansi-cursor-invisible)
+
+            save emitted-any, true
+
+          firm row-offset, multiply(row, next-plane.columns)
+          firm content-end, trailing-blank-start(next-plane, row)
+          flex column, 0
+
+          walk case, is-below(column, next-plane.columns)
+            firm cell-index, add(row-offset, column)
+
+            firm unchanged
+              and
+                not(force-full)
+                cell-unchanged
+                  bind previous, previous-plane
+                  bind next, next-plane
+                  bind index, cell-index
+
+            case unchanged
+              save column, add(column, 1)
+              turn next
+
+            # Back up one column if landing on a width-0
+            # continuation.
+            case
+              and
+                is-same(next-plane.widths.get(cell-index), 0)
+                is-above(column, 0)
+
+              save column, subtract(column, 1)
+
+            # Use erase-to-line-end when the rest of the row is
+            # default blank.
+            case is-minimum(column, content-end)
+              case
+                not
+                  and
+                    placed
+                    is-same(cursor-row, row)
+                    is-same(cursor-column, column)
+
+                emit-cursor-move
+                  bind sink
+                  bind mode, renderer.mode
+                  bind target-row, row
+                  bind target-column, column
+                  bind current-row, cursor-row
+
+                save cursor-row, row
+                save cursor-column, column
+                save placed, true
+
+              emit-hyperlink-transition
+                bind sink
+                bind table, styles
+                bind previous-link, active-link
+                bind next-link, 0
+
+              save active-link, 0
+              firm plain-style, make ansi-style
+
+              lace-ansi-differential-style
+                bind sink
+                bind previous, active-style
+                bind next, plain-style
+
+              save active-style, plain-style
+
+              lace-ansi-erase(sink, make ansi-erase-line-default)
+
+              save column, next-plane.columns
+              turn next
+
+            # Emit contiguous run with GAP lookahead to avoid
+            # short cursor jumps.
+            flex run-column, column
+            flex unchanged-streak, 0
+
+            walk case, is-below(run-column, content-end)
+              firm run-index, add(row-offset, run-column)
+
+              firm run-unchanged
+                and
+                  not(force-full)
+                  cell-unchanged
+                    bind previous, previous-plane
+                    bind next, next-plane
+                    bind index, run-index
+
+              case run-unchanged
+                save unchanged-streak, add(unchanged-streak, 1)
+
+                case is-minimum(unchanged-streak, renderer.gap-lookahead)
+                  save run-column, content-end
+                  turn next
+
+              case not(run-unchanged)
+                save unchanged-streak, 0
+
+              firm cell-width, next-plane.widths.get(run-index)
+
+              case is-same(cell-width, 0)
+                save run-column, add(run-column, 1)
+                turn next
+
+              case
+                not
+                  and
+                    placed
+                    is-same(cursor-row, row)
+                    is-same(cursor-column, run-column)
+
+                emit-cursor-move
+                  bind sink
+                  bind mode, renderer.mode
+                  bind target-row, row
+                  bind target-column, run-column
+                  bind current-row, cursor-row
+
+                save cursor-row, row
+                save cursor-column, run-column
+                save placed, true
+
+              firm style-identifier, next-plane.styles.get(run-index)
+              firm resolved, resolve-terminal-style(styles, style-identifier)
+
+              firm target-style
+                downgrade-style-for-depth(resolved.style, renderer.color-depth)
+
+              emit-hyperlink-transition
+                bind sink
+                bind table, styles
+                bind previous-link, active-link
+                bind next-link, resolved.link-index
+
+              save active-link, resolved.link-index
+
+              lace-ansi-differential-style
+                bind sink
+                bind previous, active-style
+                bind next, target-style
+
+              save active-style, target-style
+
+              firm cell-text
+                plane-cell-text
+                  bind plane, next-plane
+                  bind column, run-column
+                  bind row
+
+              write-text(sink, cell-text)
+
+              save cursor-column, add(cursor-column, cell-width)
+
+              # Wide glyphs and multi-rune clusters re-anchor
+              # cursor on next write.
+              firm is-cluster, is-minimum(next-plane.runes.get(run-index), 2147483648)
+
+              case or(is-above(cell-width, 1), is-cluster)
+                save placed, false
+
+              save run-column, add(run-column, cell-width)
+
+            save column, run-column
+
+        save row, add(row, 1)
+
+      case emitted-any
+        emit-hyperlink-transition
+          bind sink
+          bind table, styles
+          bind previous-link, active-link
+          bind next-link, 0
+
+        lace-ansi-reset(sink)
+
+      firm shape-rank, cursor-shape-rank(cursor.shape)
+
+      case cursor.visible
+        case not(emitted-any)
+          lace-ansi-private-mode(sink, make ansi-enable-synchronized-output)
+
+          save emitted-any, true
+
+        case is-different(shape-rank, renderer.last-cursor-shape-rank)
+          lace-ansi-cursor-shape(sink, cursor.shape)
+
+          save renderer.last-cursor-shape-rank, shape-rank
+
+        flex clamped-column, cursor.column
+
+        case is-below(clamped-column, 0)
+          save clamped-column, 0
+
+        case is-minimum(clamped-column, next-plane.columns)
+          save clamped-column, subtract(next-plane.columns, 1)
+
+        flex clamped-row, cursor.row
+
+        case is-below(clamped-row, 0)
+          save clamped-row, 0
+
+        case is-minimum(clamped-row, next-plane.rows)
+          save clamped-row, subtract(next-plane.rows, 1)
+
+        emit-cursor-move
+          bind sink
+          bind mode, renderer.mode
+          bind target-row, clamped-row
+          bind target-column, clamped-column
+          bind current-row, cursor-row
+
+        save cursor-row, clamped-row
+
+        lace-ansi-private-mode(sink, make ansi-cursor-visible)
+
+      case emitted-any
+        lace-ansi-private-mode(sink, make ansi-disable-synchronized-output)
+
+      save renderer.inline-anchor-row, cursor-row
+      save renderer.first-frame, false
+
+      swap-surface-buffers(surface)
+      back finish-text(sink)

@@ -1,0 +1,815 @@
+# Semantic terminal input event decoder over
+# `@fate/grammar/text/ansi` tokens with bracketed-paste framing,
+# Kitty keyboard `:shifted:base` non-Latin layout keys, xterm
+# `modifyOtherKeys`, SGR mouse, focus, OSC 11 / Kitty query
+# replies, and deterministic `fixed-clock` `25 ms` / `250 ms`
+# escape disambiguation
+# (`@fate/display/terminal/input/decoder`).
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/grammar/text/ansi/form
+  find ansi-control-kind
+  find ansi-parameter
+  find ansi-token
+
+load ./event
+  find decode-key-modifiers
+  find terminal-focus-event
+  find terminal-input-event
+  find terminal-key-action
+  find terminal-key-event
+  find terminal-key-modifiers
+  find terminal-mouse-event
+  find terminal-paste-event
+  find terminal-reply-event
+
+# Stateful terminal input decoder driven by parsed `ansi-token`
+# chunks and explicit monotonic millisecond timestamps.
+form terminal-input-decoder, mark shared
+  link in-bracketed-paste, like boolean
+  link paste-fragments, like list text
+  link pending-escape, like boolean
+  link pending-sequence, like boolean
+  link pending-since-milliseconds, like number
+  link escape-delay-milliseconds, like number
+  link sequence-delay-milliseconds, like number
+
+# Construct a fresh `terminal-input-decoder` with `25 ms` bare
+# ESC delay and `250 ms` incomplete-sequence delay.
+task make-terminal-input-decoder
+  take escape-delay-milliseconds, like number, fall 25
+  take sequence-delay-milliseconds, like number, fall 250
+  like terminal-input-decoder
+
+  back
+    make terminal-input-decoder
+      bind in-bracketed-paste, false
+      bind paste-fragments, make list
+      bind pending-escape, false
+      bind pending-sequence, false
+      bind pending-since-milliseconds, 0
+      bind escape-delay-milliseconds
+      bind sequence-delay-milliseconds
+
+task parse-parameter-integer, mark private
+  take raw, like text
+  take fallback, like number
+  like number
+
+  case is-absent(raw)
+    back fallback
+
+  flex total, 0
+  flex seen-digit, false
+
+  walk to-runes(raw)
+    take code
+
+    case and(is-minimum(code, 48), is-maximum(code, 57))
+      save total, add(multiply(total, 10), subtract(code, 48))
+      save seen-digit, true
+
+      turn next
+
+    back fallback
+
+  case seen-digit
+    back total
+
+  back fallback
+
+task parameter-value-at, mark private
+  take parameters, like list ansi-parameter
+  take index, like number
+  take fallback, like number
+  like number
+
+  case is-minimum(index, parameters.length)
+    back fallback
+
+  back parse-parameter-integer(parameters.get(index).value, fallback)
+
+task subparameter-value-at, mark private
+  take parameter, like ansi-parameter
+  take index, like number
+  take fallback, like number
+  like number
+
+  case is-minimum(index, parameter.subparameters.length)
+    back fallback
+
+  back
+    parse-parameter-integer(parameter.subparameters.get(index), fallback)
+
+task decode-kitty-action, mark private
+  take event-type, like number
+  like terminal-key-action
+
+  sift event-type
+    case 2
+      back make key-repeat
+    case 3
+      back make key-release
+    miss back make key-press
+
+task key-name-for-codepoint, mark private
+  take codepoint, like number
+  like text
+
+  sift codepoint
+    case 9
+      back 'tab'
+    case 13
+      back 'enter'
+    case 27
+      back 'escape'
+    case 32
+      back 'space'
+    case 127
+      back 'backspace'
+    case 57358
+      back 'caps-lock'
+    case 57361
+      back 'print-screen'
+    case 57362
+      back 'pause'
+
+    miss
+      case is-above(codepoint, 31)
+        back rune-to-text(codepoint)
+
+      back 'unknown'
+
+task decode-kitty-key, mark private
+  take parameters, like list ansi-parameter
+  like terminal-input-event
+
+  flex codepoint, 0
+  flex shifted-codepoint, 0
+  flex base-layout-codepoint, 0
+  flex modifier-mask, 1
+  flex event-type, 1
+
+  case is-present(parameters)
+    firm first, parameters.get(0)
+    save codepoint, parse-parameter-integer(first.value, 0)
+
+    save shifted-codepoint
+      subparameter-value-at
+        bind parameter, first
+        bind index, 0
+        bind fallback, 0
+
+    save base-layout-codepoint
+      subparameter-value-at
+        bind parameter, first
+        bind index, 1
+        bind fallback, 0
+
+  case is-above(parameters.length, 1)
+    firm second, parameters.get(1)
+    save modifier-mask, parse-parameter-integer(second.value, 1)
+
+    save event-type
+      subparameter-value-at
+        bind parameter, second
+        bind index, 0
+        bind fallback, 1
+
+  flex printed, ''
+
+  case
+    and
+      is-minimum(codepoint, 32)
+      is-different(codepoint, 127)
+
+    save printed, rune-to-text(codepoint)
+
+  back
+    make input-key
+      bind event
+        make terminal-key-event
+          bind name, key-name-for-codepoint(codepoint)
+          bind text, printed
+          bind codepoint
+          bind shifted-codepoint
+          bind base-layout-codepoint
+          bind modifiers, decode-key-modifiers(modifier-mask)
+          bind action, decode-kitty-action(event-type)
+
+task decode-sgr-mouse, mark private
+  take parameters, like list ansi-parameter
+  take final-byte, like text
+  like terminal-input-event
+
+  firm button-bits
+    parameter-value-at
+      bind parameters
+      bind index, 0
+      bind fallback, 0
+
+  firm column-one-based
+    parameter-value-at
+      bind parameters
+      bind index, 1
+      bind fallback, 1
+
+  firm row-one-based
+    parameter-value-at
+      bind parameters
+      bind index, 2
+      bind fallback, 1
+
+  firm has-shift, is-same(modulo(divide-floor(button-bits, 4), 2), 1)
+  firm has-alternate, is-same(modulo(divide-floor(button-bits, 8), 2), 1)
+  firm has-control, is-same(modulo(divide-floor(button-bits, 16), 2), 1)
+  firm is-motion, is-same(modulo(divide-floor(button-bits, 32), 2), 1)
+  firm is-wheel, is-same(modulo(divide-floor(button-bits, 64), 2), 1)
+  firm low-two, modulo(button-bits, 4)
+
+  firm modifiers
+    make terminal-key-modifiers
+      bind shift, has-shift
+      bind control, has-control
+      bind alternate, has-alternate
+
+  flex button, make mouse-none
+  flex action, make mouse-press
+
+  fork
+    case is-wheel
+      save action, make mouse-scroll
+
+      sift low-two
+        case 0
+          save button, make mouse-wheel-up
+        case 1
+          save button, make mouse-wheel-down
+        case 2
+          save button, make mouse-wheel-left
+        miss save button, make mouse-wheel-right
+    miss
+      sift low-two
+        case 0
+          save button, make mouse-left
+        case 1
+          save button, make mouse-middle
+        case 2
+          save button, make mouse-right
+        miss save button, make mouse-none
+
+      fork
+        case is-same(final-byte, 'm')
+          save action, make mouse-release
+        case is-motion
+          fork
+            case is-same(low-two, 3)
+              save action, make mouse-move
+            miss
+              save action, make mouse-drag
+        miss
+          save action, make mouse-press
+
+  flex column, subtract(column-one-based, 1)
+  flex row, subtract(row-one-based, 1)
+
+  case is-below(column, 0)
+    save column, 0
+
+  case is-below(row, 0)
+    save row, 0
+
+  back
+    make input-mouse
+      bind event
+        make terminal-mouse-event
+          bind button
+          bind action
+          bind column
+          bind row
+          bind modifiers
+
+task divide-floor, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  firm remainder, modulo(dividend, divisor)
+  back divide(subtract(dividend, remainder), divisor)
+
+task decode-function-tilde-key, mark private
+  take code, like number
+  like text
+
+  sift code
+    case 15
+      back 'f5'
+    case 17
+      back 'f6'
+    case 18
+      back 'f7'
+    case 19
+      back 'f8'
+    case 20
+      back 'f9'
+    case 21
+      back 'f10'
+    case 23
+      back 'f11'
+    case 24
+      back 'f12'
+    miss back 'unknown'
+
+task decode-tilde-key-name, mark private
+  take code, like number
+  like text
+
+  sift code
+    case 1
+      back 'home'
+    case 2
+      back 'insert'
+    case 3
+      back 'delete'
+    case 4
+      back 'end'
+    case 5
+      back 'page-up'
+    case 6
+      back 'page-down'
+    case 7
+      back 'home'
+    case 8
+      back 'end'
+    miss back decode-function-tilde-key(code)
+
+task decode-csi-final-name, mark private
+  take final-byte, like text
+  like text
+
+  sift final-byte
+    case 'A'
+      back 'up'
+    case 'B'
+      back 'down'
+    case 'C'
+      back 'right'
+    case 'D'
+      back 'left'
+    case 'H'
+      back 'home'
+    case 'F'
+      back 'end'
+    case 'P'
+      back 'f1'
+    case 'Q'
+      back 'f2'
+    case 'R'
+      back 'f3'
+    case 'S'
+      back 'f4'
+    miss back ''
+
+task decode-control-token, mark private
+  take control, like ansi-control-kind
+  like terminal-input-event
+
+  flex key-name, 'unknown'
+  flex codepoint, 0
+
+  sift control
+    case ansi-carriage-return
+      save key-name, 'enter'
+      save codepoint, 13
+    case ansi-line-feed
+      save key-name, 'enter'
+      save codepoint, 10
+    case ansi-horizontal-tab
+      save key-name, 'tab'
+      save codepoint, 9
+    case ansi-backspace
+      save key-name, 'backspace'
+      save codepoint, 8
+    case ansi-delete
+      save key-name, 'backspace'
+      save codepoint, 127
+    case ansi-bell
+      save key-name, 'bell'
+      save codepoint, 7
+    case ansi-vertical-tab
+      save key-name, 'k'
+      save codepoint, 11
+    case ansi-form-feed
+      save key-name, 'l'
+      save codepoint, 12
+
+  back
+    make input-key
+      bind event
+        make terminal-key-event
+          bind name, key-name
+          bind text, ''
+          bind codepoint
+
+# Signal that a bare trailing `ESC` byte arrived at
+# `now-milliseconds` (disambiguated by
+# `flush-decoder-timeouts`).
+task mark-pending-escape
+  take decoder, like terminal-input-decoder
+  take now-milliseconds, like number
+
+  case not(decoder.in-bracketed-paste)
+    save decoder.pending-escape, true
+    save decoder.pending-since-milliseconds, now-milliseconds
+
+# Signal that an incomplete CSI/OSC/APC sequence started at
+# `now-milliseconds`.
+task mark-pending-sequence
+  take decoder, like terminal-input-decoder
+  take now-milliseconds, like number
+
+  case not(decoder.in-bracketed-paste)
+    save decoder.pending-sequence, true
+    save decoder.pending-since-milliseconds, now-milliseconds
+
+# Flush pending bare `ESC` (`escape-delay-milliseconds = 25 ms`)
+# or incomplete sequence
+# (`sequence-delay-milliseconds = 250 ms`) timers using explicit
+# monotonic time (`fixed-clock`-friendly).
+task flush-decoder-timeouts
+  take decoder, like terminal-input-decoder
+  take now-milliseconds, like number
+  like list terminal-input-event
+
+  flex events, like list terminal-input-event
+    make list
+
+  case decoder.in-bracketed-paste
+    back events
+
+  firm elapsed
+    subtract(now-milliseconds, decoder.pending-since-milliseconds)
+
+  case
+    and
+      decoder.pending-escape
+      is-minimum(elapsed, decoder.escape-delay-milliseconds)
+
+    save decoder.pending-escape, false
+
+    events.push
+      make input-key
+        bind event
+          make terminal-key-event
+            bind name, 'escape'
+            bind text, ''
+            bind codepoint, 27
+
+  case
+    and
+      decoder.pending-sequence
+      is-minimum(elapsed, decoder.sequence-delay-milliseconds)
+
+    save decoder.pending-sequence, false
+
+    events.push
+      make input-key
+        bind event
+          make terminal-key-event
+            bind name, 'escape'
+            bind text, ''
+            bind codepoint, 27
+
+  back events
+
+# Decode a batch of parsed `ansi-token` items into normalized
+# `terminal-input-event` values, handling bracketed paste, Kitty
+# keyboard protocol, SGR mouse, focus, and replies.
+task decode-ansi-tokens
+  take decoder, like terminal-input-decoder
+  take tokens, like list ansi-token
+  like list terminal-input-event
+
+  flex events, like list terminal-input-event
+    make list
+
+  case is-present(tokens)
+    save decoder.pending-escape, false
+    save decoder.pending-sequence, false
+
+  walk tokens
+    take token
+
+    sift token
+      case ansi-control-sequence
+        take private-marker
+        take parameters
+        take intermediates
+        take final-byte
+
+        firm first-parameter
+          parameter-value-at
+            bind parameters
+            bind index, 0
+            bind fallback, 0
+
+        # Bracketed paste end (`CSI 201 ~`).
+        case
+          and
+            decoder.in-bracketed-paste
+            is-same(final-byte, '~')
+            is-same(first-parameter, 201)
+
+          firm pasted-text, decoder.paste-fragments.join('')
+          firm is-alone, is-absent(events)
+          save decoder.in-bracketed-paste, false
+          save decoder.paste-fragments, make list
+
+          events.push
+            make input-paste
+              bind event
+                make terminal-paste-event
+                  bind content, pasted-text
+                  bind alone, is-alone
+
+          turn next
+
+        case decoder.in-bracketed-paste
+          turn next
+
+        # Bracketed paste start (`CSI 200 ~`).
+        case
+          and
+            is-same(final-byte, '~')
+            is-same(first-parameter, 200)
+
+          save decoder.in-bracketed-paste, true
+          save decoder.paste-fragments, make list
+
+          turn next
+
+        # SGR mouse (`CSI < b;x;y M/m`).
+        case
+          and
+            is-same(private-marker, '<')
+            or
+              is-same(final-byte, 'M')
+              is-same(final-byte, 'm')
+
+          events.push(decode-sgr-mouse(parameters, final-byte))
+          turn next
+
+        # Kitty keyboard flags query reply (`CSI ? flags u`).
+        case
+          and
+            is-same(private-marker, '?')
+            is-same(final-byte, 'u')
+
+          flex flags-payload, ''
+
+          case is-present(parameters)
+            save flags-payload, parameters.get(0).value
+
+          events.push
+            make input-reply
+              bind event
+                make terminal-reply-event
+                  bind kind, 'kitty-flags'
+                  bind payload, flags-payload
+
+          turn next
+
+        # Kitty keyboard protocol key
+        # (`CSI code[:shifted[:base]][;mod[:type]] u`).
+        case
+          and
+            is-absent(private-marker)
+            is-same(final-byte, 'u')
+
+          events.push(decode-kitty-key(parameters))
+          turn next
+
+        # xterm `modifyOtherKeys` (`CSI 27 ; mod ; code ~`).
+        case
+          and
+            is-same(final-byte, '~')
+            is-same(first-parameter, 27)
+            is-minimum(parameters.length, 3)
+
+          firm modifier-mask
+            parameter-value-at
+              bind parameters
+              bind index, 1
+              bind fallback, 1
+
+          firm codepoint
+            parameter-value-at
+              bind parameters
+              bind index, 2
+              bind fallback, 0
+
+          events.push
+            make input-key
+              bind event
+                make terminal-key-event
+                  bind name, key-name-for-codepoint(codepoint)
+                  bind text, ''
+                  bind codepoint
+                  bind modifiers, decode-key-modifiers(modifier-mask)
+
+          turn next
+
+        # Focus gained / lost (`CSI I` / `CSI O`).
+        case
+          and
+            is-absent(private-marker)
+            is-same(final-byte, 'I')
+
+          events.push
+            make input-focus
+              bind event
+                make terminal-focus-event
+                  bind focused, true
+
+          turn next
+
+        case
+          and
+            is-absent(private-marker)
+            is-same(final-byte, 'O')
+
+          events.push
+            make input-focus
+              bind event
+                make terminal-focus-event
+                  bind focused, false
+
+          turn next
+
+        # Shift+Tab (`CSI Z`).
+        case is-same(final-byte, 'Z')
+          events.push
+            make input-key
+              bind event
+                make terminal-key-event
+                  bind name, 'tab'
+                  bind text, ''
+                  bind codepoint, 9
+                  bind modifiers
+                    make terminal-key-modifiers
+                      bind shift, true
+
+          turn next
+
+        # Tilde function/navigation keys (`CSI code[;mod] ~`).
+        case is-same(final-byte, '~')
+          firm modifier-mask
+            parameter-value-at
+              bind parameters
+              bind index, 1
+              bind fallback, 1
+
+          events.push
+            make input-key
+              bind event
+                make terminal-key-event
+                  bind name, decode-tilde-key-name(first-parameter)
+                  bind text, ''
+                  bind modifiers, decode-key-modifiers(modifier-mask)
+
+          turn next
+
+        # Standard CSI arrows, Home/End, F1-F4
+        # (`CSI [1;mod] A..S`).
+        firm named-csi, decode-csi-final-name(final-byte)
+
+        case is-present(named-csi)
+          firm modifier-mask
+            parameter-value-at
+              bind parameters
+              bind index, 1
+              bind fallback, 1
+
+          events.push
+            make input-key
+              bind event
+                make terminal-key-event
+                  bind name, named-csi
+                  bind text, ''
+                  bind modifiers, decode-key-modifiers(modifier-mask)
+
+      case ansi-operating-system-command
+        take command
+        take payload
+        take terminator
+
+        case decoder.in-bracketed-paste
+          turn next
+
+        case is-same(command, '11')
+          events.push
+            make input-reply
+              bind event
+                make terminal-reply-event
+                  bind kind, 'background-color'
+                  bind payload
+
+      case ansi-escape-sequence
+        take intermediates
+        take final-byte
+
+        case decoder.in-bracketed-paste
+          turn next
+
+        # Alt + printable character (`ESC <char>`).
+        case
+          and
+            is-absent(intermediates)
+            is-present(final-byte)
+
+          firm runes, to-runes(final-byte)
+          flex codepoint, 0
+
+          case is-present(runes)
+            save codepoint, runes.get(0)
+
+          events.push
+            make input-key
+              bind event
+                make terminal-key-event
+                  bind name, final-byte
+                  bind text, final-byte
+                  bind codepoint
+                  bind modifiers
+                    make terminal-key-modifiers
+                      bind alternate, true
+
+      case ansi-control
+        take control
+
+        case decoder.in-bracketed-paste
+          sift control
+            case ansi-line-feed
+              decoder.paste-fragments.push(rune-to-text(10))
+            case ansi-carriage-return
+              decoder.paste-fragments.push(rune-to-text(10))
+            case ansi-horizontal-tab
+              decoder.paste-fragments.push(rune-to-text(9))
+            miss turn next
+
+          turn next
+
+        events.push(decode-control-token(control))
+
+      case ansi-text
+        take value
+
+        case decoder.in-bracketed-paste
+          decoder.paste-fragments.push(value)
+          turn next
+
+        walk to-runes(value)
+          take codepoint
+
+          firm glyph, rune-to-text(codepoint)
+
+          events.push
+            make input-key
+              bind event
+                make terminal-key-event
+                  bind name, key-name-for-codepoint(codepoint)
+                  bind text, glyph
+                  bind codepoint
+
+      case ansi-device-control-string
+        take payload
+
+        case not(decoder.in-bracketed-paste)
+          events.push
+            make input-reply
+              bind event
+                make terminal-reply-event
+                  bind kind, 'device-control-string'
+                  bind payload
+
+      case ansi-application-program-command
+        take payload
+
+        case not(decoder.in-bracketed-paste)
+          events.push
+            make input-reply
+              bind event
+                make terminal-reply-event
+                  bind kind, 'application-program-command'
+                  bind payload
+
+  back events

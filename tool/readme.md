@@ -38,6 +38,7 @@ fate build tool/<app>/code/main.fate --target rust --output tmp/<app>
 
 | Example Flagship Direction | What It Exercises in Fate |
 | --- | --- |
+| `tool/make` | Unified local-first creation hub and developer helm (alternate name `work`) modeled on `@base/base`'s Cask shell: Terminal, Editor, Browser, Inspector, Music, and Agents |
 | `tool/terminal` | `@fate/display` declarative `view` + `host stage`, VT parsing via `mine`/`mint`, GPU text rendering, low-latency PTY I/O |
 | `tool/workbench` | Local GUI/TUI inspector for `fate prove`, Lean 4 proof trees, live capability audits, and `fate serve daemon` graphs |
 | `tool/studio` | Native macOS/Linux/Web canvas and 3D scene host exercising `@fate/graphics` + `@fate/display` `flow` timelines |

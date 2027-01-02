@@ -5,47 +5,20 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub trait AsI64 {
-    fn to_i64_vec(&self) -> Vec<i64>;
-    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(&self.to_i64_vec()) }
+macro_rules! impl_as_slice {
+    ($tr:ident, $to:ident, $with:ident, $ty:ty) => {
+        pub trait $tr {
+            fn $to(&self) -> Vec<$ty>;
+            fn $with<R>(&self, f: impl FnOnce(&[$ty]) -> R) -> R { f(&self.$to()) }
+        }
+        impl $tr for Vec<$ty> { fn $to(&self) -> Vec<$ty> { self.clone() } fn $with<R>(&self, f: impl FnOnce(&[$ty]) -> R) -> R { f(self.as_slice()) } }
+        impl $tr for [$ty] { fn $to(&self) -> Vec<$ty> { self.to_vec() } fn $with<R>(&self, f: impl FnOnce(&[$ty]) -> R) -> R { f(self) } }
+        impl $tr for Rc<RefCell<Vec<$ty>>> { fn $to(&self) -> Vec<$ty> { self.borrow().clone() } fn $with<R>(&self, f: impl FnOnce(&[$ty]) -> R) -> R { f(self.borrow().as_slice()) } }
+        impl<T: $tr + ?Sized> $tr for &T { fn $to(&self) -> Vec<$ty> { (*self).$to() } fn $with<R>(&self, f: impl FnOnce(&[$ty]) -> R) -> R { (*self).$with(f) } }
+    };
 }
-impl AsI64 for Vec<i64> {
-    fn to_i64_vec(&self) -> Vec<i64> { self.clone() }
-    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(self.as_slice()) }
-}
-impl AsI64 for [i64] {
-    fn to_i64_vec(&self) -> Vec<i64> { self.to_vec() }
-    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(self) }
-}
-impl AsI64 for Rc<RefCell<Vec<i64>>> {
-    fn to_i64_vec(&self) -> Vec<i64> { self.borrow().clone() }
-    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { f(self.borrow().as_slice()) }
-}
-impl<T: AsI64 + ?Sized> AsI64 for &T {
-    fn to_i64_vec(&self) -> Vec<i64> { (*self).to_i64_vec() }
-    fn with_i64_slice<R>(&self, f: impl FnOnce(&[i64]) -> R) -> R { (*self).with_i64_slice(f) }
-}
-
-pub trait AsF64 {
-    fn to_f64_vec(&self) -> Vec<f64>;
-    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(&self.to_f64_vec()) }
-}
-impl AsF64 for Vec<f64> {
-    fn to_f64_vec(&self) -> Vec<f64> { self.clone() }
-    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(self.as_slice()) }
-}
-impl AsF64 for [f64] {
-    fn to_f64_vec(&self) -> Vec<f64> { self.to_vec() }
-    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(self) }
-}
-impl AsF64 for Rc<RefCell<Vec<f64>>> {
-    fn to_f64_vec(&self) -> Vec<f64> { self.borrow().clone() }
-    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { f(self.borrow().as_slice()) }
-}
-impl<T: AsF64 + ?Sized> AsF64 for &T {
-    fn to_f64_vec(&self) -> Vec<f64> { (*self).to_f64_vec() }
-    fn with_f64_slice<R>(&self, f: impl FnOnce(&[f64]) -> R) -> R { (*self).with_f64_slice(f) }
-}
+impl_as_slice!(AsI64, to_i64_vec, with_i64_slice, i64);
+impl_as_slice!(AsF64, to_f64_vec, with_f64_slice, f64);
 
 pub trait AsStrVec { fn to_str_vec(&self) -> Vec<String>; }
 impl AsStrVec for Vec<String> { fn to_str_vec(&self) -> Vec<String> { self.clone() } }
@@ -1233,6 +1206,8 @@ pub mod asset_leaf {
                     par[ra as usize] = r; par[rb as usize] = r; par[rc as usize] = r;
                 }
             }
+            let mut comp_tris = vec![0u32; vc];
+            for ti in 0..tri_count { let r = find(&mut par, indices[ti * 3]); comp_tris[r as usize] += 1; }
             let denoms = [lod1_d.max(1) as u32, lod2_d.max(1) as u32, lod3_d.max(1) as u32];
             for (slot, &denom) in denoms.iter().enumerate() {
                 if denom > 1 {
@@ -1242,7 +1217,7 @@ pub mod asset_leaf {
                         let b = ti * 3;
                         let (i0, i1, i2) = (indices[b], indices[b + 1], indices[b + 2]);
                         let r = find(&mut par, i0);
-                        if (r.wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&[i0, i1, i2]); }
+                        if comp_tris[r as usize] >= 24 || (r.wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&[i0, i1, i2]); }
                     }
                     if indices.len() > off { lod_offsets[slot + 1] = off; lod_counts[slot + 1] = indices.len() - off; }
                 }
