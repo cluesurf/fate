@@ -122,40 +122,33 @@ fn emit_shaders_if_dirty(graphics_deck_root: &Path, slang_out_directory: &Path, 
     let _ = fs::write(&fp_path, &current_fp);
 }
 
+fn patch_fate_046_map_compat(rust_out_path: &Path) {
+    if let Ok(src) = fs::read_to_string(rust_out_path) {
+        if src.contains("pub struct FateMap") && !src.contains("pub struct OrderedMap") {
+            let _ = fs::write(rust_out_path, format!("{src}\npub use FateMap as OrderedMap;\npub use FateHash as KeyHash;\n"));
+        }
+    }
+}
+
 fn emit_rust_engine_if_dirty(graphics_deck_root: &Path, output_directory: &Path, engine_files: &[&str]) {
     let rust_out_path = output_directory.join("fate_world_engine.rs");
     let fp_path = output_directory.join("engine_sources.fp");
     let current_fp = fnv1a_files(graphics_deck_root, engine_files);
     if rust_out_path.is_file() {
-        if fs::read_to_string(&fp_path).ok().as_deref() == Some(current_fp.as_str()) {
-            return;
-        }
-        if let (Some(src_t), Ok(out_t)) = (
-            newest_mtime(graphics_deck_root, engine_files),
-            fs::metadata(&rust_out_path).and_then(|m| m.modified()),
-        ) {
-            if out_t >= src_t {
-                let _ = fs::write(&fp_path, &current_fp);
-                return;
-            }
+        if fs::read_to_string(&fp_path).ok().as_deref() == Some(current_fp.as_str()) { patch_fate_046_map_compat(&rust_out_path); return; }
+        if let (Some(src_t), Ok(out_t)) = (newest_mtime(graphics_deck_root, engine_files), fs::metadata(&rust_out_path).and_then(|m| m.modified())) {
+            if out_t >= src_t { patch_fate_046_map_compat(&rust_out_path); let _ = fs::write(&fp_path, &current_fp); return; }
         }
     }
-
     let trusted_decks = "untrusted:@fate/base,@fate/base,untrusted:@fate/graphics,@fate/graphics";
     let fate_bin = locate_fate_binary();
+    let entry_path = graphics_deck_root.join("code/render/world-engine-export.fate");
     let output = Command::new(&fate_bin)
-        .args(["build", "--emit", "rust", "code/render/world-engine-export.fate", "--output"])
-        .arg(&rust_out_path)
-        .args(["--color", "never", "--no-progress"])
-        .current_dir(graphics_deck_root)
-        .env("FATE_TRUSTED_FOREIGN_DECKS", trusted_decks)
-        .env("FATE_STRICT_FOREIGN_GATE", "0")
-        .output()
-        .unwrap_or_else(|e| panic!("Execute pure-Fate Rust emitter via {}: {e}", fate_bin.display()));
-
-    if !output.status.success() {
-        panic!("Pure-Fate Rust emission failed:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    }
+        .args(["build", "--emit", "rust"]).arg(&entry_path).args(["--output"]).arg(&rust_out_path).args(["--color", "never", "--no-progress"])
+        .env("FATE_TRUSTED_FOREIGN_DECKS", trusted_decks).env("FATE_STRICT_FOREIGN_GATE", "0")
+        .output().unwrap_or_else(|e| panic!("Execute pure-Fate Rust emitter via {}: {e}", fate_bin.display()));
+    if !output.status.success() { panic!("Pure-Fate Rust emission failed:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); }
+    patch_fate_046_map_compat(&rust_out_path);
     let _ = fs::write(&fp_path, &current_fp);
 }
 
@@ -197,7 +190,7 @@ fn main() {
         "code/shader/engine/ibl-bake.fate", "code/shader/engine/sky.fate", "code/shader/engine/scene.fate", "code/shader/engine/composite.fate",
         "code/shader/engine/reference-path-tracer-types.fate", "code/shader/engine/reference-path-tracer.fate",
         "code/shader/engine/world-path-tracer-types.fate", "code/shader/engine/world-path-tracer-media.fate", "code/shader/engine/world-path-tracer.fate",
-        "code/shader/engine/hybrid-gbuffer.fate", "code/shader/engine/hybrid-restir.fate", "code/shader/engine/hybrid-svgf.fate", "code/shader/engine/meshlet-cull.fate", "code/shader/engine/visibility-buffer.fate", "code/shader/engine/temporal-upscaler.fate", "code/shader/engine/restir-pt.fate", "code/shader/engine/volumetric-fog.fate", "code/shader/engine/camera-post.fate", "code/shader/engine/tree64-agg.fate", "code/shader/engine/horizon-shadow.fate", "code/shader/engine/pick-probe.fate", "code/shader/engine/visibility-id.fate", "code/shader/engine/impostor.fate", "code/shader/engine/impostor-bake.fate", "code/shader/engine/atlas-mipgen.fate", "code/shader/engine/texture-mipgen.fate", "code/shader/engine/water-sim.fate", "code/shader/engine/hiz-pyramid.fate", "code/shader/engine/carried-foam.fate", "code/shader/engine/whitewater-particles.fate", "code/shader/engine/ember-particles.fate", "code/shader/engine/meadow-grass.fate", "code/shader/engine/duff-scatter.fate", "code/shader/engine/wind-debris.fate", "code/shader/engine/wind-sim.fate", "code/shader/engine/forest-generate.fate", "code/shader/engine/forest-cull.fate", "code/shader/engine/cloud-atlas-bake.fate", "code/shader/engine/forest-shadow-grid.fate", "code/shader/engine/forest-far-points.fate", "code/shader/engine/light-points.fate", "code/shader/engine/cloud-temporal.fate", "code/shader/engine/taa-resolve.fate", "code/shader/engine/contact-shadows.fate", "code/shader/engine/probe-gi-field.fate", "code/shader/engine/ray-shadows-adaptive-rt.fate", "code/shader/engine/ray-shadows-adaptive.fate", "code/shader/engine/sparse-volume-hdda.fate", "code/shader/engine/reactive-ground-bed.fate", "code/shader/engine/alpine-snow-pack.fate", "code/shader/engine/pbd-fluid-rigid.fate", "code/shader/engine/wave-atlas-and-ice.fate", "code/shader/engine/froxel-moss-campfire.fate", "code/shader/engine/heightfield-pyramid-and-hexplane.fate", "code/shader/engine/human-skin-spectral.fate", "code/shader/engine/human-eye-cornea.fate", "code/shader/engine/human-hair-compute.fate", "code/shader/engine/human-vbd-solve.fate", "code/shader/engine/hardware-rt-query.fate", "code/shader/engine/hardware-rt-pathtrace.fate", "code/shader/engine/hardware-rt-shadow-query.fate", "code/shader/engine/hardware-rt-reflection-query.fate", "code/shader/engine/light-tree-sample.fate", "code/shader/engine/path-guiding-sd-tree.fate", "code/shader/engine/subsurface-random-walk.fate", "code/shader/engine/hair-marschner.fate", "code/shader/engine/water-caustics.fate", "code/shader/engine/cloud-volumetric.fate", "code/shader/engine/atmosphere-lut.fate", "code/shader/engine/wind-skeletal-deform.fate", "code/shader/engine/combustion-advect.fate", "code/shader/engine/virtual-texture-feedback.fate", "code/shader/engine/stochastic-foliage-alpha.fate", "code/shader/engine/motion-vector-deform.fate", "code/shader/engine/spectral-dispersion.fate", "code/shader/engine/lens-optical-bokeh.fate", "code/shader/engine/emit.fate",
+        "code/shader/engine/hybrid-gbuffer.fate", "code/shader/engine/hybrid-restir.fate", "code/shader/engine/hybrid-svgf.fate", "code/shader/engine/meshlet-cull.fate", "code/shader/engine/visibility-buffer.fate", "code/shader/engine/temporal-upscaler.fate", "code/shader/engine/restir-pt.fate", "code/shader/engine/volumetric-fog.fate", "code/shader/engine/camera-post.fate", "code/shader/engine/tree64-agg.fate", "code/shader/engine/horizon-shadow.fate", "code/shader/engine/pick-probe.fate", "code/shader/engine/visibility-id.fate", "code/shader/engine/impostor.fate", "code/shader/engine/impostor-bake.fate", "code/shader/engine/atlas-mipgen.fate", "code/shader/engine/texture-mipgen.fate", "code/shader/engine/water-sim.fate", "code/shader/engine/hiz-pyramid.fate", "code/shader/engine/carried-foam.fate", "code/shader/engine/whitewater-particles.fate", "code/shader/engine/ember-particles.fate", "code/shader/engine/meadow-grass.fate", "code/shader/engine/duff-scatter.fate", "code/shader/engine/understory-scatter.fate", "code/shader/engine/wind-debris.fate", "code/shader/engine/wind-sim.fate", "code/shader/engine/forest-generate.fate", "code/shader/engine/forest-cull.fate", "code/shader/engine/cloud-atlas-bake.fate", "code/shader/engine/forest-shadow-grid.fate", "code/shader/engine/forest-far-points.fate", "code/shader/engine/light-points.fate", "code/shader/engine/cloud-temporal.fate", "code/shader/engine/taa-resolve.fate", "code/shader/engine/contact-shadows.fate", "code/shader/engine/probe-gi-field.fate", "code/shader/engine/ray-shadows-adaptive-rt.fate", "code/shader/engine/ray-shadows-adaptive.fate", "code/shader/engine/sparse-volume-hdda.fate", "code/shader/engine/reactive-ground-bed.fate", "code/shader/engine/alpine-snow-pack.fate", "code/shader/engine/pbd-fluid-rigid.fate", "code/shader/engine/wave-atlas-and-ice.fate", "code/shader/engine/froxel-moss-campfire.fate", "code/shader/engine/heightfield-pyramid-and-hexplane.fate", "code/shader/engine/human-skin-spectral.fate", "code/shader/engine/human-eye-cornea.fate", "code/shader/engine/human-hair-compute.fate", "code/shader/engine/human-vbd-solve.fate", "code/shader/engine/hardware-rt-query.fate", "code/shader/engine/hardware-rt-pathtrace.fate", "code/shader/engine/hardware-rt-shadow-query.fate", "code/shader/engine/hardware-rt-reflection-query.fate", "code/shader/engine/light-tree-sample.fate", "code/shader/engine/path-guiding-sd-tree.fate", "code/shader/engine/subsurface-random-walk.fate", "code/shader/engine/hair-marschner.fate", "code/shader/engine/water-caustics.fate", "code/shader/engine/cloud-volumetric.fate", "code/shader/engine/atmosphere-lut.fate", "code/shader/engine/wind-skeletal-deform.fate", "code/shader/engine/combustion-advect.fate", "code/shader/engine/virtual-texture-feedback.fate", "code/shader/engine/stochastic-foliage-alpha.fate", "code/shader/engine/motion-vector-deform.fate", "code/shader/engine/spectral-dispersion.fate", "code/shader/engine/lens-optical-bokeh.fate", "code/shader/engine/emit.fate",
     ];
     let engine_files: &[&str] = &[
         "code/engine/asset-resolver.fate", "code/engine/camera-controller.fate", "code/engine/engine-cli.fate", "code/engine/live-daemon-core.fate", "code/engine/shot-planner.fate", "code/engine/cinema-planner.fate", "code/render/world-lights.fate", "code/render/world-terrain.fate", "code/render/camera-math.fate", "code/render/shasta-massif.fate", "code/render/mesh-tangents.fate", "code/render/visual-metrics.fate", "code/render/scene-protocol.fate", "code/render/pipeline-governor.fate", "code/render/temporal-upscale-plan.fate", "code/render/world-manifest-math.fate", "code/render/world-mesh-builders.fate", "code/render/asset-processor.fate", "code/render/ibl-prefilter.fate", "code/render/hud-layout.fate", "code/render/bvh-pack.fate", "code/render/pathtrace-driver.fate", "code/render/renderer-3d-plan.fate", "code/render/hybrid-driver.fate", "code/render/temporal-denoise.fate", "code/render/exr-writer.fate", "code/render/unified-physics-step.fate", "code/render/agx-ocio.fate", "code/render/oidn-policy.fate", "code/render/scene-telemetry.fate", "code/render/struct-parity-gate.fate", "code/render/octahedral-impostor.fate", "code/render/hardware-rt-bridge.fate", "code/render/indirect-draw-plan.fate", "code/render/light-tree-bvh.fate", "code/render/wavefront-queue-scheduler.fate", "code/render/ray-differential-mip.fate",
@@ -216,7 +209,7 @@ fn main() {
 
     let wgsl_direct = [
         "hardware_rt_query", "hardware_rt_pathtrace", "hardware_rt_shadow_query", "hardware_rt_reflection_query",
-        "impostor_bake", "atlas_mipgen", "texture_mipgen", "water_sim", "hiz_pyramid", "carried_foam", "whitewater_particles", "ember_particles", "meadow_grass", "duff_scatter", "wind_debris", "wind_sim", "forest_generate", "forest_cull",
+        "impostor_bake", "atlas_mipgen", "texture_mipgen", "water_sim", "hiz_pyramid", "carried_foam", "whitewater_particles", "ember_particles", "meadow_grass", "duff_scatter", "understory_scatter", "wind_debris", "wind_sim", "forest_generate", "forest_cull",
         "cloud_atlas_bake", "forest_shadow_grid", "forest_far_points", "light_points", "cloud_temporal",
         "taa_resolve", "contact_shadows", "probe_gi_field", "ray_shadows_adaptive_rt", "sparse_volume_hdda",
         "reactive_ground_bed", "alpine_snow_pack", "pbd_fluid_rigid", "wave_atlas_and_ice",
