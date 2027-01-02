@@ -124,8 +124,8 @@ fn emit_shaders_if_dirty(graphics_deck_root: &Path, slang_out_directory: &Path, 
 
 fn patch_fate_046_map_compat(rust_out_path: &Path) {
     if let Ok(src) = fs::read_to_string(rust_out_path) {
-        if src.contains("pub struct FateMap") && !src.contains("pub struct OrderedMap") {
-            let _ = fs::write(rust_out_path, format!("{src}\npub use FateMap as OrderedMap;\npub use FateHash as KeyHash;\n"));
+        if src.contains("pub struct FateMap") && !src.contains("pub struct OrderedMap") && src.matches("as OrderedMap;").count() != 1 {
+            let _ = fs::write(rust_out_path, format!("{}\npub use FateMap as OrderedMap;\npub use FateHash as KeyHash;\n", src.replace("\npub use FateMap as OrderedMap;\npub use FateHash as KeyHash;\n", "")));
         }
     }
 }

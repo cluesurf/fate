@@ -142,7 +142,7 @@ pub mod gpu_leaf {
         if has_ts { req_features |= wgpu::Features::TIMESTAMP_QUERY; }
         let mut req_lim = wgpu::Limits {
             max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size, max_buffer_size: lim.max_buffer_size,
-            max_texture_dimension_2d: lim.max_texture_dimension_2d, max_texture_array_layers: lim.max_texture_array_layers,
+            max_texture_dimension_2d: lim.max_texture_dimension_2d, max_texture_array_layers: lim.max_texture_array_layers, max_sampled_textures_per_shader_stage: lim.max_sampled_textures_per_shader_stage,
             ..wgpu::Limits::default()
         };
         if has_rt { req_lim = req_lim.using_acceleration_structure_values(lim); }
@@ -376,7 +376,7 @@ pub mod gpu_leaf {
                 vertex: wgpu::VertexState { module: sh, entry_point: Some(&vs), buffers: &vbufs, compilation_options: Default::default() },
                 fragment: (!fs.is_empty()).then(|| wgpu::FragmentState { module: sh, entry_point: Some(&fs), targets: &targets, compilation_options: Default::default() }),
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: match cull { 1 => Some(wgpu::Face::Back), 2 => Some(wgpu::Face::Front), _ => None }, ..Default::default() },
-                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3 && depth_mode != 7 && depth_mode != 8 && depth_mode != 9), depth_compare: Some(match depth_mode { 2 | 3 => wgpu::CompareFunction::LessEqual, 5 | 10 => wgpu::CompareFunction::Greater, 6 | 7 => wgpu::CompareFunction::GreaterEqual, 8 => wgpu::CompareFunction::Always, 9 => wgpu::CompareFunction::Equal, _ => wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else if depth_mode == 10 { wgpu::DepthBiasState { constant: -2, slope_scale: 0.0, clamp: 0.0 } } else { Default::default() } }),
+                depth_stencil: (depth_mode > 0).then(|| wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(depth_mode != 3 && depth_mode != 7 && depth_mode != 8 && depth_mode != 9), depth_compare: Some(match depth_mode { 2 | 3 => wgpu::CompareFunction::LessEqual, 5 | 10 => wgpu::CompareFunction::Greater, 6 | 7 => wgpu::CompareFunction::GreaterEqual, 8 => wgpu::CompareFunction::Always, 9 => wgpu::CompareFunction::Equal, _ => wgpu::CompareFunction::Less }), stencil: Default::default(), bias: if depth_mode == 4 { wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 } } else if depth_mode == 10 { wgpu::DepthBiasState { constant: -2, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() } }),
                 multisample: Default::default(), multiview_mask: None, cache: None,
             })
         };
@@ -883,7 +883,7 @@ pub mod asset_leaf {
             let mut prepacked = HashMap::new();
             for (mi, mesh) in doc.meshes().enumerate() {
                 for (pi, pr) in mesh.primitives().enumerate() {
-                    if let Some(pp) = prepack_gltf_primitive(&bufs, pr, pr.material().normal_texture().is_some()) { prepacked.insert((mi, pi), pp); }
+                    let has_nrm = pr.material().normal_texture().is_some(); if let Some(pp) = prepack_gltf_primitive(&bufs, pr, has_nrm) { prepacked.insert((mi, pi), pp); }
                 }
             }
             Some(Arc::new(GltfDoc { doc, bufs, imgs, prepacked }))
@@ -1102,7 +1102,7 @@ pub mod asset_leaf {
                         let b = ti * 3;
                         let (i0, i1, i2) = (indices[b], indices[b + 1], indices[b + 2]);
                         let r = find(&mut par, i0);
-                        if comp_tris[r as usize] >= 24 || (r.wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&[i0, i1, i2]); }
+                        if ((if comp_tris[r as usize] >= 24 { (ti as u32) / 2 } else { r }).wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&[i0, i1, i2]); }
                     }
                     if indices.len() > off { lod_offsets[slot + 1] = off; lod_counts[slot + 1] = indices.len() - off; }
                 }
