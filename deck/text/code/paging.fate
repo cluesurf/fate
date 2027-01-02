@@ -1,0 +1,253 @@
+# Disk-backed lazy paged virtual document (`paged-document`) for
+# `@fate/text`. Represents gigabyte-scale / multi-million-line
+# files using O(P) lightweight page descriptors and O(log P)
+# binary search without ever materializing untouched pages in
+# RAM. Only the 1–3 pages intersecting the active viewport are
+# materialized on demand through a pluggable `page-loader`
+# callback (binding `pread`/`mmap`, HTTP range requests, or
+# synthetic generators cleanly across Desktop, Browser, and
+# Mobile).
+mark stable
+
+load @fate/base/list
+  find list
+
+load ./rope
+  find rope-from-text
+  find rope-line-text
+  find text-rope
+
+# Lightweight descriptor for one fixed-size page of a huge file
+# (stores zero text bytes until materialized).
+form page-descriptor
+  link page-index, like number
+  link byte-offset, like number
+  link byte-length, like number
+  link line-count, like number
+
+# One materialized page cached in the bounded LRU window.
+form cached-page
+  link page-index, like number
+  link rope, like text-rope
+
+# Virtual gigabyte-scale document with cumulative line index
+# (`prefix-lines`) and bounded in-memory page cache.
+form paged-document
+  link path, like text
+  link language, like text
+  link pages, like list page-descriptor
+  link prefix-lines, like list number
+  link total-bytes, like number
+  link total-lines, like number
+  link cache, like list cached-page
+  link maximum-cached-pages, like number
+
+# Compute `floor(value / 2)` for binary search without float
+# drift.
+task paged-floor-half, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 2)
+    back 0
+
+  flex result, 0
+  flex remaining, value
+  flex step, 1
+
+  walk case, not(is-above(multiply(step, 4), remaining))
+    save step, multiply(step, 2)
+
+  walk case, is-above(step, 0)
+    firm doubled, multiply(step, 2)
+
+    case not(is-below(remaining, doubled))
+      save remaining, subtract(remaining, doubled)
+      save result, add(result, step)
+
+    fork
+      case is-above(step, 1)
+        save step, divide(step, 2)
+      miss
+        save step, 0
+
+  back result
+
+# Binary search `prefix-lines` for the page containing
+# zero-based `target-row` in O(log P).
+task locate-page-for-row
+  take document, like paged-document
+  take target-row, like number
+  like number
+
+  firm count, document.prefix-lines.length
+
+  case is-equal(count, 0)
+    back 0
+
+  firm target-one-based, add(target-row, 1)
+
+  flex low, 0
+  flex high, subtract(count, 1)
+
+  walk case, is-below(low, high)
+    firm diff, subtract(high, low)
+    firm mid, add(low, paged-floor-half(diff))
+
+    fork
+      case is-below(document.prefix-lines.get(mid), target-one-based)
+        save low, add(mid, 1)
+      miss
+        save high, mid
+
+  back low
+
+# Build a `paged-document` descriptor index from page metadata
+# with zero page bytes loaded into RAM.
+task create-paged-document
+  take path, like text
+  take language, like text
+  take pages, like list page-descriptor
+  take maximum-cached-pages, like number
+  like paged-document
+
+  flex prefix-lines, like list number
+    make list
+
+  flex total-bytes, 0
+  flex total-lines, 0
+
+  walk pages
+    take page
+
+    save total-bytes, add(total-bytes, page.byte-length)
+    save total-lines, add(total-lines, page.line-count)
+
+    prefix-lines.push(total-lines)
+
+  flex cache, like list cached-page
+    make list
+
+  back
+    make paged-document
+      bind path
+      bind language
+      bind pages
+      bind prefix-lines
+      bind total-bytes
+      bind total-lines
+      bind cache
+      bind maximum-cached-pages
+
+# Build a uniform virtual `paged-document` index (e.g., 16,384
+# pages x 64 KB = 1 GB / 1,048,576 lines) in milliseconds with
+# zero materialized text bytes.
+task create-uniform-paged-document
+  take path, like text
+  take language, like text
+  take page-count, like number
+  take bytes-per-page, like number
+  take lines-per-page, like number
+  like paged-document
+
+  flex pages, like list page-descriptor
+    make list
+
+  flex idx, 0
+
+  walk case, is-below(idx, page-count)
+    pages.push
+      make page-descriptor
+        bind page-index, idx
+        bind byte-offset, multiply(idx, bytes-per-page)
+        bind byte-length, bytes-per-page
+        bind line-count, lines-per-page
+
+    save idx, add(idx, 1)
+
+  back
+    create-paged-document
+      bind path
+      bind language
+      bind pages
+      bind maximum-cached-pages, 8
+
+# Materialize (or hit cache for) one page via `load-page` and
+# return its `text-rope` while keeping `document.cache` bounded
+# to `maximum-cached-pages`.
+task load-or-get-page
+  take document, like paged-document
+  take page-index, like number
+  take load-page
+    like task
+      take descriptor, like page-descriptor
+      like text
+  like text-rope
+
+  walk document.cache
+    take entry
+
+    case is-equal(entry.page-index, page-index)
+      back entry.rope
+
+  firm descriptor, document.pages.get(page-index)
+  firm raw, load-page(descriptor)
+  firm rope, rope-from-text(raw)
+
+  case not(is-below(document.cache.length, document.maximum-cached-pages))
+    # Evict oldest slot (index 0) by shifting cache window.
+    flex trimmed, like list cached-page
+      make list
+
+    flex i, 1
+
+    walk case, is-below(i, document.cache.length)
+      trimmed.push(document.cache.get(i))
+
+      save i, add(i, 1)
+
+    # Replace in-place via clear-and-refill on the list.
+    walk case, is-above(document.cache.length, 0)
+      document.cache.pop()
+
+    walk trimmed
+      take kept
+
+      document.cache.push(kept)
+
+  document.cache.push
+    make cached-page
+      bind page-index
+      bind rope
+
+  back rope
+
+# Read any line `target-row` from a gigabyte-scale
+# `paged-document` in O(log P) by locating and materializing
+# ONLY its single owning page.
+task paged-line-text
+  take document, like paged-document
+  take target-row, like number
+  take load-page
+    like task
+      take descriptor, like page-descriptor
+      like text
+  like text
+
+  case
+    or
+      is-below(target-row, 0)
+      not(is-below(target-row, document.total-lines))
+
+    back ''
+
+  firm page-index, locate-page-for-row(document, target-row)
+  flex page-first-row, 0
+
+  case is-above(page-index, 0)
+    save page-first-row, document.prefix-lines.get(subtract(page-index, 1))
+
+  firm local-row, subtract(target-row, page-first-row)
+  firm page-rope, load-or-get-page(document, page-index, load-page)
+
+  back rope-line-text(page-rope, local-row)

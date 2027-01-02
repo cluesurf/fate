@@ -190,31 +190,28 @@ pub mod gpu_leaf {
         let b = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some(&label), size: byte_size.max(4) as u64, usage: u, mapped_at_creation: false });
         s.buffers.push(b)
     }
+    fn write_buf_bytes(dev: i64, buf: i64, off: i64, bytes: &[u8]) {
+        let s = store().lock().unwrap();
+        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytes); }
+    }
     pub fn write_buffer_f32<S: AsF64>(dev: i64, buf: i64, off: i64, vals: S) {
         let raw: Vec<f32> = vals.with_f64_slice(|sl| sl.iter().map(|&v| v as f32).collect());
-        let s = store().lock().unwrap();
-        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytemuck::cast_slice(&raw)); }
+        write_buf_bytes(dev, buf, off, bytemuck::cast_slice(&raw));
     }
     pub fn write_buffer_u32<S: AsI64>(dev: i64, buf: i64, off: i64, vals: S) {
         let raw: Vec<u32> = vals.with_i64_slice(|sl| sl.iter().map(|&v| v as u32).collect());
-        let s = store().lock().unwrap();
-        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, bytemuck::cast_slice(&raw)); }
+        write_buf_bytes(dev, buf, off, bytemuck::cast_slice(&raw));
     }
     pub fn write_buffer_mixed<K: AsI64, F: AsF64, U: AsI64>(dev: i64, buf: i64, off: i64, kinds: K, fvals: F, uvals: U) {
-        let bytes = kinds.with_i64_slice(|ks| {
-            fvals.with_f64_slice(|fs| {
-                uvals.with_i64_slice(|us| {
-                    let (mut fi, mut ui, mut bytes) = (0usize, 0usize, Vec::with_capacity(ks.len() * 4));
-                    for &k in ks {
-                        if k == 0 { bytes.extend_from_slice(&(fs.get(fi).copied().unwrap_or(0.0) as f32).to_le_bytes()); fi += 1; }
-                        else { bytes.extend_from_slice(&(us.get(ui).copied().unwrap_or(0) as u32).to_le_bytes()); ui += 1; }
-                    }
-                    bytes
-                })
-            })
-        });
-        let s = store().lock().unwrap();
-        if let (Some(q), Some(b)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.buffers.get(buf)) { q.write_buffer(b, off.max(0) as u64, &bytes); }
+        let bytes = kinds.with_i64_slice(|ks| fvals.with_f64_slice(|fs| uvals.with_i64_slice(|us| {
+            let (mut fi, mut ui, mut bytes) = (0usize, 0usize, Vec::with_capacity(ks.len() * 4));
+            for &k in ks {
+                if k == 0 { bytes.extend_from_slice(&(fs.get(fi).copied().unwrap_or(0.0) as f32).to_le_bytes()); fi += 1; }
+                else { bytes.extend_from_slice(&(us.get(ui).copied().unwrap_or(0) as u32).to_le_bytes()); ui += 1; }
+            }
+            bytes
+        })));
+        write_buf_bytes(dev, buf, off, &bytes);
     }
     pub fn create_texture(dev: i64, label: String, w: i64, h: i64, layers: i64, mips: i64, dim: i64, fmt: i64, bits: i64) -> i64 {
         let mut u = wgpu::TextureUsages::empty();
@@ -238,78 +235,46 @@ pub mod gpu_leaf {
         });
         s.views.push(v)
     }
+    fn write_tex_bytes(dev: i64, tex: i64, w: u32, h: u32, bpp: u32, mip: i64, layer: i64, raw: &[u8]) -> bool {
+        let s = store().lock().unwrap();
+        let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) else { return false; };
+        q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        true
+    }
+    fn create_mapped_buf(dev: &wgpu::Device, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) -> wgpu::Buffer {
+        let size = ((bytes.len() as u64).max(4) + 3) & !3;
+        let b = dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
+        if !bytes.is_empty() { if let Ok(mut view) = b.slice(..bytes.len() as u64).get_mapped_range_mut() { view.copy_from_slice(bytes); } }
+        b.unmap();
+        b
+    }
     pub fn write_texture_u8<S: AsI64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
         let raw: Vec<u8> = data.to_i64_vec().into_iter().map(|v| v.clamp(0, 255) as u8).collect();
-        let s = store().lock().unwrap();
-        if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
-            q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, &raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
-        }
+        write_tex_bytes(dev, tex, w as u32, h as u32, bpp as u32, mip, layer, &raw);
     }
     pub fn write_texture_from_image(dev: i64, tex: i64, mip: i64, layer: i64, img_id: i64) -> bool {
-        super::asset_leaf::with_image_rgba(img_id, |w, h, raw| {
-            let s = store().lock().unwrap();
-            if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
-                q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
-                true
-            } else { false }
-        }).unwrap_or(false)
+        super::asset_leaf::with_image_rgba(img_id, |w, h, raw| write_tex_bytes(dev, tex, w, h, 4, mip, layer, raw)).unwrap_or(false)
     }
     pub fn write_texture_from_gltf_image(dev: i64, tex: i64, mip: i64, layer: i64, gltf_id: i64, img_idx: i64) -> bool {
-        super::asset_leaf::with_gltf_image_rgba(gltf_id, img_idx, |w, h, raw| {
-            let s = store().lock().unwrap();
-            if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
-                q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, raw, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
-                true
-            } else { false }
-        }).unwrap_or(false)
+        super::asset_leaf::with_gltf_image_rgba(gltf_id, img_idx, |w, h, raw| write_tex_bytes(dev, tex, w, h, 4, mip, layer, raw)).unwrap_or(false)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn upload_gltf_primitive(dev: i64, gltf_id: i64, mi: i64, pi: i64, needs_tangents: bool, lod1_d: i64, lod2_d: i64, lod3_d: i64) -> Vec<f64> {
         let Some(packed) = super::asset_leaf::pack_gltf_primitive(gltf_id, mi, pi, needs_tangents, lod1_d, lod2_d, lod3_d) else { return Vec::new(); };
         let mut s = store().lock().unwrap();
         let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
-        let vb_bytes: &[u8] = bytemuck::cast_slice(&packed.verts);
-        let ib_bytes: &[u8] = bytemuck::cast_slice(&packed.indices);
-        let vb_size = ((vb_bytes.len() as u64).max(4) + 3) & !3;
-        let ib_size = ((ib_bytes.len() as u64).max(4) + 3) & !3;
-        let vb = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.vertices"), size: vb_size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
-        if !vb_bytes.is_empty() {
-            if let Ok(mut view) = vb.slice(..vb_bytes.len() as u64).get_mapped_range_mut() {
-                view.copy_from_slice(vb_bytes);
-            }
-        }
-        vb.unmap();
-        let ib = ds.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh.indices"), size: ib_size, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
-        if !ib_bytes.is_empty() {
-            if let Ok(mut view) = ib.slice(..ib_bytes.len() as u64).get_mapped_range_mut() {
-                view.copy_from_slice(ib_bytes);
-            }
-        }
-        ib.unmap();
-        let vb_id = s.buffers.push(vb);
-        let ib_id = s.buffers.push(ib);
-        vec![
-            vb_id as f64, ib_id as f64, packed.lod0_count as f64,
-            packed.lod_offsets[1] as f64, packed.lod_counts[1] as f64,
-            packed.lod_offsets[2] as f64, packed.lod_counts[2] as f64,
-            packed.lod_offsets[3] as f64, packed.lod_counts[3] as f64,
-            packed.min[0] as f64, packed.min[1] as f64, packed.min[2] as f64,
-            packed.max[0] as f64, packed.max[1] as f64, packed.max[2] as f64,
-        ]
+        let vb = create_mapped_buf(&ds.device, "mesh.vertices", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&packed.verts));
+        let ib = create_mapped_buf(&ds.device, "mesh.indices", wgpu::BufferUsages::INDEX, bytemuck::cast_slice(&packed.indices));
+        let (vb_id, ib_id) = (s.buffers.push(vb), s.buffers.push(ib));
+        vec![vb_id as f64, ib_id as f64, packed.lod0_count as f64, packed.lod_offsets[1] as f64, packed.lod_counts[1] as f64, packed.lod_offsets[2] as f64, packed.lod_counts[2] as f64, packed.lod_offsets[3] as f64, packed.lod_counts[3] as f64, packed.min[0] as f64, packed.min[1] as f64, packed.min[2] as f64, packed.max[0] as f64, packed.max[1] as f64, packed.max[2] as f64]
     }
     pub fn write_texture_u16<S: AsI64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
         let raw: Vec<u16> = data.to_i64_vec().into_iter().map(|v| v as u16).collect();
-        let s = store().lock().unwrap();
-        if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
-            q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, bytemuck::cast_slice(&raw), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
-        }
+        write_tex_bytes(dev, tex, w as u32, h as u32, bpp as u32, mip, layer, bytemuck::cast_slice(&raw));
     }
     pub fn write_texture_f32<S: AsF64>(dev: i64, tex: i64, w: i64, h: i64, bpp: i64, mip: i64, layer: i64, data: S) {
         let raw: Vec<f32> = data.to_f64_vec().into_iter().map(|v| v as f32).collect();
-        let s = store().lock().unwrap();
-        if let (Some(q), Some(t)) = (s.devices.get(dev).and_then(|d| d.queue.as_ref()), s.textures.get(tex)) {
-            q.write_texture(wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip.max(0) as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer.max(0) as u32 }, aspect: wgpu::TextureAspect::All }, bytemuck::cast_slice(&raw), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((w * bpp) as u32), rows_per_image: Some(h as u32) }, wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 });
-        }
+        write_tex_bytes(dev, tex, w as u32, h as u32, bpp as u32, mip, layer, bytemuck::cast_slice(&raw));
     }
     pub fn create_sampler(dev: i64, label: String, filt: i64, au: i64, av: i64, cmp: i64, aniso: i64) -> i64 {
         let (f, mf) = if filt == 0 { (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest) } else { (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear) };
@@ -569,6 +534,16 @@ pub mod gpu_leaf {
         let (bi, ti, vi) = (s.blases.push(b), s.tlases.push(t), s.buffers.push(vb));
         vec![bi, ti, vi, (vc / 3) as i64]
     }
+    fn map_read_staging<R>(d: &wgpu::Device, st: &wgpu::Buffer, byte_len: Option<u64>, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let sl = match byte_len { Some(n) => st.slice(..n), None => st.slice(..) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = d.poll(wgpu::PollType::wait_indefinitely());
+        if !matches!(rx.recv().ok(), Some(Ok(()))) { return None; }
+        let out = sl.get_mapped_range().ok().map(|data| f(&data));
+        st.unmap();
+        out
+    }
     pub fn submit_encoder(dev: i64, enc: i64, wait: bool) {
         let (mut slot, d, q, ts_period) = {
             let mut s = store().lock().unwrap();
@@ -576,92 +551,61 @@ pub mod gpu_leaf {
             let Some(ds) = s.devices.get(dev) else { return; };
             (slot, ds.device.clone(), ds.queue.clone(), ds.ts_period)
         };
-        let profile = if wait {
-            if let Some(p) = slot.profile.take() {
-                if p.next_slot > 0 {
-                    slot.encoder.resolve_query_set(&p.query_set, 0..p.next_slot, &p.resolve_buf, 0);
-                    slot.encoder.copy_buffer_to_buffer(&p.resolve_buf, 0, &p.staging_buf, 0, (p.next_slot as u64) * 8);
-                    Some(p)
-                } else { None }
-            } else { None }
-        } else { None };
+        let profile = wait.then(|| slot.profile.take()).flatten().filter(|p| p.next_slot > 0).map(|p| {
+            slot.encoder.resolve_query_set(&p.query_set, 0..p.next_slot, &p.resolve_buf, 0);
+            slot.encoder.copy_buffer_to_buffer(&p.resolve_buf, 0, &p.staging_buf, 0, (p.next_slot as u64) * 8);
+            p
+        });
         if let Some(q) = q { q.submit(Some(slot.encoder.finish())); }
         if wait { let _ = d.poll(wgpu::PollType::wait_indefinitely()); }
         if let Some(p) = profile {
-            let byte_len = (p.next_slot as u64) * 8;
-            let sl = p.staging_buf.slice(..byte_len);
-            let (tx, rx) = std::sync::mpsc::channel();
-            sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-            let _ = d.poll(wgpu::PollType::wait_indefinitely());
-            if matches!(rx.recv().ok(), Some(Ok(()))) {
-                if let Ok(data) = sl.get_mapped_range() {
-                    let ticks: &[u64] = bytemuck::cast_slice(&data);
-                    let mut total_ms = 0.0f64;
-                    let mut parts = Vec::with_capacity(p.passes.len());
-                    for (name, b, e) in &p.passes {
-                        let t0 = ticks.get(*b as usize).copied().unwrap_or(0);
-                        let t1 = ticks.get(*e as usize).copied().unwrap_or(0);
-                        let ms = (t1.saturating_sub(t0) as f64) * (ts_period as f64) * 1e-6;
-                        total_ms += ms;
-                        if ms >= 0.05 { parts.push(format!("{name}={ms:.2}ms")); }
-                    }
-                    if total_ms >= 0.5 {
-                        println!("[gpu-profile] total={total_ms:.2}ms | {}", parts.join(" "));
-                    }
+            map_read_staging(&d, &p.staging_buf, Some((p.next_slot as u64) * 8), |data| {
+                let ticks: &[u64] = bytemuck::cast_slice(data);
+                let (mut total_ms, mut parts) = (0.0f64, Vec::with_capacity(p.passes.len()));
+                for (name, b, e) in &p.passes {
+                    let ms = (ticks.get(*e as usize).copied().unwrap_or(0).saturating_sub(ticks.get(*b as usize).copied().unwrap_or(0)) as f64) * (ts_period as f64) * 1e-6;
+                    total_ms += ms;
+                    if ms >= 0.05 { parts.push(format!("{name}={ms:.2}ms")); }
                 }
-                p.staging_buf.unmap();
-            }
+                if total_ms >= 0.5 { println!("[gpu-profile] total={total_ms:.2}ms | {}", parts.join(" ")); }
+            });
         }
     }
     pub fn readback_texture_rgba8(dev: i64, tex: i64, w: i64, h: i64) -> Vec<i64> {
-        if w <= 0 || h <= 0 { return Vec::new(); }
         let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else { return Vec::new(); };
+        if wu == 0 || hu == 0 { return Vec::new(); }
         let Some(unpad) = wu.checked_mul(4) else { return Vec::new(); };
         let Some(pad) = unpad.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT).checked_mul(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) else { return Vec::new(); };
-        let Some(buf_size) = (pad as u64).checked_mul(hu as u64) else { return Vec::new(); };
-        let Some(out_cap) = (unpad as usize).checked_mul(hu as usize) else { return Vec::new(); };
+        let (Some(buf_size), Some(out_cap)) = ((pad as u64).checked_mul(hu as u64), (unpad as usize).checked_mul(hu as usize)) else { return Vec::new(); };
         let (d, q, t) = {
             let s = store().lock().unwrap();
-            let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
+            let (Some(ds), Some(t)) = (s.devices.get(dev), s.textures.get(tex).cloned()) else { return Vec::new(); };
             let Some(q) = ds.queue.clone() else { return Vec::new(); };
-            let Some(t) = s.textures.get(tex).cloned() else { return Vec::new(); };
             (ds.device.clone(), q, t)
         };
         let st = d.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu.rb"), size: buf_size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let mut e = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu.rb_enc") });
         e.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, wgpu::TexelCopyBufferInfo { buffer: &st, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pad), rows_per_image: Some(hu) } }, wgpu::Extent3d { width: wu, height: hu, depth_or_array_layers: 1 });
         q.submit(Some(e.finish()));
-        let sl = st.slice(..); let (tx, rx) = std::sync::mpsc::channel();
-        sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-        let _ = d.poll(wgpu::PollType::wait_indefinitely());
-        if !matches!(rx.recv().ok(), Some(Ok(()))) { return Vec::new(); }
-        let Ok(data) = sl.get_mapped_range() else { return Vec::new(); };
-        let mut out = Vec::with_capacity(out_cap);
-        for row in 0..(hu as usize) { for &b in &data[row * (pad as usize)..row * (pad as usize) + (unpad as usize)] { out.push(b as i64); } }
-        drop(data); st.unmap(); out
+        map_read_staging(&d, &st, None, |data| {
+            let mut out = Vec::with_capacity(out_cap);
+            for row in 0..(hu as usize) { for &b in &data[row * (pad as usize)..row * (pad as usize) + (unpad as usize)] { out.push(b as i64); } }
+            out
+        }).unwrap_or_default()
     }
     pub fn readback_buffer_f32(dev: i64, buf: i64, count: i64) -> Vec<f64> {
-        if count <= 0 { return Vec::new(); }
-        let Some(bytes) = u64::try_from(count).ok().and_then(|c| c.checked_mul(4)) else { return Vec::new(); };
+        let Some(bytes) = (count > 0).then(|| u64::try_from(count).ok().and_then(|c| c.checked_mul(4))).flatten() else { return Vec::new(); };
         let (d, q, b) = {
             let s = store().lock().unwrap();
-            let Some(ds) = s.devices.get(dev) else { return Vec::new(); };
+            let (Some(ds), Some(b)) = (s.devices.get(dev), s.buffers.get(buf).cloned()) else { return Vec::new(); };
             let Some(q) = ds.queue.clone() else { return Vec::new(); };
-            let Some(b) = s.buffers.get(buf).cloned() else { return Vec::new(); };
             (ds.device.clone(), q, b)
         };
         let st = d.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu.rbf"), size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let mut e = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu.rbf_enc") });
         e.copy_buffer_to_buffer(&b, 0, &st, 0, bytes);
         q.submit(Some(e.finish()));
-        let sl = st.slice(..); let (tx, rx) = std::sync::mpsc::channel();
-        sl.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-        let _ = d.poll(wgpu::PollType::wait_indefinitely());
-        if !matches!(rx.recv().ok(), Some(Ok(()))) { return Vec::new(); }
-        let Ok(data) = sl.get_mapped_range() else { return Vec::new(); };
-        let floats: &[f32] = bytemuck::cast_slice(&data);
-        let out = floats.iter().map(|&v| v as f64).collect();
-        drop(data); st.unmap(); out
+        map_read_staging(&d, &st, None, |data| bytemuck::cast_slice::<u8, f32>(data).iter().map(|&v| v as f64).collect()).unwrap_or_default()
     }
     pub fn destroy_handle(kind: i64, id: i64) {
         let mut s = store().lock().unwrap();
@@ -763,7 +707,6 @@ pub mod host_leaf {
         unsafe { deflateEnd(&mut s); }
         out.into_iter().map(|b| b as i64).collect()
     }
-    pub fn curl_http_range(_url: String, _start: i64, _end_inc: i64) -> Vec<i64> { Vec::new() }
     pub fn json_parse(raw: String) -> i64 { let Ok(v) = serde_json::from_str::<Value>(&raw) else { return -1; }; jsons().lock().unwrap().push(v) }
     pub fn json_drop(id: i64) { jsons().lock().unwrap().take(id); }
     pub fn json_has(id: i64, k: String) -> bool { jsons().lock().unwrap().get(id).and_then(|v| v.get(&k)).is_some() }
@@ -806,35 +749,31 @@ pub mod asset_leaf {
     fn image_prefetch_cache() -> &'static Mutex<HashMap<String, image::RgbaImage>> { static S: OnceLock<Mutex<HashMap<String, image::RgbaImage>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }
     fn decoded_images() -> &'static Mutex<SlotTable<image::RgbaImage>> { static S: OnceLock<Mutex<SlotTable<image::RgbaImage>>> = OnceLock::new(); S.get_or_init(|| Mutex::new(SlotTable::default())) }
 
-    pub fn image_prefetch<S: AsStrVec>(paths: S) -> i64 {
+    fn parallel_prefetch<T: Send>(paths: Vec<String>, cache: &Mutex<HashMap<String, T>>, load: impl Fn(&str) -> Option<T> + Sync) -> i64 {
         let mut seen = HashSet::new();
-        let unique: Vec<String> = paths.to_str_vec().into_iter().filter(|p| !p.is_empty() && seen.insert(p.clone())).collect();
+        let unique: Vec<String> = paths.into_iter().filter(|p| !p.is_empty() && seen.insert(p.clone())).collect();
         if unique.is_empty() { return 0; }
         let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(unique.len()).clamp(1, 12);
         let cursor = AtomicUsize::new(0);
-        let results: Mutex<Vec<(String, image::RgbaImage)>> = Mutex::new(Vec::with_capacity(unique.len()));
+        let results: Mutex<Vec<(String, T)>> = Mutex::new(Vec::with_capacity(unique.len()));
         std::thread::scope(|sc| {
             for _ in 0..n_workers {
-                let unique_ref = &unique;
-                let cursor_ref = &cursor;
-                let results_ref = &results;
-                sc.spawn(move || {
-                    loop {
-                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= unique_ref.len() { break; }
-                        let p = &unique_ref[idx];
-                        if let Ok(img) = image::open(p) {
-                            results_ref.lock().unwrap().push((p.clone(), img.to_rgba8()));
-                        }
-                    }
+                let (u, c, r, f) = (&unique, &cursor, &results, &load);
+                sc.spawn(move || loop {
+                    let idx = c.fetch_add(1, Ordering::Relaxed);
+                    if idx >= u.len() { break; }
+                    if let Some(v) = f(&u[idx]) { r.lock().unwrap().push((u[idx].clone(), v)); }
                 });
             }
         });
         let loaded = results.into_inner().unwrap();
         let count = loaded.len() as i64;
-        let mut cache = image_prefetch_cache().lock().unwrap();
-        for (k, v) in loaded { cache.insert(k, v); }
+        let mut dst = cache.lock().unwrap();
+        for (k, v) in loaded { dst.insert(k, v); }
         count
+    }
+    pub fn image_prefetch<S: AsStrVec>(paths: S) -> i64 {
+        parallel_prefetch(paths.to_str_vec(), image_prefetch_cache(), |p| image::open(p).ok().map(|i| i.to_rgba8()))
     }
     pub fn image_clear_prefetch() { image_prefetch_cache().lock().unwrap().clear(); }
     pub fn open_image_handle(path: String) -> Vec<i64> {
@@ -880,31 +819,25 @@ pub mod asset_leaf {
         }
     }
 
+    fn pack_img_i64(w: u32, h: u32, raw: &[u8]) -> Vec<i64> {
+        let mut out = Vec::with_capacity(2 + raw.len());
+        out.push(w as i64); out.push(h as i64); out.extend(raw.iter().map(|&b| b as i64)); out
+    }
     pub fn open_image_rgba8(path: String) -> Vec<i64> {
-        let Ok(img) = image::open(&path) else { return Vec::new(); };
-        let rgba = img.to_rgba8();
-        let mut out = Vec::with_capacity(2 + rgba.len());
-        out.push(rgba.width() as i64); out.push(rgba.height() as i64); out.extend(rgba.as_raw().iter().map(|&b| b as i64)); out
+        image::open(&path).ok().map(|i| { let r = i.to_rgba8(); pack_img_i64(r.width(), r.height(), r.as_raw()) }).unwrap_or_default()
     }
     pub fn open_image_luma8(path: String) -> Vec<i64> {
         if let Some(rgba) = image_prefetch_cache().lock().unwrap().remove(&path) {
             let mut out = Vec::with_capacity(2 + (rgba.width() * rgba.height()) as usize);
-            out.push(rgba.width() as i64);
-            out.push(rgba.height() as i64);
+            out.push(rgba.width() as i64); out.push(rgba.height() as i64);
             for px in rgba.as_raw().chunks_exact(4) { out.push(px[0] as i64); }
             return out;
         }
-        let Ok(img) = image::open(&path) else { return Vec::new(); };
-        let g = img.to_luma8();
-        let mut out = Vec::with_capacity(2 + g.len());
-        out.push(g.width() as i64); out.push(g.height() as i64); out.extend(g.as_raw().iter().map(|&b| b as i64)); out
+        image::open(&path).ok().map(|i| { let g = i.to_luma8(); pack_img_i64(g.width(), g.height(), g.as_raw()) }).unwrap_or_default()
     }
     pub fn decode_image_rgb8_bytes<S: AsI64>(bytes: S) -> Vec<i64> {
         let raw: Vec<u8> = bytes.to_i64_vec().into_iter().map(|v| v as u8).collect();
-        let Ok(img) = image::load_from_memory(&raw) else { return Vec::new(); };
-        let rgb = img.to_rgb8();
-        let mut out = Vec::with_capacity(2 + rgb.len());
-        out.push(rgb.width() as i64); out.push(rgb.height() as i64); out.extend(rgb.as_raw().iter().map(|&b| b as i64)); out
+        image::load_from_memory(&raw).ok().map(|i| { let r = i.to_rgb8(); pack_img_i64(r.width(), r.height(), r.as_raw()) }).unwrap_or_default()
     }
     pub fn encode_png_rgb8<S: AsI64>(w: i64, h: i64, rgb: S) -> Vec<i64> {
         if w <= 0 || h <= 0 { return Vec::new(); }
@@ -942,49 +875,19 @@ pub mod asset_leaf {
         out
     }
     pub fn gltf_prefetch<S: AsStrVec>(paths: S) -> i64 {
-        let mut seen = HashSet::new();
-        let unique: Vec<String> = paths.to_str_vec().into_iter().filter(|p| !p.is_empty() && seen.insert(p.clone())).collect();
-        if unique.is_empty() { return 0; }
-        let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(unique.len()).clamp(1, 12);
-        let cursor = AtomicUsize::new(0);
-        let results: Mutex<Vec<(String, Arc<GltfDoc>)>> = Mutex::new(Vec::with_capacity(unique.len()));
-        std::thread::scope(|sc| {
-            for _ in 0..n_workers {
-                let unique_ref = &unique;
-                let cursor_ref = &cursor;
-                let results_ref = &results;
-                sc.spawn(move || {
-                    loop {
-                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= unique_ref.len() { break; }
-                        let p = &unique_ref[idx];
-                        if let Ok((doc, bufs, mut imgs)) = gltf::import(p) {
-                            for img in &mut imgs {
-                                if !matches!(img.format, gltf::image::Format::R8G8B8A8) {
-                                    img.pixels = gltf_image_to_rgba(img);
-                                    img.format = gltf::image::Format::R8G8B8A8;
-                                }
-                            }
-                            let mut prepacked = HashMap::new();
-                            for (mi, mesh) in doc.meshes().enumerate() {
-                                for (pi, pr) in mesh.primitives().enumerate() {
-                                    let needs_t = pr.material().normal_texture().is_some();
-                                    if let Some(pp) = prepack_gltf_primitive(&bufs, pr, needs_t) {
-                                        prepacked.insert((mi, pi), pp);
-                                    }
-                                }
-                            }
-                            results_ref.lock().unwrap().push((p.clone(), Arc::new(GltfDoc { doc, bufs, imgs, prepacked })));
-                        }
-                    }
-                });
+        parallel_prefetch(paths.to_str_vec(), gltf_prefetch_cache(), |p| {
+            let (doc, bufs, mut imgs) = gltf::import(p).ok()?;
+            for img in &mut imgs {
+                if !matches!(img.format, gltf::image::Format::R8G8B8A8) { img.pixels = gltf_image_to_rgba(img); img.format = gltf::image::Format::R8G8B8A8; }
             }
-        });
-        let loaded = results.into_inner().unwrap();
-        let count = loaded.len() as i64;
-        let mut cache = gltf_prefetch_cache().lock().unwrap();
-        for (k, v) in loaded { cache.insert(k, v); }
-        count
+            let mut prepacked = HashMap::new();
+            for (mi, mesh) in doc.meshes().enumerate() {
+                for (pi, pr) in mesh.primitives().enumerate() {
+                    if let Some(pp) = prepack_gltf_primitive(&bufs, pr, pr.material().normal_texture().is_some()) { prepacked.insert((mi, pi), pp); }
+                }
+            }
+            Some(Arc::new(GltfDoc { doc, bufs, imgs, prepacked }))
+        })
     }
     pub fn gltf_clear_prefetch() { gltf_prefetch_cache().lock().unwrap().clear(); }
     pub fn gltf_open(path: String) -> i64 {
@@ -1024,8 +927,7 @@ pub mod asset_leaf {
         let Ok(ii_u) = usize::try_from(ii) else { return Vec::new(); };
         let s = gltfs().lock().unwrap();
         let Some(img) = s.get(id).and_then(|d| d.imgs.get(ii_u)) else { return Vec::new(); };
-        let rgba = gltf_image_to_rgba(img);
-        let mut out = Vec::with_capacity(2 + rgba.len()); out.push(img.width as i64); out.push(img.height as i64); out.extend(rgba.into_iter().map(|b| b as i64)); out
+        pack_img_i64(img.width, img.height, &gltf_image_to_rgba(img))
     }
     pub fn gltf_mesh_count(id: i64) -> i64 { gltfs().lock().unwrap().get(id).map(|d| d.doc.meshes().len() as i64).unwrap_or(0) }
     pub fn gltf_mesh_prim_count(id: i64, mi: i64) -> i64 { usize::try_from(mi).ok().and_then(|i| gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(i)).map(|m| m.primitives().len() as i64)).unwrap_or(0) }
@@ -1068,24 +970,7 @@ pub mod asset_leaf {
             .or_else(|| r.read_tex_coords(0))
             .map(|tc| tc.into_f32().collect())
             .unwrap_or_default();
-        let mut eff_sc = uv_sc;
-        let is_opaque_bark = !matches!(mat.alpha_mode(), gltf::material::AlphaMode::Mask)
-            && mat.name().map(|n| {
-                let lo = n.to_ascii_lowercase();
-                lo.contains("bark") || lo.contains("trunk") || lo.contains("branch")
-            }).unwrap_or(false);
-        if is_opaque_bark && !raw_uv.is_empty() && eff_sc[1].abs() < 0.05 {
-            let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
-            for uv in &raw_uv {
-                if uv[1] < min_v { min_v = uv[1]; }
-                if uv[1] > max_v { max_v = uv[1]; }
-            }
-            let raw_v_span = (max_v - min_v).max(0.25);
-            if raw_v_span * eff_sc[1].abs() < 0.25 {
-                let target_sc = (0.45 / raw_v_span).clamp(0.12, 0.35);
-                eff_sc[1] = if eff_sc[1] < 0.0 { -target_sc } else { target_sc };
-            }
-        }
+        let eff_sc = uv_sc;
         let (cx, cz, min_y_uv) = if raw_uv.is_empty() {
             let (mut sx, mut sz, mut my) = (0.0_f64, 0.0_f64, f32::INFINITY);
             for p in &pos {
@@ -1228,7 +1113,6 @@ pub mod asset_leaf {
     }
     pub fn gltf_prim_positions(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_positions()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect())).unwrap_or_default() }
     pub fn gltf_prim_normals(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_normals()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect())).unwrap_or_default() }
-    pub fn gltf_prim_tangents(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_tangents()).map(|it| it.flat_map(|v| [v[0] as f64, v[1] as f64, v[2] as f64, v[3] as f64]).collect())).unwrap_or_default() }
     pub fn gltf_prim_uvs(id: i64, mi: i64, pi: i64) -> Vec<f64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_tex_coords(0)).map(|tc| tc.into_f32().flat_map(|v| [v[0] as f64, v[1] as f64]).collect())).unwrap_or_default() }
     pub fn gltf_prim_indices(id: i64, mi: i64, pi: i64) -> Vec<i64> { let (Ok(mi_u), Ok(pi_u)) = (usize::try_from(mi), usize::try_from(pi)) else { return Vec::new(); }; gltfs().lock().unwrap().get(id).and_then(|d| d.doc.meshes().nth(mi_u).and_then(|m| m.primitives().nth(pi_u)).and_then(|p| p.reader(|b| d.bufs.get(b.index()).map(|v| &v[..])).read_indices()).map(|ind| ind.into_u32().map(|v| v as i64).collect())).unwrap_or_default() }
 }
