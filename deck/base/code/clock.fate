@@ -77,7 +77,6 @@ form monotonic-time
       like boolean
 
       back is-equal(self.nanoseconds, other.nanoseconds)
-
   wear comparable
     task compare
       take self
@@ -86,7 +85,8 @@ form monotonic-time
 
       back from-numbers(self.nanoseconds, other.nanoseconds)
 
-# Injectable clock port (eliminates manual `now-seconds` threading everywhere)
+# Injectable clock port (eliminates manual `now-seconds`
+# threading everywhere)
 mask clock
   task now
     take self
@@ -95,27 +95,50 @@ mask clock
     take self
     like monotonic-time
 
-# Production clock backed by the host OS wall and monotonic clocks
+# Production clock backed by the host OS wall and monotonic
+# clocks
 form system-clock
   link label, like text, fall 'system'
-
   wear clock
     task now
       take self
       like instant
 
       back now-instant()
-
     task monotonic
       take self
       like monotonic-time
 
-      back make monotonic-time, bind nanoseconds, current-nanoseconds()
+      back
+        make monotonic-time
+          bind nanoseconds, current-nanoseconds()
+
+# Convert a `duration` into whole wait milliseconds using
+# ceiling rounding for any positive span (`> 0 ns` rounds up to
+# at least `1` ms so a positive sub-millisecond sleep or
+# deadline never truncates to `0`). Zero and negative spans
+# return `0`.
+task sleep-milliseconds-for-duration
+  take span, like duration
+  like number
+
+  firm total-nanoseconds, span.to-nanoseconds()
+
+  case is-maximum(total-nanoseconds, 0)
+    back 0
+
+  firm whole-milliseconds, divide(total-nanoseconds, 1000000)
+  firm remainder-nanoseconds, modulo(total-nanoseconds, 1000000)
+
+  case is-above(remainder-nanoseconds, 0)
+    back add(whole-milliseconds, 1)
+
+  back whole-milliseconds
 
 # Deterministic injectable clock for tests and simulations
 form fixed-clock
-  link epoch-box, like list, like number
-  link monotonic-box, like list, like number
+  link epoch-box, like list number
+  link monotonic-box, like list number
 
   task advance
     take self
@@ -124,8 +147,32 @@ form fixed-clock
 
     firm current-epoch, self.epoch-box.at(0)
     firm current-mono, self.monotonic-box.at(0)
+
     self.epoch-box.set(0, add(current-epoch, span.to-milliseconds()))
     self.monotonic-box.set(0, add(current-mono, span.to-nanoseconds()))
+
+  # Advance only monotonic time by positive `span`, leaving the
+  # wall clock unchanged.
+  task advance-monotonic
+    take self
+    take span, like duration
+
+    firm delta-nanoseconds, span.to-nanoseconds()
+
+    case is-maximum(delta-nanoseconds, 0)
+      back
+
+    firm current-mono, self.monotonic-box.at(0)
+
+    self.monotonic-box.set(0, add(current-mono, delta-nanoseconds))
+
+  # Set only the wall clock to `target` without altering
+  # monotonic time.
+  task set-wall
+    take self
+    take target, like instant
+
+    self.epoch-box.set(0, target.to-epoch-milliseconds())
 
   wear clock
     task now
@@ -133,17 +180,131 @@ form fixed-clock
       like instant
 
       back from-epoch-milliseconds(self.epoch-box.at(0))
-
     task monotonic
       take self
       like monotonic-time
 
-      back make monotonic-time, bind nanoseconds, self.monotonic-box.at(0)
+      back
+        make monotonic-time
+          bind nanoseconds, self.monotonic-box.at(0)
+
+# Unified virtual clock contract with independent monotonic and
+# wall-clock controls plus deterministic duration sleep
+# tracking. Wears `clock` so production code and tests share one
+# contract.
+form virtual-clock, mark shared
+  link wall-epoch-milliseconds, like number
+  link monotonic-nanoseconds, like number
+  link sleep-log-milliseconds, like list number
+
+  # Advance both monotonic and wall time by positive `span`.
+  # Non-positive spans are ignored so monotonic time never moves
+  # backward.
+  task advance
+    take self
+    take span, like duration
+
+    firm delta-nanoseconds, span.to-nanoseconds()
+
+    case is-maximum(delta-nanoseconds, 0)
+      back
+
+    save self.monotonic-nanoseconds
+      add(self.monotonic-nanoseconds, delta-nanoseconds)
+
+    save self.wall-epoch-milliseconds
+      add(self.wall-epoch-milliseconds, span.to-milliseconds())
+
+  # Advance only monotonic time by positive `span`, leaving the
+  # wall clock unchanged. Non-positive spans are ignored.
+  task advance-monotonic
+    take self
+    take span, like duration
+
+    firm delta-nanoseconds, span.to-nanoseconds()
+
+    case is-maximum(delta-nanoseconds, 0)
+      back
+
+    save self.monotonic-nanoseconds
+      add(self.monotonic-nanoseconds, delta-nanoseconds)
+
+  # Set only the wall clock to `target` (may jump forward or
+  # backward, including pre-1970 negative epochs) without
+  # affecting monotonic time.
+  task set-wall
+    take self
+    take target, like instant
+
+    save self.wall-epoch-milliseconds, target.to-epoch-milliseconds()
+
+  # Set only the wall clock by UTC epoch milliseconds without
+  # affecting monotonic time.
+  task set-wall-epoch-milliseconds
+    take self
+    take epoch-milliseconds, like number
+
+    save self.wall-epoch-milliseconds, epoch-milliseconds
+
+  # Shift only the wall clock by `span` (may be negative to
+  # model a backward NTP adjustment) without affecting monotonic
+  # time.
+  task shift-wall
+    take self
+    take span, like duration
+
+    save self.wall-epoch-milliseconds
+      add(self.wall-epoch-milliseconds, span.to-milliseconds())
+
+  # Simulate `sleep-duration(span)` deterministically using the
+  # same positive sub-millisecond ceiling floor (`>= 1 ms`),
+  # advancing both clocks and recording the waited milliseconds.
+  task simulate-sleep
+    take self
+    take span, like duration
+    like number
+
+    firm wait-milliseconds, sleep-milliseconds-for-duration(span)
+
+    self.sleep-log-milliseconds.push(wait-milliseconds)
+
+    case is-above(wait-milliseconds, 0)
+      save self.monotonic-nanoseconds
+        add(self.monotonic-nanoseconds, multiply(wait-milliseconds, 1000000))
+
+      save self.wall-epoch-milliseconds
+        add(self.wall-epoch-milliseconds, wait-milliseconds)
+
+    back wait-milliseconds
+
+  # Return a snapshot copy of recorded simulated waits in
+  # milliseconds.
+  task recorded-sleeps
+    take self
+    like list number
+
+    back self.sleep-log-milliseconds.slice(0)
+
+  wear clock
+    task now
+      take self
+      like instant
+
+      back from-epoch-milliseconds(self.wall-epoch-milliseconds)
+    task monotonic
+      take self
+      like monotonic-time
+
+      back
+        make monotonic-time
+          bind nanoseconds, self.monotonic-nanoseconds
 
 task make-system-clock
   like system-clock
 
-  back make system-clock, bind label, 'system'
+  back
+    make system-clock
+      bind label, 'system'
 
 task make-fixed-clock
   take start-epoch-milliseconds, like number, fall 0
@@ -152,20 +313,40 @@ task make-fixed-clock
 
   flex epoch-box, make list
   epoch-box.push(start-epoch-milliseconds)
+
   flex monotonic-box, make list
+
   monotonic-box.push(start-monotonic-nanoseconds)
 
   back
     make fixed-clock
-      bind epoch-box, epoch-box
-      bind monotonic-box, monotonic-box
+      bind epoch-box
+      bind monotonic-box
+
+task make-virtual-clock
+  take start-epoch-milliseconds, like number
+    fall 0
+  take start-monotonic-nanoseconds, like number
+    fall 0
+  like virtual-clock
+
+  flex sleeps, like list number
+    make list
+
+  back
+    make virtual-clock
+      bind wall-epoch-milliseconds, start-epoch-milliseconds
+      bind monotonic-nanoseconds, start-monotonic-nanoseconds
+      bind sleep-log-milliseconds, sleeps
 
 # Capture the current monotonic process clock as a typed
 # `monotonic-time`.
 task now-monotonic
   like monotonic-time
 
-  back make monotonic-time, bind nanoseconds, current-nanoseconds()
+  back
+    make monotonic-time
+      bind nanoseconds, current-nanoseconds()
 
 # monotonic whole nanoseconds, counted from the process's first
 # call and never decreasing, so only the difference of two
@@ -173,17 +354,28 @@ task now-monotonic
 # TypeScript for 104 days (2^53 ns)
 task read-nanoseconds
   like number
-
   back current-nanoseconds()
+
+# Wait for a typed `duration`, rounding any positive
+# sub-millisecond span up to at least 1 ms so a positive wait
+# never truncates to 0.
+task sleep-duration, mark async
+  take span, like duration
+
+  firm wait-milliseconds, sleep-milliseconds-for-duration(span)
+  back delay(wait-milliseconds)
 
 task sleep, mark async
   take milliseconds, like number
 
-  back delay(milliseconds, wait true)
+  case is-below(milliseconds, 0)
+    back delay(0)
+
+  back delay(milliseconds)
 
 # the same wait, for a `duration`: `sleep(from-seconds(2))`
-# cannot be read as two milliseconds
+# cannot be read as two milliseconds, and positive sub-ms spans
+# round up to at least 1 ms.
 task sleep, mark async
   take span, like duration
-
-  back delay(span.to-milliseconds(), wait true)
+  back sleep-duration(span)

@@ -1,0 +1,1289 @@
+# Regression suite for `@fate/database` safety hardening:
+#
+# - A12: Swift unlinked Postgres & MySQL fail-closed error classification and runtime contracts
+# - A13: Single-lease transaction identity, preserved rollback errors, commit-uncertain vs commit-failed, dirty lease eviction
+# - A41: Explicit per-driver capability boolean flags across all drivers
+# - A53 & A54: Canonical SQL `execute`/`run` and transaction `begin`/`commit`/`rollback` forwarding parity
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+
+load @fate/database/value
+  find sql-param
+  find sql-row
+  find sql-text
+
+load @fate/database/mask
+  find database
+  find database-driver-capabilities
+  find database-engine-profile
+  find database-error
+  find database-error-category
+  find database-error-message
+  find database-handle
+  find format-database-error
+  find make-transaction-lease
+  find memory-database
+  find memory-database-engine-profile
+  find open-memory-database
+  find profile-capabilities
+  find sql-executor
+  find transaction-lease
+  find transaction-pool
+  find with-leased-transaction
+  find with-transaction
+  find write-outcome
+
+load @fate/database/postgres/base
+  find classify-postgres-database-error
+  find postgres-engine-profile
+  find postgres-unlinked-engine-profile
+
+load @fate/database/postgres/hyperdrive
+  find hyperdrive-engine-profile
+
+load @fate/database/mysql/base
+  find map-mysql-database-error
+  find mysql-engine-profile
+  find mysql-error
+
+load @fate/database/sqlite/base
+  find open-sqlite
+  find open-sqlite-database
+  find sqlite-database
+  find sqlite-engine-profile
+
+load @fate/database/native/cloudflare/d1-client
+  find d1-engine-profile
+
+load @fate/database/mongodb/base
+  find mongodb-engine-profile
+
+load @fate/database/duckdb/base
+  find duckdb-engine-profile
+
+load @fate/database/cassandra/base
+  find cassandra-engine-profile
+
+load @fate/database/clickhouse/base
+  find clickhouse-engine-profile
+
+load @fate/database/cockroachdb/base
+  find cockroachdb-engine-profile
+
+load @fate/database/neo4j/base
+  find neo4j-engine-profile
+
+# Helper returning an empty typed SQL parameter list.
+task empty-sql-params
+  like list sql-param
+
+  flex items, like list sql-param
+    make list
+
+  back items
+
+# Helper returning a single-element typed SQL parameter list.
+task single-sql-param
+  take param, like sql-param
+  like list sql-param
+
+  flex items, like list sql-param
+    make list
+
+  items.push(param)
+  back items
+
+# Extract the `database-error` from an errored `result`.
+task unwrap-database-error
+  suit t
+  take outcome, like result t, database-error
+  like database-error
+
+  sift outcome
+    case error
+      take problem
+      back problem
+
+    case okay
+      take ignored
+
+      read ignored
+
+      back
+        make database-error.failed
+          bind message, 'expected database-error but received okay'
+
+# Shared fault-injection and telemetry cell for mock pooled
+# transactions.
+form mock-pool-telemetry, mark shared
+  link next-lease-number, like number
+  link begin-count, like number
+  link commit-count, like number
+  link rollback-count, like number
+  link release-count, like number
+  link evict-count, like number
+  link query-count, like number
+  link execute-count, like number
+  link fail-begin, like boolean
+  link commit-failure-mode, like text
+  link fail-rollback, like boolean
+  link fail-rollback-message, like text
+  link observed-leases, like list text
+
+# Create a fresh `mock-pool-telemetry` cell with configurable
+# failure modes.
+task make-mock-pool-telemetry
+  take fail-begin, like boolean
+    fall false
+  take commit-failure-mode, like text
+    fall 'none'
+  take fail-rollback, like boolean
+    fall false
+  take fail-rollback-message, like text
+    fall 'rollback socket broken'
+  like mock-pool-telemetry
+
+  flex observed, like list text
+    make list
+
+  back
+    make mock-pool-telemetry
+      bind next-lease-number, 0
+      bind begin-count, 0
+      bind commit-count, 0
+      bind rollback-count, 0
+      bind release-count, 0
+      bind evict-count, 0
+      bind query-count, 0
+      bind execute-count, 0
+      bind fail-begin
+      bind commit-failure-mode
+      bind fail-rollback
+      bind fail-rollback-message
+      bind observed-leases, observed
+
+# Mock pooled database wearing `sql-executor`, `database`, and
+# `transaction-pool` to verify lease pinning, single-attempt
+# rollback, rollback-error preservation, commit uncertainty, and
+# dirty eviction.
+form mock-pooled-database
+  link telemetry, like mock-pool-telemetry
+
+  task build-lease-handle, mark private
+    take self
+    take lease-id, like text
+    like database-handle
+
+    firm state, self.telemetry
+
+    back
+      make database-handle
+        bind driver-name, 'mock-pooled'
+        bind query-rows
+          task query-rows, mark async
+            take statement, like text
+            take parameters, like list sql-param
+            like result list(sql-row), database-error
+
+            read statement
+            read parameters
+
+            save state.query-count, add(state.query-count, 1)
+
+            state.observed-leases.push(lease-id)
+
+            flex empty-rows, like list sql-row
+              make list
+
+            back
+              make okay
+                bind value, empty-rows
+        bind query-first-row
+          task query-first-row, mark async
+            take statement, like text
+            take parameters, like list sql-param
+            like result maybe(sql-row), database-error
+
+            read statement
+            read parameters
+
+            save state.query-count, add(state.query-count, 1)
+
+            state.observed-leases.push(lease-id)
+
+            firm absent, like maybe sql-row
+              make none
+
+            back
+              make okay
+                bind value, absent
+        bind execute-statement
+          task execute-statement, mark async
+            take statement, like text
+            take parameters, like list sql-param
+            like result write-outcome, database-error
+
+            read statement
+            read parameters
+
+            save state.execute-count, add(state.execute-count, 1)
+
+            state.observed-leases.push(lease-id)
+
+            firm absent-id, like maybe number
+              make none
+
+            back
+              make okay
+                bind value
+                  make write-outcome
+                    bind rows-affected, 1
+                    bind last-insert-identifier, absent-id
+        bind begin-work
+          task begin-work, mark async
+            like result boolean, database-error
+
+            save state.begin-count, add(state.begin-count, 1)
+
+            state.observed-leases.push(lease-id)
+
+            case state.fail-begin
+              back
+                make error
+                  bind value
+                    make database-error.connection-failed
+                      bind message, 'begin handshake failed'
+
+            back
+              make okay
+                bind value, true
+        bind commit-work
+          task commit-work, mark async
+            like result boolean, database-error
+
+            save state.commit-count, add(state.commit-count, 1)
+
+            state.observed-leases.push(lease-id)
+
+            case is-equal(state.commit-failure-mode, 'rejected')
+              back
+                make error
+                  bind value
+                    make database-error.constraint-violation
+                      bind message, 'deferred constraint rejected on COMMIT'
+
+            case is-equal(state.commit-failure-mode, 'uncertain')
+              back
+                make error
+                  bind value
+                    make database-error.connection-failed
+                      bind message, 'connection lost awaiting COMMIT acknowledgement'
+
+            back
+              make okay
+                bind value, true
+        bind rollback-work
+          task rollback-work, mark async
+            like result boolean, database-error
+
+            save state.rollback-count, add(state.rollback-count, 1)
+
+            state.observed-leases.push(lease-id)
+
+            case state.fail-rollback
+              back
+                make error
+                  bind value
+                    make database-error.connection-failed
+                      bind message, state.fail-rollback-message
+
+            back
+              make okay
+                bind value, true
+        bind close-handle
+          task close-handle, mark async
+            like result boolean, database-error
+
+            back
+              make okay
+                bind value, true
+
+  wear sql-executor
+    task query
+      mark async
+      mark unsafe
+      take self
+      take statement, like text
+      take parameters, like list sql-param
+        fall make list
+      like result list(sql-row), database-error
+
+      back
+        self.build-lease-handle('direct').query
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+    task query-one, mark async
+      take self
+      take statement, like text
+      take parameters, like list sql-param
+        fall make list
+      like result maybe(sql-row), database-error
+
+      back
+        self.build-lease-handle('direct').query-one
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+    task execute, mark async
+      take self
+      take statement, like text
+      take parameters, like list sql-param
+        fall make list
+      like result write-outcome, database-error
+
+      back
+        self.build-lease-handle('direct').execute
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+    task run, mark async
+      take self
+      take statement, like text
+      take parameters, like list sql-param
+        fall make list
+      like result write-outcome, database-error
+
+      back
+        self.execute
+          bind statement
+          bind parameters
+          wait true
+  wear database
+    task begin, mark async
+      take self
+      like result boolean, database-error
+
+      back
+        self.build-lease-handle('direct').begin
+          wait true
+    task commit, mark async
+      take self
+      like result boolean, database-error
+
+      back
+        self.build-lease-handle('direct').commit
+          wait true
+    task rollback, mark async
+      take self
+      like result boolean, database-error
+
+      back
+        self.build-lease-handle('direct').rollback
+          wait true
+    task begin-transaction, mark async
+      take self
+      like result boolean, database-error
+
+      back self.begin(wait true)
+    task commit-transaction, mark async
+      take self
+      like result boolean, database-error
+
+      back self.commit(wait true)
+    task rollback-transaction, mark async
+      take self
+      like result boolean, database-error
+
+      back self.rollback(wait true)
+    task close, mark async
+      take self
+      like result boolean, database-error
+
+      read self
+
+      back
+        make okay
+          bind value, true
+  wear transaction-pool
+    task checkout-lease, mark async
+      take self
+      like result transaction-lease, database-error
+
+      save self.telemetry.next-lease-number
+        add(self.telemetry.next-lease-number, 1)
+
+      firm lease-id, 'mock-lease-{self.telemetry.next-lease-number}'
+      firm state, self.telemetry
+      firm handle, self.build-lease-handle(lease-id)
+
+      firm on-release
+        task on-release, mark async
+          like result boolean, database-error
+
+          save state.release-count, add(state.release-count, 1)
+
+          back
+            make okay
+              bind value, true
+
+      firm on-evict
+        task on-evict, mark async
+          like result boolean, database-error
+
+          save state.evict-count, add(state.evict-count, 1)
+
+          back
+            make okay
+              bind value, true
+
+      back
+        make okay
+          bind value
+            make-transaction-lease
+              bind lease-identifier, lease-id
+              bind executor, handle
+              bind release-lease, on-release
+              bind evict-lease, on-evict
+
+# Assert all seven boolean capability flags on a
+# `database-engine-profile`.
+task matches-capabilities
+  take profile, like database-engine-profile
+  take expected-query, like boolean
+  take expected-execute, like boolean
+  take expected-transactions, like boolean
+  take expected-savepoints, like boolean
+  take expected-streaming, like boolean
+  take expected-cancellation, like boolean
+  take expected-write-receipt, like boolean
+  like boolean
+
+  firm caps, profile-capabilities(profile)
+
+  back
+    and
+      is-equal(caps.supports-query, expected-query)
+      is-equal(caps.supports-execute, expected-execute)
+      is-equal(caps.supports-transactions, expected-transactions)
+      is-equal(caps.supports-savepoints, expected-savepoints)
+      is-equal(caps.supports-streaming, expected-streaming)
+      is-equal(caps.supports-cancellation, expected-cancellation)
+      is-equal(caps.supports-write-receipt, expected-write-receipt)
+
+test 'A12: Swift Postgres and MySQL unlinked drivers fail closed with unavailable error'
+  firm pg-unlinked
+    classify-postgres-database-error
+      bind statement, 'CONNECT'
+      bind message
+        'swift-postgres-adapter-not-linked: link libpq or PostgresNIO to run PostgreSQL on Swift'
+
+  want is-equal(database-error-category(pg-unlinked), 'unavailable')
+  want
+    contains database-error-message(pg-unlinked)
+      'swift-postgres-adapter-not-linked'
+
+  firm pg-browser
+    classify-postgres-database-error
+      bind statement, 'SELECT 1'
+      bind message, 'browser-postgres-requires-http-proxy'
+
+  want is-equal(database-error-category(pg-browser), 'unsupported')
+
+  firm mysql-unlinked-raw
+    make mysql-error
+      bind code, 'driver_unavailable'
+      bind message, 'MySQLNIO is not linked in this Swift build'
+      bind sql-state, '08001'
+
+  firm mysql-unlinked
+    map-mysql-database-error('CONNECT', mysql-unlinked-raw)
+
+  want is-equal(database-error-category(mysql-unlinked), 'unavailable')
+  want
+    contains database-error-message(mysql-unlinked)
+      'MySQLNIO is not linked'
+
+  firm swift-pg-rt
+    read-file('deck/database/code/native/swift/runtime/postgres.swift')
+
+  want not(contains(swift-pg-rt, 'box["state"] = "unopened"'))
+  want contains(swift-pg-rt, 'box["state"] = "unavailable"')
+  want contains(swift-pg-rt, 'static func isLinked() -> Bool')
+  want contains(swift-pg-rt, 'unavailableReason')
+  want contains(swift-pg-rt, 'postgres.fate')
+
+  firm swift-pg-fate
+    read-file('deck/database/code/native/swift/database/postgres.fate')
+
+  want contains(swift-pg-fate, 'pg-is-linked-host')
+  want contains(swift-pg-fate, 'fail-if-postgres-unavailable')
+  want contains(swift-pg-fate, 'halt failure')
+
+  firm swift-mysql-rt
+    read-file('deck/database/code/native/swift/runtime/mysql.swift')
+
+  want contains(swift-mysql-rt, 'static func isDriverLinked() -> Bool')
+  want contains(swift-mysql-rt, 'state["closed"] = true')
+  want not(contains(swift-mysql-rt, '_ = (handle, command, errorCode)'))
+
+test 'A13: leased transaction pins single connection identity and closes lease after completion'
+  firm telemetry, make-mock-pool-telemetry()
+
+  firm pool
+    make mock-pooled-database
+      bind telemetry
+
+  flex captured-leases, like list transaction-lease
+    make list
+
+  firm committed
+    with-leased-transaction pool
+      task work, mark async
+        take lease, like transaction-lease
+        like result text, database-error
+
+        captured-leases.push(lease)
+
+        firm wrote
+          lease.execute 'INSERT INTO accounts VALUES ($1)'
+            empty-sql-params()
+            wait true
+
+        sift wrote
+          case error
+            take problem
+
+            back
+              make error
+                bind value, problem
+
+          case okay
+            take outcome
+            read outcome
+
+        firm queried
+          lease.query('SELECT * FROM accounts', empty-sql-params(), wait true)
+
+        sift queried
+          case error
+            take problem
+
+            back
+              make error
+                bind value, problem
+
+          case okay
+            take rows
+            read rows
+
+        firm single
+          lease.query-one 'SELECT * FROM accounts LIMIT 1'
+            empty-sql-params()
+            wait true
+
+        sift single
+          case error
+            take problem
+
+            back
+              make error
+                bind value, problem
+
+          case okay
+            take found
+            read found
+
+        back
+          make okay
+            bind value, lease.lease-identifier
+      wait true
+
+  want committed.is-okay()
+  want is-equal(committed.unwrap(), 'mock-lease-1')
+  want is-equal(telemetry.begin-count, 1)
+  want is-equal(telemetry.execute-count, 1)
+  want is-equal(telemetry.query-count, 2)
+  want is-equal(telemetry.commit-count, 1)
+  want is-equal(telemetry.rollback-count, 0)
+  want is-equal(telemetry.release-count, 1)
+  want is-equal(telemetry.evict-count, 0)
+
+  # Every single call inside the transaction targeted the exact
+  # same pinned lease.
+  want is-equal(telemetry.observed-leases.length, 5)
+
+  walk telemetry.observed-leases
+    take seen-id
+
+    want is-equal(seen-id, 'mock-lease-1')
+
+  # Reusing the borrowed lease after commit must fail closed
+  # with `database-error.closed`.
+  firm spent-lease, captured-leases.get(0)
+
+  want not(spent-lease.is-active())
+  want spent-lease.is-released()
+  want not(spent-lease.is-evicted())
+
+  firm stale-write
+    spent-lease.execute 'INSERT INTO accounts VALUES ($1)'
+      empty-sql-params()
+      wait true
+
+  want stale-write.is-error()
+  want
+    is-equal database-error-category(unwrap-database-error(stale-write))
+      'closed'
+
+  firm stale-read
+    spent-lease.query('SELECT 1', empty-sql-params(), wait true)
+
+  want stale-read.is-error()
+  want
+    is-equal database-error-category(unwrap-database-error(stale-read))
+      'closed'
+
+test 'A13: action failure + rollback failure preserves primary category, rollback detail, single rollback, and evicts lease'
+  firm telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'none'
+      bind fail-rollback, true
+      bind fail-rollback-message, 'rollback transport dropped'
+
+  firm pool
+    make mock-pooled-database
+      bind telemetry
+
+  firm outcome
+    with-leased-transaction pool
+      task fail-action, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        lease.execute 'UPDATE balances SET amount = 0'
+          empty-sql-params()
+          wait true
+
+        back
+          make error
+            bind value
+              make database-error.constraint-violation
+                bind message, 'negative balance violated check constraint'
+      wait true
+
+  want outcome.is-error()
+  want is-equal(telemetry.rollback-count, 1)
+  want is-equal(telemetry.release-count, 0)
+  want is-equal(telemetry.evict-count, 1)
+
+  flex saw-transaction-failed, false
+  flex saw-category, ''
+  flex saw-primary, ''
+  flex saw-rollback, ''
+
+  sift unwrap-database-error(outcome)
+    case transaction-failed
+      take primary-category
+      take primary-message
+      take rollback-detail
+
+      save saw-transaction-failed, true
+      save saw-category, primary-category
+      save saw-primary, primary-message
+      save saw-rollback, rollback-detail
+
+    miss code 0
+
+  want saw-transaction-failed
+  want is-equal(saw-category, 'constraint-violation')
+  want is-equal(saw-primary, 'negative balance violated check constraint')
+  want contains(saw-rollback, 'rollback transport dropped')
+
+  # When rollback succeeds on action failure, the primary error
+  # returns intact and the clean lease releases.
+  firm clean-telemetry, make-mock-pool-telemetry()
+
+  firm clean-pool
+    make mock-pooled-database
+      bind telemetry, clean-telemetry
+
+  firm clean-abort
+    with-leased-transaction clean-pool
+      task fail-cleanly, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        read lease
+
+        back
+          make error
+            bind value
+              make database-error.constraint-violation
+                bind message, 'duplicate key'
+      wait true
+
+  want clean-abort.is-error()
+
+  firm clean-abort-error, unwrap-database-error(clean-abort)
+
+  want
+    is-equal database-error-category(clean-abort-error)
+      'constraint-violation'
+  want
+    is-equal(database-error-message(clean-abort-error), 'duplicate key')
+  want is-equal(clean-telemetry.rollback-count, 1)
+  want is-equal(clean-telemetry.release-count, 1)
+  want is-equal(clean-telemetry.evict-count, 0)
+
+test 'A13: commit rejection vs commit-uncertain and commit failure + rollback failure'
+  # Case 1: Known commit rejection + rollback fails ->
+  # commit-failed carrying rollback-detail + dirty eviction.
+  firm rej-rb-fail-telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'rejected'
+      bind fail-rollback, true
+      bind fail-rollback-message, 'rollback refused after commit rejection'
+
+  firm rej-rb-fail-pool
+    make mock-pooled-database
+      bind telemetry, rej-rb-fail-telemetry
+
+  firm rej-rb-fail
+    with-leased-transaction rej-rb-fail-pool
+      task ok-work, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        lease.execute 'INSERT INTO ledger VALUES (1)'
+          empty-sql-params()
+          wait true
+
+        back
+          make okay
+            bind value, 1
+      wait true
+
+  want rej-rb-fail.is-error()
+  want is-equal(rej-rb-fail-telemetry.commit-count, 1)
+  want is-equal(rej-rb-fail-telemetry.rollback-count, 1)
+  want is-equal(rej-rb-fail-telemetry.release-count, 0)
+  want is-equal(rej-rb-fail-telemetry.evict-count, 1)
+
+  flex saw-commit-failed, false
+  flex commit-msg, ''
+  flex commit-rb-detail, ''
+
+  sift unwrap-database-error(rej-rb-fail)
+    case commit-failed
+      take message
+      take rollback-detail
+
+      save saw-commit-failed, true
+      save commit-msg, message
+      save commit-rb-detail, rollback-detail.unwrap-or('')
+
+    miss code 0
+
+  want saw-commit-failed
+  want contains(commit-msg, 'deferred constraint rejected on COMMIT')
+  want
+    contains(commit-rb-detail, 'rollback refused after commit rejection')
+
+  # Case 2: Known commit rejection + clean rollback ->
+  # commit-failed with rollback-detail none + clean release.
+  firm rej-clean-telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'rejected'
+      bind fail-rollback, false
+
+  firm rej-clean-pool
+    make mock-pooled-database
+      bind telemetry, rej-clean-telemetry
+
+  firm rej-clean
+    with-leased-transaction rej-clean-pool
+      task ok-work-two, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        read lease
+
+        back
+          make okay
+            bind value, 2
+      wait true
+
+  want rej-clean.is-error()
+  want
+    is-equal database-error-category(unwrap-database-error(rej-clean))
+      'commit-failed'
+  want is-equal(rej-clean-telemetry.rollback-count, 1)
+  want is-equal(rej-clean-telemetry.release-count, 1)
+  want is-equal(rej-clean-telemetry.evict-count, 0)
+
+  # Case 3: Unknown commit acknowledgement (connection dropped
+  # during COMMIT) -> commit-uncertain, zero rollback replay,
+  # dirty eviction.
+  firm uncertain-telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'uncertain'
+      bind fail-rollback, false
+
+  firm uncertain-pool
+    make mock-pooled-database
+      bind telemetry, uncertain-telemetry
+
+  firm uncertain-outcome
+    with-leased-transaction uncertain-pool
+      task ok-work-three, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        read lease
+
+        back
+          make okay
+            bind value, 3
+      wait true
+
+  want uncertain-outcome.is-error()
+
+  firm uncertain-error, unwrap-database-error(uncertain-outcome)
+
+  want
+    is-equal(database-error-category(uncertain-error), 'commit-uncertain')
+  want
+    contains database-error-message(uncertain-error)
+      'connection lost awaiting COMMIT'
+  want is-equal(uncertain-telemetry.rollback-count, 0)
+  want is-equal(uncertain-telemetry.release-count, 0)
+  want is-equal(uncertain-telemetry.evict-count, 1)
+
+test 'A13: halt inside transaction preserves rollback failure and always evicts cancelled lease'
+  firm halt-rb-fail-telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'none'
+      bind fail-rollback, true
+      bind fail-rollback-message, 'rollback failed after halt'
+
+  firm halt-rb-fail-pool
+    make mock-pooled-database
+      bind telemetry, halt-rb-fail-telemetry
+
+  firm halted-both
+    with-leased-transaction halt-rb-fail-pool
+      task explode, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        lease.execute 'UPDATE jobs SET running = 1'
+          empty-sql-params()
+          wait true
+
+        halt failure
+          bind thing, 'unexpected crash in transaction'
+
+        back
+          make okay
+            bind value, 0
+      wait true
+
+  want halted-both.is-error()
+  want is-equal(halt-rb-fail-telemetry.rollback-count, 1)
+  want is-equal(halt-rb-fail-telemetry.release-count, 0)
+  want is-equal(halt-rb-fail-telemetry.evict-count, 1)
+
+  flex saw-halted-tx-failed, false
+  flex halted-primary-cat, ''
+  flex halted-primary-msg, ''
+  flex halted-rb-msg, ''
+
+  sift unwrap-database-error(halted-both)
+    case transaction-failed
+      take primary-category
+      take primary-message
+      take rollback-detail
+
+      save saw-halted-tx-failed, true
+      save halted-primary-cat, primary-category
+      save halted-primary-msg, primary-message
+      save halted-rb-msg, rollback-detail
+
+    miss code 0
+
+  want saw-halted-tx-failed
+  want is-equal(halted-primary-cat, 'halted')
+  want contains(halted-primary-msg, 'unexpected crash in transaction')
+  want contains(halted-rb-msg, 'rollback failed after halt')
+
+  # Halt when rollback succeeds still evicts the cancelled lease
+  # instead of silently recycling it.
+  firm halt-clean-telemetry, make-mock-pool-telemetry()
+
+  firm halt-clean-pool
+    make mock-pooled-database
+      bind telemetry, halt-clean-telemetry
+
+  firm halted-clean
+    with-leased-transaction halt-clean-pool
+      task explode-clean, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        read lease
+
+        halt failure
+          bind thing, 'cancelled task'
+
+        back
+          make okay
+            bind value, 0
+      wait true
+
+  want halted-clean.is-error()
+
+  firm halted-clean-error, unwrap-database-error(halted-clean)
+
+  want is-equal(database-error-category(halted-clean-error), 'failed')
+  want
+    contains(database-error-message(halted-clean-error), 'cancelled task')
+  want is-equal(halt-clean-telemetry.rollback-count, 1)
+  want is-equal(halt-clean-telemetry.release-count, 0)
+  want is-equal(halt-clean-telemetry.evict-count, 1)
+
+  # Begin failure evicts immediately without running action,
+  # commit, or rollback.
+  firm begin-fail-telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, true
+
+  firm begin-fail-pool
+    make mock-pooled-database
+      bind telemetry, begin-fail-telemetry
+
+  flex action-ran, false
+
+  firm begin-failed
+    with-leased-transaction begin-fail-pool
+      task never-runs, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        read lease
+
+        save action-ran, true
+
+        back
+          make okay
+            bind value, 1
+      wait true
+
+  want begin-failed.is-error()
+  want not(action-ran)
+  want is-equal(begin-fail-telemetry.commit-count, 0)
+  want is-equal(begin-fail-telemetry.rollback-count, 0)
+  want is-equal(begin-fail-telemetry.evict-count, 1)
+  want is-equal(begin-fail-telemetry.release-count, 0)
+
+test 'A13: generic with-transaction preserves rollback errors and commit-uncertain semantics'
+  firm telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'none'
+      bind fail-rollback, true
+      bind fail-rollback-message, 'generic rollback exploded'
+
+  firm store
+    make mock-pooled-database
+      bind telemetry
+
+  firm tx-both
+    with-transaction store
+      task bad-action, mark async
+        take executor, like mock-pooled-database
+        like result number, database-error
+
+        read executor
+
+        back
+          make error
+            bind value
+              make database-error.query-failed
+                bind statement, 'UPDATE x'
+                bind message, 'syntax problem'
+      wait true
+
+  want tx-both.is-error()
+  want is-equal(telemetry.rollback-count, 1)
+
+  firm tx-both-error, unwrap-database-error(tx-both)
+
+  want is-equal(database-error-category(tx-both-error), 'query-failed')
+  want contains(format-database-error(tx-both-error), 'syntax problem')
+
+  firm uncertain-telemetry
+    make-mock-pool-telemetry
+      bind fail-begin, false
+      bind commit-failure-mode, 'uncertain'
+      bind fail-rollback, false
+
+  firm uncertain-store
+    make mock-pooled-database
+      bind telemetry, uncertain-telemetry
+
+  firm tx-uncertain
+    with-transaction uncertain-store
+      task ok-action, mark async
+        take executor, like mock-pooled-database
+        like result number, database-error
+
+        read executor
+
+        back
+          make okay
+            bind value, 7
+      wait true
+
+  want tx-uncertain.is-error()
+  want
+    is-equal database-error-category(unwrap-database-error(tx-uncertain))
+      'commit-uncertain'
+  want is-equal(uncertain-telemetry.rollback-count, 0)
+
+test 'A41: per-driver capability flags truthfully describe native, bridge, and builder-only engines'
+  # Builder-only and unlinked profiles must never claim live
+  # query/execute/transaction support.
+  want
+    matches-capabilities mongodb-engine-profile()
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+  want
+    matches-capabilities duckdb-engine-profile()
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+  want
+    matches-capabilities cassandra-engine-profile()
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+  want
+    matches-capabilities clickhouse-engine-profile()
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+  want
+    matches-capabilities cockroachdb-engine-profile()
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+  want
+    matches-capabilities neo4j-engine-profile()
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+  want
+    matches-capabilities postgres-unlinked-engine-profile('swift')
+      false
+      false
+      false
+      false
+      false
+      false
+      false
+
+  # HTTP/D1 bridge profiles support query/execute/write-receipt
+  # but NOT interactive transactions or savepoints.
+  want
+    matches-capabilities d1-engine-profile()
+      true
+      true
+      false
+      false
+      false
+      false
+      true
+  want
+    matches-capabilities hyperdrive-engine-profile()
+      true
+      true
+      false
+      false
+      false
+      true
+      true
+
+  # Native and in-memory drivers advertise their actual runtime
+  # capabilities.
+  want
+    matches-capabilities sqlite-engine-profile()
+      true
+      true
+      true
+      true
+      false
+      false
+      true
+  want
+    matches-capabilities mysql-engine-profile()
+      true
+      true
+      true
+      true
+      false
+      false
+      true
+  want
+    matches-capabilities postgres-engine-profile()
+      true
+      true
+      true
+      true
+      true
+      true
+      true
+  want
+    matches-capabilities memory-database-engine-profile()
+      true
+      true
+      true
+      false
+      false
+      false
+      true
+
+test 'A53 + A54: canonical execute/run and begin/commit/rollback verbs and real SQLite leased transactions'
+  firm mem, open-memory-database()
+  firm handle, mem.to-handle()
+  firm p-one, single-sql-param(sql-text('alice'))
+  firm p-two, single-sql-param(sql-text('bob'))
+
+  want handle.begin(wait true).is-okay()
+
+  firm wrote-exec
+    handle.execute('INSERT INTO people VALUES ($1)', p-one, wait true)
+
+  want wrote-exec.is-okay()
+  want is-equal(wrote-exec.unwrap().rows-affected, 1)
+  want handle.commit(wait true).is-okay()
+  want handle.begin-transaction(wait true).is-okay()
+
+  firm wrote-run
+    handle.run('INSERT INTO people VALUES ($1)', p-two, wait true)
+
+  want wrote-run.is-okay()
+  want is-equal(wrote-run.unwrap().rows-affected, 1)
+  want handle.rollback-transaction(wait true).is-okay()
+  want
+    is-equal handle.query('SELECT * FROM people', empty-sql-params(), wait true).unwrap().length
+      1
+
+  # Verify synchronous `sqlite-db.execute` and forwarding
+  # `sqlite-db.run` parity.
+  firm sync-db, open-sqlite(':memory:')
+
+  sync-db.execute 'CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)'
+    empty-sql-params()
+
+  firm first-change
+    sync-db.execute 'INSERT INTO items (title) VALUES (?)'
+      single-sql-param(sql-text('one'))
+
+  firm second-change
+    sync-db.run 'INSERT INTO items (title) VALUES (?)'
+      single-sql-param(sql-text('two'))
+
+  want is-equal(first-change.changes, 1)
+  want is-equal(second-change.changes, 1)
+  want
+    is-equal sync-db.query-all('SELECT title FROM items', empty-sql-params()).length
+      2
+
+  sync-db.close()
+
+  # Verify real async `sqlite-database` wears `transaction-pool`
+  # cleanly end-to-end.
+  firm async-sqlite, open-sqlite-database(':memory:', wait true).unwrap()
+
+  want async-sqlite.execute('CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)', empty-sql-params(), wait true).is-okay()
+
+  firm leased-commit
+    with-leased-transaction async-sqlite
+      task insert-note, mark async
+        take lease, like transaction-lease
+        like result number, database-error
+
+        firm params, single-sql-param(sql-text('pinned-row'))
+
+        firm res
+          lease.execute('INSERT INTO notes (body) VALUES (?)', params, wait true)
+
+        sift res
+          case error
+            take problem
+
+            back
+              make error
+                bind value, problem
+
+          case okay
+            take outcome
+
+            back
+              make okay
+                bind value, outcome.rows-affected
+      wait true
+
+  want leased-commit.is-okay()
+  want is-equal(leased-commit.unwrap(), 1)
+  want
+    is-equal async-sqlite.query('SELECT body FROM notes', empty-sql-params(), wait true).unwrap().length
+      1
+  want async-sqlite.close(wait true).is-okay()

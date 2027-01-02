@@ -5,19 +5,153 @@
 # backends always produce identical results.
 mark stable
 
+load @fate/base/compute/error
+  find compute-error
+
+load @fate/base/exception
+  find omission
+  find shortage
+
 load @fate/base/list
-  find get
   find list
 
 load @fate/base/maybe
   find maybe
 
+load @fate/base/result
+  find result
+
+# Distinguishes unbounded execution, an advisory scheduling
+# hint, and a hard concurrency cap on worker count.
+form thread-limit-mode
+  case unbounded
+  case scheduling-hint
+  case hard-cap
+
 form parallel-options
   link minimum-chunk-size, like number
     fall 256
-  link maximum-threads
-    like maybe
-      like number
+
+  link maximum-threads, like maybe number
+
+  link enforce-maximum-threads, like boolean
+    fall false
+
+task assert-valid-thread-limit, mark private
+  take maximum-threads, like maybe number
+  take enforce-maximum-threads, like boolean
+
+  sift maximum-threads
+    case some
+      take value, name thread-limit
+
+      case is-maximum(thread-limit, 0)
+        halt shortage
+          bind thing, 'parallel-options.maximum-threads'
+          bind limit, 1
+          bind actual, thread-limit
+
+    case none
+      case enforce-maximum-threads
+        halt omission
+          bind thing, 'parallel-options.maximum-threads'
+
+task assert-valid-parallel-options, mark private
+  take options, like parallel-options
+
+  case is-maximum(options.minimum-chunk-size, 0)
+    halt shortage
+      bind thing, 'parallel-options.minimum-chunk-size'
+      bind limit, 1
+      bind actual, options.minimum-chunk-size
+
+  assert-valid-thread-limit options.maximum-threads
+    options.enforce-maximum-threads
+
+# Non-throwing validation of `parallel-options`, rejecting
+# non-positive chunk sizes, non-positive thread limits, or an
+# enforced hard cap with no thread count.
+task validate-parallel-options
+  take options, like parallel-options
+  like result parallel-options, compute-error
+
+  case is-maximum(options.minimum-chunk-size, 0)
+    back
+      make error
+        bind value
+          make invalid-argument
+            bind reason, 'minimum-chunk-size must be at least 1'
+
+  sift options.maximum-threads
+    case some
+      take value, name thread-limit
+
+      case is-maximum(thread-limit, 0)
+        back
+          make error
+            bind value
+              make invalid-argument
+                bind reason, 'maximum-threads must be a positive integer (at least 1)'
+
+    case none
+      case options.enforce-maximum-threads
+        back
+          make error
+            bind value
+              make invalid-argument
+                bind reason
+                  'enforce-maximum-threads requires a positive maximum-threads cap'
+
+  back make okay, options
+
+# Report whether `options` specifies unbounded concurrency, an
+# advisory scheduling hint, or an enforced hard concurrency cap.
+task effective-thread-limit-mode
+  take options, like parallel-options
+  like thread-limit-mode
+
+  assert-valid-parallel-options(options)
+
+  sift options.maximum-threads
+    case some
+      take value, name thread-limit
+
+      case
+        and
+          options.enforce-maximum-threads
+          is-above(thread-limit, 0)
+
+        back make hard-cap
+
+      back make scheduling-hint
+
+    case none
+      back make unbounded
+
+# Effective worker budget for `chunk-count` chunks under
+# `options`, validating `options` and bounding by
+# `maximum-threads` when set.
+task effective-worker-budget
+  take chunk-count, like number
+  take options, like parallel-options
+  like number
+
+  assert-valid-parallel-options(options)
+
+  case is-maximum(chunk-count, 0)
+    back 0
+
+  sift options.maximum-threads
+    case some
+      take value, name thread-limit
+
+      case is-below(thread-limit, chunk-count)
+        back thread-limit
+
+      back chunk-count
+
+    case none
+      back chunk-count
 
 task default-parallel-options
   like parallel-options
@@ -26,13 +160,18 @@ task default-parallel-options
     make parallel-options
       bind minimum-chunk-size, 256
       bind maximum-threads, make none
+      bind enforce-maximum-threads, false
 
+# Construct `parallel-options`, rejecting any non-positive
+# thread count (`<= 0`) or enforced cap without a thread limit.
 task make-parallel-options
   take minimum-chunk-size, like number
-  take maximum-threads
-    like maybe
-      like number
+  take maximum-threads, like maybe number
+  take enforce-maximum-threads, like boolean
+    fall false
   like parallel-options
+
+  assert-valid-thread-limit(maximum-threads, enforce-maximum-threads)
 
   flex safe-chunk, minimum-chunk-size
 
@@ -42,15 +181,44 @@ task make-parallel-options
   back
     make parallel-options
       bind minimum-chunk-size, safe-chunk
-      bind maximum-threads, maximum-threads
+      bind maximum-threads
+      bind enforce-maximum-threads
 
-# Partition `items` into contiguous slices of at most
-# `chunk-size` elements (clamped to at least 1).
-task parallel-chunks
+# Construct `parallel-options` with an advisory scheduling hint
+# (`enforce-maximum-threads: false`). Rejects `<= 0`.
+task make-hinted-parallel-options
+  take minimum-chunk-size, like number
+  take preferred-threads, like number
+  like parallel-options
+
+  firm requested-threads, make some, preferred-threads
+
+  back
+    make-parallel-options
+      bind minimum-chunk-size
+      bind maximum-threads, requested-threads
+      bind enforce-maximum-threads, false
+
+# Construct `parallel-options` with an enforced hard concurrency
+# cap (`enforce-maximum-threads: true`). Rejects `<= 0`.
+task make-capped-parallel-options
+  take minimum-chunk-size, like number
+  take maximum-threads, like number
+  like parallel-options
+
+  firm requested-cap, make some, maximum-threads
+
+  back
+    make-parallel-options
+      bind minimum-chunk-size
+      bind maximum-threads, requested-cap
+      bind enforce-maximum-threads, true
+
+task split-into-chunks, mark private
   suit item
-  take items, like list, like item
+  take items, like list item
   take chunk-size, like number
-  like list, like list, like item
+  like list list(item)
 
   flex effective-size, chunk-size
 
@@ -60,10 +228,12 @@ task parallel-chunks
   flex chunks, make list
   firm total, items.length
 
-  case is-equal(total, 0)
+  case is-same(total, 0)
     back chunks
 
-  firm chunk-count, divide(add(subtract(total, 1), effective-size), effective-size)
+  firm chunk-count
+    divide(add(subtract(total, 1), effective-size), effective-size)
+
   flex chunk-index, 0
 
   walk case, is-below(chunk-index, chunk-count)
@@ -77,41 +247,57 @@ task parallel-chunks
     flex cursor, start
 
     walk case, is-below(cursor, end)
-      slice.push(get(items, cursor))
+      slice.push(items.get(cursor))
+
       save cursor, add(cursor, 1)
 
     chunks.push(slice)
+
     save chunk-index, add(chunk-index, 1)
 
   back chunks
+
+# Partition `items` into contiguous slices of at most
+# `chunk-size` elements (clamped to at least 1).
+task parallel-chunks
+  suit item
+  take items, like list item
+  take chunk-size, like number
+  like list list(item)
+
+  back split-into-chunks(items, chunk-size)
 
 # Apply `transform` across all elements of `items` grouped into
 # parallelizable chunks, preserving exact element order.
 task parallel-map
   suit input
   suit output
-  take items, like list, like input
+  take items, like list input
   take options, like parallel-options
   take transform
     like task
       take element, like input
       like output
-  like list, like output
+  like list output
 
-  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  assert-valid-parallel-options(options)
+
+  firm chunks, split-into-chunks(items, options.minimum-chunk-size)
+
   flex results, make list
   flex chunk-index, 0
   firm chunk-total, chunks.length
 
   walk case, is-below(chunk-index, chunk-total)
-    firm chunk, get(chunks, chunk-index)
+    firm chunk, chunks.get(chunk-index)
     flex item-index, 0
     firm item-total, chunk.length
 
     walk case, is-below(item-index, item-total)
-      firm mapped, call transform, get(chunk, item-index)
+      firm mapped, transform(chunk.get(item-index))
 
       results.push(mapped)
+
       save item-index, add(item-index, 1)
 
     save chunk-index, add(chunk-index, 1)
@@ -122,28 +308,31 @@ task parallel-map
 # order of elements matching `predicate`.
 task parallel-filter
   suit item
-  take items, like list, like item
+  take items, like list item
   take options, like parallel-options
   take predicate
     like task
       take element, like item
       like boolean
-  like list, like item
+  like list item
 
-  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  assert-valid-parallel-options(options)
+
+  firm chunks, split-into-chunks(items, options.minimum-chunk-size)
+
   flex results, make list
   flex chunk-index, 0
   firm chunk-total, chunks.length
 
   walk case, is-below(chunk-index, chunk-total)
-    firm chunk, get(chunks, chunk-index)
+    firm chunk, chunks.get(chunk-index)
     flex item-index, 0
     firm item-total, chunk.length
 
     walk case, is-below(item-index, item-total)
-      firm element, get(chunk, item-index)
+      firm element, chunk.get(item-index)
 
-      case call predicate, element
+      case predicate(element)
         results.push(element)
 
       save item-index, add(item-index, 1)
@@ -158,7 +347,7 @@ task parallel-filter
 task parallel-reduce
   suit item
   suit output
-  take items, like list, like item
+  take items, like list item
   take options, like parallel-options
   take identity, like output
   take combine
@@ -172,24 +361,26 @@ task parallel-reduce
       like output
   like output
 
-  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  assert-valid-parallel-options(options)
+
+  firm chunks, split-into-chunks(items, options.minimum-chunk-size)
+
   flex total-accumulator, identity
   flex chunk-index, 0
   firm chunk-total, chunks.length
 
   walk case, is-below(chunk-index, chunk-total)
-    firm chunk, get(chunks, chunk-index)
+    firm chunk, chunks.get(chunk-index)
     flex chunk-accumulator, identity
     flex item-index, 0
     firm item-total, chunk.length
 
     walk case, is-below(item-index, item-total)
-      firm mapped, call map-item, get(chunk, item-index)
-
-      save chunk-accumulator, call combine, chunk-accumulator, mapped
+      firm mapped, map-item(chunk.get(item-index))
+      save chunk-accumulator, combine(chunk-accumulator, mapped)
       save item-index, add(item-index, 1)
 
-    save total-accumulator, call combine, total-accumulator, chunk-accumulator
+    save total-accumulator, combine(total-accumulator, chunk-accumulator)
     save chunk-index, add(chunk-index, 1)
 
   back total-accumulator
@@ -197,25 +388,27 @@ task parallel-reduce
 # Invoke `visitor` for each element across partitioned chunks.
 task parallel-for-each
   suit item
-  take items, like list, like item
+  take items, like list item
   take options, like parallel-options
   take visitor
     like task
       take element, like item
       like void
-  like void
 
-  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  assert-valid-parallel-options(options)
+
+  firm chunks, split-into-chunks(items, options.minimum-chunk-size)
   flex chunk-index, 0
   firm chunk-total, chunks.length
 
   walk case, is-below(chunk-index, chunk-total)
-    firm chunk, get(chunks, chunk-index)
+    firm chunk, chunks.get(chunk-index)
     flex item-index, 0
     firm item-total, chunk.length
 
     walk case, is-below(item-index, item-total)
-      call visitor, get(chunk, item-index)
+      visitor(chunk.get(item-index))
+
       save item-index, add(item-index, 1)
 
     save chunk-index, add(chunk-index, 1)

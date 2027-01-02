@@ -8,18 +8,25 @@ load @fate/base/native/{platform}/file
   find read-file-bytes
   find write-file-bytes
   find append-file
-  find remove-file
-  find copy-file
+  find remove-file-configured
+  find copy-file-configured
   find move-file
   find file-exists
   find stat-file
-
-load @fate/base/native/{platform}/file/asynchronous
-  find file-copy, name async-copy-file
-  find file-remove, name async-remove-file
+  find set-file-timestamps
+  find host-supports-atomic-write
+  find host-supports-metadata-preservation
 
 load @fate/base/bit
   find bitwise-and
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/file/failure
+  find raise-copy-failure
+  find raise-file-failure
 
 load @fate/base/file/stat
   find path-status
@@ -40,13 +47,9 @@ load @fate/base/path
   find directory, name path-directory
 
 load @fate/base/system/atomic
+  find atomic-write-error
   find atomic-write-options
   find write-atomic-bytes
-  find write-atomic-text
-
-load @fate/base/exception
-  find absence
-  find failure
 
 load ./mask
   find io-error
@@ -112,6 +115,18 @@ form remove-options
   link force, like boolean
     fall false
 
+# Explicit durability and replacement contract for file writes:
+# - `ordinary`: direct write without atomic rename staging
+# - `prefer-atomic`: attempt atomic staging and rename; if the
+#   active host lacks atomic replace, fall back honestly and report
+#   `atomic-replace-used: false` in `write-receipt`
+# - `require-atomic`: fail closed with `io-error.unsupported`
+#   before touching the destination if atomic replace is unavailable
+form write-guarantee
+  case ordinary
+  case prefer-atomic
+  case require-atomic
+
 form write-options
   link create-directories, like boolean
     fall false
@@ -119,130 +134,880 @@ form write-options
   link atomic, like boolean
     fall false
 
+  link guarantee, like write-guarantee
+    fall make ordinary
+
+form write-receipt
+  link path, like text
+  link bytes-written, like number
+  link atomic-replace-used, like boolean
+  link guarantee, like write-guarantee
+
+form file-host-capabilities
+  link atomic-replace, like boolean
+    fall true
+
+  link preserve-metadata, like boolean
+    fall true
+
+  link exclusive-create, like boolean
+    fall true
+
+# Resolve the active host's filesystem capability profile.
+task current-host-capabilities
+  like file-host-capabilities
+
+  back
+    make file-host-capabilities
+      bind atomic-replace, host-supports-atomic-write()
+      bind preserve-metadata, host-supports-metadata-preservation()
+      bind exclusive-create, true
+
+# Resolve the effective write guarantee from `write-options`.
+# Setting `atomic: true` always selects `require-atomic` so
+# callers never receive silent non-atomic downgrade.
+task effective-write-guarantee
+  take options, like write-options
+  like write-guarantee
+
+  case options.atomic
+    back make require-atomic
+
+  back options.guarantee
+
+task make-refusal-triple, mark private
+  take code, like text
+  take step, like text
+  take detail, like text
+  like list, like text
+
+  flex triple, like list, like text
+    make list
+
+  triple.push(code)
+  triple.push(step)
+  triple.push(detail)
+
+  back triple
+
+# Normalize Node-specific and POSIX filesystem error codes into
+# canonical uppercase POSIX tokens, or empty text if unrecognized.
+task normalize-io-error-code, mark private
+  take candidate, like text
+  like text
+
+  sift candidate
+    case 'ERR_FS_CP_EEXIST'
+      back 'EEXIST'
+    case 'ERR_FS_EISDIR'
+      back 'EISDIR'
+    case 'ERR_FS_CP_DIR_TO_NON_DIR'
+      back 'EISDIR'
+    case 'ERR_FS_CP_NON_DIR_TO_DIR'
+      back 'ENOTDIR'
+    case 'ERR_FS_CP_EINVAL'
+      back 'EINVAL'
+    case 'ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY'
+      back 'EINVAL'
+    case 'ENOENT'
+      back 'ENOENT'
+    case 'EACCES'
+      back 'EACCES'
+    case 'EPERM'
+      back 'EPERM'
+    case 'EROFS'
+      back 'EROFS'
+    case 'EEXIST'
+      back 'EEXIST'
+    case 'EISDIR'
+      back 'EISDIR'
+    case 'ENOTDIR'
+      back 'ENOTDIR'
+    case 'ENOSPC'
+      back 'ENOSPC'
+    case 'ENOTSUP'
+      back 'ENOTSUP'
+    case 'EOPNOTSUPP'
+      back 'EOPNOTSUPP'
+    case 'EINVAL'
+      back 'EINVAL'
+    case 'EBADF'
+      back 'EBADF'
+    case 'EINTR'
+      back 'EINTR'
+    case 'EPIPE'
+      back 'EPIPE'
+    case 'ETIMEDOUT'
+      back 'ETIMEDOUT'
+    case 'EBUSY'
+      back 'EBUSY'
+    case 'ENOTEMPTY'
+      back 'ENOTEMPTY'
+    case 'ELOOP'
+      back 'ELOOP'
+    case 'ENAMETOOLONG'
+      back 'ENAMETOOLONG'
+    case 'EIO'
+      back 'EIO'
+    miss
+      back ''
+
+task leading-token, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, raw.trim()
+  firm total, trimmed.rune-count()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm rune, trimmed.char-at(index)
+
+    case
+      or
+        is-same(rune, ' ')
+        is-same(rune, ',')
+        is-same(rune, ')')
+        is-same(rune, ']')
+        is-same(rune, ';')
+        is-same(rune, '\n')
+        is-same(rune, '\r')
+        is-same(rune, '\t')
+      back trimmed.substring(0, index)
+
+    save index, add(index, 1)
+
+  back trimmed
+
+task extract-keyed-code, mark private
+  take message, like text
+  take marker, like text
+  like text
+
+  firm found-index, message.index-of(marker)
+
+  case is-below(found-index, 0)
+    back ''
+
+  firm start, add(found-index, marker.rune-count())
+  firm rest, message.substring(start)
+  firm candidate, leading-token(rest)
+
+  back normalize-io-error-code(candidate)
+
+task extract-bracket-code, mark private
+  take message, like text
+  like text
+
+  firm open-index, message.index-of('[')
+
+  case is-below(open-index, 0)
+    back ''
+
+  firm after-open, message.substring(add(open-index, 1))
+  firm close-index, after-open.index-of(']')
+
+  case is-below(close-index, 1)
+    back ''
+
+  firm inner, after-open.substring(0, close-index).trim()
+
+  back normalize-io-error-code(inner)
+
+# Extract a canonical structured POSIX error code from an explicit
+# host code hint first, then from structured tokens in `message`
+# (`CODE: ...`, `path: CODE: ...`, `[CODE]`, `code=CODE`,
+# `errno=CODE`). Returns empty text when no structured code exists.
+task extract-io-error-code
+  take code-hint, like text
+  take message, like text
+  like text
+
+  case and(is-present(code-hint), is-different(code-hint, '?'))
+    firm from-hint, normalize-io-error-code(code-hint.trim().to-upper-case())
+
+    case is-present(from-hint)
+      back from-hint
+
+  firm trimmed, message.trim()
+
+  case is-absent(trimmed)
+    back ''
+
+  firm exact, normalize-io-error-code(trimmed)
+
+  case is-present(exact)
+    back exact
+
+  firm segments, trimmed.split(':')
+  firm segment-count, segments.length
+  flex index, 0
+
+  walk case, is-below(index, segment-count)
+    firm candidate, leading-token(segments.at(index))
+    firm normalized, normalize-io-error-code(candidate)
+
+    case is-present(normalized)
+      back normalized
+
+    save index, add(index, 1)
+
+  firm bracketed, extract-bracket-code(trimmed)
+
+  case is-present(bracketed)
+    back bracketed
+
+  firm from-code-key, extract-keyed-code(trimmed, 'code=')
+
+  case is-present(from-code-key)
+    back from-code-key
+
+  firm from-errno-key, extract-keyed-code(trimmed, 'errno=')
+
+  case is-present(from-errno-key)
+    back from-errno-key
+
+  back ''
+
+task format-coded-message, mark private
+  take code, like text
+  take detail, like text
+  like text
+
+  case is-absent(detail)
+    back code
+
+  case detail.includes(code)
+    back detail
+
+  back '{code}: {detail}'
+
+task map-structured-code, mark private
+  take path, like text
+  take code, like text
+  take detail, like text
+  like maybe
+    like io-error
+
+  sift code
+    case 'ENOENT'
+      back
+        make some
+          bind value
+            make not-found
+              bind path, path
+    case 'EACCES'
+      back
+        make some
+          bind value
+            make permission-denied
+              bind path, path
+    case 'EPERM'
+      back
+        make some
+          bind value
+            make permission-denied
+              bind path, path
+    case 'EROFS'
+      back
+        make some
+          bind value
+            make permission-denied
+              bind path, path
+    case 'EEXIST'
+      back
+        make some
+          bind value
+            make already-exists
+              bind path, path
+    case 'ENOTSUP'
+      back
+        make some
+          bind value
+            make unsupported
+              bind message, format-coded-message(code, detail)
+    case 'EOPNOTSUPP'
+      back
+        make some
+          bind value
+            make unsupported
+              bind message, format-coded-message(code, detail)
+    case 'EINVAL'
+      back
+        make some
+          bind value
+            make invalid-input
+              bind message, format-coded-message(code, detail)
+    case 'EISDIR'
+      back
+        make some
+          bind value
+            make invalid-input
+              bind message, format-coded-message(code, detail)
+    case 'ENOTDIR'
+      back
+        make some
+          bind value
+            make invalid-input
+              bind message, format-coded-message(code, detail)
+    case 'EBADF'
+      back
+        make some
+          bind value, make closed
+    case 'EINTR'
+      back
+        make some
+          bind value, make interrupted
+    case 'EPIPE'
+      back
+        make some
+          bind value, make broken-pipe
+    case 'ETIMEDOUT'
+      back
+        make some
+          bind value, make timed-out
+    case 'ENOSPC'
+      back
+        make some
+          bind value
+            make failed
+              bind message, format-coded-message(code, detail)
+    case 'EBUSY'
+      back
+        make some
+          bind value
+            make failed
+              bind message, format-coded-message(code, detail)
+    case 'ENOTEMPTY'
+      back
+        make some
+          bind value
+            make failed
+              bind message, format-coded-message(code, detail)
+    case 'ELOOP'
+      back
+        make some
+          bind value
+            make failed
+              bind message, format-coded-message(code, detail)
+    case 'ENAMETOOLONG'
+      back
+        make some
+          bind value
+            make failed
+              bind message, format-coded-message(code, detail)
+    case 'EIO'
+      back
+        make some
+          bind value
+            make failed
+              bind message, format-coded-message(code, detail)
+    miss
+      back make none
+
+# Classify a host filesystem failure into `io-error`, prioritizing
+# structured host error codes (`ENOENT`, `EACCES`, `EPERM`,
+# `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOSPC`, `ENOTSUP`,
+# `EOPNOTSUPP`, `EINVAL`, `EBADF`, `EINTR`, `EPIPE`, `ETIMEDOUT`)
+# before falling back to conservative text heuristics.
+task classify-io-error
+  take path, like text
+  take code-hint, like text
+  take message, like text
+  like io-error
+
+  firm structured-code, extract-io-error-code(code-hint, message)
+
+  case is-present(structured-code)
+    firm mapped
+      map-structured-code
+        bind path, path
+        bind code, structured-code
+        bind detail, message
+
+    sift mapped
+      case some
+        take value, name matched-error
+        back matched-error
+      case none
+
+  firm lowered, message.to-lower-case()
+
+  fork
+    case
+      or
+        lowered.includes('not supported')
+        lowered.includes('unsupported')
+      back
+        make unsupported
+          bind message, message
+    case
+      or
+        lowered.includes('no such file')
+        lowered.includes('missing')
+      back
+        make not-found
+          bind path, path
+    case
+      or
+        lowered.includes('permission denied')
+        lowered.includes('not permitted')
+      back
+        make permission-denied
+          bind path, path
+    case lowered.includes('already exists')
+      back
+        make already-exists
+          bind path, path
+    case
+      or
+        lowered.includes('is a directory')
+        lowered.includes('not a directory')
+        lowered.includes('invalid argument')
+      back
+        make invalid-input
+          bind message, message
+    case lowered.includes('timed out')
+      back make timed-out
+    case lowered.includes('broken pipe')
+      back make broken-pipe
+    case lowered.includes('interrupted')
+      back make interrupted
+    case
+      or
+        lowered.includes('file handle is closed')
+        lowered.includes('bad file descriptor')
+      back make closed
+    miss
+      back
+        make failed
+          bind message, message
+
+task problem-to-io-error, mark private
+  take path, like text
+  take problem-form, like text
+  take problem-note, like text
+  like io-error
+
+  firm structured-code, extract-io-error-code('', problem-note)
+
+  case is-present(structured-code)
+    firm mapped
+      map-structured-code
+        bind path, path
+        bind code, structured-code
+        bind detail, problem-note
+
+    sift mapped
+      case some
+        take value, name matched-error
+        back matched-error
+      case none
+
+  sift problem-form
+    case 'absence'
+      back
+        make not-found
+          bind path, path
+    case 'denial'
+      back
+        make permission-denied
+          bind path, path
+    case 'conflict'
+      back
+        make already-exists
+          bind path, path
+    case 'defect'
+      back
+        make invalid-input
+          bind message, problem-note
+    case 'timeout'
+      back make timed-out
+    case 'outage'
+      case problem-note.to-lower-case().includes('closed')
+        back make closed
+
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, problem-note
+    miss
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, problem-note
+
+task classify-atomic-error, mark private
+  take path, like text
+  take atomic-problem, like atomic-write-error
+  like io-error
+
+  sift atomic-problem
+    case invalid-path
+      back
+        make invalid-input
+          bind message, atomic-problem.reason
+    case staging-failed
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, atomic-problem.describe()
+    case sync-failed
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, atomic-problem.describe()
+    case rename-failed
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, atomic-problem.describe()
+    case verification-failed
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, atomic-problem.describe()
+    case backup-failed
+      back
+        classify-io-error
+          bind path, path
+          bind code-hint, ''
+          bind message, atomic-problem.describe()
+
+task is-unsupported-io-error, mark private
+  take problem, like io-error
+  like boolean
+
+  sift problem
+    case unsupported
+      back true
+    miss
+      back false
+
+task attach-cleanup-error, mark private
+  take primary, like io-error
+  take cleanup-detail, like text
+  like io-error
+
+  case is-absent(cleanup-detail)
+    back primary
+
+  sift primary
+    case not-found
+      back
+        make failed
+          bind message, 'ENOENT: {primary.path} (cleanup failed: {cleanup-detail})'
+    case permission-denied
+      back
+        make failed
+          bind message, 'EACCES: {primary.path} (cleanup failed: {cleanup-detail})'
+    case already-exists
+      back
+        make failed
+          bind message, 'EEXIST: {primary.path} (cleanup failed: {cleanup-detail})'
+    case invalid-input
+      back
+        make invalid-input
+          bind message, '{primary.message} (cleanup failed: {cleanup-detail})'
+    case unsupported
+      back
+        make unsupported
+          bind message, '{primary.message} (cleanup failed: {cleanup-detail})'
+    case failed
+      back
+        make failed
+          bind message, '{primary.message} (cleanup failed: {cleanup-detail})'
+    case unexpected-end
+      back
+        make failed
+          bind message, 'unexpected end of input (cleanup failed: {cleanup-detail})'
+    case interrupted
+      back
+        make failed
+          bind message, 'EINTR: interrupted (cleanup failed: {cleanup-detail})'
+    case closed
+      back
+        make failed
+          bind message, 'EBADF: closed (cleanup failed: {cleanup-detail})'
+    case broken-pipe
+      back
+        make failed
+          bind message, 'EPIPE: broken pipe (cleanup failed: {cleanup-detail})'
+    case timed-out
+      back
+        make failed
+          bind message, 'ETIMEDOUT: timed out (cleanup failed: {cleanup-detail})'
+
 # Direct read without pre-checking `file-exists` (eliminates TOCTOU race window).
 # Missing paths raise `absence`, and all other OS refusals propagate cleanly.
 task read, mark async
   take path, like text
   like text
 
-  back read-file(path, wait true)
+  back read-file(path)
 
 task write, mark async
   take path, like text
   take data, like text
 
-  write-file path, data
-    wait true
+  write-file(path, data)
 
 # Raw byte IO without TOCTOU pre-check.
 task read-bytes, mark async
   take path, like text
   like bytes
 
-  back read-file-bytes(path, wait true)
+  back read-file-bytes(path)
 
 task write-bytes, mark async
   take path, like text
   take data, like bytes
 
-  write-file-bytes path, data
-    wait true
+  write-file-bytes(path, data)
 
 task append, mark async
   take path, like text
   take data, like text
 
-  append-file path, data
-    wait true
+  append-file(path, data)
 
+# Remove a file or directory directly via the native unlink/remove
+# path without a pre-check. When `options.force` is true, only
+# `ENOENT` from the actual remove call is ignored; permission,
+# busy, or directory-type refusals still surface.
 task remove, mark async
   take path, like text
   take options, like remove-options
     fall make remove-options
 
-  case and(options.force, not(file-exists(path, wait true)))
+  firm refusal
+    remove-file-configured
+      bind path, path
+      bind recursive, options.recursive
+
+  case is-absent(refusal.0)
     back
 
-  fork
-    case options.recursive
-      async-remove-file path, true
-        wait true
-    miss
-      remove-file(path, wait true)
+  case and(options.force, is-same(refusal.0, 'ENOENT'))
+    back
 
+  raise-file-failure(refusal, path)
+
+# Result-returning variant of `remove` with identical no-TOCTOU
+# semantics.
+task remove-result, mark async
+  take path, like text
+  take options, like remove-options
+    fall make remove-options
+  like result
+    like boolean
+    like io-error
+
+  firm refusal
+    remove-file-configured
+      bind path, path
+      bind recursive, options.recursive
+
+  case is-absent(refusal.0)
+    back
+      make okay
+        bind value, true
+
+  case and(options.force, is-same(refusal.0, 'ENOENT'))
+    back
+      make okay
+        bind value, true
+
+  back
+    make error
+      bind value
+        classify-io-error
+          bind path, path
+          bind code-hint, refusal.0
+          bind message, refusal.2
+
+# Copy `from` to `to` honoring an explicit host capability profile.
+# Rejects unsupported metadata preservation or exclusive creation
+# with `io-error.unsupported` BEFORE touching the destination, and
+# delegates `overwrite: false` directly to atomic exclusive OS
+# destination creation (`COPYFILE_EXCL` / `O_CREAT | O_EXCL` /
+# `create_new`) with zero pre-check TOCTOU window.
+task copy-with-capabilities, mark async
+  take from, like text
+  take to, like text
+  take options, like copy-options
+    fall make copy-options
+  take capabilities, like file-host-capabilities
+    fall make file-host-capabilities
+  like result
+    like boolean
+    like io-error
+
+  case and(options.preserve-metadata, not(capabilities.preserve-metadata))
+    back
+      make error
+        bind value
+          make unsupported
+            bind message, 'ENOTSUP: metadata preservation is not supported on this host'
+
+  case and(not(options.overwrite), not(capabilities.exclusive-create))
+    back
+      make error
+        bind value
+          make unsupported
+            bind message, 'ENOTSUP: atomic exclusive copy is not supported on this host'
+
+  firm refusal
+    copy-file-configured
+      bind from, from
+      bind to, to
+      bind recursive, options.recursive
+      bind overwrite, options.overwrite
+      bind preserve-metadata, options.preserve-metadata
+
+  case is-absent(refusal.0)
+    back
+      make okay
+        bind value, true
+
+  flex error-path, to
+
+  case is-same(refusal.0, 'ENOENT')
+    save error-path, from
+
+  back
+    make error
+      bind value
+        classify-io-error
+          bind path, error-path
+          bind code-hint, refusal.0
+          bind message, refusal.2
+
+# Result-returning file copy with atomic `overwrite: false` and
+# explicit `preserve-metadata` support.
+task copy-result, mark async
+  take from, like text
+  take to, like text
+  take options, like copy-options
+    fall make copy-options
+  like result
+    like boolean
+    like io-error
+
+  back
+    copy-with-capabilities
+      bind from, from
+      bind to, to
+      bind options, options
+      bind capabilities, current-host-capabilities()
+
+# Throwing file copy with atomic `overwrite: false` and explicit
+# `preserve-metadata` support.
 task copy, mark async
   take from, like text
   take to, like text
   take options, like copy-options
     fall make copy-options
 
-  case and(not(options.overwrite), file-exists(to, wait true))
-    halt failure
-      bind thing, 'destination already exists: {to}'
+  case and(options.preserve-metadata, not(host-supports-metadata-preservation()))
+    firm unsupported-refusal
+      make-refusal-triple
+        bind code, 'ENOTSUP'
+        bind step, 'copyfile'
+        bind detail, 'metadata preservation is not supported on this host'
 
-  fork
-    case options.recursive
-      async-copy-file from, to, true
-        wait true
-    miss
-      copy-file from, to
-        wait true
+    raise-copy-failure
+      bind refusal, unsupported-refusal
+      bind from, from
+      bind to, to
+
+  firm refusal
+    copy-file-configured
+      bind from, from
+      bind to, to
+      bind recursive, options.recursive
+      bind overwrite, options.overwrite
+      bind preserve-metadata, options.preserve-metadata
+
+  case is-present(refusal.0)
+    raise-copy-failure
+      bind refusal, refusal
+      bind from, from
+      bind to, to
+
+# Update a path's access and modification timestamps in epoch
+# milliseconds. Returns `io-error.unsupported` when the active
+# host cannot mutate file timestamps.
+task set-timestamps, mark async
+  take path, like text
+  take accessed-milliseconds, like number
+  take modified-milliseconds, like number
+  like result
+    like boolean
+    like io-error
+
+  firm refusal
+    set-file-timestamps
+      bind path, path
+      bind accessed-milliseconds, accessed-milliseconds
+      bind modified-milliseconds, modified-milliseconds
+
+  case is-absent(refusal.0)
+    back
+      make okay
+        bind value, true
+
+  back
+    make error
+      bind value
+        classify-io-error
+          bind path, path
+          bind code-hint, refusal.0
+          bind message, refusal.2
 
 task move, mark async
   take from, like text
   take to, like text
 
-  move-file from, to
-    wait true
+  move-file(from, to)
 
 # whether a path exists, a file or a directory
 task exists, mark async
   take path, like text
   like boolean
 
-  back file-exists(path, wait true)
+  back file-exists(path)
 
-# a path's size and whether it is a directory, in one record
+# a path's size and whether it is a directory, in one stable record
 task stat, mark async
   take path, like text
   like path-status
 
-  back stat-file(path, wait true)
+  back stat-file(path)
 
-# Canonical 3.10+ result-returning file operations and scoped `with-file`
-task to-io-error, mark private
-  take path, like text
-  take message, like text
-  like io-error
+# Project a full `file-metadata` record onto the compact stable
+# `path-status` view.
+task status-from-metadata
+  take information, like file-metadata
+  like path-status
 
-  fork
-    case
-      or
-        message.includes('ENOENT')
-        message.includes('no such file')
-        message.includes('Missing')
-      back
-        make not-found
-          bind path, path
-    case
-      or
-        message.includes('EACCES')
-        message.includes('EPERM')
-        message.includes('permission')
-      back
-        make permission-denied
-          bind path, path
-    case
-      or
-        message.includes('EEXIST')
-        message.includes('already exists')
-      back
-        make already-exists
-          bind path, path
+  flex is-directory, false
+
+  sift information.kind
+    case directory
+      save is-directory, true
     miss
-      back
-        make failed
-          bind message, message
+
+  back
+    make path-status
+      bind size, information.size
+      bind directory, is-directory
 
 task map-metadata-kind, mark private
   take raw-kind, like text
@@ -278,7 +1043,7 @@ task read-text, mark async
 
   fork
     mark unsafe
-    firm body, read-file(path, wait true)
+    firm body, read-file(path)
 
     back
       make okay
@@ -288,7 +1053,259 @@ task read-text, mark async
     take problem
     back
       make error
-        bind value, to-io-error(path, problem.note)
+        bind value
+          problem-to-io-error
+            bind path, path
+            bind problem-form, problem.form
+            bind problem-note, problem.note
+
+task write-ordinary-bytes, mark private
+  mark async
+  take path, like text
+  take payload, like bytes
+  take create-directories, like boolean
+
+  case create-directories
+    firm parent, path-directory(path)
+
+    case and(is-present(parent), is-different(parent, '.'))
+      directory-make-async(parent)
+
+  write-file-bytes(path, payload)
+
+# Single shared commit pipeline for both text and raw-byte writes.
+# Text writes encode via UTF-8 first so empty strings and empty
+# byte buffers behave identically across all guarantees.
+task commit-bytes-with-capabilities, mark async
+  take path, like text
+  take payload, like bytes
+  take options, like write-options
+    fall make write-options
+  take capabilities, like file-host-capabilities
+    fall make file-host-capabilities
+  like result
+    like write-receipt
+    like io-error
+
+  firm guarantee, effective-write-guarantee(options)
+  firm written-count, bytes-length(payload)
+
+  fork
+    mark unsafe
+    sift guarantee
+      case require-atomic
+        case not(capabilities.atomic-replace)
+          back
+            make error
+              bind value
+                make unsupported
+                  bind message, 'ENOTSUP: atomic file replacement is not supported on this host'
+
+        firm atomic-options
+          make atomic-write-options
+            bind create-parent-directories, options.create-directories
+            bind sync-parent-directory, true
+
+        firm atomic-outcome
+          write-atomic-bytes
+            bind target-path, path
+            bind payload, payload
+            bind options, atomic-options
+
+        sift atomic-outcome
+          case okay
+            back
+              make okay
+                bind value
+                  make write-receipt
+                    bind path, path
+                    bind bytes-written, written-count
+                    bind atomic-replace-used, true
+                    bind guarantee, make require-atomic
+          case error
+            take value, name atomic-problem
+            back
+              make error
+                bind value, classify-atomic-error(path, atomic-problem)
+
+      case prefer-atomic
+        case capabilities.atomic-replace
+          firm atomic-options
+            make atomic-write-options
+              bind create-parent-directories, options.create-directories
+              bind sync-parent-directory, true
+
+          firm atomic-outcome
+            write-atomic-bytes
+              bind target-path, path
+              bind payload, payload
+              bind options, atomic-options
+
+          sift atomic-outcome
+            case okay
+              back
+                make okay
+                  bind value
+                    make write-receipt
+                      bind path, path
+                      bind bytes-written, written-count
+                      bind atomic-replace-used, true
+                      bind guarantee, make prefer-atomic
+            case error
+              take value, name atomic-problem
+              firm classified, classify-atomic-error(path, atomic-problem)
+
+              case not(is-unsupported-io-error(classified))
+                back
+                  make error
+                    bind value, classified
+
+        write-ordinary-bytes
+          bind path, path
+          bind payload, payload
+          bind create-directories, options.create-directories
+
+        back
+          make okay
+            bind value
+              make write-receipt
+                bind path, path
+                bind bytes-written, written-count
+                bind atomic-replace-used, false
+                bind guarantee, make prefer-atomic
+
+      case ordinary
+        write-ordinary-bytes
+          bind path, path
+          bind payload, payload
+          bind create-directories, options.create-directories
+
+        back
+          make okay
+            bind value
+              make write-receipt
+                bind path, path
+                bind bytes-written, written-count
+                bind atomic-replace-used, false
+                bind guarantee, make ordinary
+
+  halt take
+    take problem
+    back
+      make error
+        bind value
+          problem-to-io-error
+            bind path, path
+            bind problem-form, problem.form
+            bind problem-note, problem.note
+
+task receipt-to-boolean-status, mark private
+  take receipt, like write-receipt
+  like boolean
+
+  sift receipt.guarantee
+    case prefer-atomic
+      back receipt.atomic-replace-used
+    case require-atomic
+      back receipt.atomic-replace-used
+    case ordinary
+      back true
+
+# Write UTF-8 text through the shared commit pipeline and return
+# the full `write-receipt` indicating whether atomic replace ran.
+task write-text-with-receipt, mark async
+  take path, like text
+  take content, like text
+  take options, like write-options
+    fall make write-options
+  like result
+    like write-receipt
+    like io-error
+
+  back
+    commit-bytes-with-capabilities
+      bind path, path
+      bind payload, bytes-from-text(content)
+      bind options, options
+      bind capabilities, current-host-capabilities()
+
+# Write raw bytes through the shared commit pipeline and return
+# the full `write-receipt` indicating whether atomic replace ran.
+task write-bytes-with-receipt, mark async
+  take path, like text
+  take data, like bytes
+  take options, like write-options
+    fall make write-options
+  like result
+    like write-receipt
+    like io-error
+
+  back
+    commit-bytes-with-capabilities
+      bind path, path
+      bind payload, data
+      bind options, options
+      bind capabilities, current-host-capabilities()
+
+task write-text-with-capabilities, mark async
+  take path, like text
+  take content, like text
+  take options, like write-options
+    fall make write-options
+  take capabilities, like file-host-capabilities
+    fall make file-host-capabilities
+  like result
+    like boolean
+    like io-error
+
+  firm outcome
+    commit-bytes-with-capabilities
+      bind path, path
+      bind payload, bytes-from-text(content)
+      bind options, options
+      bind capabilities, capabilities
+
+  sift outcome
+    case okay
+      take value, name receipt
+      back
+        make okay
+          bind value, receipt-to-boolean-status(receipt)
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+
+task write-bytes-with-capabilities, mark async
+  take path, like text
+  take data, like bytes
+  take options, like write-options
+    fall make write-options
+  take capabilities, like file-host-capabilities
+    fall make file-host-capabilities
+  like result
+    like boolean
+    like io-error
+
+  firm outcome
+    commit-bytes-with-capabilities
+      bind path, path
+      bind payload, data
+      bind options, options
+      bind capabilities, capabilities
+
+  sift outcome
+    case okay
+      take value, name receipt
+      back
+        make okay
+          bind value, receipt-to-boolean-status(receipt)
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
 
 task write-text, mark async
   take path, like text
@@ -299,64 +1316,12 @@ task write-text, mark async
     like boolean
     like io-error
 
-  fork
-    mark unsafe
-    fork
-      case options.atomic
-        firm atomic-options
-          make atomic-write-options
-            bind create-parent-directories, options.create-directories
-            bind sync-parent-directory, true
-
-        firm atomic-outcome
-          write-atomic-text
-            bind target-path, path
-            bind content, content
-            bind options, atomic-options
-
-        sift atomic-outcome
-          case okay
-            back
-              make okay
-                bind value, true
-          case error
-            take value, name atomic-problem
-            firm detail, atomic-problem.describe()
-
-            case detail.includes('not supported in browser')
-              case options.create-directories
-                firm browser-parent, path-directory(path)
-
-                case and(is-present(browser-parent), is-different(browser-parent, '.'))
-                  directory-make-async(browser-parent, wait true)
-
-              write-file path, content
-                wait true
-              back
-                make okay
-                  bind value, true
-
-            back
-              make error
-                bind value, to-io-error(path, detail)
-      miss
-        case options.create-directories
-          firm parent, path-directory(path)
-
-          case and(is-present(parent), is-different(parent, '.'))
-            directory-make-async(parent, wait true)
-
-        write-file path, content
-          wait true
-        back
-          make okay
-            bind value, true
-
-  halt take
-    take problem
-    back
-      make error
-        bind value, to-io-error(path, problem.note)
+  back
+    write-text-with-capabilities
+      bind path, path
+      bind content, content
+      bind options, options
+      bind capabilities, current-host-capabilities()
 
 task read-result, mark async
   take path, like text
@@ -366,7 +1331,7 @@ task read-result, mark async
 
   fork
     mark unsafe
-    firm raw-bytes, read-file-bytes(path, wait true)
+    firm raw-bytes, read-file-bytes(path)
 
     back
       make okay
@@ -376,7 +1341,11 @@ task read-result, mark async
     take problem
     back
       make error
-        bind value, to-io-error(path, problem.note)
+        bind value
+          problem-to-io-error
+            bind path, path
+            bind problem-form, problem.form
+            bind problem-note, problem.note
 
 task write-result, mark async
   take path, like text
@@ -387,64 +1356,12 @@ task write-result, mark async
     like boolean
     like io-error
 
-  fork
-    mark unsafe
-    fork
-      case options.atomic
-        firm atomic-options
-          make atomic-write-options
-            bind create-parent-directories, options.create-directories
-            bind sync-parent-directory, true
-
-        firm atomic-outcome
-          write-atomic-bytes
-            bind target-path, path
-            bind payload, data
-            bind options, atomic-options
-
-        sift atomic-outcome
-          case okay
-            back
-              make okay
-                bind value, true
-          case error
-            take value, name atomic-problem
-            firm detail, atomic-problem.describe()
-
-            case detail.includes('not supported in browser')
-              case options.create-directories
-                firm browser-parent, path-directory(path)
-
-                case and(is-present(browser-parent), is-different(browser-parent, '.'))
-                  directory-make-async(browser-parent, wait true)
-
-              write-file-bytes path, data
-                wait true
-              back
-                make okay
-                  bind value, true
-
-            back
-              make error
-                bind value, to-io-error(path, detail)
-      miss
-        case options.create-directories
-          firm parent, path-directory(path)
-
-          case and(is-present(parent), is-different(parent, '.'))
-            directory-make-async(parent, wait true)
-
-        write-file-bytes path, data
-          wait true
-        back
-          make okay
-            bind value, true
-
-  halt take
-    take problem
-    back
-      make error
-        bind value, to-io-error(path, problem.note)
+  back
+    write-bytes-with-capabilities
+      bind path, path
+      bind data, data
+      bind options, options
+      bind capabilities, current-host-capabilities()
 
 task metadata, mark async
   take path, like text
@@ -454,10 +1371,8 @@ task metadata, mark async
 
   fork
     mark unsafe
-    firm present, file-exists(path, wait true)
-    firm link-raw
-      read-metadata-async path, false
-        wait true
+    firm present, file-exists(path)
+    firm link-raw, read-metadata-async(path, false)
 
     case and(not(present), not(link-raw.link))
       back
@@ -469,9 +1384,7 @@ task metadata, mark async
     flex raw, link-raw
 
     case present
-      save raw
-        read-metadata-async path, true
-          wait true
+      save raw, read-metadata-async(path, true)
 
     firm mode-bits, bitwise-and(raw.mode, 511)
     firm readonly-flag
@@ -494,9 +1407,84 @@ task metadata, mark async
     take problem
     back
       make error
-        bind value, to-io-error(path, problem.note)
+        bind value
+          problem-to-io-error
+            bind path, path
+            bind problem-form, problem.form
+            bind problem-note, problem.note
 
-# Scoped file handle guard: always closes the handle even when `call` halts.
+# Scoped file-resource lifecycle guard: acquires via `acquire`,
+# runs `action`, and invokes `release` strictly once per
+# acquisition (setting `close-started` before awaiting `release`
+# so a close failure can never trigger a second close). Preserves
+# the primary action error and attaches cleanup detail if both
+# action and close fail.
+task with-managed-file-resource, mark async
+  suit resource
+  suit output
+  take path, like text
+  take acquire
+    like task
+      mark async
+      like resource
+  take action
+    like task
+      mark async
+      take handle, like resource
+      like output
+  take release
+    like task
+      mark async
+      take handle, like resource
+      like void
+  like result
+    like output
+    like io-error
+
+  flex opened-resources, make list
+  flex close-started, false
+
+  fork
+    mark unsafe
+    firm handle, acquire()
+
+    opened-resources.push(handle)
+    firm value, action(handle)
+
+    save close-started, true
+    release(handle)
+
+    back
+      make okay
+        bind value, value
+
+  halt take
+    take problem
+    firm primary-error
+      problem-to-io-error
+        bind path, path
+        bind problem-form, problem.form
+        bind problem-note, problem.note
+
+    case and(is-above(opened-resources.length, 0), not(close-started))
+      save close-started, true
+
+      fork
+        mark unsafe
+        release(opened-resources.at(0))
+      halt take
+        take close-problem
+        back
+          make error
+            bind value, attach-cleanup-error(primary-error, close-problem.note)
+
+    back
+      make error
+        bind value, primary-error
+
+# Scoped file handle guard: always invokes `close-file-handle`
+# strictly once per open handle, never double-closes on a close
+# failure, and preserves both primary and cleanup errors.
 task with-file, mark async
   suit output
   take path, like text
@@ -511,7 +1499,8 @@ task with-file, mark async
     like output
     like io-error
 
-  flex opened-handle, make list
+  flex opened-handles, make list
+  flex close-started, false
 
   fork
     mark unsafe
@@ -527,11 +1516,12 @@ task with-file, mark async
       open-file-handle
         bind path, path
         bind options, mapped-options
-        wait true
 
-    opened-handle.push(handle)
-    firm value, action(handle, wait true)
-    close-file-handle(handle, wait true)
+    opened-handles.push(handle)
+    firm value, action(handle)
+
+    save close-started, true
+    close-file-handle(handle)
 
     back
       make okay
@@ -539,17 +1529,24 @@ task with-file, mark async
 
   halt take
     take problem
-    case is-above(opened-handle.length, 0)
+    firm primary-error
+      problem-to-io-error
+        bind path, path
+        bind problem-form, problem.form
+        bind problem-note, problem.note
+
+    case and(is-above(opened-handles.length, 0), not(close-started))
+      save close-started, true
+
       fork
         mark unsafe
-        close-file-handle(opened-handle.at(0), wait true)
+        close-file-handle(opened-handles.at(0))
       halt take
         take close-problem
-        firm ignored, close-problem
         back
           make error
-            bind value, to-io-error(path, problem.note)
+            bind value, attach-cleanup-error(primary-error, close-problem.note)
 
     back
       make error
-        bind value, to-io-error(path, problem.note)
+        bind value, primary-error

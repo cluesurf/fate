@@ -1,14 +1,17 @@
-# Cross-runtime WebSocket client state machine with capped
+# Cross-runtime WebSocket client session layer with capped
 # exponential backoff reconnection, bounded offline outbound
-# queuing, and heartbeat liveness monitoring.
+# queuing, and heartbeat liveness monitoring layered on top of
+# the `@fate/base/network/websocket` unified frame model
+# (`text`, `binary`, and `close` carrying `code` and `reason`).
 #
-# Platform transports bind `transport-send` and
-# `transport-close` to the host WebSocket implementation (Node
-# native `WebSocket` / `ws`, browser `WebSocket`, Cloudflare
-# Workers, or Rust `tokio-tungstenite`) and route wire events
-# into `handle-open`, `handle-message`, `handle-error`, and
-# `handle-disconnect`.
+# Ownership boundary: `@fate/base/network/websocket` owns a
+# single connection without implicit reconnection; this module
+# layers session reconnection, backoff, offline queuing, and
+# heartbeat policies on top.
 mark stable
+
+load @fate/base/bytes
+  find bytes
 
 load @fate/base/list
   find list
@@ -21,6 +24,12 @@ load @fate/base/maybe
 load @fate/base/float
   find to-decimal
   find to-number
+
+load @fate/base/network/websocket
+  find websocket-frame
+  find make-text-frame
+  find make-binary-frame
+  find make-close-frame
 
 load ./native/{platform}/websocket-client
   find native-websocket-client-handle
@@ -76,7 +85,7 @@ form heartbeat-policy
 form websocket-client-options
   link url, like text
 
-  link protocols, like list, like text
+  link protocols, like list text
     fall make list
 
   link reconnect, like reconnect-policy
@@ -111,14 +120,13 @@ task safe-number-to-float, mark private
 
   flex converted, 0.0
 
-  fork
-    mark unsafe
+  risk
     save converted, to-decimal(value)
 
-  halt take
-    take problem
+    hook halt
+      take problem
 
-    read problem
+      read problem
 
   back converted
 
@@ -128,14 +136,13 @@ task safe-float-to-number, mark private
 
   flex converted, 0
 
-  fork
-    mark unsafe
+  risk
     save converted, to-number(value)
 
-  halt take
-    take problem
+    hook halt
+      take problem
 
-    read problem
+      read problem
 
   back converted
 
@@ -186,7 +193,10 @@ form websocket-client, mark shared
   link attempt-count, like number
     fall 0
 
-  link outbound-queue, like list, like text
+  link outbound-queue, like list text
+    fall make list
+
+  link outbound-frames, like list websocket-frame
     fall make list
 
   link missed-heartbeats, like number
@@ -198,10 +208,23 @@ form websocket-client, mark shared
   link received-count, like number
     fall 0
 
+  link last-close-code, like number
+    fall 0
+
+  link last-close-reason, like text
+    fall ''
+
   link transport-send
     like task
       take data, like text
       like void
+
+  link transport-send-bytes
+    like maybe
+      like task
+        take data, like bytes
+        like void
+    fall make none
 
   link transport-close
     like task
@@ -216,6 +239,20 @@ form websocket-client, mark shared
     like list
       like task
         take data, like text
+        like void
+    fall make list
+
+  link binary-handlers
+    like list
+      like task
+        take data, like bytes
+        like void
+    fall make list
+
+  link frame-handlers
+    like list
+      like task
+        take frame, like websocket-frame
         like void
     fall make list
 
@@ -263,11 +300,8 @@ form websocket-client, mark shared
   task on-open
     take self
     take handler, like task, like void
-    like void
 
-    call push
-      bind list, self.open-handlers
-      bind item, handler
+    self.open-handlers.push(handler)
 
   # Register a listener invoked for incoming text frames.
   task on-message
@@ -276,11 +310,29 @@ form websocket-client, mark shared
       like task
         take data, like text
         like void
-    like void
 
-    call push
-      bind list, self.message-handlers
-      bind item, handler
+    self.message-handlers.push(handler)
+
+  # Register a listener invoked for incoming binary frames.
+  task on-binary
+    take self
+    take handler
+      like task
+        take data, like bytes
+        like void
+
+    self.binary-handlers.push(handler)
+
+  # Register a listener invoked for all incoming typed frames
+  # (`text`, `binary`, and `close` with code and reason).
+  task on-frame
+    take self
+    take handler
+      like task
+        take frame, like websocket-frame
+        like void
+
+    self.frame-handlers.push(handler)
 
   # Register a listener invoked when the connection closes.
   task on-close
@@ -290,11 +342,8 @@ form websocket-client, mark shared
         take code, like number
         take reason, like text
         like void
-    like void
 
-    call push
-      bind list, self.close-handlers
-      bind item, handler
+    self.close-handlers.push(handler)
 
   # Register a listener invoked when a transport or heartbeat
   # error occurs.
@@ -304,11 +353,8 @@ form websocket-client, mark shared
       like task
         take message, like text
         like void
-    like void
 
-    call push
-      bind list, self.error-handlers
-      bind item, handler
+    self.error-handlers.push(handler)
 
   # Register a listener invoked when a reconnect attempt is
   # scheduled.
@@ -319,11 +365,8 @@ form websocket-client, mark shared
         take attempt, like number
         take delay-milliseconds, like number
         like void
-    like void
 
-    call push
-      bind list, self.reconnect-handlers
-      bind item, handler
+    self.reconnect-handlers.push(handler)
 
   # Send `data` immediately if open, or enqueue it up to
   # `maximum-queue-size` while connecting or reconnecting.
@@ -340,27 +383,25 @@ form websocket-client, mark shared
         back true
 
       case connecting
-        firm queue-length, length(self.outbound-queue)
+        firm queue-length
+          add(self.outbound-queue.length, self.outbound-frames.length)
+
         firm queue-limit, self.options.maximum-queue-size
 
         case is-below(queue-length, queue-limit)
-          call push
-            bind list, self.outbound-queue
-            bind item, data
-
+          self.outbound-queue.push(data)
           back true
 
         back false
 
       case reconnecting
-        firm queue-length, length(self.outbound-queue)
+        firm queue-length
+          add(self.outbound-queue.length, self.outbound-frames.length)
+
         firm queue-limit, self.options.maximum-queue-size
 
         case is-below(queue-length, queue-limit)
-          call push
-            bind list, self.outbound-queue
-            bind item, data
-
+          self.outbound-queue.push(data)
           back true
 
         back false
@@ -370,75 +411,236 @@ form websocket-client, mark shared
       case closed
         back false
 
+  # Send raw binary `data` immediately if open, or enqueue it up
+  # to `maximum-queue-size` while connecting or reconnecting.
+  # Fails closed when no binary transport callback is bound.
+  task send-bytes
+    take self
+    take data, like bytes
+    like boolean
+
+    sift self.transport-send-bytes
+      case none
+        self.handle-error('binary transport is not configured')
+        back false
+
+      case some
+        take send-binary
+
+        sift self.state
+          case open
+            send-binary(data)
+
+            save self.sent-count, add(self.sent-count, 1)
+            back true
+
+          case connecting
+            firm queue-length
+              add(self.outbound-queue.length, self.outbound-frames.length)
+
+            firm queue-limit, self.options.maximum-queue-size
+
+            case is-below(queue-length, queue-limit)
+              self.outbound-frames.push(make-binary-frame(data))
+              back true
+
+            back false
+
+          case reconnecting
+            firm queue-length
+              add(self.outbound-queue.length, self.outbound-frames.length)
+
+            firm queue-limit, self.options.maximum-queue-size
+
+            case is-below(queue-length, queue-limit)
+              self.outbound-frames.push(make-binary-frame(data))
+              back true
+
+            back false
+
+          case closing
+            back false
+          case closed
+            back false
+
+  # Send a unified `websocket-frame` (`text`, `binary`, or
+  # `close`).
+  task send-frame
+    take self
+    take frame, like websocket-frame
+    like boolean
+
+    sift frame
+      case text
+        take data
+        back self.send-text(data)
+      case binary
+        take data
+        back self.send-bytes(data)
+
+      case close
+        take code
+        take reason
+
+        self.close(code, reason)
+        back true
+
   # Transition to `open`, reset retry and heartbeat counters,
-  # flush queued outbound frames in FIFO order, and notify open
-  # listeners.
+  # flush queued outbound text and binary frames in FIFO order,
+  # and notify open listeners.
   task handle-open
     take self
-    like void
 
     save self.state, make websocket-client-state.open
     save self.attempt-count, 0
     save self.missed-heartbeats, 0
-    firm pending, self.outbound-queue
+    firm pending-text, self.outbound-queue
+    firm pending-frames, self.outbound-frames
 
-    flex empty-queue, like list, like text
+    flex empty-queue, like list text
+      make list
+
+    flex empty-frames, like list websocket-frame
       make list
 
     save self.outbound-queue, empty-queue
+    save self.outbound-frames, empty-frames
 
-    walk pending
-      take site, name queued-message
+    walk pending-text
+      take queued-message
 
       self.transport-send(queued-message)
 
       save self.sent-count, add(self.sent-count, 1)
 
+    walk pending-frames
+      take queued-frame
+
+      sift queued-frame
+        case text
+          take data
+
+          self.transport-send(data)
+
+          save self.sent-count, add(self.sent-count, 1)
+
+        case binary
+          take data
+
+          sift self.transport-send-bytes
+            case some
+              take send-binary
+
+              send-binary(data)
+
+              save self.sent-count, add(self.sent-count, 1)
+
+            case none
+              self.handle-error('binary transport is not configured')
+
+        case close
+          take code
+          take reason
+          self.close(code, reason)
+
     walk self.open-handlers
-      take site, name handler
+      take handler
 
       handler()
 
   # Process an incoming text frame, intercepting heartbeat pongs
   # to reset `missed-heartbeats` and forwarding all other frames
-  # to listeners.
+  # to text and unified-frame listeners.
   task handle-message
     take self
     take data, like text
-    like void
 
     case self.options.heartbeat.enabled
-      case is-equal(data, self.options.heartbeat.pong-payload)
+      case is-same(data, self.options.heartbeat.pong-payload)
         save self.missed-heartbeats, 0
         back
 
     save self.received-count, add(self.received-count, 1)
 
     walk self.message-handlers
-      take site, name handler
+      take handler
 
       handler(data)
+
+    firm delivered, make-text-frame(data)
+
+    walk self.frame-handlers
+      take handler
+
+      handler(delivered)
+
+  # Process an incoming binary frame, forwarding raw bytes to
+  # binary and unified-frame listeners.
+  task handle-binary
+    take self
+    take data, like bytes
+
+    save self.received-count, add(self.received-count, 1)
+
+    walk self.binary-handlers
+      take handler
+
+      handler(data)
+
+    firm delivered, make-binary-frame(data)
+
+    walk self.frame-handlers
+      take handler
+
+      handler(delivered)
+
+  # Process any incoming `websocket-frame` (`text`, `binary`, or
+  # `close` with explicit code and reason), returning the
+  # scheduled reconnect delay in milliseconds on unexpected
+  # close or `none` otherwise.
+  task handle-frame
+    take self
+    take frame, like websocket-frame
+    like maybe number
+
+    sift frame
+      case text
+        take data
+
+        self.handle-message(data)
+        back make maybe.none
+
+      case binary
+        take data
+
+        self.handle-binary(data)
+        back make maybe.none
+
+      case close
+        take code
+        take reason
+        back self.handle-disconnect(code, reason)
 
   # Deliver a transport or protocol error message to all error
   # listeners.
   task handle-error
     take self
     take message, like text
-    like void
 
     walk self.error-handlers
-      take site, name handler
+      take handler
 
       handler(message)
 
-  # Handle a transport disconnect, returning the next reconnect
-  # delay in milliseconds when policy allows retrying or `none`
-  # when closed.
+  # Handle a transport disconnect, recording `code` and
+  # `reason`, notifying close and frame listeners, and returning
+  # the next reconnect delay in milliseconds when policy allows
+  # retrying or `none` when closed.
   task handle-disconnect
     take self
     take code, like number
     take reason, like text
-    like maybe, like number
+    like maybe number
 
     sift self.state
       case closed
@@ -446,19 +648,44 @@ form websocket-client, mark shared
 
       case closing
         save self.state, make websocket-client-state.closed
+        save self.last-close-code, code
+        save self.last-close-reason, reason
 
         walk self.close-handlers
-          take site, name handler
+          take handler
 
-          handler(read(code), reason)
+          handler(code, reason)
+
+        firm close-frame
+          make-close-frame
+            bind code, code
+            bind reason
+
+        walk self.frame-handlers
+          take handler
+
+          handler(close-frame)
 
         back make maybe.none
 
       miss
-        walk self.close-handlers
-          take site, name handler
+        save self.last-close-code, code
+        save self.last-close-reason, reason
 
-          handler(read(code), reason)
+        walk self.close-handlers
+          take handler
+
+          handler(code, reason)
+
+        firm close-frame
+          make-close-frame
+            bind code, code
+            bind reason
+
+        walk self.frame-handlers
+          take handler
+
+          handler(close-frame)
 
         case self.options.reconnect.enabled
           firm attempt-limit, self.options.reconnect.maximum-attempts
@@ -469,16 +696,18 @@ form websocket-client, mark shared
             save self.state, make websocket-client-state.reconnecting
 
             firm delay-milliseconds
-              call compute-reconnect-delay
+              compute-reconnect-delay
                 bind policy, self.options.reconnect
                 bind attempt, next-attempt
 
             walk self.reconnect-handlers
-              take site, name handler
+              take handler
 
               handler(next-attempt, delay-milliseconds)
 
-            back make maybe.some, bind value, delay-milliseconds
+            back
+              make maybe.some
+                bind value, delay-milliseconds
 
         save self.state, make websocket-client-state.closed
         back make maybe.none
@@ -513,11 +742,8 @@ form websocket-client, mark shared
   # and `reason`, suppressing automatic reconnection.
   task close
     take self
-    take code, like number
-      fall 1000
-    take reason, like text
-      fall ''
-    like void
+    take code, like number, fall 1000
+    take reason, like text, fall ''
 
     sift self.state
       case closed
@@ -527,22 +753,34 @@ form websocket-client, mark shared
 
       miss
         save self.state, make websocket-client-state.closing
+        save self.last-close-code, code
+        save self.last-close-reason, reason
 
-        self.transport-close(read(code), reason)
+        self.transport-close(code, reason)
 
         sift self.state
           case closing
             save self.state, make websocket-client-state.closed
 
             walk self.close-handlers
-              take site, name handler
+              take handler
 
-              handler(read(code), reason)
+              handler(code, reason)
+
+            firm close-frame
+              make-close-frame
+                bind code, code
+                bind reason
+
+            walk self.frame-handlers
+              take handler
+
+              handler(close-frame)
 
           miss back
 
-# Construct a `websocket-client` bound to platform transport
-# callbacks.
+# Construct a `websocket-client` bound to platform text and
+# close transport callbacks.
 task make-websocket-client
   take options, like websocket-client-options
   take transport-send
@@ -558,13 +796,64 @@ task make-websocket-client
 
   back
     make websocket-client
-      bind options, options
-      bind transport-send, transport-send
-      bind transport-close, transport-close
+      bind options
+      bind transport-send
+      bind transport-close
+
+# Construct a `websocket-client` bound to a unified
+# `websocket-frame` transport supporting text, binary bytes, and
+# close frames with status code and reason.
+task make-websocket-client-with-frames
+  take options, like websocket-client-options
+  take transport-send-frame
+    like task
+      take frame, like websocket-frame
+      like void
+  like websocket-client
+
+  firm send-text-bridge
+    task forward-text-frame
+      take data, like text
+      like void
+
+      transport-send-frame(make-text-frame(data))
+
+  firm send-bytes-bridge
+    task forward-binary-frame
+      take data, like bytes
+      like void
+
+      transport-send-frame(make-binary-frame(data))
+
+  firm close-bridge
+    task forward-close-frame
+      take code, like number
+      take reason, like text
+      like void
+
+      transport-send-frame
+        make-close-frame
+          bind code
+          bind reason
+
+  firm optional-binary-bridge
+    like maybe
+      like task
+        take data, like bytes
+        like void
+    make some
+      bind value, send-bytes-bridge
+
+  back
+    make websocket-client
+      bind options
+      bind transport-send, send-text-bridge
+      bind transport-send-bytes, optional-binary-bridge
+      bind transport-close, close-bridge
 
 # Mutable holder for an opaque live host WebSocket handle.
 form host-socket-box, mark shared
-  link handle, like maybe, like native-websocket-client-handle
+  link handle, like maybe native-websocket-client-handle
 
 # Open a live Node/Browser WebSocket connection wired to a
 # `websocket-client` state machine.
@@ -572,7 +861,7 @@ task connect-websocket-client
   take options, like websocket-client-options
   like websocket-client
 
-  firm initial-handle, like maybe, like native-websocket-client-handle
+  firm initial-handle, like maybe native-websocket-client-handle
     make none
 
   firm socket-box
@@ -581,7 +870,7 @@ task connect-websocket-client
 
   firm client
     make-websocket-client
-      bind options, options
+      bind options
       bind transport-send
         task send-over-host-socket
           take data, like text
@@ -592,7 +881,7 @@ task connect-websocket-client
               take active-handle
               host-websocket-send(active-handle, data)
             case none
-              read data
+              data
       bind transport-close
         task close-host-socket
           take code, like number
@@ -602,13 +891,15 @@ task connect-websocket-client
           sift socket-box.handle
             case some
               take active-handle
+
               host-websocket-close
                 bind handle, active-handle
-                bind code, read(code)
-                bind reason, reason
+                bind code, code
+                bind reason
+
             case none
-              read code
-              read reason
+              code
+              reason
 
   save socket-box.handle
     host-connect-websocket
@@ -637,6 +928,6 @@ task connect-websocket-client
           take reason, like text
           like void
 
-          client.handle-disconnect(read(code), reason)
+          client.handle-disconnect(code, reason)
 
   back client

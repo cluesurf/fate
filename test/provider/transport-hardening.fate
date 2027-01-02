@@ -1,0 +1,971 @@
+# Hardening regression tests for `@fate/provider/transport`:
+#
+# - A09: fixed route query (`?beta=true`) + dynamic query merging
+#   with strictly one `?`, duplicate keys, empty values, no
+#   double-encoding, and fail-closed rejection of unresolved
+#   `{param}` placeholders before dispatch
+# - A10 & A31: explicit `replay-policy`, single-attempt non-retryable
+#   mutations on 503/timeout with uncertain-delivery errors, central
+#   `maximum-retries -> attempt-budget` (`0` retries = `1` attempt),
+#   and one total monotonic deadline across retries and backoff
+# - A11: cross-origin pagination refusal by default, private auth
+#   header stripping on explicitly authorized cross-origin hops,
+#   cursor loop detection, and resumable `next-cursor` continuation
+#   on `maximum-pages`
+
+load @fate/base/clock
+  find now-monotonic
+  find sleep
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/server
+  find start
+  find stop
+
+load @fate/base/network/server/request
+  find request, name server-request
+
+load @fate/base/network/server/response
+  find make, name make-http-response
+  find make-ok
+  find response, name server-response
+  find with-content-type
+  find with-header
+
+load @fate/base/network/tcp
+  find listen
+
+load @fate/base/task
+  find spawn
+
+load @fate/base/text
+  find contains
+
+load ../../deck/provider/code/transport
+  find api-call-input
+  find api-credentials
+  find api-request
+  find build-api-call
+  find build-api-call-checked
+  find collect-paginated-batch
+  find collect-paginated-pages
+  find execute-api-request
+  find extract-normalized-origin
+  find field-pair
+  find find-unresolved-path-placeholders
+  find has-idempotency-key
+  find is-call-replayable
+  find merge-url-query
+  find pagination-options
+  find replay-policy
+  find resolve-attempt-budget
+  find resolve-replay-policy
+  find send-service-call
+  find service-call
+  find strip-sensitive-pagination-headers
+
+form counter-box, mark shared
+  link count, like number
+
+form text-box, mark shared
+  link text-value, like text
+
+task replay-label, mark private
+  take policy, like replay-policy
+  like text
+
+  sift policy
+    case safe
+      back 'safe'
+    case idempotent-with-key
+      back 'idempotent-with-key'
+    case never
+      back 'never'
+
+task run-stalled-post-client
+  mark async
+  mark private
+  take port, like number
+  like text
+
+  firm empty-headers, like hash text, text
+    make hash
+
+  firm started, now-monotonic().to-milliseconds()
+
+  firm outcome
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, 'http://127.0.0.1:{port}/post-timeout'
+        bind body, '{"amount":200}'
+        bind headers, empty-headers
+        bind timeout-milliseconds, 120
+        bind maximum-retries, 2
+        bind allow-loopback, true
+      wait true
+
+  firm elapsed, subtract(now-monotonic().to-milliseconds(), started)
+
+  sift outcome
+    case okay
+      back 'okay'
+
+    case error
+      take err
+
+      firm uncertain, contains(err.message, 'uncertain delivery')
+      firm fast-single-attempt, is-below(elapsed, 350)
+
+      back '{not(err.retryable)}|{uncertain}|{fast-single-attempt}'
+
+test 'A09 fixed route query and dynamic params merge with one question mark and no double-encoding'
+  firm dynamic-pairs, like list field-pair
+    make list
+      make field-pair
+        bind key, 'limit'
+        bind value, '2'
+      make field-pair
+        bind key, 'tag'
+        bind value, 'alpha'
+      make field-pair
+        bind key, 'tag'
+        bind value, 'beta'
+      make field-pair
+        bind key, 'empty'
+        bind value, ''
+
+  firm merged-simple
+    merge-url-query
+      bind url-or-path
+        'https://api.anthropic.com/v1/messages/batches/batch_1?beta=true'
+      bind dynamic-pairs
+
+  want
+    is-same merged-simple
+      'https://api.anthropic.com/v1/messages/batches/batch_1?beta=true&limit=2&tag=alpha&tag=beta&empty='
+
+  # Existing percent escapes in fixed queries must NOT be
+  # double-encoded.
+  flex encoded-dynamic, like list field-pair
+    make list
+
+  encoded-dynamic.push
+    make field-pair
+      bind key, 'filter'
+      bind value, 'c d'
+
+  firm merged-no-double
+    merge-url-query
+      bind url-or-path, 'https://api.example.com/v1/items?filter=a%20b&empty='
+      bind dynamic-pairs, encoded-dynamic
+
+  want
+    is-same merged-no-double
+      'https://api.example.com/v1/items?filter=a%20b&empty=&filter=c%20d'
+
+  # Full `build-api-call` with Anthropic-style `?beta=true`,
+  # path param containing slash/space, and dynamic query.
+  firm creds
+    make api-credentials
+      bind api-key, 'sk-ant-test'
+      bind base-url, 'https://api.anthropic.com'
+      bind extra-headers, make hash
+      bind timeout-milliseconds, 10000
+      bind maximum-retries, 2
+
+  firm anthropic-req
+    make api-request
+      bind method, 'GET'
+      bind path, '/v1/messages/batches/\{message_batch_id\}?beta=true'
+      bind action, 'beta_message_batches_retrieve'
+      bind auth-kind, 'header'
+      bind auth-header, 'x-api-key'
+
+  flex path-params, like list field-pair
+    make list
+
+  path-params.push
+    make field-pair
+      bind key, 'message_batch_id'
+      bind value, 'batch/one two'
+
+  firm built-call
+    build-api-call
+      bind request, anthropic-req
+      bind credentials, creds
+      bind input
+        make api-call-input
+          bind path-parameters, path-params
+          bind query-parameters, dynamic-pairs
+
+  want
+    is-same built-call.url
+      'https://api.anthropic.com/v1/messages/batches/batch%2Fone%20two?beta=true&limit=2&tag=alpha&tag=beta&empty='
+
+  # Query-auth with fixed `?beta=true` also emits strictly one
+  # `?`.
+  firm query-auth-req
+    make api-request
+      bind method, 'GET'
+      bind path, '/v1/models?beta=true'
+      bind action, 'list_models'
+      bind auth-kind, 'query'
+      bind auth-header, ''
+      bind auth-query, 'key'
+
+  flex limit-only, like list field-pair
+    make list
+
+  limit-only.push
+    make field-pair
+      bind key, 'limit'
+      bind value, '2'
+
+  firm query-auth-call
+    build-api-call
+      bind request, query-auth-req
+      bind credentials, creds
+      bind input
+        make api-call-input
+          bind query-parameters, limit-only
+
+  want
+    is-same query-auth-call.url
+      'https://api.anthropic.com/v1/models?beta=true&limit=2&key=sk-ant-test'
+
+test 'A09 unresolved path placeholders are rejected before dispatch'
+  mark async
+
+  firm missing
+    find-unresolved-path-placeholders 'https://api.example.com/v1/users/\{id\}/items/\{item_id\}?beta=true'
+
+  want is-same(missing.length, 2)
+  want is-same(missing.get(0), 'id')
+  want is-same(missing.get(1), 'item_id')
+
+  # Percent-encoded braces are legitimate values, not unresolved
+  # templates.
+  firm encoded-ok
+    find-unresolved-path-placeholders 'https://api.example.com/v1/users/%7Bid%7D?beta=true'
+
+  want is-absent(encoded-ok)
+
+  firm server-hits
+    make counter-box
+      bind count, 0
+
+  firm seen-query
+    make text-box
+      bind text-value, ''
+
+  firm server
+    start 0, '127.0.0.1'
+      task handle-a09
+        take req, like server-request
+        like server-response
+
+        save server-hits.count, add(server-hits.count, 1)
+        save seen-query.text-value, req.query
+
+        back with-content-type(make-ok('{"ok":true}'), 'application/json')
+      wait true
+
+  firm base-url, 'http://127.0.0.1:{server.port}'
+
+  firm creds
+    make api-credentials
+      bind api-key, 'test-key'
+      bind base-url
+      bind allow-loopback, true
+
+  firm unresolved-req
+    make api-request
+      bind method, 'GET'
+      bind path, '/v1/users/\{id\}?beta=true'
+      bind action, 'get_user'
+
+  firm checked-build
+    build-api-call-checked
+      bind request, unresolved-req
+      bind credentials, creds
+      bind input, make api-call-input
+
+  want checked-build.is-error()
+
+  firm dispatch-result
+    execute-api-request
+      bind request, unresolved-req
+      bind credentials, creds
+      bind input, make api-call-input
+      wait true
+
+  want dispatch-result.is-error()
+  want is-same(server-hits.count, 0)
+
+  sift dispatch-result
+    case error
+      take err
+
+      want not(err.retryable)
+      want contains(err.message, 'id')
+
+    case okay
+      want false
+
+  # Now supply `{id}` and verify live loopback receives exact
+  # single-`?` query.
+  flex resolved-path-params, like list field-pair
+    make list
+
+  resolved-path-params.push
+    make field-pair
+      bind key, 'id'
+      bind value, 'user_7'
+
+  flex resolved-query-params, like list field-pair
+    make list
+
+  resolved-query-params.push
+    make field-pair
+      bind key, 'limit'
+      bind value, '2'
+
+  firm live-result
+    execute-api-request
+      bind request, unresolved-req
+      bind credentials, creds
+      bind input
+        make api-call-input
+          bind path-parameters, resolved-path-params
+          bind query-parameters, resolved-query-params
+      wait true
+
+  stop(server, wait true)
+
+  want live-result.is-okay()
+  want is-same(server-hits.count, 1)
+  want is-same(seen-query.text-value, 'beta=true&limit=2')
+
+test 'A10 and A31 replay policy derivation and central attempt budget conversion'
+  firm empty-headers, like hash text, text
+    make hash
+
+  flex keyed-headers, like hash text, text
+    make hash
+
+  keyed-headers.set('Idempotency-Key', 'idem-001')
+
+  firm no-policy, like maybe replay-policy
+    make none
+
+  want
+    is-same
+      replay-label(resolve-replay-policy('GET', empty-headers, no-policy))
+      'safe'
+  want
+    is-same
+      replay-label(resolve-replay-policy('HEAD', empty-headers, no-policy))
+      'safe'
+  want
+    is-same
+      replay-label(resolve-replay-policy('OPTIONS', empty-headers, no-policy))
+      'safe'
+  want
+    is-same
+      replay-label(resolve-replay-policy('POST', empty-headers, no-policy))
+      'never'
+  want
+    is-same
+      replay-label(resolve-replay-policy('PUT', empty-headers, no-policy))
+      'never'
+  want
+    is-same
+      replay-label(resolve-replay-policy('PATCH', empty-headers, no-policy))
+      'never'
+  want
+    is-same
+      replay-label(resolve-replay-policy('DELETE', empty-headers, no-policy))
+      'never'
+  want
+    is-same
+      replay-label(resolve-replay-policy('POST', keyed-headers, no-policy))
+      'idempotent-with-key'
+  want has-idempotency-key(keyed-headers)
+  want not(has-idempotency-key(empty-headers))
+
+  # Explicit `idempotent-with-key` without a key header is NOT
+  # replayable.
+  firm unkeyed-explicit-call
+    make service-call
+      bind method, 'POST'
+      bind url, 'https://api.example.com/v1/charges'
+      bind headers, empty-headers
+      bind replay-policy, make some, make replay-policy.idempotent-with-key
+
+  want not(is-call-replayable(unkeyed-explicit-call))
+
+  # Explicit `never` on `GET` overrides automatic safe
+  # derivation.
+  firm never-get-call
+    make service-call
+      bind method, 'GET'
+      bind url, 'https://api.example.com/v1/items'
+      bind headers, empty-headers
+      bind replay-policy, make some, make replay-policy.never
+
+  want not(is-call-replayable(never-get-call))
+
+  # Central retry-to-attempt budget conversion: 0 retries =
+  # strictly 1 attempt.
+  want is-same(resolve-attempt-budget(0, true), 1)
+  want is-same(resolve-attempt-budget(-2, true), 1)
+  want is-same(resolve-attempt-budget(1, true), 2)
+  want is-same(resolve-attempt-budget(2, true), 3)
+  want is-same(resolve-attempt-budget(5, false), 1)
+
+test 'A10 and A31 live loopback enforces single-attempt non-retryable POST, retry budgets, and total deadline'
+  mark async
+
+  firm post-503-hits
+    make counter-box
+      bind count, 0
+
+  firm post-timeout-hits
+    make counter-box
+      bind count, 0
+
+  firm post-keyed-hits
+    make counter-box
+      bind count, 0
+
+  firm post-safe-hits
+    make counter-box
+      bind count, 0
+
+  firm get-zero-hits
+    make counter-box
+      bind count, 0
+
+  firm get-retry-hits
+    make counter-box
+      bind count, 0
+
+  firm get-deadline-hits
+    make counter-box
+      bind count, 0
+
+  firm server
+    start 0, '127.0.0.1'
+      task handle-a10
+        take req, like server-request
+        like server-response
+
+        case is-same(req.path, '/post-503')
+          save post-503-hits.count, add(post-503-hits.count, 1)
+          back make-http-response(503, 'upstream busy')
+
+        case is-same(req.path, '/post-keyed')
+          save post-keyed-hits.count, add(post-keyed-hits.count, 1)
+
+          case is-same(post-keyed-hits.count, 1)
+            back make-http-response(503, 'try again')
+
+          back
+            with-content-type(make-ok('{"idempotent":true}'), 'application/json')
+
+        case is-same(req.path, '/post-safe')
+          save post-safe-hits.count, add(post-safe-hits.count, 1)
+
+          case is-same(post-safe-hits.count, 1)
+            back make-http-response(503, 'try again')
+
+          back
+            with-content-type(make-ok('{"explicitSafe":true}'), 'application/json')
+
+        case is-same(req.path, '/get-zero')
+          save get-zero-hits.count, add(get-zero-hits.count, 1)
+          back make-http-response(503, 'down')
+
+        case is-same(req.path, '/get-retry')
+          save get-retry-hits.count, add(get-retry-hits.count, 1)
+
+          case is-below(get-retry-hits.count, 3)
+            back make-http-response(503, 'warming')
+
+          back with-content-type(make-ok('{"attempt":3}'), 'application/json')
+
+        case is-same(req.path, '/get-deadline')
+          save get-deadline-hits.count, add(get-deadline-hits.count, 1)
+
+          back
+            with-header
+              bind response, make-http-response(503, 'slow retry')
+              bind name, 'retry-after'
+              bind value, '5'
+
+        back make-http-response(404, 'missing')
+      wait true
+
+  # Raw TCP listener on main thread stalling 350ms so client
+  # POST times out at 120ms.
+  firm stall-listener, listen(0, '127.0.0.1', wait true)
+  firm stall-port, stall-listener.port
+
+  firm stall-job
+    spawn
+      task run-stall-worker, mark async
+        like text
+        back run-stalled-post-client(stall-port)
+
+  fork
+    mark unsafe
+    firm stalled-peer, stall-listener.accept(wait true)
+    save post-timeout-hits.count, add(post-timeout-hits.count, 1)
+    firm req-bytes, stalled-peer.read(wait true)
+
+    read req-bytes
+    sleep(350, wait true)
+    stalled-peer.close(wait true)
+
+  halt take
+    take problem
+
+    read problem
+
+  firm timeout-summary, stall-job.wait-within(3000, wait true)
+
+  stall-listener.close(wait true)
+
+  firm base-url, 'http://127.0.0.1:{server.port}'
+
+  firm empty-headers, like hash text, text
+    make hash
+
+  # 1. Ambiguous POST on 503: strictly 1 attempt, non-retryable uncertain-delivery error.
+  firm post-503-res
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, '{base-url}/post-503'
+        bind body, '{"amount":100}'
+        bind headers, empty-headers
+        bind timeout-milliseconds, 3000
+        bind maximum-retries, 3
+        bind allow-loopback, true
+      wait true
+
+  want post-503-res.is-error()
+  want is-same(post-503-hits.count, 1)
+
+  sift post-503-res
+    case error
+      take err
+
+      want not(err.retryable)
+      want is-same(err.status-code, 503)
+      want contains(err.message, 'uncertain delivery')
+
+    case okay
+      want false
+
+  # 2. Ambiguous POST on timeout: strictly 1 attempt, non-retryable uncertain-delivery error.
+  want is-same(post-timeout-hits.count, 1)
+  want is-same(timeout-summary, 'true|true|true')
+
+  # 3. Keyed POST with `Idempotency-Key` retries cleanly and succeeds on attempt 2.
+  flex idem-headers, like hash text, text
+    make hash
+
+  idem-headers.set('Idempotency-Key', 'order-key-42')
+
+  firm post-keyed-res
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, '{base-url}/post-keyed'
+        bind body, '{"amount":300}'
+        bind headers, idem-headers
+        bind timeout-milliseconds, 5000
+        bind maximum-retries, 2
+        bind allow-loopback, true
+      wait true
+
+  want post-keyed-res.is-okay()
+  want is-same(post-keyed-hits.count, 2)
+
+  # 4. Explicit `replay-policy.safe` on POST retries cleanly and succeeds on attempt 2.
+  firm post-safe-res
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, '{base-url}/post-safe'
+        bind body, '{"query":"search"}'
+        bind headers, empty-headers
+        bind timeout-milliseconds, 5000
+        bind maximum-retries, 2
+        bind allow-loopback, true
+        bind replay-policy, make some, make replay-policy.safe
+      wait true
+
+  want post-safe-res.is-okay()
+  want is-same(post-safe-hits.count, 2)
+
+  # 5. GET with `maximum-retries: 0`: strictly 1 attempt.
+  firm get-zero-res
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, '{base-url}/get-zero'
+        bind headers, empty-headers
+        bind timeout-milliseconds, 3000
+        bind maximum-retries, 0
+        bind allow-loopback, true
+      wait true
+
+  want get-zero-res.is-error()
+  want is-same(get-zero-hits.count, 1)
+
+  # 6. GET with `maximum-retries: 2`: retries within 3-attempt budget and succeeds on attempt 3.
+  firm get-retry-res
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, '{base-url}/get-retry'
+        bind headers, empty-headers
+        bind timeout-milliseconds, 5000
+        bind maximum-retries, 2
+        bind allow-loopback, true
+      wait true
+
+  want get-retry-res.is-okay()
+  want is-same(get-retry-hits.count, 3)
+
+  # 7. Total deadline bounds retry backoff: Retry-After 5s under 300ms deadline stops without sleeping 5s.
+  firm deadline-start, now-monotonic().to-milliseconds()
+
+  firm get-deadline-res
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, '{base-url}/get-deadline'
+        bind headers, empty-headers
+        bind timeout-milliseconds, 300
+        bind maximum-retries, 2
+        bind allow-loopback, true
+      wait true
+
+  firm deadline-elapsed
+    subtract(now-monotonic().to-milliseconds(), deadline-start)
+
+  stop(server, wait true)
+
+  want get-deadline-res.is-error()
+  want is-same(get-deadline-hits.count, 1)
+  want is-below(deadline-elapsed, 1500)
+
+test 'A11 pagination guards cross-origin hops, strips auth headers, detects cursor cycles, and returns resumable cursor'
+  mark async
+
+  # Pure unit checks for origin normalization and sensitive
+  # header stripping.
+  want
+    is-same
+      extract-normalized-origin('https://API.Example.COM:443/v1/items')
+      'https://api.example.com'
+  want
+    is-same extract-normalized-origin('http://127.0.0.1:80/a')
+      'http://127.0.0.1'
+  want
+    is-same extract-normalized-origin('http://127.0.0.1:8080/a')
+      'http://127.0.0.1:8080'
+
+  flex raw-headers, like hash text, text
+    make hash
+
+  raw-headers.set('Authorization', 'Bearer top-secret')
+  raw-headers.set('X-Api-Key', 'sk-secret')
+  raw-headers.set('Cookie', 'session=secret')
+  raw-headers.set('Proxy-Authorization', 'Basic secret')
+  raw-headers.set('X-Auth-Token', 'tok-secret')
+  raw-headers.set('X-Trace', 'trace-123')
+
+  firm stripped, strip-sensitive-pagination-headers(raw-headers)
+
+  want not(stripped.has('Authorization'))
+  want not(stripped.has('X-Api-Key'))
+  want not(stripped.has('Cookie'))
+  want not(stripped.has('Proxy-Authorization'))
+  want not(stripped.has('X-Auth-Token'))
+  want is-same(stripped.get-or('X-Trace', ''), 'trace-123')
+
+  # Live two-origin loopback setup (`server-b` is a distinct
+  # origin on a different port).
+  firm b-hits
+    make counter-box
+      bind count, 0
+
+  firm b-saw-auth
+    make text-box
+      bind text-value, ''
+
+  firm b-saw-key
+    make text-box
+      bind text-value, ''
+
+  firm b-saw-trace
+    make text-box
+      bind text-value, ''
+
+  firm server-b
+    start 0, '127.0.0.1'
+      task handle-b
+        take req, like server-request
+        like server-response
+
+        save b-hits.count, add(b-hits.count, 1)
+        save b-saw-auth.text-value, req.headers.get-or('authorization', '')
+        save b-saw-key.text-value, req.headers.get-or('x-api-key', '')
+        save b-saw-trace.text-value, req.headers.get-or('x-trace', '')
+
+        back with-content-type(make-ok('{"origin":"b"}'), 'application/json')
+      wait true
+
+  firm origin-b, 'http://127.0.0.1:{server-b.port}'
+
+  firm loop-hits
+    make counter-box
+      bind count, 0
+
+  firm server-a
+    start 0, '127.0.0.1'
+      task handle-a
+        take req, like server-request
+        like server-response
+
+        firm host-header, req.headers.get-or('host', '')
+
+        case is-same(req.path, '/cross')
+          back
+            with-header
+              bind response
+                with-content-type(make-ok('{"origin":"a"}'), 'application/json')
+              bind name, 'link'
+              bind value, '<{origin-b}/next>; rel="next"'
+
+        case is-same(req.path, '/loop-1')
+          save loop-hits.count, add(loop-hits.count, 1)
+
+          back
+            with-header
+              bind response
+                with-content-type(make-ok('{"loop":1}'), 'application/json')
+              bind name, 'link'
+              bind value, '<http://{host-header}/loop-2>; rel="next"'
+
+        case is-same(req.path, '/loop-2')
+          save loop-hits.count, add(loop-hits.count, 1)
+
+          back
+            with-header
+              bind response
+                with-content-type(make-ok('{"loop":2}'), 'application/json')
+              bind name, 'link'
+              bind value, '<http://{host-header}/loop-1>; rel="next"'
+
+        case is-same(req.path, '/chain-1')
+          back
+            with-header
+              bind response
+                with-content-type(make-ok('{"page":1}'), 'application/json')
+              bind name, 'link'
+              bind value, '<http://{host-header}/chain-2>; rel="next"'
+
+        case is-same(req.path, '/chain-2')
+          back
+            with-header
+              bind response
+                with-content-type(make-ok('{"page":2}'), 'application/json')
+              bind name, 'link'
+              bind value, '<http://{host-header}/chain-3>; rel="next"'
+
+        case is-same(req.path, '/chain-3')
+          back with-content-type(make-ok('{"page":3}'), 'application/json')
+
+        back make-http-response(404, 'missing')
+      wait true
+
+  firm origin-a, 'http://127.0.0.1:{server-a.port}'
+
+  flex auth-headers, like hash text, text
+    make hash
+
+  auth-headers.set('authorization', 'Bearer live-secret')
+  auth-headers.set('x-api-key', 'key-live-secret')
+  auth-headers.set('cookie', 'sid=live-cookie')
+  auth-headers.set('x-trace', 'trace-keep')
+
+  firm cross-call
+    make service-call
+      bind method, 'GET'
+      bind url, '{origin-a}/cross'
+      bind headers, auth-headers
+      bind allow-loopback, true
+
+  # 1. Default pagination REFUSES cross-origin `next` link before touching `server-b`.
+  firm refused-cross, collect-paginated-pages(cross-call, 5, wait true)
+
+  want refused-cross.is-error()
+  want is-same(b-hits.count, 0)
+
+  sift refused-cross
+    case error
+      take err
+
+      want not(err.retryable)
+      want contains(err.message, 'cross-origin')
+
+    case okay
+      want false
+
+  # 2. Explicitly allowlisted cross-origin hop succeeds and strips private auth headers.
+  flex allow-list, like list text
+    make list
+
+  allow-list.push(origin-b)
+
+  firm allowed-cross
+    collect-paginated-batch
+      bind initial-call, cross-call
+      bind options
+        make pagination-options
+          bind maximum-pages, 5
+          bind allow-cross-origin, true
+          bind allowed-origins, allow-list
+      wait true
+
+  want allowed-cross.is-okay()
+  want is-same(b-hits.count, 1)
+  want is-absent(b-saw-auth.text-value)
+  want is-absent(b-saw-key.text-value)
+  want is-same(b-saw-trace.text-value, 'trace-keep')
+
+  sift allowed-cross
+    case okay
+      take batch
+
+      want is-same(batch.pages.length, 2)
+      want batch.complete
+
+    case error
+      want false
+
+  # 3. Cursor cycle detected immediately instead of spinning to `maximum-pages`.
+  firm loop-call
+    make service-call
+      bind method, 'GET'
+      bind url, '{origin-a}/loop-1'
+      bind headers, auth-headers
+      bind allow-loopback, true
+
+  firm loop-result
+    collect-paginated-batch
+      bind initial-call, loop-call
+      bind options
+        make pagination-options
+          bind maximum-pages, 10
+      wait true
+
+  want loop-result.is-error()
+  want is-same(loop-hits.count, 2)
+
+  sift loop-result
+    case error
+      take err
+      want contains(err.message, 'loop')
+    case okay
+      want false
+
+  # 4. `maximum-pages: 1` returns page 1 plus resumable `next-cursor`, and resuming collects pages 2 and 3.
+  firm chain-call
+    make service-call
+      bind method, 'GET'
+      bind url, '{origin-a}/chain-1'
+      bind headers, auth-headers
+      bind allow-loopback, true
+
+  firm first-batch
+    collect-paginated-batch
+      bind initial-call, chain-call
+      bind options
+        make pagination-options
+          bind maximum-pages, 1
+      wait true
+
+  want first-batch.is-okay()
+
+  flex resume-url, ''
+
+  sift first-batch
+    case okay
+      take batch
+
+      want is-same(batch.pages.length, 1)
+      want is-same(batch.pages.get(0).body, '{"page":1}')
+      want not(batch.complete)
+
+      sift batch.next-cursor
+        case some
+          take cursor-url
+          save resume-url, cursor-url
+        case none
+          want false
+
+    case error
+      want false
+
+  want is-same(resume-url, '{origin-a}/chain-2')
+
+  firm resumed-batch
+    collect-paginated-batch
+      bind initial-call
+        make service-call
+          bind method, 'GET'
+          bind url, resume-url
+          bind headers, auth-headers
+          bind allow-loopback, true
+      bind options
+        make pagination-options
+          bind maximum-pages, 5
+      wait true
+
+  stop(server-a, wait true)
+  stop(server-b, wait true)
+
+  want resumed-batch.is-okay()
+
+  sift resumed-batch
+    case okay
+      take batch
+
+      want is-same(batch.pages.length, 2)
+      want is-same(batch.pages.get(0).body, '{"page":2}')
+      want is-same(batch.pages.get(1).body, '{"page":3}')
+      want batch.complete
+
+      sift batch.next-cursor
+        case some
+          want false
+        case none
+          want true
+
+    case error
+      want false
