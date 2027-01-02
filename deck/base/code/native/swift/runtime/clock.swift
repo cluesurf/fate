@@ -40,9 +40,9 @@ enum clock {
   // a wait that blocks nothing: the task is suspended and its thread runs other work meanwhile. A cancelled job's task
   // (runtime/job.swift) throws CancellationError here so `defer` (`hook end`) and `sole-drop` cleanup execute before exit.
   static func pause(_ ms: Int) async throws {
-    let held = fateLoop.hold()
+    let held = eventLoop.hold()
     try? await Task.sleep(nanoseconds: UInt64(max(ms, 0)) * 1_000_000)
-    fateLoop.release(held)
+    eventLoop.release(held)
     if Task.isCancelled {
       throw CancellationError()
     }

@@ -27,11 +27,11 @@ enum aio {
   // a blocking call run on the pool, its answer handed back to the task waiting on it. The work is pending on the
   // program's loop (runtime/loop.swift) until the task runs again
   static func handBack<T>(_ work: @escaping () -> T) async -> T {
-    let held = fateLoop.hold()
+    let held = eventLoop.hold()
     let answer = await withCheckedContinuation { (waiting: CheckedContinuation<T, Never>) in
       pool.addOperation { waiting.resume(returning: work()) }
     }
-    fateLoop.release(held)
+    eventLoop.release(held)
     return answer
   }
 

@@ -45,7 +45,7 @@ mod runtime {
     // what the server thread calls after it hands a request over: the loop's ring, so a wait in poll(2) ends
     #[cfg(unix)]
     fn ring() {
-        crate::__term_ring();
+        crate::wake_executor();
     }
 
     #[cfg(not(unix))]
@@ -81,7 +81,7 @@ mod runtime {
         key: String,
     ) -> Server {
         let launched =
-            crate::__term_hand_back(move || launch(port, host, secure, certificate, key, ring)).await;
+            crate::offload_blocking(move || launch(port, host, secure, certificate, key, ring)).await;
 
         match launched {
             Ok(bound) => {
@@ -89,9 +89,9 @@ mod runtime {
                 // channel then, and every one after it rings
                 #[cfg(unix)]
                 {
-                    crate::__term_ring_made();
+                    crate::ensure_executor_wake();
                 }
-                crate::__term_spawn(Dispatch {
+                crate::spawn_task(Dispatch {
                     asked: bound.asked,
                     handler,
                     tries: 0,
@@ -132,7 +132,7 @@ mod runtime {
         }
 
         if let Some(closed) = closed {
-            crate::__term_hand_back(move || {
+            crate::offload_blocking(move || {
                 let _ = closed.recv();
             })
             .await;
@@ -142,13 +142,13 @@ mod runtime {
     // no request yet: wait on the ring the server thread rings
     #[cfg(unix)]
     fn wait(_tries: &mut u32) {
-        crate::__term_wait_ring();
+        crate::wait_executor_wake();
     }
 
     // off unix: the first look again on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(tries: &mut u32) {
-        crate::__fate_mark_reactor_wait();
+        crate::mark_reactor_wait();
         let quiet = if *tries == 0 {
             0
         } else {
@@ -156,7 +156,7 @@ mod runtime {
         };
         *tries = tries.saturating_add(1);
         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-        crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+        crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
     }
 
     // the requests the server thread hands back, each answered on the program's thread. Ends when the server thread
@@ -181,11 +181,11 @@ mod runtime {
                 match this.asked.try_recv() {
                     Ok(asked) => {
                         this.tries = 0;
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
                         answer(&this.handler, asked);
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
 
                         return std::task::Poll::Ready(());
                     }

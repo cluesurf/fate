@@ -226,7 +226,7 @@ mod tcp {
                         return std::task::Poll::Pending;
                     }
                     answer => {
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
                         return std::task::Poll::Ready(answer);
                     }
                 }
@@ -238,16 +238,16 @@ mod tcp {
     #[cfg(unix)]
     fn wait(fd: i32, write: bool, _tries: &mut u32) {
         if fd >= 0 {
-            crate::__term_wait_ready(fd, write);
+            crate::wait_fd_ready(fd, write);
         } else {
-            crate::__term_wait_ring();
+            crate::wait_executor_wake();
         }
     }
 
     // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(_fd: i32, _write: bool, tries: &mut u32) {
-        crate::__fate_mark_reactor_wait();
+        crate::mark_reactor_wait();
         let quiet = if *tries == 0 {
             0
         } else {
@@ -255,7 +255,7 @@ mod tcp {
         };
         *tries = tries.saturating_add(1);
         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-        crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+        crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
     }
 
     #[cfg(unix)]
@@ -331,7 +331,7 @@ mod tcp {
     // required and plaintext fallback is refused.
     pub async fn connect(host: String, port: i64, secure: bool) -> Result<Connection, String> {
         let at = format!("{}:{}", host, port);
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut stream = TcpStream::connect(&at).map_err(|error| format!("connect {}: {}", at, error))?;
             if secure {
                 let roots = load_root_certs()?;
@@ -368,7 +368,7 @@ mod tcp {
         key: String,
     ) -> Result<Listener, String> {
         let at = format!("{}:{}", host, port);
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let tls = if secure {
                 Some(build_server_tls(&certificate, &key)?)
             } else {
@@ -463,13 +463,13 @@ mod tcp {
                 }
                 Err(_) => {
                     // transient fd/resource exhaustion (EMFILE/ENFILE/ENOBUFS): back off briefly and retry
-                    crate::__term_sleep(10).await;
+                    crate::sleep_millis(10).await;
                     continue;
                 }
             };
 
             if let Some(server_config) = listener.0.tls.clone() {
-                let handshaken = crate::__term_hand_back(move || -> Result<Connection, String> {
+                let handshaken = crate::offload_blocking(move || -> Result<Connection, String> {
                     // ensure blocking mode during TLS handshake so complete_io finishes cleanly
                     stream
                         .set_nonblocking(false)
@@ -573,7 +573,7 @@ mod tcp {
             let _ = stream.shutdown(Shutdown::Both);
         }
         #[cfg(unix)]
-        crate::__term_ring();
+        crate::wake_executor();
     }
 
     // drop the underlying TcpListener immediately so the bound port is released right away
@@ -583,6 +583,6 @@ mod tcp {
             *guard = None;
         }
         #[cfg(unix)]
-        crate::__term_ring();
+        crate::wake_executor();
     }
 }

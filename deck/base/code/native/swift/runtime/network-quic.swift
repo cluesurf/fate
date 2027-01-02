@@ -100,13 +100,7 @@ enum networkQuic {
             let alpn = protocolName.isEmpty ? "h3" : protocolName
             let quicOptions = NWProtocolQUIC.Options(alpn: [alpn])
             if !verifyPeer {
-                sec_protocol_options_set_verify_block(
-                    quicOptions.securityProtocolOptions,
-                    { _, _, complete in
-                        complete(true)
-                    },
-                    DispatchQueue.global(qos: .userInitiated)
-                )
+                return SeedQuicFailure(message: "TLS peer verification cannot be disabled")
             }
             let parameters = NWParameters(quic: quicOptions)
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(max(1, min(65535, port)))) else {

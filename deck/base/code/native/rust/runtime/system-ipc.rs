@@ -98,7 +98,7 @@ mod system_ipc {
     #[cfg(unix)]
     pub async fn listen(path: impl AsRef<str>) -> i64 {
         let endpoint_path = path.as_ref().to_string();
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if let Ok(meta) = std::fs::symlink_metadata(&endpoint_path) {
                 if !meta.file_type().is_socket() {
                     return 0i64;
@@ -133,7 +133,7 @@ mod system_ipc {
 
     #[cfg(unix)]
     pub async fn accept(server_id: i64, timeout_milliseconds: i64) -> i64 {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if server_id <= 0 {
                 return 0i64;
             }
@@ -183,7 +183,7 @@ mod system_ipc {
     pub async fn connect(path: impl AsRef<str>, timeout_milliseconds: i64) -> i64 {
         let endpoint_path = path.as_ref().to_string();
         let _ = timeout_milliseconds;
-        crate::__term_hand_back(move || match UnixStream::connect(&endpoint_path) {
+        crate::offload_blocking(move || match UnixStream::connect(&endpoint_path) {
             Ok(stream) => {
                 configure_stream(&stream);
                 let id = next_id();
@@ -207,7 +207,7 @@ mod system_ipc {
     #[cfg(unix)]
     pub async fn write(connection_id: i64, payload: impl AsRef<[u8]>) -> i64 {
         let raw = payload.as_ref().to_vec();
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if connection_id <= 0 {
                 return -1i64;
             }
@@ -259,7 +259,7 @@ mod system_ipc {
         maximum_bytes: i64,
         timeout_milliseconds: i64,
     ) -> Vec<u8> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if connection_id <= 0 || maximum_bytes <= 0 {
                 return Vec::<u8>::new();
             }
@@ -317,7 +317,7 @@ mod system_ipc {
 
     #[cfg(unix)]
     pub async fn close_connection(connection_id: i64) -> bool {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if connection_id <= 0 {
                 return false;
             }
@@ -336,7 +336,7 @@ mod system_ipc {
 
     #[cfg(unix)]
     pub async fn close_server(server_id: i64) -> bool {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if server_id <= 0 {
                 return false;
             }
@@ -805,19 +805,19 @@ mod system_ipc {
     #[cfg(windows)]
     pub async fn listen(path: impl AsRef<str>) -> i64 {
         let endpoint_path = path.as_ref().to_string();
-        crate::__term_hand_back(move || win32_pipes::listen_sync(&endpoint_path)).await
+        crate::offload_blocking(move || win32_pipes::listen_sync(&endpoint_path)).await
     }
 
     #[cfg(windows)]
     pub async fn accept(server_id: i64, timeout_milliseconds: i64) -> i64 {
-        crate::__term_hand_back(move || win32_pipes::accept_sync(server_id, timeout_milliseconds))
+        crate::offload_blocking(move || win32_pipes::accept_sync(server_id, timeout_milliseconds))
             .await
     }
 
     #[cfg(windows)]
     pub async fn connect(path: impl AsRef<str>, timeout_milliseconds: i64) -> i64 {
         let endpoint_path = path.as_ref().to_string();
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             win32_pipes::connect_sync(&endpoint_path, timeout_milliseconds)
         })
         .await
@@ -826,7 +826,7 @@ mod system_ipc {
     #[cfg(windows)]
     pub async fn write(connection_id: i64, payload: impl AsRef<[u8]>) -> i64 {
         let raw = payload.as_ref().to_vec();
-        crate::__term_hand_back(move || win32_pipes::write_sync(connection_id, &raw)).await
+        crate::offload_blocking(move || win32_pipes::write_sync(connection_id, &raw)).await
     }
 
     #[cfg(windows)]
@@ -835,7 +835,7 @@ mod system_ipc {
         maximum_bytes: i64,
         timeout_milliseconds: i64,
     ) -> Vec<u8> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             win32_pipes::read_sync(connection_id, maximum_bytes, timeout_milliseconds)
         })
         .await
@@ -843,11 +843,11 @@ mod system_ipc {
 
     #[cfg(windows)]
     pub async fn close_connection(connection_id: i64) -> bool {
-        crate::__term_hand_back(move || win32_pipes::close_connection_sync(connection_id)).await
+        crate::offload_blocking(move || win32_pipes::close_connection_sync(connection_id)).await
     }
 
     #[cfg(windows)]
     pub async fn close_server(server_id: i64) -> bool {
-        crate::__term_hand_back(move || win32_pipes::close_server_sync(server_id)).await
+        crate::offload_blocking(move || win32_pipes::close_server_sync(server_id)).await
     }
 }

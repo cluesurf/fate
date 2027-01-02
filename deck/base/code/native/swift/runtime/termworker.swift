@@ -142,7 +142,7 @@ final class FateThreadLocalBox<T>: @unchecked Sendable {
   private let key = "term.module." + UUID().uuidString
   private let initial: () -> T
   private let mainLock = NSLock()
-  private var main: TermThreadLocalHeld<T>? = nil
+  private var main: ThreadLocalCell<T>? = nil
 
   init(_ initial: @escaping () -> T) {
     self.initial = initial
@@ -155,12 +155,12 @@ final class FateThreadLocalBox<T>: @unchecked Sendable {
         mainLock.lock()
         defer { mainLock.unlock() }
         if let held = main { return held.value }
-        let made = TermThreadLocalHeld(initial())
+        let made = ThreadLocalCell(initial())
         main = made
         return made.value
       }
-      if let held = thread[key] as? TermThreadLocalHeld<T> { return held.value }
-      let made = TermThreadLocalHeld(initial())
+      if let held = thread[key] as? ThreadLocalCell<T> { return held.value }
+      let made = ThreadLocalCell(initial())
       thread[key] = made
       return made.value
     }
@@ -169,20 +169,20 @@ final class FateThreadLocalBox<T>: @unchecked Sendable {
       if thread["term.worker"] == nil {
         mainLock.lock()
         defer { mainLock.unlock() }
-        if let held = main { held.value = newValue } else { main = TermThreadLocalHeld(newValue) }
+        if let held = main { held.value = newValue } else { main = ThreadLocalCell(newValue) }
         return
       }
-      if let held = thread[key] as? TermThreadLocalHeld<T> {
+      if let held = thread[key] as? ThreadLocalCell<T> {
         held.value = newValue
       } else {
-        thread[key] = TermThreadLocalHeld(newValue)
+        thread[key] = ThreadLocalCell(newValue)
       }
     }
   }
 }
 
 // one thread's value of a module binding
-final class TermThreadLocalHeld<T> {
+final class ThreadLocalCell<T> {
   var value: T
 
   init(_ value: T) {
@@ -238,11 +238,11 @@ enum termworker {
       source.setTaken(message)
       return true
     }
-    let held = fateLoop.hold()
+    let held = eventLoop.hold()
     let got = await withCheckedContinuation { (waiting: CheckedContinuation<String?, Never>) in
       DispatchQueue.global().async { waiting.resume(returning: source.waitTake()) }
     }
-    fateLoop.release(held)
+    eventLoop.release(held)
     guard let message = got else { return false }
     source.setTaken(message)
     return true
@@ -252,11 +252,11 @@ enum termworker {
 
   // the worker's outcome once its entry has returned: empty, or the form of what it raised
   static func join(_ source: SeedWorker) async -> String {
-    let held = fateLoop.hold()
+    let held = eventLoop.hold()
     let form = await withCheckedContinuation { (waiting: CheckedContinuation<String, Never>) in
       DispatchQueue.global().async { waiting.resume(returning: source.waitEnded()) }
     }
-    fateLoop.release(held)
+    eventLoop.release(held)
     return form
   }
 

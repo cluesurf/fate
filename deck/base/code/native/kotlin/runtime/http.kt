@@ -121,7 +121,7 @@ object http {
 
     suspend fun requestPinned(
         method: String, url: String, body: String, header: Map<String, String>, timeout: Long, allowLoopback: Boolean,
-    ): MutableList<String> = fateLoop.handBack {
+    ): MutableList<String> = eventLoop.handBack {
         try {
             sendSync(method, url, body, header, timeout, allowLoopback)
         } catch (error: SocketTimeoutException) {

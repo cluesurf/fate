@@ -150,7 +150,7 @@ object job {
                 }
                 if (!woken) {
                     childToken = job.onSettled(wake)
-                    if (!woken) fateLoop.after(milliseconds, wake)
+                    if (!woken) eventLoop.after(milliseconds, wake)
                 }
             }
         } else {
@@ -235,7 +235,7 @@ object job {
 
     fun state(job: SeedJob): String = job.state
 
-    fun result(job: SeedJob): Any = job.result ?: Unit
+    @Suppress("UNCHECKED_CAST") fun <R> result(job: SeedJob): R = (job.result ?: Unit) as R
 
     // what a failed job raised, unchanged, so a typed exception reaches its waiter as itself
     fun rethrow(job: SeedJob): Any = throw job.error ?: IllegalStateException("job did not fail")

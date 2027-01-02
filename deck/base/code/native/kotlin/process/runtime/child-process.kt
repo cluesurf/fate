@@ -554,7 +554,7 @@ object childProcess {
             if (got != null) {
                 return got
             }
-            fateSleep(2L)
+            sleepMilliseconds(2L)
         }
     }
 
@@ -587,7 +587,7 @@ object childProcess {
             if (got != null) {
                 return got
             }
-            fateSleep(2L)
+            sleepMilliseconds(2L)
         }
     }
 
@@ -603,7 +603,7 @@ object childProcess {
             if (got != null) {
                 return got
             }
-            fateSleep(2L)
+            sleepMilliseconds(2L)
         }
     }
 
@@ -621,7 +621,7 @@ object childProcess {
             if (deadline >= 0L && System.nanoTime() >= deadline) {
                 return ByteArray(0)
             }
-            fateSleep(2L)
+            sleepMilliseconds(2L)
         }
     }
 
@@ -707,7 +707,7 @@ object childProcess {
                 closeFd(fd)
                 return answer
             }
-            fateSleep(5L)
+            sleepMilliseconds(5L)
         }
     }
 

@@ -8,8 +8,8 @@ mod http_security {
     use std::rc::Rc;
     use subtle::ConstantTimeEq;
 
-    pub fn parse_cookies(header: impl AsRef<str>) -> Rc<RefCell<crate::TermMap<String, String>>> {
-        let mut out: crate::TermMap<String, String> = crate::TermMap::new();
+    pub fn parse_cookies(header: impl AsRef<str>) -> Rc<RefCell<crate::OrderedMap<String, String>>> {
+        let mut out: crate::OrderedMap<String, String> = crate::OrderedMap::new();
         for item in cookie::Cookie::split_parse(header.as_ref()) {
             if let Ok(parsed) = item {
                 let name = parsed.name();
@@ -201,9 +201,9 @@ mod http_security {
     }
 
     pub fn apply_security_headers(
-        headers: Rc<RefCell<crate::TermMap<String, String>>>,
-    ) -> Rc<RefCell<crate::TermMap<String, String>>> {
-        let mut out: crate::TermMap<String, String> = crate::TermMap::new();
+        headers: Rc<RefCell<crate::OrderedMap<String, String>>>,
+    ) -> Rc<RefCell<crate::OrderedMap<String, String>>> {
+        let mut out: crate::OrderedMap<String, String> = crate::OrderedMap::new();
         let mut lower_keys: Vec<String> = Vec::new();
         for (key, value) in headers.borrow().iter() {
             out.insert(key.clone(), value.clone());

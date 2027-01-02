@@ -41,7 +41,7 @@ import Foundation
 // sleeps while none is. It is started on first use and never ends: the program ends when its entry does
 // SAFETY-SENDABLE: queue, head, and waiting are exclusively read and mutated under ready (NSCondition).
 @available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
-final class TermLoopThread: TaskExecutor, @unchecked Sendable {
+final class EventLoopThread: TaskExecutor, @unchecked Sendable {
   private let ready = NSCondition()
   // guarded by `ready`
   private var queue: [UnownedJob?] = []
@@ -93,16 +93,16 @@ final class TermLoopThread: TaskExecutor, @unchecked Sendable {
 // Serial actor fallback for macOS 14 / iOS 17 where TaskExecutor is unavailable,
 // keeping Term's single-threaded non-Sendable data structures race-free across tasks.
 @globalActor
-actor TermLegacyLoopActor {
-  static let shared = TermLegacyLoopActor()
+actor LegacyEventLoopActor {
+  static let shared = LegacyEventLoopActor()
 
-  // SAFETY-SENDABLE: immutable let-only box transferring a non-Sendable closure exclusively onto the serial TermLegacyLoopActor.
+  // SAFETY-SENDABLE: immutable let-only box transferring a non-Sendable closure exclusively onto the serial LegacyEventLoopActor.
   private final class CallBox<T>: @unchecked Sendable {
     let run: () async throws -> T
     init(_ run: @escaping () async throws -> T) { self.run = run }
   }
 
-  // SAFETY-SENDABLE: immutable let-only box returning a single-owner Result<T, Error> from TermLegacyLoopActor.
+  // SAFETY-SENDABLE: immutable let-only box returning a single-owner Result<T, Error> from LegacyEventLoopActor.
   private final class ResultBox<T>: @unchecked Sendable {
     let outcome: Result<T, Error>
     init(_ outcome: Result<T, Error>) { self.outcome = outcome }
@@ -127,7 +127,7 @@ actor TermLegacyLoopActor {
     }
   }
 
-  @TermLegacyLoopActor
+  @LegacyEventLoopActor
   private static func runBoxed<T>(_ box: CallBox<T>) async -> ResultBox<T> {
     do {
       return ResultBox(.success(try await box.run()))
@@ -137,7 +137,7 @@ actor TermLegacyLoopActor {
   }
 }
 
-enum fateLoop {
+enum eventLoop {
   @TaskLocal static var counted = false
 
   private static let lock = NSLock()
@@ -148,15 +148,15 @@ enum fateLoop {
 
   // held as (any AnyObject & Sendable)?, since a stored property cannot carry the executor's availability. Made on first use
   private static let made: (any AnyObject & Sendable)? = {
-    if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) { return TermLoopThread() }
+    if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) { return EventLoopThread() }
     return nil
   }()
 
   // the one thread every task of the program runs on (runtime/job.swift starts each job on it)
   @available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *)
-  static var thread: TermLoopThread {
-    if let existing = made as? TermLoopThread { return existing }
-    return TermLoopThread()
+  static var thread: EventLoopThread {
+    if let existing = made as? EventLoopThread { return existing }
+    return EventLoopThread()
   }
 
   // the asynchronous entry, counted as the first running task, run on the program's one thread
@@ -165,7 +165,7 @@ enum fateLoop {
     if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
       return try await withTaskExecutorPreference(thread) { try await $counted.withValue(true) { try await body() } }
     }
-    return try await TermLegacyLoopActor.runThrowing { try await $counted.withValue(true) { try await body() } }
+    return try await LegacyEventLoopActor.runThrowing { try await $counted.withValue(true) { try await body() } }
   }
 
   // non-throwing overload so callers without `try` stay source-compatible
@@ -174,12 +174,12 @@ enum fateLoop {
     if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
       return await withTaskExecutorPreference(thread) { await $counted.withValue(true) { await body() } }
     }
-    return await TermLegacyLoopActor.runNonThrowing { await $counted.withValue(true) { await body() } }
+    return await LegacyEventLoopActor.runNonThrowing { await $counted.withValue(true) { await body() } }
   }
 
   // run a spawned task on the legacy serial actor when TaskExecutor is unavailable
   static func runLegacy(_ body: @escaping () async -> Void) async {
-    await TermLegacyLoopActor.runNonThrowing { await body() }
+    await LegacyEventLoopActor.runNonThrowing { await body() }
   }
 
   // an NSLock is not taken in an asynchronous function itself

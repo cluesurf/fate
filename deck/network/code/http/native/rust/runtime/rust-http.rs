@@ -41,7 +41,7 @@ mod rust_http {
             String,
             String,
             String,
-            Rc<RefCell<TermMap<String, String>>>,
+            Rc<RefCell<OrderedMap<String, String>>>,
             Vec<u8>,
         ) -> Pin<Box<dyn Future<Output = WireResponse>>>,
     >;
@@ -55,13 +55,13 @@ mod rust_http {
             Rc<dyn Fn(Rc<dyn Fn()>)>,
         ) -> Pin<Box<dyn Future<Output = ()>>>,
     >;
-    type HttpBody = Either<Full<Bytes>, StreamBody<TermChunkStream>>;
+    type HttpBody = Either<Full<Bytes>, StreamBody<ChunkStream>>;
     type StopSlot = Arc<Mutex<Option<oneshot::Sender<()>>>>;
 
     struct WsCallbacks<L, H, R, S> {
         handlers: L,
         match_ws: Rc<dyn Fn(L, String) -> Maybe<H>>,
-        make_req: Rc<dyn Fn(String, String, String, String, String, Rc<RefCell<TermMap<String, String>>>) -> R>,
+        make_req: Rc<dyn Fn(String, String, String, String, String, Rc<RefCell<OrderedMap<String, String>>>) -> R>,
         check_origin: Rc<dyn Fn(H, R) -> bool>,
         open: Rc<dyn Fn(H, R, Rc<dyn Fn(String)>, Rc<dyn Fn(Vec<u8>)>, Rc<dyn Fn(i64, String)>) -> S>,
         on_text: Rc<dyn Fn(S, String)>,
@@ -137,8 +137,8 @@ mod rust_http {
             .collect()
     }
 
-    fn pairs_to_term_map(pairs: Vec<(String, String)>) -> TermMap<String, String> {
-        let mut header_map = TermMap::new();
+    fn pairs_to_ordered_map(pairs: Vec<(String, String)>) -> OrderedMap<String, String> {
+        let mut header_map = OrderedMap::new();
         for (key, val) in pairs {
             let next_val = match header_map.get(key.as_str()) {
                 Some(existing) if key == "cookie" => format!("{}; {}", existing, val),
@@ -231,28 +231,28 @@ mod rust_http {
     }
 
     #[cfg(unix)]
-    fn ring_executor() { crate::__term_ring(); }
+    fn ring_executor() { crate::wake_executor(); }
 
     #[cfg(not(unix))]
     fn ring_executor() {}
 
     #[cfg(unix)]
-    fn wait_executor(_tries: &mut u32) { crate::__term_wait_ring(); }
+    fn wait_executor(_tries: &mut u32) { crate::wait_executor_wake(); }
 
     #[cfg(not(unix))]
     fn wait_executor(tries: &mut u32) {
         let quiet = if *tries == 0 { 0 } else { (50u64 << (*tries - 1).min(16)).min(8000) };
         *tries = tries.saturating_add(1);
         let at = Instant::now() + Duration::from_micros(quiet);
-        crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |s| s.min(at)))));
+        crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |s| s.min(at)))));
     }
 
-    struct TermChunkStream {
+    struct ChunkStream {
         rx: mpsc::Receiver<(Bytes, OwnedSemaphorePermit)>,
         _drop_tx: Option<oneshot::Sender<()>>,
     }
 
-    impl futures_util::Stream for TermChunkStream {
+    impl futures_util::Stream for ChunkStream {
         type Item = Result<hyper::body::Frame<Bytes>, Infallible>;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             match self.rx.poll_recv(cx) {
@@ -263,12 +263,12 @@ mod rust_http {
         }
     }
 
-    struct TermInFlightGuard {
+    struct InFlightGuard {
         count: Rc<Cell<usize>>,
         notify: Rc<Notify>,
     }
 
-    impl Drop for TermInFlightGuard {
+    impl Drop for InFlightGuard {
         fn drop(&mut self) {
             let next = self.count.get().saturating_sub(1);
             self.count.set(next);
@@ -321,15 +321,15 @@ mod rust_http {
                 match this.rx.try_recv() {
                     Ok(ManagedAsk::ResolveLimit { method, path, reply }) => {
                         this.tries = 0;
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
                         let _ = reply.send((this.resolve_limit)(method, path));
                     }
                     Ok(ManagedAsk::Dispatch { method, path, raw_query, peer_ip, raw_url, headers, body, reply }) => {
                         this.tries = 0;
-                        crate::__term_progressed();
-                        let header_rc = Rc::new(RefCell::new(pairs_to_term_map(headers)));
+                        crate::record_executor_progress();
+                        let header_rc = Rc::new(RefCell::new(pairs_to_ordered_map(headers)));
                         let fut = (this.dispatch)(method, path, raw_query, peer_ip, raw_url, header_rc, body);
-                        crate::__term_spawn(async move {
+                        crate::spawn_task(async move {
                             let wire = fut.await;
                             if let Maybe::Some { value: cb } = wire.on_complete { cb(); }
                             let out_headers = wire.headers.iter().map(|p| (p.name.clone(), p.value.clone())).collect();
@@ -343,7 +343,7 @@ mod rust_http {
                         });
                     }
                     Err(mpsc::error::TryRecvError::Disconnected) => {
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
                         return Poll::Ready(());
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {
@@ -362,15 +362,15 @@ mod rust_http {
         fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<bool> {
             let this = self.get_mut();
             if this.in_flight.load(Ordering::SeqCst) == 0 {
-                crate::__term_progressed();
+                crate::record_executor_progress();
                 return Poll::Ready(true);
             }
             if Instant::now() >= this.deadline {
-                crate::__term_progressed();
+                crate::record_executor_progress();
                 return Poll::Ready(false);
             }
             let deadline = this.deadline;
-            crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(deadline, |s| s.min(deadline)))));
+            crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(deadline, |s| s.min(deadline)))));
             wait_executor(&mut this.tries);
             Poll::Pending
         }
@@ -392,7 +392,7 @@ mod rust_http {
         raw_query: &str,
         peer_ip: &str,
         raw_url: &str,
-        header_rc: &Rc<RefCell<TermMap<String, String>>>,
+        header_rc: &Rc<RefCell<OrderedMap<String, String>>>,
         ws: &WsCallbacks<L, H, R, S>,
     ) -> Result<Response<HttpBody>, Request<Incoming>>
     where
@@ -576,13 +576,13 @@ mod rust_http {
         });
         let final_close = close_fn.clone();
         in_flight.set(in_flight.get().saturating_add(1));
-        let stream_guard = TermInFlightGuard { count: in_flight, notify: idle_notify };
+        let stream_guard = InFlightGuard { count: in_flight, notify: idle_notify };
         tokio::task::spawn_local(async move {
             let _guard = stream_guard;
             stream_starter(producer, write_fn, write_async_fn, flush_fn, close_fn, on_close_fn).await;
             final_close();
         });
-        let stream_body = StreamBody::new(TermChunkStream { rx, _drop_tx: Some(drop_tx) });
+        let stream_body = StreamBody::new(ChunkStream { rx, _drop_tx: Some(drop_tx) });
         builder.body(Either::Right(stream_body)).unwrap_or_else(|_| fallback_empty_reply())
     }
 
@@ -595,7 +595,7 @@ mod rust_http {
         start_stream: StreamStarter,
         ws_handlers: L,
         match_ws: Rc<dyn Fn(L, String) -> Maybe<H>>,
-        make_ws_req: Rc<dyn Fn(String, String, String, String, String, Rc<RefCell<TermMap<String, String>>>) -> R>,
+        make_ws_req: Rc<dyn Fn(String, String, String, String, String, Rc<RefCell<OrderedMap<String, String>>>) -> R>,
         ws_check_origin: Rc<dyn Fn(H, R) -> bool>,
         ws_open: Rc<dyn Fn(H, R, Rc<dyn Fn(String)>, Rc<dyn Fn(Vec<u8>)>, Rc<dyn Fn(i64, String)>) -> S>,
         ws_text: Rc<dyn Fn(S, String)>,
@@ -660,12 +660,12 @@ mod rust_http {
                                 async move {
                                     if req_draining.get() { return Ok::<_, Infallible>(unavailable_reply()); }
                                     req_in_flight.set(req_in_flight.get().saturating_add(1));
-                                    let _in_flight_guard = TermInFlightGuard { count: req_in_flight.clone(), notify: req_idle.clone() };
+                                    let _in_flight_guard = InFlightGuard { count: req_in_flight.clone(), notify: req_idle.clone() };
                                     let method = req.method().as_str().to_string();
                                     let path = req.uri().path().to_string();
                                     let raw_query = req.uri().query().unwrap_or("").to_string();
                                     let raw_url = req.uri().to_string();
-                                    let header_rc = Rc::new(RefCell::new(pairs_to_term_map(extract_header_pairs(req.headers()))));
+                                    let header_rc = Rc::new(RefCell::new(pairs_to_ordered_map(extract_header_pairs(req.headers()))));
                                     let req = match try_handle_ws_upgrade(req, &method, &path, &raw_query, &req_peer_ip, &raw_url, &header_rc, &req_ws) {
                                         Ok(reply) => return Ok::<_, Infallible>(reply),
                                         Err(req) => req,
@@ -760,8 +760,8 @@ mod rust_http {
         let stop_slot = Arc::new(Mutex::new(Some(stop_tx)));
         let force_slot = Arc::new(Mutex::new(Some(force_tx)));
         #[cfg(unix)]
-        { crate::__term_ring_made(); }
-        crate::__term_spawn(ManagedDispatcher { rx: ask_rx, resolve_limit: resolve_maximum_wire_bytes, dispatch, tries: 0 });
+        { crate::ensure_executor_wake(); }
+        crate::spawn_task(ManagedDispatcher { rx: ask_rx, resolve_limit: resolve_maximum_wire_bytes, dispatch, tries: 0 });
         let thread_draining = draining.clone();
         let thread_force = force_closed.clone();
         let thread_in_flight = in_flight.clone();

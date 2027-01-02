@@ -65,6 +65,9 @@ load @fate/compiler/parser/token
 load @fate/compiler/parser/diagnostic
   find diagnostic
 
+load @fate/base/hash
+  find hash
+
 load @fate/base/file
   find read, name file-read
   find write, name file-write
@@ -75,6 +78,19 @@ load @fate/base/path
 
 load @fate/base/environment
   find directory, name working-directory
+
+load @fate/base/process/current
+  find read, name format-own-process
+
+load @fate/command/work/inspect/linting
+  find discover-git-changed-fate-files
+  find lint-format-cache-entry
+  find lint-format-content-key
+  find read-lint-format-cache
+  find write-lint-format-cache
+
+load @fate/command/work/serve/daemon-client
+  find daemon-check-changed, name format-daemon-check-changed
 
 # a file's role as the analysis takes it: the role the reader
 # gives, else absent (make/code/analyze.ts `role ?? undefined`)
@@ -108,16 +124,47 @@ task report-item, mark private
   report-typed
     make-typed-item(make item-input, bind(glyph, glyph), bind(kind, kind), bind(verb, verb), bind(subject, subject), bind(facts, facts), bind fields, no-item-fields())
 
+task format-cli-flag-present, mark private
+  take flag-name, like text
+  like boolean
+
+  firm process-state, format-own-process()
+
+  walk process-state.arguments
+    take argument
+
+    case is-equal(argument, flag-name)
+      back true
+
+  back false
+
 # `paths` the files and folders to format (none for the
-# project), `check` and `list` the two modes
-task call-form
+# project), `check` and `list` the two modes, plus `--changed`
+# git-modified scoping and content-hash skipping via
+# `.fate/cache/lint-format-cache.json`.
+task call-form, mark async
   take root, like text
   take paths, like list, like text
   take check, like boolean
   take list, like boolean
+  take changed-only, like boolean
+    fall false
+  take no-cache, like boolean
+    fall false
   like void
 
-  firm files, collect-tree-files(paths, root)
+  firm changed-mode, or(changed-only, format-cli-flag-present('--changed'))
+  firm no-cache-mode, or(no-cache, format-cli-flag-present('--no-cache'))
+
+  flex files, like list, like text
+    make list
+
+  fork
+    case changed-mode
+      save files, discover-git-changed-fate-files(root, paths)
+    miss
+      save files, collect-tree-files(paths, root)
+
   flex mode, ''
 
   fork
@@ -133,6 +180,9 @@ task call-form
 
   flex facts, make list
 
+  case changed-mode
+    facts.push('--changed')
+
   case is-present(mode)
     facts.push(mode)
 
@@ -145,19 +195,51 @@ task call-form
 
   fork
     case is-equal(files.length, 0)
-      report-item 'failed', 'problem', '', 'There is no .fate file to format', make list
-      close-typed-run
-        make run-closing
-          bind verdict, 'Nothing to format'
-          bind counts, no-tallies()
+      fork
+        case changed-mode
+          close-typed-run
+            make run-closing
+              bind verdict, 'No changed .fate files to format'
+              bind counts, no-tallies()
+        miss
+          report-item 'failed', 'problem', '', 'There is no .fate file to format', make list
+          close-typed-run
+            make run-closing
+              bind verdict, 'Nothing to format'
+              bind counts, no-tallies()
     miss
-      format-files(root, files, check, list)
+      case changed-mode
+        fork
+          mark unsafe
+          firm daemon-warm
+            format-daemon-check-changed
+              bind root
+              bind files
+              bind maximum-errors, 50
+              bind show-all, false
+              bind fail-fast, false
+              bind group-by, 'location'
+              bind include-reverse-dependents, false
+
+          firm ignored-warm, daemon-warm
+        halt take
+          take ignored-daemon
+          firm dropped-daemon, ignored-daemon
+
+      format-files
+        bind root
+        bind files
+        bind check
+        bind list
+        bind no-cache-mode
 
 task format-files, mark private
   take root, like text
   take files, like list, like text
   take check, like boolean
   take list, like boolean
+  take no-cache-mode, like boolean
+    fall false
   like void
 
   flex changed, 0
@@ -175,11 +257,27 @@ task format-files, mark private
   firm here, working-directory()
   firm base, resolve-path(here, root)
 
+  flex cache-entries, like hash text, lint-format-cache-entry
+    make hash
+
+  case and(not(no-cache-mode), not(list))
+    save cache-entries, read-lint-format-cache(root)
+
+  flex cache-dirty, false
+
   walk files
     take file
     firm text, file-read(file)
     firm absolute, resolve-path(base, file)
     firm relative, relative-path(base, resolve-path(here, file))
+    firm content-key, lint-format-content-key(text)
+
+    case and(not(no-cache-mode), not(list), cache-entries.has(relative))
+      firm cached-entry, cache-entries.get(relative)
+
+      case and(is-equal(cached-entry.content-hash, content-key), cached-entry.format-clean)
+        turn next
+
     firm role, role-value(reader, absolute)
     firm lean, lean-of(reader, absolute)
     firm analysis
@@ -218,6 +316,15 @@ task format-files, mark private
             bind diagnostic, diagnostic
             bind text, text
 
+      case and(not(no-cache-mode), not(list))
+        cache-entries.set
+          relative
+          make lint-format-cache-entry
+            bind content-hash, content-key
+            bind lint-clean, false
+            bind format-clean, false
+        save cache-dirty, true
+
       turn next
 
     firm formatted, apply-format(analysis.held)
@@ -228,6 +335,23 @@ task format-files, mark private
       turn next
 
     case is-equal(formatted, text)
+      case not(no-cache-mode)
+        flex preserved-lint-clean, false
+
+        case cache-entries.has(relative)
+          firm prior-entry, cache-entries.get(relative)
+
+          case is-equal(prior-entry.content-hash, content-key)
+            save preserved-lint-clean, prior-entry.lint-clean
+
+        cache-entries.set
+          relative
+          make lint-format-cache-entry
+            bind content-hash, content-key
+            bind lint-clean, preserved-lint-clean
+            bind format-clean, true
+        save cache-dirty, true
+
       turn next
 
     save changed, add(changed, 1)
@@ -239,9 +363,40 @@ task format-files, mark private
           'check'
           '{relative} is not formatted'
           make list
+
+        case not(no-cache-mode)
+          flex preserved-lint-clean, false
+
+          case cache-entries.has(relative)
+            firm prior-entry, cache-entries.get(relative)
+
+            case is-equal(prior-entry.content-hash, content-key)
+              save preserved-lint-clean, prior-entry.lint-clean
+
+          cache-entries.set
+            relative
+            make lint-format-cache-entry
+              bind content-hash, content-key
+              bind lint-clean, preserved-lint-clean
+              bind format-clean, false
+          save cache-dirty, true
       miss
         file-write(file, formatted)
         report-item('changed', 'change', 'change', relative, make list)
+
+        case not(no-cache-mode)
+          firm written-key, lint-format-content-key(formatted)
+
+          cache-entries.set
+            relative
+            make lint-format-cache-entry
+              bind content-hash, written-key
+              bind lint-clean, false
+              bind format-clean, true
+          save cache-dirty, true
+
+  case and(not(no-cache-mode), not(list), cache-dirty)
+    write-lint-format-cache(root, cache-entries)
 
   report-problems(problems, root)
 
@@ -276,7 +431,7 @@ task format-files, mark private
             make run-closing
               bind verdict, '{changed} file{need} formatting'
               bind counts, counted
-              bind next, 'term format'
+              bind next, 'fate format'
         miss
           # `--list` writes nothing, so it must not say it
           # formatted anything (guides: commands/form,

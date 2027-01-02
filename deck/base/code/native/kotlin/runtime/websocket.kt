@@ -1,6 +1,6 @@
 // Android-safe RFC 6455 WebSocket client over java.net.Socket / javax.net.ssl.SSLSocketFactory
 // (zero java.net.http.WebSocket references, avoiding NoClassDefFoundError on Android at every API level).
-// Every async operation awaits a CompletableFuture or hands blocking I/O to `fateLoop.handBack`.
+// Every async operation awaits a CompletableFuture or hands blocking I/O to `eventLoop.handBack`.
 class SeedWebSocketInbox {
     private val lock = Any()
     private val messages = java.util.ArrayDeque<Message>()
@@ -191,14 +191,14 @@ object websocket {
         reader.start()
     }
 
-    suspend fun connect(url: String): SeedWebSocketHolder = fateLoop.handBack {
+    suspend fun connect(url: String): SeedWebSocketHolder = eventLoop.handBack {
         val uri = java.net.URI.create(url)
         val secure = uri.scheme.equals("wss", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)
         val host = uri.host ?: "localhost"
         val port = if (uri.port > 0) uri.port else if (secure) 443 else 80
         val path = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (if (uri.rawQuery != null) "?" + uri.rawQuery else "")
         val socket = if (secure) {
-            javax.net.ssl.SSLSocketFactory.getDefault().createSocket(host, port)
+            (javax.net.ssl.SSLSocketFactory.getDefault().createSocket(host, port) as javax.net.ssl.SSLSocket).apply { sslParameters = sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" } }
         } else {
             java.net.Socket(host, port)
         }
@@ -250,16 +250,16 @@ object websocket {
     }
 
     suspend fun send(holder: SeedWebSocketHolder, data: String) {
-        fateLoop.handBack {
+        eventLoop.handBack {
             writeFrame(holder.output, holder.writeLock, 0x1, data.toByteArray(Charsets.UTF_8))
         }
     }
 
     suspend fun receive(holder: SeedWebSocketHolder): Message =
-        fateLoop.await(holder.inbox.next())
+        eventLoop.await(holder.inbox.next())
 
     suspend fun close(holder: SeedWebSocketHolder) {
-        fateLoop.handBack {
+        eventLoop.handBack {
             try {
                 writeFrame(holder.output, holder.writeLock, 0x8, ByteArray(0))
             } catch (_: Throwable) {

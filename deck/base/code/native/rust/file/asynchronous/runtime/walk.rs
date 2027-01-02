@@ -4,14 +4,14 @@
 // (`@fate/base/file/asynchronous/walk`).
 mod walk_file {
     pub async fn dir_make(path: String) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let _ = std::fs::create_dir_all(&path);
         })
         .await
     }
 
     pub async fn dir_entries(path: String) -> Vec<String> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut out = Vec::new();
             let entries = match std::fs::read_dir(&path) {
                 Ok(entries) => entries,

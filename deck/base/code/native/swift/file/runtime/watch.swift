@@ -117,7 +117,7 @@ enum watchFile {
     #else
       var facts = Foundation.stat()
 
-      if Foundation.stat(path, &facts) == 0 && (facts.st_mode & S_IFMT) == S_IFDIR {
+      if Foundation.fstatat(AT_FDCWD, path, &facts, 0) == 0 && (facts.st_mode & S_IFMT) == S_IFDIR {
         #if os(macOS)
           openStream(watcher)
         #else

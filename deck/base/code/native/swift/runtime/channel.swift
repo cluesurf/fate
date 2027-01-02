@@ -61,7 +61,7 @@ final class SeedChannel: @unchecked Sendable {
         }
         if let (receiver, counted) = popWaiter() {
             state.unlock()
-            fateLoop.wake(counted)
+            eventLoop.wake(counted)
             receiver.resume(returning: SeedDelivery(ok: true, value: item))
             return true
         }
@@ -83,9 +83,9 @@ final class SeedChannel: @unchecked Sendable {
             receiver.resume(returning: SeedDelivery(ok: false, value: nil))
             return
         }
-        waiting.append((receiver, fateLoop.counted))
+        waiting.append((receiver, eventLoop.counted))
         state.unlock()
-        _ = fateLoop.leave()
+        _ = eventLoop.leave()
     }
 
     func receive() async -> SeedDelivery {
@@ -113,7 +113,7 @@ final class SeedChannel: @unchecked Sendable {
         state.unlock()
         let closedDelivery = SeedDelivery(ok: false, value: nil)
         for (receiver, counted) in pending {
-            fateLoop.wake(counted)
+            eventLoop.wake(counted)
             receiver.resume(returning: closedDelivery)
         }
     }

@@ -101,7 +101,7 @@ mod websocket {
             let this = self.get_mut();
             match (this.call)() {
                 Some(answer) => {
-                    crate::__term_progressed();
+                    crate::record_executor_progress();
                     std::task::Poll::Ready(answer)
                 }
                 None => {
@@ -117,22 +117,22 @@ mod websocket {
     #[cfg(unix)]
     fn wait(fd: i32, write: bool, _tries: &mut u32) {
         if fd < 0 {
-            crate::__fate_mark_reactor_wait();
+            crate::mark_reactor_wait();
             let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
-            crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+            crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
         } else {
-            crate::__term_wait_ready(fd, write);
+            crate::wait_fd_ready(fd, write);
         }
     }
 
     // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(_fd: i32, _write: bool, tries: &mut u32) {
-        crate::__fate_mark_reactor_wait();
+        crate::mark_reactor_wait();
         let quiet = if *tries == 0 { 0 } else { (50u64 << (*tries - 1).min(16)).min(QUIET_MOST) };
         *tries = tries.saturating_add(1);
         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-        crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+        crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
     }
 
     // the descriptor of the plain stream under a socket (connect refuses any other), -1 when it cannot be read
@@ -178,7 +178,7 @@ mod websocket {
     }
 
     pub async fn try_connect(url: String) -> Result<Handle, String> {
-        let socket = crate::__term_hand_back(move || {
+        let socket = crate::offload_blocking(move || {
             let (socket, _) = tungstenite::connect(url.as_str()).map_err(|error| error.to_string())?;
             match socket.get_ref() {
                 MaybeTlsStream::Plain(stream) => {
@@ -202,7 +202,7 @@ mod websocket {
         match try_connect(url).await {
             Ok(handle) => handle,
             Err(error) => {
-                let fallback = crate::__term_hand_back(closed_placeholder).await;
+                let fallback = crate::offload_blocking(closed_placeholder).await;
                 match fallback {
                     Ok(socket) => {
                         let handle = Arc::new(Mutex::new(socket));

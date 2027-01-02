@@ -4,7 +4,7 @@
 // `@fate/base/process/input`.
 mod process_input {
     pub async fn read_chunk() -> Vec<u8> {
-        crate::__term_hand_back(|| {
+        crate::offload_blocking(|| {
             use std::io::Read;
             let mut bytes = vec![0u8; 65536];
             loop {

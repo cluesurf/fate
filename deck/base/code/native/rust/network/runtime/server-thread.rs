@@ -8,11 +8,11 @@
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     use std::cell::RefCell;
-    use crate::TermMap;
+    use crate::OrderedMap;
     use std::rc::Rc;
 
     type Texts = Rc<RefCell<Vec<String>>>;
-    type Headers = Rc<RefCell<TermMap<String, String>>>;
+    type Headers = Rc<RefCell<OrderedMap<String, String>>>;
 
     // network/server/plain `answer-plain` over the program's handler: method, url, path, query, headers, body, dock
     pub type Handler =
@@ -114,7 +114,7 @@
 
     // one request answered by the program's handler, on the program's thread
     fn answer(handler: &Handler, asked: Asked) {
-        let mut headers = TermMap::new();
+        let mut headers = OrderedMap::new();
 
         for (name, value) in asked.headers {
             headers.insert(name, value);
