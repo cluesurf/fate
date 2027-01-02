@@ -1,0 +1,467 @@
+# Pure-Fate 16,384-parcel Lagrangian Velocity-Jacobian Carried Foam
+# compute simulation and MaxEquation splat resolve (`cs_carried_foam_clear`,
+# `cs_carried_foam_sim`, `cs_carried_foam_resolve`) lowered declaratively
+# via `lace` to Naga-valid WGSL.
+#
+# Clean-room MIT inspiration (`voyager-so/three-waterworks` carried-foam
+# velocity-Jacobian advection + `MaxEquation` blend + `Zicore/swash`
+# porous bubble-dome thickness):
+#   - Parcels spawn exclusively from live SWE hydraulic churn / rock impact.
+#   - Advect strictly at 1.00x live `t_water_sim` velocity `(u, v)`.
+#   - Track downstream velocity-gradient stretch so foam elongates into
+#     sinuous filaments and curls cleanly around boulder wakes.
+#   - Splat via `atomicMax` (exact `MaxEquation`) into a 256x512 creek-space
+#     grid, then resolve with porous multi-scale froth into `t_carried_foam`
+#     (`R = foam_density, G = dome_thickness, B = stretch_ratio, A = sub_veil`).
+mark stable
+
+lace carried-foam-wgsl-template
+  mark braces, 2
+
+  'struct CarriedFoamParcel {'
+  line
+  indent 'uv_age: vec4<f32>,'
+    line
+    'vel_stretch: vec4<f32>,'
+    line
+  '};'
+  line
+  line
+  'struct CarriedFoamUniform {'
+  line
+  indent 'grid_w: u32,'
+    line
+    'grid_h: u32,'
+    line
+    'parcel_count: u32,'
+    line
+    'step_index: u32,'
+    line
+    'dt: f32,'
+    line
+    'time_sec: f32,'
+    line
+    'dx: f32,'
+    line
+    'dz: f32,'
+    line
+  '};'
+  line
+  line
+  '@group(0) @binding(0) var<uniform> u_cf: CarriedFoamUniform;'
+  line
+  '@group(0) @binding(1) var<storage, read_write> parcels: array<CarriedFoamParcel>;'
+  line
+  '@group(0) @binding(2) var<storage, read_write> splat_grid: array<atomic<u32>>;'
+  line
+  '@group(0) @binding(3) var t_bed: texture_2d<f32>;'
+  line
+  '@group(0) @binding(4) var t_water: texture_2d<f32>;'
+  line
+  '@group(0) @binding(5) var t_carried_out: texture_storage_2d<rgba16float, write>;'
+  line
+  line
+  'fn cf_hash(v_in: u32) -> u32 {'
+  line
+  indent 'var v = v_in * 747796405u + 2891336453u;'
+    line
+    'v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;'
+    line
+    'return (v >> 22u) ^ v;'
+    line
+  '}'
+  line
+  line
+  'fn cf_rand01(seed: u32) -> f32 {'
+  line
+  indent 'return f32(cf_hash(seed) & 0x00ffffffu) / 16777216.0;'
+    line
+  '}'
+  line
+  line
+  'fn cf_sample_water(fx: f32, fy: f32, w: i32, h: i32) -> vec4<f32> {'
+  line
+  indent 'let x0 = clamp(i32(floor(fx)), 0, w - 1);'
+    line
+    'let y0 = clamp(i32(floor(fy)), 0, h - 1);'
+    line
+    'let x1 = min(x0 + 1, w - 1);'
+    line
+    'let y1 = min(y0 + 1, h - 1);'
+    line
+    'let tx = clamp(fx - f32(x0), 0.0, 1.0);'
+    line
+    'let ty = clamp(fy - f32(y0), 0.0, 1.0);'
+    line
+    'let c00 = textureLoad(t_water, vec2<i32>(x0, y0), 0);'
+    line
+    'let c10 = textureLoad(t_water, vec2<i32>(x1, y0), 0);'
+    line
+    'let c01 = textureLoad(t_water, vec2<i32>(x0, y1), 0);'
+    line
+    'let c11 = textureLoad(t_water, vec2<i32>(x1, y1), 0);'
+    line
+    'return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_carried_foam_clear(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'if (gid.x >= u_cf.grid_w || gid.y >= u_cf.grid_h) { return; }'
+    line
+    'let idx = gid.y * u_cf.grid_w + gid.x;'
+    line
+    'atomicStore(&splat_grid[idx], 0u);'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(64, 1, 1)'
+  line
+  'fn cs_carried_foam_sim(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'let pid = gid.x;'
+    line
+    'if (pid >= u_cf.parcel_count) { return; }'
+    line
+    'let w = i32(u_cf.grid_w);'
+    line
+    'let h = i32(u_cf.grid_h);'
+    line
+    'let wf = f32(u_cf.grid_w);'
+    line
+    'let hf = f32(u_cf.grid_h);'
+    line
+    'let dt = clamp(u_cf.dt, 0.004, 0.05);'
+    line
+    'var p = parcels[pid];'
+    line
+    'var cx = p.uv_age.x;'
+    line
+    'var cy = p.uv_age.y;'
+    line
+    'var age = p.uv_age.z;'
+    line
+    'var max_age = p.uv_age.w;'
+    line
+    'var dir_x = p.vel_stretch.x;'
+    line
+    'var dir_y = p.vel_stretch.y;'
+    line
+    'var stretch = p.vel_stretch.z;'
+    line
+    'var energy = p.vel_stretch.w;'
+    line
+    'let dead = max_age <= 0.01 || age >= max_age || energy <= 0.02 || cx < 1.0 || cx > wf - 2.0 || cy < 1.0 || cy > hf - 2.0;'
+    line
+    'if (dead) {'
+    line
+    indent 'let base_seed = pid * 2654435761u + u_cf.step_index * 1597334677u + 1013904223u;'
+      line
+      'var best_score = 0.0;'
+      line
+      'var best_x = 128.0;'
+      line
+      'var best_y = 256.0;'
+      line
+      'var best_energy = 0.0;'
+      line
+      'for (var k: u32 = 0u; k < 8u; k = k + 1u) {'
+      line
+      indent 'let s0 = base_seed + k * 7919u;'
+        line
+        'let rx = 0.14 + cf_rand01(s0) * 0.72;'
+        line
+        'let ry = 0.04 + cf_rand01(s0 + 13u) * 0.92;'
+        line
+        'let ix = clamp(i32(rx * wf), 2, w - 3);'
+        line
+        'let iy = clamp(i32(ry * hf), 2, h - 3);'
+        line
+        'let bc = textureLoad(t_bed, vec2<i32>(ix, iy), 0);'
+        line
+        'let wc = textureLoad(t_water, vec2<i32>(ix, iy), 0);'
+        line
+        'let col_d = max(bc.z + wc.x - bc.x, 0.0);'
+        line
+        'if (bc.y < 0.5 && col_d > 0.032) {'
+        line
+        indent 'let bu = textureLoad(t_bed, vec2<i32>(ix, min(iy + 1, h - 1)), 0);'
+          line
+          'let bd = textureLoad(t_bed, vec2<i32>(ix, max(iy - 1, 0)), 0);'
+          line
+          'let bl = textureLoad(t_bed, vec2<i32>(max(ix - 1, 0), iy), 0);'
+          line
+          'let br = textureLoad(t_bed, vec2<i32>(min(ix + 1, w - 1), iy), 0);'
+          line
+          'let rock_ring = select(0.0, 1.0, bu.y > 0.5 || bd.y > 0.5 || bl.y > 0.5 || br.y > 0.5);'
+          line
+          'let spd = length(vec2<f32>(wc.y, wc.z));'
+          line
+          'let sc = (wc.w * 2.4 + rock_ring * smoothstep(0.18, 0.72, spd) * 1.15) * smoothstep(0.032, 0.11, col_d);'
+          line
+          'if (sc > best_score) {'
+          line
+          indent 'best_score = sc;'
+            line
+            'best_x = f32(ix) + cf_rand01(s0 + 29u);'
+            line
+            'best_y = f32(iy) + cf_rand01(s0 + 47u);'
+            line
+            'best_energy = clamp(wc.w * 0.85 + rock_ring * 0.45, 0.0, 1.0);'
+            line
+          '}'
+          line
+        '}'
+        line
+      '}'
+      line
+      'if (best_score < 0.16) {'
+      line
+      indent 'parcels[pid] = CarriedFoamParcel(vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 1.0, 1.0, 0.0));'
+        line
+        'return;'
+        line
+      '}'
+      line
+      'cx = best_x;'
+      line
+      'cy = best_y;'
+      line
+      'max_age = 1.6 + cf_rand01(base_seed + 71u) * 2.8;'
+      line
+      'age = select(0.0, cf_rand01(base_seed + 97u) * max_age * 0.75, u_cf.step_index == 0u);'
+      line
+      'dir_x = 0.0;'
+      line
+      'dir_y = 1.0;'
+      line
+      'stretch = 1.05;'
+      line
+      'energy = best_energy;'
+      line
+    '} else {'
+    line
+    indent 'let wc = cf_sample_water(cx, cy, w, h);'
+      line
+      'let wl = cf_sample_water(cx - 1.0, cy, w, h);'
+      line
+      'let wr = cf_sample_water(cx + 1.0, cy, w, h);'
+      line
+      'let wd = cf_sample_water(cx, cy - 1.0, w, h);'
+      line
+      'let wu = cf_sample_water(cx, cy + 1.0, w, h);'
+      line
+      'let u_vel = wc.y;'
+      line
+      'let v_vel = wc.z;'
+      line
+      'let next_x = cx + (u_vel * dt) / max(u_cf.dx, 0.005);'
+      line
+      'let next_y = cy + (v_vel * dt) / max(u_cf.dz, 0.005);'
+      line
+      'let b_next = textureLoad(t_bed, vec2<i32>(clamp(i32(next_x), 0, w - 1), clamp(i32(next_y), 0, h - 1)), 0);'
+      line
+      'if (b_next.y < 0.5 && (b_next.z - b_next.x) > 0.015) {'
+      line
+      indent 'cx = next_x;'
+        line
+        'cy = next_y;'
+        line
+      '} else {'
+      line
+      indent 'energy = energy * exp(-2.4 * dt);'
+        line
+      '}'
+      line
+      'let du_dx = (wr.y - wl.y) / max(2.0 * u_cf.dx, 0.01);'
+      line
+      'let dv_dz = (wu.z - wd.z) / max(2.0 * u_cf.dz, 0.01);'
+      line
+      'let shear = abs((wr.z - wl.z) / max(2.0 * u_cf.dx, 0.01)) + abs((wu.y - wd.y) / max(2.0 * u_cf.dz, 0.01));'
+      line
+      'let spd = length(vec2<f32>(u_vel, v_vel));'
+      line
+      'if (spd > 0.06) {'
+      line
+      indent 'let fx_n = u_vel / spd;'
+        line
+        'let fy_n = v_vel / spd;'
+        line
+        'let blend_d = normalize(mix(vec2<f32>(dir_x, dir_y), vec2<f32>(fx_n, fy_n), clamp(dt * 4.5, 0.0, 1.0)));'
+        line
+        'dir_x = blend_d.x;'
+        line
+        'dir_y = blend_d.y;'
+        line
+      '}'
+      line
+      'let strain = clamp(abs(du_dx) + abs(dv_dz) + 0.5 * shear, 0.0, 6.0);'
+      line
+      'stretch = clamp(stretch + (strain * 0.42 - (stretch - 1.0) * 0.55) * dt, 1.0, 3.6);'
+      line
+      'age = age + dt;'
+      line
+      'let replenish = wc.w * 0.35;'
+      line
+      'energy = clamp(max(energy * exp(-0.48 * dt), replenish), 0.0, 1.0);'
+      line
+    '}'
+    line
+    'parcels[pid] = CarriedFoamParcel(vec4<f32>(cx, cy, age, max_age), vec4<f32>(dir_x, dir_y, stretch, energy));'
+    line
+    'let life_t = clamp(age / max(max_age, 0.01), 0.0, 1.0);'
+    line
+    'let env = smoothstep(0.0, 0.14, life_t) * (1.0 - smoothstep(0.55, 1.0, life_t));'
+    line
+    'let peak_d = clamp(energy * env, 0.0, 1.0);'
+    line
+    'if (peak_d < 0.025) { return; }'
+    line
+    'let rad_major = clamp(1.15 + stretch * 0.72, 1.2, 3.6);'
+    line
+    'let rad_minor = clamp(1.15 / sqrt(max(stretch, 1.0)), 0.65, 1.35);'
+    line
+    'let i_cx = i32(floor(cx));'
+    line
+    'let i_cy = i32(floor(cy));'
+    line
+    'let r_box = i32(ceil(rad_major));'
+    line
+    'let perp_x = -dir_y;'
+    line
+    'let perp_y = dir_x;'
+    line
+    'for (var oy: i32 = -r_box; oy <= r_box; oy = oy + 1) {'
+    line
+    indent 'let ty = i_cy + oy;'
+      line
+      'if (ty < 0 || ty >= h) { continue; }'
+      line
+      'for (var ox: i32 = -r_box; ox <= r_box; ox = ox + 1) {'
+      line
+      indent 'let tx = i_cx + ox;'
+        line
+        'if (tx < 0 || tx >= w) { continue; }'
+        line
+        'let ddx = (f32(tx) + 0.5) - cx;'
+        line
+        'let ddy = (f32(ty) + 0.5) - cy;'
+        line
+        'let along = (ddx * dir_x + ddy * dir_y) / rad_major;'
+        line
+        'let across = (ddx * perp_x + ddy * perp_y) / rad_minor;'
+        line
+        'let r2 = along * along + across * across;'
+        line
+        'if (r2 >= 1.0) { continue; }'
+        line
+        'let fall = (1.0 - r2) * (1.0 - r2);'
+        line
+        'let dens = peak_d * fall;'
+        line
+        'let thick = clamp(dens * (1.0 - 0.45 * life_t), 0.0, 1.0);'
+        line
+        'let d_u = clamp(u32(dens * 65535.0), 0u, 65535u);'
+        line
+        'let t_u = clamp(u32(thick * 255.0), 0u, 255u);'
+        line
+        'let s_u = clamp(u32(((stretch - 1.0) / 2.6) * 255.0), 0u, 255u);'
+        line
+        'let packed = (d_u << 16u) | (t_u << 8u) | s_u;'
+        line
+        'atomicMax(&splat_grid[u32(ty) * u_cf.grid_w + u32(tx)], packed);'
+        line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn cs_carried_foam_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent 'if (gid.x >= u_cf.grid_w || gid.y >= u_cf.grid_h) { return; }'
+    line
+    'let w = i32(u_cf.grid_w);'
+    line
+    'let h = i32(u_cf.grid_h);'
+    line
+    'let ix = i32(gid.x);'
+    line
+    'let iy = i32(gid.y);'
+    line
+    'let bc = textureLoad(t_bed, vec2<i32>(ix, iy), 0);'
+    line
+    'let wc = textureLoad(t_water, vec2<i32>(ix, iy), 0);'
+    line
+    'let col_d = max(bc.z + wc.x - bc.x, 0.0);'
+    line
+    'if (bc.y > 0.5 || col_d < 0.008) {'
+    line
+    indent 'textureStore(t_carried_out, vec2<i32>(ix, iy), vec4<f32>(0.0, 0.0, 0.0, 0.0));'
+      line
+      'return;'
+      line
+    '}'
+    line
+    'var d_sum = 0.0;'
+    line
+    'var t_sum = 0.0;'
+    line
+    'var s_sum = 0.0;'
+    line
+    'var w_sum = 0.0;'
+    line
+    'for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {'
+    line
+    indent 'let sy = clamp(iy + oy, 0, h - 1);'
+      line
+      'for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {'
+      line
+      indent 'let sx = clamp(ix + ox, 0, w - 1);'
+        line
+        'let kw = select(select(0.0625, 0.125, ox == 0 || oy == 0), 0.25, ox == 0 && oy == 0);'
+        line
+        'let pk = atomicLoad(&splat_grid[u32(sy) * u_cf.grid_w + u32(sx)]);'
+        line
+        'd_sum = d_sum + (f32((pk >> 16u) & 65535u) / 65535.0) * kw;'
+        line
+        't_sum = t_sum + (f32((pk >> 8u) & 255u) / 255.0) * kw;'
+        line
+        's_sum = s_sum + (f32(pk & 255u) / 255.0) * kw;'
+        line
+        'w_sum = w_sum + kw;'
+        line
+      '}'
+      line
+    '}'
+    line
+    'let inv_w = 1.0 / max(w_sum, 0.001);'
+    line
+    'let shore_fade = smoothstep(0.008, 0.045, col_d);'
+    line
+    'let foam_d = clamp(max(d_sum * inv_w, wc.w * 0.62) * shore_fade, 0.0, 1.0);'
+    line
+    'let dome_t = clamp(max(t_sum * inv_w, wc.w * 0.48) * shore_fade, 0.0, 1.0);'
+    line
+    'let stretch_n = clamp(s_sum * inv_w, 0.0, 1.0);'
+    line
+    'let sub_veil = clamp((foam_d * 0.55 + wc.w * 0.45) * smoothstep(0.025, 0.12, col_d), 0.0, 1.0);'
+    line
+    'textureStore(t_carried_out, vec2<i32>(ix, iy), vec4<f32>(foam_d, dome_t, stretch_n, sub_veil));'
+    line
+  '}'
+  line
+
+# Emit the Naga-valid WGSL Lagrangian carried-foam simulation & MaxEquation splat module.
+task render-carried-foam-wgsl
+  like text
+
+  back
+    lace carried-foam-wgsl-template()
