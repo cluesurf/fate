@@ -1240,8 +1240,9 @@ pub mod asset_leaf {
                     indices.reserve((tri_count / denom as usize + 64) * 3);
                     for ti in 0..tri_count {
                         let b = ti * 3;
-                        let r = find(&mut par, indices[b]);
-                        if (r.wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&indices[b..b + 3]); }
+                        let (i0, i1, i2) = (indices[b], indices[b + 1], indices[b + 2]);
+                        let r = find(&mut par, i0);
+                        if (r.wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&[i0, i1, i2]); }
                     }
                     if indices.len() > off { lod_offsets[slot + 1] = off; lod_counts[slot + 1] = indices.len() - off; }
                 }
