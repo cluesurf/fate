@@ -1,18 +1,25 @@
 # The GLSL backend: emit validated Typed Shader IR
-# (`ir/shader.tree`) to GLSL ES 3.00 (WebGL2) and GLSL 450
-# (Vulkan / OpenGL) from the exact same Term shader source as
+# (`ir/shader.fate`) to WebGL2 GLSL ES 3.00, OpenGL GLSL 450,
+# and Vulkan GLSL 450 from the exact same Fate shader source as
 # WGSL.
 #
-# Supports:
-#
-# - `"es300"`: `#version 300 es` + `precision highp float;` for WebGL2 vertex &
-# fragment shaders (fails closed with an actionable diagnostic
-# on compute shaders or storage buffers)
-#
-# - `"450"`: `#version 450` for Vulkan / OpenGL vertex, fragment, and compute
-# shaders
-#     (`layout(local_size_x = ..., local_size_y = ..., local_size_z = ...) in;`,
-#     `gl_GlobalInvocationID`, `layout(std430, binding = B) buffer ...`)
+# Profiles:
+# - `"es300"`: `#version 300 es` + `precision highp float;` for WebGL2
+#   vertex and fragment shaders (`gl_VertexID`, combined `sampler2D`;
+#   fails closed on compute, storage buffers, shared memory, atomics,
+#   barriers, storage images, push constants, `noperspective`, and
+#   GLSL 450-only bit intrinsics)
+# - `"450"` / `"opengl"` / `"gl450"`: `#version 450` for desktop OpenGL
+#   vertex, fragment, and compute shaders (`gl_VertexID`, combined
+#   `sampler2D`, `shared`, `barrier()`, `atomic*()`, `image2D`,
+#   `layout(constant_id = N) const`; fails closed on `push_constant`)
+# - `"vulkan"` / `"450-vulkan"` / `"vk450"`: `#version 450` for Vulkan
+#   vertex, fragment, and compute shaders (explicit `set = G, binding = B`,
+#   `gl_VertexIndex`/`gl_InstanceIndex`, separate `texture2D`/`sampler`
+#   combined at sample sites, and `layout(push_constant)` blocks)
+load @fate/base/hash
+  find hash
+
 load @fate/base/list
   find list
   find get
@@ -49,6 +56,7 @@ load ./emission/file
 load @fate/compiler/ir/shader
   find find-shader-struct
   find lower-to-shader-ir
+  find shader-address-space
   find shader-binding
   find shader-binding-kind
   find shader-branch
@@ -57,9 +65,11 @@ load @fate/compiler/ir/shader
   find shader-expr
   find shader-float-text
   find shader-function
+  find shader-interpolation
   find shader-io-slot
   find shader-module
   find shader-op
+  find shader-override
   find shader-param
   find shader-pascal
   find shader-snake
@@ -68,6 +78,7 @@ load @fate/compiler/ir/shader
   find shader-stmt
   find shader-struct
   find shader-struct-field
+  find shader-switch-case
   find shader-type
   find validate-shader-ir
 
@@ -90,81 +101,143 @@ form glsl-result
   link code, like text
   link diagnostics, like list, like shader-diagnostic
 
-# ---- internal helpers & type environment ----
-form glsl-var-entry
-  link name, like text
-  link value-type, like shader-type
-
+# ---- internal profile & O(1) type environment ----
 form glsl-emit-ctx, mark shared
   link module, like shader-module
   link profile, like text
+  link is-vulkan, like boolean
+  link is-es300, like boolean
   link stage-kind, like text
   link return-type, like shader-type
   link is-entrypoint, like boolean
-  link locals, like list, like glsl-var-entry
+  link local-types, like hash text, shader-type
+  link struct-map, like hash text, shader-struct
+  link helper-returns, like hash text, shader-type
 
-task glsl-pad, mark private
+task is-es300-profile
+  mark private
+  take profile, like text
+  like boolean
+
+  back is-equal(profile, 'es300')
+
+task is-vulkan-profile
+  mark private
+  take profile, like text
+  like boolean
+
+  sift profile
+    case 'vulkan'
+    case '450-vulkan'
+    case 'vk450'
+      back true
+    miss back false
+
+task is-opengl-450-profile
+  mark private
+  take profile, like text
+  like boolean
+
+  sift profile
+    case '450'
+    case 'opengl'
+    case 'gl450'
+      back true
+    miss back false
+
+task is-known-glsl-profile
+  mark private
+  take profile, like text
+  like boolean
+
+  back
+    or
+      is-es300-profile(profile)
+      is-opengl-450-profile(profile)
+      is-vulkan-profile(profile)
+
+task glsl-pad
+  mark private
   take depth, like number
   like text
 
-  flex out, ''
-  flex i, 0
+  flex parts, like list, like text
+    make list
+  flex index, 0
 
-  walk case, is-below(i, depth)
-    save out, '{out}  '
-    save i, add(i, 1)
+  walk case, is-below(index, depth)
+    parts.push('  ')
+    save index, add(index, 1)
 
-  back out
+  back join(parts, '')
 
-task glsl-ident, mark private
+task glsl-ident
+  mark private
   take name, like text
   like text
 
   flex sanitized, shader-snake(name)
 
-  save sanitized, replace-all(sanitized, '__', '_u_')
-  save sanitized, replace-all(sanitized, '__', '_u_')
+  save sanitized
+    replace-all
+      bind value, sanitized
+      bind search, '__'
+      bind replacement, '_u_'
+  save sanitized
+    replace-all
+      bind value, sanitized
+      bind search, '__'
+      bind replacement, '_u_'
 
   case starts-with(sanitized, 'gl_')
     save sanitized, 'v_{sanitized}'
 
-  case is-equal(sanitized, 'input')
-    back 'in_val'
-  case is-equal(sanitized, 'output')
-    back 'out_val'
-  case is-equal(sanitized, 'in')
-    back 'in_var'
-  case is-equal(sanitized, 'out')
-    back 'out_var'
-  case is-equal(sanitized, 'sample')
-    back 'sample_val'
-  case is-equal(sanitized, 'filter')
-    back 'filter_val'
-  case is-equal(sanitized, 'common')
-    back 'common_val'
-  case is-equal(sanitized, 'buffer')
-    back 'buffer_val'
-  case is-equal(sanitized, 'uniform')
-    back 'uniform_val'
-  case is-equal(sanitized, 'varying')
-    back 'varying_val'
-  case is-equal(sanitized, 'attribute')
-    back 'attribute_val'
-  case is-equal(sanitized, 'layout')
-    back 'layout_val'
-  case is-equal(sanitized, 'smooth')
-    back 'smooth_val'
-  case is-equal(sanitized, 'flat')
-    back 'flat_val'
-  case is-equal(sanitized, 'centroid')
-    back 'centroid_val'
-
-  back sanitized
+  sift sanitized
+    case 'input'
+      back 'in_val'
+    case 'output'
+      back 'out_val'
+    case 'in'
+      back 'in_var'
+    case 'out'
+      back 'out_var'
+    case 'sample'
+      back 'sample_val'
+    case 'filter'
+      back 'filter_val'
+    case 'common'
+      back 'common_val'
+    case 'buffer'
+      back 'buffer_val'
+    case 'uniform'
+      back 'uniform_val'
+    case 'varying'
+      back 'varying_val'
+    case 'attribute'
+      back 'attribute_val'
+    case 'layout'
+      back 'layout_val'
+    case 'smooth'
+      back 'smooth_val'
+    case 'flat'
+      back 'flat_val'
+    case 'noperspective'
+      back 'noperspective_val'
+    case 'centroid'
+      back 'centroid_val'
+    case 'shared'
+      back 'shared_val'
+    case 'readonly'
+      back 'readonly_val'
+    case 'writeonly'
+      back 'writeonly_val'
+    miss back sanitized
 
 task glsl-type
   mark private
   mark roam
   take st, like shader-type
+  take is-vulkan, like boolean
   like text
 
   sift st
@@ -178,6 +251,10 @@ task glsl-type
       back 'bool'
     case void-type
       back 'void'
+    case atomic-u32
+      back 'uint'
+    case atomic-i32
+      back 'int'
     case vec2
       back 'vec2'
     case vec3
@@ -203,17 +280,148 @@ task glsl-type
     case mat4
       back 'mat4'
     case texture-2d
+      case is-vulkan
+        back 'texture2D'
       back 'sampler2D'
+    case texture-3d
+      case is-vulkan
+        back 'texture3D'
+      back 'sampler3D'
+    case texture-cube
+      case is-vulkan
+        back 'textureCube'
+      back 'samplerCube'
+    case texture-depth-2d
+      case is-vulkan
+        back 'texture2D'
+      back 'sampler2DShadow'
+    case texture-storage-2d
+      back 'image2D'
     case sampler
       back 'sampler'
+    case sampler-comparison
+      back 'samplerShadow'
+    case ptr
+      take element
+      back glsl-type(element, is-vulkan)
     case array
       take element
-      back glsl-type(element)
+      back glsl-type(element, is-vulkan)
     case struct
       take name
       back shader-pascal(name)
 
-task glsl-unary-text, mark private
+task glsl-decl
+  mark private
+  take st, like shader-type
+  take ident, like text
+  take is-vulkan, like boolean
+  like text
+
+  sift st
+    case array
+      take element
+      take size
+      firm base-type, glsl-type(element, is-vulkan)
+
+      sift size
+        case some
+          take count
+          back '{base-type} {ident}[{count}]'
+        case none
+          back '{base-type} {ident}[]'
+    miss back '{glsl-type(st, is-vulkan)} {ident}'
+
+task glsl-param-decl
+  mark private
+  take st, like shader-type
+  take ident, like text
+  take is-vulkan, like boolean
+  like text
+
+  sift st
+    case ptr
+      take space
+      take element
+      flex qualifier, 'inout'
+
+      sift space
+        case storage-read
+          save qualifier, 'in'
+        miss save qualifier, 'inout'
+
+      firm inner-decl
+        glsl-decl
+          bind st, element
+          bind ident, ident
+          bind is-vulkan, is-vulkan
+      back '{qualifier} {inner-decl}'
+    miss
+      back
+        glsl-decl
+          bind st, st
+          bind ident, ident
+          bind is-vulkan, is-vulkan
+
+task glsl-image-format-qualifier
+  mark private
+  take wgsl-format, like text
+  like text
+
+  sift wgsl-format
+    case 'rgba32float'
+      back 'rgba32f'
+    case 'rgba16float'
+      back 'rgba16f'
+    case 'rgba8unorm'
+      back 'rgba8'
+    case 'rgba8snorm'
+      back 'rgba8_snorm'
+    case 'rgba32uint'
+      back 'rgba32ui'
+    case 'rgba32sint'
+      back 'rgba32i'
+    case 'rg32float'
+      back 'rg32f'
+    case 'r32float'
+      back 'r32f'
+    case 'r32uint'
+      back 'r32ui'
+    case 'r32sint'
+      back 'r32i'
+    miss back wgsl-format
+
+task glsl-image-access-qualifier
+  mark private
+  take wgsl-access, like text
+  like text
+
+  sift wgsl-access
+    case 'write'
+      back 'writeonly '
+    case 'read'
+      back 'readonly '
+    miss back ''
+
+task glsl-interpolation-prefix
+  mark private
+  take interp, like maybe, like shader-interpolation
+  like text
+
+  sift interp
+    case some
+      take mode
+
+      sift mode
+        case flat
+          back 'flat '
+        case noperspective
+          back 'noperspective '
+    case none
+      back ''
+
+task glsl-unary-text
+  mark private
   take op, like unary-op
   like text
 
@@ -223,7 +431,8 @@ task glsl-unary-text, mark private
     case not
       back '!'
 
-task glsl-op-name, mark private
+task glsl-op-name
+  mark private
   take op, like shader-op
   like text
 
@@ -234,10 +443,30 @@ task glsl-op-name, mark private
       back 'cos'
     case tan
       back 'tan'
+    case asin
+      back 'asin'
+    case acos
+      back 'acos'
+    case atan
+      back 'atan'
+    case atan2
+      back 'atan'
+    case sinh
+      back 'sinh'
+    case cosh
+      back 'cosh'
+    case tanh
+      back 'tanh'
+    case fma
+      back 'fma'
     case sqrt
       back 'sqrt'
+    case inverse-sqrt
+      back 'inversesqrt'
     case abs
       back 'abs'
+    case sign
+      back 'sign'
     case min
       back 'min'
     case max
@@ -254,148 +483,254 @@ task glsl-op-name, mark private
       back 'normalize'
     case length
       back 'length'
+    case distance
+      back 'distance'
+    case reflect
+      back 'reflect'
+    case refract
+      back 'refract'
+    case face-forward
+      back 'faceforward'
+    case determinant
+      back 'determinant'
+    case transpose
+      back 'transpose'
     case pow
       back 'pow'
     case exp
       back 'exp'
+    case exp2
+      back 'exp2'
     case log
       back 'log'
+    case log2
+      back 'log2'
     case floor
       back 'floor'
     case ceil
       back 'ceil'
+    case trunc
+      back 'trunc'
+    case round
+      back 'round'
     case fract
       back 'fract'
+    case degrees
+      back 'degrees'
+    case radians
+      back 'radians'
     case step-edge
       back 'step'
     case smoothstep
       back 'smoothstep'
+    case dpdx
+      back 'dFdx'
+    case dpdy
+      back 'dFdy'
+    case fwidth
+      back 'fwidth'
+    case count-one-bits
+      back 'bitCount'
+    case reverse-bits
+      back 'bitfieldReverse'
+    case first-leading-bit
+      back 'findMSB'
+    case first-trailing-bit
+      back 'findLSB'
+    case workgroup-barrier
+      back 'barrier'
+    case memory-barrier-shared
+      back 'memoryBarrierShared'
+    case storage-barrier
+      back 'memoryBarrierBuffer'
+    case texture-barrier
+      back 'memoryBarrierImage'
+    case atomic-add
+      back 'atomicAdd'
+    case atomic-min
+      back 'atomicMin'
+    case atomic-max
+      back 'atomicMax'
+    case atomic-and
+      back 'atomicAnd'
+    case atomic-or
+      back 'atomicOr'
+    case atomic-xor
+      back 'atomicXor'
+    case atomic-exchange
+      back 'atomicExchange'
+    case atomic-compare-exchange-weak
+      back 'atomicCompSwap'
     case texture-sample
       back 'texture'
+    case texture-sample-level
+      back 'textureLod'
+    case texture-sample-grad
+      back 'textureGrad'
+    case texture-load
+      back 'texelFetch'
+    case texture-store
+      back 'imageStore'
+    case texture-dimensions
+      back 'textureSize'
+    miss back ''
 
-task glsl-builtin-var, mark private
+task glsl-builtin-var
+  mark private
   take b, like shader-builtin
   take val-type, like shader-type
+  take is-vulkan, like boolean
   like text
 
   sift b
     case clip-position
       back 'gl_Position'
     case vertex-index
+      flex raw-vid, 'gl_VertexID'
+
+      case is-vulkan
+        save raw-vid, 'gl_VertexIndex'
+
       sift val-type
         case u32
-          back 'uint(gl_VertexID)'
-        miss back 'gl_VertexID'
+          back 'uint({raw-vid})'
+        miss back raw-vid
     case instance-index
+      flex raw-iid, 'gl_InstanceID'
+
+      case is-vulkan
+        save raw-iid, 'gl_InstanceIndex'
+
       sift val-type
         case u32
-          back 'uint(gl_InstanceID)'
-        miss back 'gl_InstanceID'
+          back 'uint({raw-iid})'
+        miss back raw-iid
     case frag-coord
       back 'gl_FragCoord'
+    case frag-depth
+      back 'gl_FragDepth'
+    case front-facing
+      back 'gl_FrontFacing'
+    case sample-index
+      sift val-type
+        case u32
+          back 'uint(gl_SampleID)'
+        miss back 'gl_SampleID'
     case global-invocation-id
       back 'gl_GlobalInvocationID'
     case local-invocation-id
       back 'gl_LocalInvocationID'
+    case local-invocation-index
+      back 'gl_LocalInvocationIndex'
     case workgroup-id
       back 'gl_WorkGroupID'
+    case num-workgroups
+      back 'gl_NumWorkGroups'
 
-# ---- lightweight type inference for GLSL local declarations ----
-task register-local-type, mark private
-  take ctx, like glsl-emit-ctx
-  take name, like text
-  take vt, like shader-type
-
-  firm entry
-    make glsl-var-entry
-      bind name, name
-      bind value-type, vt
-
-  ctx.locals.push(entry)
-
-task lookup-var-type, mark private
-  take ctx, like glsl-emit-ctx
-  take name, like text
-  like maybe, like shader-type
-
-  flex idx, subtract(ctx.locals.length, 1)
-
-  walk case, is-minimum(idx, 0)
-    firm e, get(ctx.locals, idx)
-
-    case is-equal(e.name, name)
-      back make some, e.value-type
-
-    save idx, subtract(idx, 1)
-
-  walk ctx.module.bindings
-    take b
-
-    case is-equal(b.name, name)
-      back make some, b.value-type
-
-  back make none
-
-task lookup-helper-return, mark private
+# ---- O(1) type inference for GLSL local declarations & Vulkan samplers ----
+task build-glsl-ctx
+  mark private
   take module, like shader-module
-  take name, like text
-  like maybe, like shader-type
+  take profile, like text
+  take stage-kind, like text
+  take return-type, like shader-type
+  take is-entrypoint, like boolean
+  like glsl-emit-ctx
+
+  flex local-types, like hash text, shader-type
+    make hash
+  flex struct-map, like hash text, shader-struct
+    make hash
+  flex helper-returns, like hash text, shader-type
+    make hash
+
+  walk module.structs
+    take st
+    struct-map.set(st.name, st)
+
+  walk module.bindings
+    take b
+    local-types.set(b.name, b.value-type)
+
+  walk module.overrides
+    take ov
+    local-types.set(ov.name, ov.value-type)
 
   walk module.functions
     take fn
+    helper-returns.set(fn.name, fn.return-type)
 
-    case is-equal(fn.name, name)
-      back make some, fn.return-type
+  back
+    make glsl-emit-ctx
+      bind module, module
+      bind profile, profile
+      bind is-vulkan, is-vulkan-profile(profile)
+      bind is-es300, is-es300-profile(profile)
+      bind stage-kind, stage-kind
+      bind return-type, return-type
+      bind is-entrypoint, is-entrypoint
+      bind local-types, local-types
+      bind struct-map, struct-map
+      bind helper-returns, helper-returns
+
+task register-local-type
+  mark private
+  take ctx, like glsl-emit-ctx
+  take name, like text
+  take value-type, like shader-type
+
+  ctx.local-types.set(name, value-type)
+
+task lookup-var-type
+  mark private
+  take ctx, like glsl-emit-ctx
+  take name, like text
+  like maybe, like shader-type
+
+  case ctx.local-types.has(name)
+    back make some, ctx.local-types.get(name)
 
   back make none
 
-task is-comparison-op, mark private
+task is-comparison-op
+  mark private
   take op, like binary-op
   like boolean
 
   sift op
     case equal
-      back true
     case unequal
-      back true
     case below
-      back true
     case at-most
-      back true
     case above
-      back true
     case at-least
-      back true
     case both
-      back true
     case either
       back true
     miss back false
 
-task scalar-of-vector, mark private
+task scalar-of-vector
+  mark private
   take st, like shader-type
   like shader-type
 
   sift st
     case ivec2
-      back make i32
     case ivec3
-      back make i32
     case ivec4
+    case i32
+    case atomic-i32
       back make i32
     case uvec2
-      back make u32
     case uvec3
-      back make u32
     case uvec4
-      back make u32
-    case i32
-      back make i32
     case u32
+    case atomic-u32
       back make u32
     miss back make f32
 
-task swizzle-type, mark private
+task swizzle-type
+  mark private
   take base, like shader-type
   take field-name, like text
   like shader-type
@@ -432,6 +767,17 @@ task swizzle-type, mark private
 
   back make f32
 
+task unwrap-ptr-type
+  mark private
+  take st, like shader-type
+  like shader-type
+
+  sift st
+    case ptr
+      take element
+      back element
+    miss back st
+
 task infer-glsl-expr-type
   mark private
   mark roam
@@ -458,7 +804,7 @@ task infer-glsl-expr-type
       sift lookup-var-type(ctx, name)
         case some
           take known
-          back known
+          back unwrap-ptr-type(known)
         case none
           back make f32
 
@@ -512,20 +858,16 @@ task infer-glsl-expr-type
         case struct
           take s-name
 
-          sift find-shader-struct(ctx.module, s-name)
-            case some
-              take s-def
+          case ctx.struct-map.has(s-name)
+            firm s-def, ctx.struct-map.get(s-name)
 
-              walk s-def.fields
-                take f
+            walk s-def.fields
+              take f
 
-                case is-equal(f.name, name)
-                  back f.value-type
+              case is-equal(f.name, name)
+                back f.value-type
 
-              back make f32
-
-            case none
-              back make f32
+          back make f32
 
         miss back swizzle-type(tt, name)
 
@@ -539,6 +881,12 @@ task infer-glsl-expr-type
           back element
         miss back scalar-of-vector(tt)
 
+    case address-of
+      take target
+      back infer-glsl-expr-type(ctx, target)
+    case deref
+      take target
+      back infer-glsl-expr-type(ctx, target)
     case construct
       take value-type
       back value-type
@@ -549,13 +897,52 @@ task infer-glsl-expr-type
 
       sift op
         case texture-sample
+        case texture-sample-level
+        case texture-sample-grad
+        case texture-load
           back make vec4
+        case texture-sample-compare
         case dot
-          back make f32
         case length
+        case distance
+        case determinant
           back make f32
         case cross
           back make vec3
+        case texture-dimensions
+          case is-above(args.length, 0)
+            sift infer-glsl-expr-type(ctx, get(args, 0))
+              case texture-3d
+                back make ivec3
+              miss back make ivec2
+          back make ivec2
+        case bitcast-f32
+        case bitcast-f32-from-u32
+        case bitcast-f32-from-i32
+          back make f32
+        case bitcast-u32
+        case bitcast-u32-from-f32
+          back make u32
+        case bitcast-i32
+        case bitcast-i32-from-f32
+        case count-one-bits
+        case first-leading-bit
+        case first-trailing-bit
+          back make i32
+        case atomic-load
+        case atomic-store
+        case atomic-add
+        case atomic-sub
+        case atomic-min
+        case atomic-max
+        case atomic-and
+        case atomic-or
+        case atomic-xor
+        case atomic-exchange
+        case atomic-compare-exchange-weak
+          case is-above(args.length, 0)
+            back scalar-of-vector(infer-glsl-expr-type(ctx, get(args, 0)))
+          back make u32
         miss
           case is-above(args.length, 0)
             back infer-glsl-expr-type(ctx, get(args, 0))
@@ -565,18 +952,69 @@ task infer-glsl-expr-type
     case fn-call
       take name
 
-      sift lookup-helper-return(ctx.module, name)
-        case some
-          take rt
-          back rt
-        case none
-          back make f32
+      case ctx.helper-returns.has(name)
+        back ctx.helper-returns.get(name)
+
+      back make f32
 
     case select
       take then-val
       back infer-glsl-expr-type(ctx, then-val)
     case invalid
       back make i32
+
+task vulkan-sampler-ctor
+  mark private
+  take tex-type, like shader-type
+  like text
+
+  sift tex-type
+    case texture-3d
+      back 'sampler3D'
+    case texture-cube
+      back 'samplerCube'
+    case texture-depth-2d
+      back 'sampler2DShadow'
+    miss back 'sampler2D'
+
+task is-storage-image-expr
+  mark private
+  take ctx, like glsl-emit-ctx
+  take expr, like shader-expr
+  like boolean
+
+  sift infer-glsl-expr-type(ctx, expr)
+    case texture-storage-2d
+      back true
+    miss back false
+
+task is-unsigned-type
+  mark private
+  take st, like shader-type
+  like boolean
+
+  sift st
+    case u32
+    case atomic-u32
+    case uvec2
+    case uvec3
+    case uvec4
+      back true
+    miss back false
+
+task is-signed-int-type
+  mark private
+  take st, like shader-type
+  like boolean
+
+  sift st
+    case i32
+    case atomic-i32
+    case ivec2
+    case ivec3
+    case ivec4
+      back true
+    miss back false
 
 # ---- expression & statement emission ----
 task glsl-expr
@@ -626,50 +1064,158 @@ task glsl-expr
       take target
       take index
       back '{glsl-expr(ctx, target)}[{glsl-expr(ctx, index)}]'
+    case address-of
+      take target
+      back glsl-expr(ctx, target)
+    case deref
+      take target
+      back glsl-expr(ctx, target)
 
     case construct
       take value-type
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take arg
         parts.push(glsl-expr(ctx, arg))
 
-      back '{glsl-type(value-type)}({join(parts, ', ')})'
+      back '{glsl-type(value-type, ctx.is-vulkan)}({join(parts, ', ')})'
 
     case builtin-call
       take op
       take args
+      flex parts, like list, like text
+        make list
+
+      walk args
+        take arg
+        parts.push(glsl-expr(ctx, arg))
 
       sift op
+        case bit-and
+          case is-minimum(parts.length, 2)
+            back '({get(parts, 0)} & {get(parts, 1)})'
+        case bit-or
+          case is-minimum(parts.length, 2)
+            back '({get(parts, 0)} | {get(parts, 1)})'
+        case bit-xor
+          case is-minimum(parts.length, 2)
+            back '({get(parts, 0)} ^ {get(parts, 1)})'
+        case bit-not
+          case is-minimum(parts.length, 1)
+            back '(~{get(parts, 0)})'
+        case shift-left
+          case is-minimum(parts.length, 2)
+            back '({get(parts, 0)} << {get(parts, 1)})'
+        case shift-right
+          case is-minimum(parts.length, 2)
+            back '({get(parts, 0)} >> {get(parts, 1)})'
+
+        case fma
+          case and(ctx.is-es300, is-minimum(parts.length, 3))
+            back '(({get(parts, 0)}) * ({get(parts, 1)}) + ({get(parts, 2)}))'
+          back 'fma({join(parts, ', ')})'
+
+        case bitcast-f32-from-u32
+          back 'uintBitsToFloat({join(parts, ', ')})'
+        case bitcast-f32-from-i32
+          back 'intBitsToFloat({join(parts, ', ')})'
+        case bitcast-u32-from-f32
+          back 'floatBitsToUint({join(parts, ', ')})'
+        case bitcast-i32-from-f32
+          back 'floatBitsToInt({join(parts, ', ')})'
+        case bitcast-f32
+          case is-above(args.length, 0)
+            case is-signed-int-type(infer-glsl-expr-type(ctx, get(args, 0)))
+              back 'intBitsToFloat({join(parts, ', ')})'
+          back 'uintBitsToFloat({join(parts, ', ')})'
+        case bitcast-u32
+          case is-above(args.length, 0)
+            firm src-t, infer-glsl-expr-type(ctx, get(args, 0))
+            case or(is-unsigned-type(src-t), is-signed-int-type(src-t))
+              back 'uint({join(parts, ', ')})'
+          back 'floatBitsToUint({join(parts, ', ')})'
+        case bitcast-i32
+          case is-above(args.length, 0)
+            firm src-t, infer-glsl-expr-type(ctx, get(args, 0))
+            case or(is-unsigned-type(src-t), is-signed-int-type(src-t))
+              back 'int({join(parts, ', ')})'
+          back 'floatBitsToInt({join(parts, ', ')})'
+
+        case atomic-load
+          case is-minimum(parts.length, 1)
+            case is-signed-int-type(infer-glsl-expr-type(ctx, get(args, 0)))
+              back 'atomicOr({get(parts, 0)}, 0)'
+            back 'atomicOr({get(parts, 0)}, 0u)'
+          back '0u'
+
+        case atomic-store
+          case is-minimum(parts.length, 2)
+            back 'atomicExchange({get(parts, 0)}, {get(parts, 1)})'
+          back '0u'
+
+        case atomic-sub
+          case is-minimum(parts.length, 2)
+            case is-signed-int-type(infer-glsl-expr-type(ctx, get(args, 0)))
+              back 'atomicAdd({get(parts, 0)}, -({get(parts, 1)}))'
+            back 'atomicAdd({get(parts, 0)}, (0u - ({get(parts, 1)})))'
+          back '0u'
+
         case texture-sample
-          # GLSL uses combined sampler2D: `texture(tex, uv)`
-          # drops the separate WGSL sampler arg
-          case is-minimum(args.length, 3)
-            firm tex-arg, glsl-expr(ctx, get(args, 0))
-            firm uv-arg, glsl-expr(ctx, get(args, 2))
-
-            back 'texture({tex-arg}, {uv-arg})'
-
-          flex parts, make list
-          walk args
-            take arg
-            parts.push(glsl-expr(ctx, arg))
-
+          case is-minimum(parts.length, 3)
+            case ctx.is-vulkan
+              firm ctor, vulkan-sampler-ctor(infer-glsl-expr-type(ctx, get(args, 0)))
+              back 'texture({ctor}({get(parts, 0)}, {get(parts, 1)}), {get(parts, 2)})'
+            back 'texture({get(parts, 0)}, {get(parts, 2)})'
           back 'texture({join(parts, ', ')})'
 
-        miss
-          flex parts, make list
-          walk args
-            take arg
-            parts.push(glsl-expr(ctx, arg))
+        case texture-sample-level
+          case is-minimum(parts.length, 4)
+            case ctx.is-vulkan
+              firm ctor, vulkan-sampler-ctor(infer-glsl-expr-type(ctx, get(args, 0)))
+              back 'textureLod({ctor}({get(parts, 0)}, {get(parts, 1)}), {get(parts, 2)}, {get(parts, 3)})'
+            back 'textureLod({get(parts, 0)}, {get(parts, 2)}, {get(parts, 3)})'
+          back 'textureLod({join(parts, ', ')})'
 
-          back '{glsl-op-name(op)}({join(parts, ', ')})'
+        case texture-sample-grad
+          case is-minimum(parts.length, 5)
+            case ctx.is-vulkan
+              firm ctor, vulkan-sampler-ctor(infer-glsl-expr-type(ctx, get(args, 0)))
+              back 'textureGrad({ctor}({get(parts, 0)}, {get(parts, 1)}), {get(parts, 2)}, {get(parts, 3)}, {get(parts, 4)})'
+            back 'textureGrad({get(parts, 0)}, {get(parts, 2)}, {get(parts, 3)}, {get(parts, 4)})'
+          back 'textureGrad({join(parts, ', ')})'
+
+        case texture-sample-compare
+          case is-minimum(parts.length, 4)
+            case ctx.is-vulkan
+              back 'texture(sampler2DShadow({get(parts, 0)}, {get(parts, 1)}), vec3({get(parts, 2)}, {get(parts, 3)}))'
+            back 'texture({get(parts, 0)}, vec3({get(parts, 2)}, {get(parts, 3)}))'
+          back 'texture({join(parts, ', ')})'
+
+        case texture-load
+          case and(is-minimum(parts.length, 2), is-storage-image-expr(ctx, get(args, 0)))
+            back 'imageLoad({get(parts, 0)}, {get(parts, 1)})'
+          back 'texelFetch({join(parts, ', ')})'
+
+        case texture-dimensions
+          case and(is-minimum(parts.length, 1), is-storage-image-expr(ctx, get(args, 0)))
+            back 'imageSize({get(parts, 0)})'
+          case is-equal(parts.length, 1)
+            back 'textureSize({get(parts, 0)}, 0)'
+          back 'textureSize({join(parts, ', ')})'
+
+        miss back '{glsl-op-name(op)}({join(parts, ', ')})'
+
+      back '{glsl-op-name(op)}({join(parts, ', ')})'
 
     case fn-call
       take name
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take arg
         parts.push(glsl-expr(ctx, arg))
@@ -685,30 +1231,56 @@ task glsl-expr
       take reason
       back '0 /* invalid shader expr: {reason} */'
 
-task is-position-slot, mark private
+task glsl-builtin-label
+  mark private
+  take b, like shader-builtin
+  like text
+
+  sift b
+    case clip-position
+      back 'clip-position'
+    case frag-coord
+      back 'frag-coord'
+    case vertex-index
+      back 'vertex-index'
+    case instance-index
+      back 'instance-index'
+    case frag-depth
+      back 'frag-depth'
+    case front-facing
+      back 'front-facing'
+    case sample-index
+      back 'sample-index'
+    case global-invocation-id
+      back 'global-invocation-id'
+    case local-invocation-id
+      back 'local-invocation-id'
+    case workgroup-id
+      back 'workgroup-id'
+    case num-workgroups
+      back 'num-workgroups'
+    case local-invocation-index
+      back 'local-invocation-index'
+
+task slot-builtin-kind
+  mark private
   take slot, like maybe, like shader-io-slot
-  like boolean
+  like text
 
   sift slot
     case some
       take s
-
       sift s
         case builtin
           take name
-
-          sift name
-            case clip-position
-              back true
-            miss back false
-
+          back glsl-builtin-label(name)
         case location
-          back false
-
+          back ''
     case none
-      back false
+      back ''
 
-task emit-entry-return, mark private
+task emit-entry-return
+  mark private
   take ctx, like glsl-emit-ctx
   take ret-expr, like shader-expr
   take depth, like number
@@ -722,27 +1294,27 @@ task emit-entry-return, mark private
       case struct
         take s-name
 
-        sift find-shader-struct(ctx.module, s-name)
-          case some
-            take s-def
-            flex lines, make list
+        case ctx.struct-map.has(s-name)
+          firm s-def, ctx.struct-map.get(s-name)
+          flex lines, like list, like text
+            make list
 
-            lines.push('{glsl-type(ctx.return-type)} _out = {val-text};')
+          lines.push('{glsl-type(ctx.return-type, ctx.is-vulkan)} _out = {val-text};')
 
-            walk s-def.fields
-              take f
-              firm f-ident, glsl-ident(f.name)
-              fork
-                case is-position-slot(f.slot)
-                  lines.push('{indent}gl_Position = _out.{f-ident};')
-                miss
-                  lines.push('{indent}{f-ident} = _out.{f-ident};')
+          walk s-def.fields
+            take f
+            firm f-ident, glsl-ident(f.name)
 
-            lines.push('{indent}return;')
-            back join(lines, '\n')
+            fork
+              case is-equal(slot-builtin-kind(f.slot), 'clip-position')
+                lines.push('{indent}gl_Position = _out.{f-ident};')
+              miss
+                lines.push('{indent}{f-ident} = _out.{f-ident};')
 
-          case none
-            back 'gl_Position = {val-text};\n{indent}return;'
+          lines.push('{indent}return;')
+          back join(lines, '\n')
+
+        back 'gl_Position = {val-text};\n{indent}return;'
 
       miss back 'gl_Position = {val-text};\n{indent}return;'
 
@@ -751,28 +1323,49 @@ task emit-entry-return, mark private
       case struct
         take s-name
 
-        sift find-shader-struct(ctx.module, s-name)
-          case some
-            take s-def
-            flex lines, make list
+        case ctx.struct-map.has(s-name)
+          firm s-def, ctx.struct-map.get(s-name)
+          flex lines, like list, like text
+            make list
 
-            lines.push('{glsl-type(ctx.return-type)} _out = {val-text};')
+          lines.push('{glsl-type(ctx.return-type, ctx.is-vulkan)} _out = {val-text};')
 
-            walk s-def.fields
-              take f
-              firm f-ident, glsl-ident(f.name)
+          walk s-def.fields
+            take f
+            firm f-ident, glsl-ident(f.name)
 
-              lines.push('{indent}{f-ident} = _out.{f-ident};')
+            fork
+              case is-equal(slot-builtin-kind(f.slot), 'frag-depth')
+                lines.push('{indent}gl_FragDepth = _out.{f-ident};')
+              miss
+                lines.push('{indent}{f-ident} = _out.{f-ident};')
 
-            lines.push('{indent}return;')
-            back join(lines, '\n')
+          lines.push('{indent}return;')
+          back join(lines, '\n')
 
-          case none
-            back 'frag_color = {val-text};\n{indent}return;'
+        back 'frag_color = {val-text};\n{indent}return;'
 
       miss back 'frag_color = {val-text};\n{indent}return;'
 
   back 'return;'
+
+task block-ends-with-terminator
+  mark private
+  take stmts, like list, like shader-stmt
+  like boolean
+
+  case is-equal(stmts.length, 0)
+    back false
+
+  firm last, get(stmts, subtract(stmts.length, 1))
+
+  sift last
+    case return-stmt
+    case break-stmt
+    case continue-stmt
+    case discard-stmt
+      back true
+    miss back false
 
 task glsl-block
   mark private
@@ -782,13 +1375,12 @@ task glsl-block
   take depth, like number
   like text
 
-  flex lines, make list
+  flex lines, like list, like text
+    make list
 
   walk stmts
     take stmt
-    firm line, '{glsl-pad(depth)}{glsl-stmt(ctx, stmt, depth)}'
-
-    lines.push(line)
+    lines.push('{glsl-pad(depth)}{glsl-stmt(ctx, stmt, depth)}')
 
   back join(lines, '\n')
 
@@ -807,7 +1399,8 @@ task glsl-stmt
       take name
       take value-type
       take init
-      flex resolved, make f32
+      flex resolved, like shader-type
+        make f32
 
       sift value-type
         case some
@@ -816,8 +1409,16 @@ task glsl-stmt
         case none
           save resolved, infer-glsl-expr-type(ctx, init)
 
-      register-local-type(ctx, name, resolved)
-      back '{glsl-type(resolved)} {glsl-ident(name)} = {glsl-expr(ctx, init)};'
+      register-local-type
+        bind ctx, ctx
+        bind name, name
+        bind value-type, resolved
+      firm decl-text
+        glsl-decl
+          bind st, resolved
+          bind ident, glsl-ident(name)
+          bind is-vulkan, ctx.is-vulkan
+      back '{decl-text} = {glsl-expr(ctx, init)};'
 
     case assign
       take target
@@ -835,7 +1436,11 @@ task glsl-stmt
         sift value
           case some
             take v
-            back emit-entry-return(ctx, v, depth)
+            back
+              emit-entry-return
+                bind ctx, ctx
+                bind ret-expr, v
+                bind depth, depth
           case none
             back 'return;'
 
@@ -849,7 +1454,8 @@ task glsl-stmt
     case if-stmt
       take branches
       take otherwise
-      flex out, ''
+      flex parts, like list, like text
+        make list
 
       walk branches
         take br
@@ -861,17 +1467,66 @@ task glsl-stmt
         case is-above(index, 0)
           save joiner, ' else '
 
-        save out, '{out}{joiner}if ({cond-text}) \{\n{inner}\n{indent}\}'
+        parts.push('{joiner}if ({cond-text}) \{\n{inner}\n{indent}\}')
 
       sift otherwise
         case some
           take else-body
           firm inner, glsl-block(ctx, else-body, add(depth, 1))
-          save out, '{out} else \{\n{inner}\n{indent}\}'
+          parts.push(' else \{\n{inner}\n{indent}\}')
         case none
-          save out, out
+          firm _no-else, true
 
-      back out
+      back join(parts, '')
+
+    case switch-stmt
+      take subject
+      take cases
+      take default-body
+      firm case-pad, glsl-pad(add(depth, 1))
+      firm body-pad, glsl-pad(add(depth, 2))
+      flex lines, like list, like text
+        make list
+
+      lines.push('switch ({glsl-expr(ctx, subject)}) \{')
+
+      walk cases
+        take sc
+
+        walk sc.selectors
+          take sel
+          lines.push('{case-pad}case {sel}:')
+
+        lines.push('{case-pad}\{')
+        firm arm-body, glsl-block(ctx, sc.body, add(depth, 2))
+
+        case is-present(arm-body)
+          lines.push(arm-body)
+
+        case not(block-ends-with-terminator(sc.body))
+          lines.push('{body-pad}break;')
+
+        lines.push('{case-pad}\}')
+
+      sift default-body
+        case some
+          take db
+          lines.push('{case-pad}default:')
+          lines.push('{case-pad}\{')
+          firm def-body, glsl-block(ctx, db, add(depth, 2))
+
+          case is-present(def-body)
+            lines.push(def-body)
+
+          case not(block-ends-with-terminator(db))
+            lines.push('{body-pad}break;')
+
+          lines.push('{case-pad}\}')
+        case none
+          lines.push('{case-pad}default: \{ break; \}')
+
+      lines.push('{indent}\}')
+      back join(lines, '\n')
 
     case while-stmt
       take cond
@@ -881,43 +1536,154 @@ task glsl-stmt
 
       back 'while ({cond-text}) \{\n{inner}\n{indent}\}'
 
+    case for-stmt
+      take var-name
+      take var-type
+      take start
+      take end
+      take step
+      take inclusive
+      take body
+      register-local-type
+        bind ctx, ctx
+        bind name, var-name
+        bind value-type, var-type
+      firm loop-var, glsl-ident(var-name)
+      firm loop-type, glsl-type(var-type, ctx.is-vulkan)
+      flex cmp, '<'
+
+      case inclusive
+        save cmp, '<='
+
+      firm inner
+        glsl-block
+          bind ctx, ctx
+          bind stmts, body
+          bind depth, add(depth, 1)
+      firm header
+        'for ({loop-type} {loop-var} = {glsl-expr(ctx, start)}; {loop-var} {cmp} {glsl-expr(ctx, end)}; {loop-var} += {glsl-expr(ctx, step)})'
+
+      back '{header} \{\n{inner}\n{indent}\}'
+
     case break-stmt
       back 'break;'
     case continue-stmt
       back 'continue;'
+    case discard-stmt
+      back 'discard;'
 
-# ---- declarations: structs, uniforms, storage buffers, samplers, IO, functions
-# ----
-task emit-glsl-struct, mark private
+# ---- declarations: structs, overrides, uniforms, storage buffers, shared, push_constant ----
+task emit-glsl-struct
+  mark private
   take st, like shader-struct
+  take is-vulkan, like boolean
   like text
 
-  flex lines, make list
+  flex lines, like list, like text
+    make list
 
   lines.push('struct {shader-pascal(st.name)} \{')
 
   walk st.fields
     take f
-    lines.push('  {glsl-type(f.value-type)} {glsl-ident(f.name)};')
+    lines.push('  {glsl-decl(f.value-type, glsl-ident(f.name), is-vulkan)};')
 
   lines.push('\};')
   back join(lines, '\n')
 
-task emit-glsl-binding, mark private
+task default-glsl-literal
+  mark private
+  take st, like shader-type
+  like text
+
+  sift st
+    case i32
+      back '0'
+    case u32
+      back '0u'
+    case bool
+      back 'false'
+    miss back '0.0'
+
+task emit-glsl-override
+  mark private
+  take ctx, like glsl-emit-ctx
+  take ov, like shader-override
+  like text
+
+  firm ov-ident, glsl-ident(ov.name)
+  firm ov-type, glsl-type(ov.value-type, ctx.is-vulkan)
+  flex val-text, default-glsl-literal(ov.value-type)
+
+  sift ov.default-value
+    case some
+      take expr
+      save val-text, glsl-expr(ctx, expr)
+    case none
+      save val-text, val-text
+
+  case not(ctx.is-es300)
+    sift ov.id
+      case some
+        take const-id
+        back 'layout(constant_id = {const-id}) const {ov-type} {ov-ident} = {val-text};'
+      case none
+        back 'const {ov-type} {ov-ident} = {val-text};'
+
+  back 'const {ov-type} {ov-ident} = {val-text};'
+
+task emit-glsl-binding
+  mark private
   take module, like shader-module
   take b, like shader-binding
   take profile, like text
+  take stage-name, like text
   like text
 
   firm b-ident, glsl-ident(b.name)
   firm block-name, shader-pascal(b.name)
-  firm is-450, is-equal(profile, '450')
+  firm is-es300, is-es300-profile(profile)
+  firm is-vulkan, is-vulkan-profile(profile)
   flex set-prefix, ''
 
-  case and(is-450, is-above(b.group, 0))
-    save set-prefix, 'set = {b.group}, '
+  fork
+    case is-vulkan
+      save set-prefix, 'set = {b.group}, '
+    case and(not(is-es300), is-above(b.group, 0))
+      save set-prefix, 'set = {b.group}, '
+    miss save set-prefix, ''
 
   sift b.kind
+    case workgroup
+      case is-unequal(stage-name, 'compute')
+        back ''
+
+      back 'shared {glsl-decl(b.value-type, b-ident, is-vulkan)};'
+
+    case push-constant
+      sift b.value-type
+        case struct
+          take s-name
+
+          sift find-shader-struct(module, s-name)
+            case some
+              take s-def
+              flex lines, like list, like text
+                make list
+
+              lines.push('layout(push_constant) uniform {shader-pascal(s-name)}PushConstant \{')
+
+              walk s-def.fields
+                take f
+                lines.push('  {glsl-decl(f.value-type, glsl-ident(f.name), is-vulkan)};')
+
+              lines.push('\} {b-ident};')
+              back join(lines, '\n')
+            case none
+              back 'layout(push_constant) uniform {block-name}PushConstant \{ {glsl-decl(b.value-type, b-ident, is-vulkan)}; \};'
+        miss
+          back 'layout(push_constant) uniform {block-name}PushConstant \{ {glsl-decl(b.value-type, b-ident, is-vulkan)}; \};'
+
     case uniform
       sift b.value-type
         case struct
@@ -926,10 +1692,11 @@ task emit-glsl-binding, mark private
           sift find-shader-struct(module, s-name)
             case some
               take s-def
-              flex lines, make list
+              flex lines, like list, like text
+                make list
 
               fork
-                case is-450
+                case not(is-es300)
                   lines.push
                     'layout(std140, {set-prefix}binding = {b.binding}) uniform {shader-pascal(s-name)}Block \{'
                 miss
@@ -937,38 +1704,57 @@ task emit-glsl-binding, mark private
 
               walk s-def.fields
                 take f
-                lines.push('  {glsl-type(f.value-type)} {glsl-ident(f.name)};')
+                lines.push('  {glsl-decl(f.value-type, glsl-ident(f.name), is-vulkan)};')
 
               lines.push('\} {b-ident};')
               back join(lines, '\n')
 
             case none
-              back 'uniform {glsl-type(b.value-type)} {b-ident};'
+              back 'uniform {glsl-decl(b.value-type, b-ident, is-vulkan)};'
 
         miss
-          case is-450
-            back 'layout({set-prefix}binding = {b.binding}) uniform {glsl-type(b.value-type)} {b-ident};'
+          case not(is-es300)
+            back 'layout({set-prefix}binding = {b.binding}) uniform {glsl-decl(b.value-type, b-ident, is-vulkan)};'
 
-          back 'uniform {glsl-type(b.value-type)} {b-ident};'
+          back 'uniform {glsl-decl(b.value-type, b-ident, is-vulkan)};'
 
     case texture
-      case is-450
-        back 'layout({set-prefix}binding = {b.binding}) uniform sampler2D {b-ident};'
+      firm tex-type, glsl-type(b.value-type, is-vulkan)
 
-      back 'uniform sampler2D {b-ident};'
+      case not(is-es300)
+        back 'layout({set-prefix}binding = {b.binding}) uniform {tex-type} {b-ident};'
+
+      back 'uniform {tex-type} {b-ident};'
+
+    case storage-texture
+      flex fmt-qual, 'rgba32f'
+      flex acc-qual, 'writeonly '
+
+      sift b.value-type
+        case texture-storage-2d
+          take format
+          take access
+          save fmt-qual, glsl-image-format-qualifier(format)
+          save acc-qual, glsl-image-access-qualifier(access)
+        miss firm kept, true
+
+      back 'layout({set-prefix}binding = {b.binding}, {fmt-qual}) {acc-qual}uniform image2D {b-ident};'
+
     case sampler
-      # Combined into `sampler2D` in GLSL
+      case is-vulkan
+        back 'layout({set-prefix}binding = {b.binding}) uniform {glsl-type(b.value-type, true)} {b-ident};'
       back ''
 
     case storage-read
       sift b.value-type
         case array
           take element
-          flex lines, make list
+          flex lines, like list, like text
+            make list
 
           lines.push
             'layout(std430, {set-prefix}binding = {b.binding}) readonly buffer {block-name}Buffer \{'
-          lines.push('  {glsl-type(element)} {b-ident}[];')
+          lines.push('  {glsl-type(element, is-vulkan)} {b-ident}[];')
           lines.push('\};')
 
           back join(lines, '\n')
@@ -979,33 +1765,35 @@ task emit-glsl-binding, mark private
           sift find-shader-struct(module, s-name)
             case some
               take s-def
-              flex lines, make list
+              flex lines, like list, like text
+                make list
 
               lines.push
                 'layout(std430, {set-prefix}binding = {b.binding}) readonly buffer {block-name}Buffer \{'
 
               walk s-def.fields
                 take f
-                lines.push('  {glsl-type(f.value-type)} {glsl-ident(f.name)};')
+                lines.push('  {glsl-decl(f.value-type, glsl-ident(f.name), is-vulkan)};')
 
               lines.push('\} {b-ident};')
               back join(lines, '\n')
 
             case none
-              back 'layout(std430, {set-prefix}binding = {b.binding}) readonly buffer {block-name}Buffer \{ {glsl-type(b.value-type)} {b-ident}; \};'
+              back 'layout(std430, {set-prefix}binding = {b.binding}) readonly buffer {block-name}Buffer \{ {glsl-decl(b.value-type, b-ident, is-vulkan)}; \};'
 
         miss
-          back 'layout(std430, {set-prefix}binding = {b.binding}) readonly buffer {block-name}Buffer \{ {glsl-type(b.value-type)} {b-ident}; \};'
+          back 'layout(std430, {set-prefix}binding = {b.binding}) readonly buffer {block-name}Buffer \{ {glsl-decl(b.value-type, b-ident, is-vulkan)}; \};'
 
     case storage-read-write
       sift b.value-type
         case array
           take element
-          flex lines, make list
+          flex lines, like list, like text
+            make list
 
           lines.push
             'layout(std430, {set-prefix}binding = {b.binding}) buffer {block-name}Buffer \{'
-          lines.push('  {glsl-type(element)} {b-ident}[];')
+          lines.push('  {glsl-type(element, is-vulkan)} {b-ident}[];')
           lines.push('\};')
 
           back join(lines, '\n')
@@ -1016,55 +1804,69 @@ task emit-glsl-binding, mark private
           sift find-shader-struct(module, s-name)
             case some
               take s-def
-              flex lines, make list
+              flex lines, like list, like text
+                make list
 
               lines.push
                 'layout(std430, {set-prefix}binding = {b.binding}) buffer {block-name}Buffer \{'
 
               walk s-def.fields
                 take f
-                lines.push('  {glsl-type(f.value-type)} {glsl-ident(f.name)};')
+                lines.push('  {glsl-decl(f.value-type, glsl-ident(f.name), is-vulkan)};')
 
               lines.push('\} {b-ident};')
               back join(lines, '\n')
 
             case none
-              back 'layout(std430, {set-prefix}binding = {b.binding}) buffer {block-name}Buffer \{ {glsl-type(b.value-type)} {b-ident}; \};'
+              back 'layout(std430, {set-prefix}binding = {b.binding}) buffer {block-name}Buffer \{ {glsl-decl(b.value-type, b-ident, is-vulkan)}; \};'
 
         miss
-          back 'layout(std430, {set-prefix}binding = {b.binding}) buffer {block-name}Buffer \{ {glsl-type(b.value-type)} {b-ident}; \};'
+          back 'layout(std430, {set-prefix}binding = {b.binding}) buffer {block-name}Buffer \{ {glsl-decl(b.value-type, b-ident, is-vulkan)}; \};'
 
-task emit-glsl-helper, mark private
+task emit-glsl-helper
+  mark private
   take module, like shader-module
   take profile, like text
   take fn, like shader-function
   like text
 
   firm ctx
-    make glsl-emit-ctx
+    build-glsl-ctx
       bind module, module
       bind profile, profile
       bind stage-kind, 'helper'
       bind return-type, fn.return-type
       bind is-entrypoint, false
-      bind locals, make list
-  flex param-parts, make list
+  flex param-parts, like list, like text
+    make list
 
   walk fn.params
     take p
-    register-local-type(ctx, p.name, p.value-type)
-    param-parts.push('{glsl-type(p.value-type)} {glsl-ident(p.name)}')
+    register-local-type
+      bind ctx, ctx
+      bind name, p.name
+      bind value-type, p.value-type
+    param-parts.push
+      glsl-param-decl
+        bind st, p.value-type
+        bind ident, glsl-ident(p.name)
+        bind is-vulkan, ctx.is-vulkan
 
   firm sig
-    '{glsl-type(fn.return-type)} {glsl-ident(fn.name)}({join(param-parts, ', ')}) \{'
-  firm body, glsl-block(ctx, fn.body, 1)
+    '{glsl-type(fn.return-type, ctx.is-vulkan)} {glsl-ident(fn.name)}({join(param-parts, ', ')}) \{'
+  firm body
+    glsl-block
+      bind ctx, ctx
+      bind stmts, fn.body
+      bind depth, 1
 
   case is-absent(body)
     back '{sig}\n\}'
 
   back '{sig}\n{body}\n\}'
 
-task is-uniform-struct, mark private
+task is-block-only-struct
+  mark private
   take module, like shader-module
   take struct-name, like text
   like boolean
@@ -1074,6 +1876,7 @@ task is-uniform-struct, mark private
 
     sift b.kind
       case uniform
+      case push-constant
         sift b.value-type
           case struct
             take s-name
@@ -1086,7 +1889,8 @@ task is-uniform-struct, mark private
 
   back false
 
-task emit-glsl-stage, mark private
+task emit-glsl-stage
+  mark private
   take module, like shader-module
   take ep, like shader-function
   take stg, like shader-stage
@@ -1110,57 +1914,84 @@ task emit-glsl-stage, mark private
       save compute-layout
         'layout(local_size_x = {workgroup-x}, local_size_y = {workgroup-y}, local_size_z = {workgroup-z}) in;'
 
-  firm plan, make-emission-plan('glsl', swift-target(), 96)
+  firm is-vulkan, is-vulkan-profile(profile)
+  firm plan
+    make-emission-plan
+      bind owner-module, 'glsl'
+      bind target, swift-target()
+      bind line-width, 96
 
   fork
-    case is-equal(profile, 'es300')
+    case is-es300-profile(profile)
       add-plan-directive(plan, '#version 300 es')
       add-plan-directive(plan, 'precision highp float;')
       add-plan-directive(plan, 'precision highp int;')
     miss
       add-plan-directive(plan, '#version 450')
 
-  flex sections, make list
+  flex sections, like list, like text
+    make list
 
   case is-present(compute-layout)
     sections.push(compute-layout)
 
   # Emit structs that are constructed/passed as value types
-  # (skip structs emitted purely as uniform blocks)
   walk module.structs
     take st
 
-    case not(is-uniform-struct(module, st.name))
-      sections.push(emit-glsl-struct(st))
+    case not(is-block-only-struct(module, st.name))
+      sections.push(emit-glsl-struct(st, is-vulkan))
+
+  firm ctx
+    build-glsl-ctx
+      bind module, module
+      bind profile, profile
+      bind stage-kind, stage-name
+      bind return-type, ep.return-type
+      bind is-entrypoint, true
+
+  # Emit pipeline override constants
+  flex override-lines, like list, like text
+    make list
+
+  walk module.overrides
+    take ov
+    override-lines.push(emit-glsl-override(ctx, ov))
+
+  case is-above(override-lines.length, 0)
+    sections.push(join(override-lines, '\n'))
 
   # Emit stage resource bindings
-  flex bind-lines, make list
+  flex bind-lines, like list, like text
+    make list
 
   walk module.bindings
     take b
-    firm emitted-b, emit-glsl-binding(module, b, profile)
+    firm emitted-b
+      emit-glsl-binding
+        bind module, module
+        bind b, b
+        bind profile, profile
+        bind stage-name, stage-name
+
     case is-present(emitted-b)
       bind-lines.push(emitted-b)
 
   case is-above(bind-lines.length, 0)
     sections.push(join(bind-lines, '\n'))
 
-  # Emit stage IO declarations & gather prologue lines for
-  # `void main()`
-  flex io-lines, make list
-  flex prologue-lines, make list
-  firm ctx
-    make glsl-emit-ctx
-      bind module, module
-      bind profile, profile
-      bind stage-kind, stage-name
-      bind return-type, ep.return-type
-      bind is-entrypoint, true
-      bind locals, make list
+  # Emit stage IO declarations & gather prologue lines for `void main()`
+  flex io-lines, like list, like text
+    make list
+  flex prologue-lines, like list, like text
+    make list
 
   walk ep.params
     take p
-    register-local-type(ctx, p.name, p.value-type)
+    register-local-type
+      bind ctx, ctx
+      bind name, p.name
+      bind value-type, p.value-type
 
     sift p.slot
       case some
@@ -1169,55 +2000,80 @@ task emit-glsl-stage, mark private
         sift slot
           case location
             take idx
-            io-lines.push
-              'layout(location = {idx}) in {glsl-type(p.value-type)} {glsl-ident(p.name)};'
+            firm interp-prefix, glsl-interpolation-prefix(p.interpolation)
+            firm is-es300-frag-in, and(ctx.is-es300, is-equal(stage-name, 'fragment'))
+
+            fork
+              case is-es300-frag-in
+                io-lines.push
+                  '{interp-prefix}in {glsl-type(p.value-type, is-vulkan)} {glsl-ident(p.name)};'
+              miss
+                io-lines.push
+                  'layout(location = {idx}) {interp-prefix}in {glsl-type(p.value-type, is-vulkan)} {glsl-ident(p.name)};'
           case builtin
             take b-name
+            firm builtin-expr
+              glsl-builtin-var
+                bind b, b-name
+                bind val-type, p.value-type
+                bind is-vulkan, is-vulkan
             prologue-lines.push
-              '  {glsl-type(p.value-type)} {glsl-ident(p.name)} = {glsl-builtin-var(b-name, p.value-type)};'
+              '  {glsl-type(p.value-type, is-vulkan)} {glsl-ident(p.name)} = {builtin-expr};'
 
       case none
         sift p.value-type
           case struct
             take s-name
 
-            sift find-shader-struct(module, s-name)
-              case some
-                take s-def
-                flex ctor-args, make list
+            case ctx.struct-map.has(s-name)
+              firm s-def, ctx.struct-map.get(s-name)
+              flex ctor-args, like list, like text
+                make list
 
-                walk s-def.fields
-                  take sf
-                  firm f-ident, glsl-ident(sf.name)
+              walk s-def.fields
+                take sf
+                firm f-ident, glsl-ident(sf.name)
 
-                  sift sf.slot
-                    case some
-                      take f-slot
+                sift sf.slot
+                  case some
+                    take f-slot
 
-                      sift f-slot
-                        case location
-                          take idx
-                          io-lines.push
-                            'layout(location = {idx}) in {glsl-type(sf.value-type)} {f-ident};'
-                          ctor-args.push(f-ident)
+                    sift f-slot
+                      case location
+                        take idx
+                        flex interp-prefix, ''
 
-                        case builtin
-                          take b-name
+                        case is-equal(stage-name, 'fragment')
+                          save interp-prefix, glsl-interpolation-prefix(sf.interpolation)
 
-                          fork
-                            case is-equal(stage-name, 'fragment')
-                              ctor-args.push('gl_FragCoord')
-                            miss
-                              ctor-args.push(glsl-builtin-var(b-name, sf.value-type))
+                        fork
+                          case and(ctx.is-es300, is-equal(stage-name, 'fragment'))
+                            io-lines.push
+                              '{interp-prefix}in {glsl-type(sf.value-type, is-vulkan)} {f-ident};'
+                          miss
+                            io-lines.push
+                              'layout(location = {idx}) {interp-prefix}in {glsl-type(sf.value-type, is-vulkan)} {f-ident};'
+                        ctor-args.push(f-ident)
 
-                    case none
-                      ctor-args.push(f-ident)
+                      case builtin
+                        take b-name
 
-                prologue-lines.push
-                  '  {shader-pascal(s-name)} {glsl-ident(p.name)} = {shader-pascal(s-name)}({join(ctor-args, ', ')});'
+                        fork
+                          case and(is-equal(stage-name, 'fragment'), or(is-equal(glsl-builtin-label(b-name), 'clip-position'), is-equal(glsl-builtin-label(b-name), 'frag-coord')))
+                            ctor-args.push('gl_FragCoord')
+                          miss
+                            firm b-var
+                              glsl-builtin-var
+                                bind b, b-name
+                                bind val-type, sf.value-type
+                                bind is-vulkan, is-vulkan
+                            ctor-args.push(b-var)
 
-              case none
-                turn next
+                  case none
+                    ctor-args.push(f-ident)
+
+              prologue-lines.push
+                '  {shader-pascal(s-name)} {glsl-ident(p.name)} = {shader-pascal(s-name)}({join(ctor-args, ', ')});'
 
           miss turn next
 
@@ -1227,48 +2083,44 @@ task emit-glsl-stage, mark private
       case struct
         take s-name
 
-        sift find-shader-struct(module, s-name)
-          case some
-            take s-def
+        case ctx.struct-map.has(s-name)
+          firm s-def, ctx.struct-map.get(s-name)
 
-            walk s-def.fields
-              take sf
+          walk s-def.fields
+            take sf
 
-              sift sf.slot
-                case some
-                  take f-slot
+            sift sf.slot
+              case some
+                take f-slot
 
-                  sift f-slot
-                    case location
-                      take idx
-                      io-lines.push
-                        'layout(location = {idx}) out {glsl-type(sf.value-type)} {glsl-ident(sf.name)};'
-                    case builtin
-                      turn next
+                sift f-slot
+                  case location
+                    take idx
+                    firm interp-prefix, glsl-interpolation-prefix(sf.interpolation)
 
-                case none
-                  turn next
+                    fork
+                      case ctx.is-es300
+                        io-lines.push
+                          '{interp-prefix}out {glsl-type(sf.value-type, is-vulkan)} {glsl-ident(sf.name)};'
+                      miss
+                        io-lines.push
+                          'layout(location = {idx}) {interp-prefix}out {glsl-type(sf.value-type, is-vulkan)} {glsl-ident(sf.name)};'
+                  case builtin
+                    turn next
 
-          case none
-            flex _noop, true
+              case none
+                turn next
 
-            case not(_noop)
-              save _noop, true
-
-      miss
-        flex _noop, true
-
-        case not(_noop)
-          save _noop, true
+      miss firm single-position, true
 
   case is-equal(stage-name, 'fragment')
     sift ep.return-type
       case struct
         take s-name
 
-        sift find-shader-struct(module, s-name)
-          case some
-            take s-def
+        fork
+          case ctx.struct-map.has(s-name)
+            firm s-def, ctx.struct-map.get(s-name)
 
             walk s-def.fields
               take sf
@@ -1281,21 +2133,17 @@ task emit-glsl-stage, mark private
                     case location
                       take idx
                       io-lines.push
-                        'layout(location = {idx}) out {glsl-type(sf.value-type)} {glsl-ident(sf.name)};'
+                        'layout(location = {idx}) out {glsl-type(sf.value-type, is-vulkan)} {glsl-ident(sf.name)};'
                     case builtin
                       turn next
 
                 case none
                   turn next
-
-          case none
+          miss
             io-lines.push('layout(location = 0) out vec4 frag_color;')
 
       case void-type
-        flex _noop, true
-
-        case not(_noop)
-          save _noop, true
+        firm void-frag, true
 
       miss
         flex out-loc, 0
@@ -1315,7 +2163,7 @@ task emit-glsl-stage, mark private
             save out-loc, 0
 
         io-lines.push
-          'layout(location = {out-loc}) out {glsl-type(ep.return-type)} frag_color;'
+          'layout(location = {out-loc}) out {glsl-type(ep.return-type, is-vulkan)} frag_color;'
 
   case is-above(io-lines.length, 0)
     sections.push(join(io-lines, '\n'))
@@ -1323,17 +2171,27 @@ task emit-glsl-stage, mark private
   # Helper functions
   walk module.functions
     take fn
-    sections.push(emit-glsl-helper(module, profile, fn))
+    sections.push
+      emit-glsl-helper
+        bind module, module
+        bind profile, profile
+        bind fn, fn
 
   # Entrypoint `void main()`
-  flex main-lines, make list
+  flex main-lines, like list, like text
+    make list
+
   main-lines.push('void main() \{')
 
   walk prologue-lines
     take pl
     main-lines.push(pl)
 
-  firm body-text, glsl-block(ctx, ep.body, 1)
+  firm body-text
+    glsl-block
+      bind ctx, ctx
+      bind stmts, ep.body
+      bind depth, 1
 
   case is-present(body-text)
     main-lines.push(body-text)
@@ -1351,43 +2209,77 @@ task emit-glsl-stage, mark private
 
   flex empty-footer, like list, like text
     make list
-  firm assembled, assemble-emission-file(plan, chunks, false, empty-footer)
-  firm formatted, assembled.text
+  firm assembled
+    assemble-emission-file
+      bind plan, plan
+      bind legacy-chunks, chunks
+      bind footer-lines, empty-footer
 
   back
     make glsl-stage-output
       bind name, ep.name
       bind stage, stage-name
-      bind code, formatted
+      bind code, assembled.text
 
-task emit-glsl-library, mark private
+task emit-glsl-library
+  mark private
   take module, like shader-module
   take profile, like text
   like text
 
-  firm plan, make-emission-plan('glsl', swift-target(), 96)
+  firm is-vulkan, is-vulkan-profile(profile)
+  firm plan
+    make-emission-plan
+      bind owner-module, 'glsl'
+      bind target, swift-target()
+      bind line-width, 96
 
   fork
-    case is-equal(profile, 'es300')
+    case is-es300-profile(profile)
       add-plan-directive(plan, '#version 300 es')
       add-plan-directive(plan, 'precision highp float;')
       add-plan-directive(plan, 'precision highp int;')
     miss
       add-plan-directive(plan, '#version 450')
 
-  flex sections, make list
+  flex sections, like list, like text
+    make list
 
   walk module.structs
     take struct-entry
 
-    case not(is-uniform-struct(module, struct-entry.name))
-      sections.push(emit-glsl-struct(struct-entry))
+    case not(is-block-only-struct(module, struct-entry.name))
+      sections.push(emit-glsl-struct(struct-entry, is-vulkan))
 
-  flex binding-lines, make list
+  firm lib-ctx
+    build-glsl-ctx
+      bind module, module
+      bind profile, profile
+      bind stage-kind, 'helper'
+      bind return-type, make void-type
+      bind is-entrypoint, false
+
+  flex override-lines, like list, like text
+    make list
+
+  walk module.overrides
+    take ov
+    override-lines.push(emit-glsl-override(lib-ctx, ov))
+
+  case is-above(override-lines.length, 0)
+    sections.push(join(override-lines, '\n'))
+
+  flex binding-lines, like list, like text
+    make list
 
   walk module.bindings
     take binding-entry
-    firm emitted-binding, emit-glsl-binding(module, binding-entry, profile)
+    firm emitted-binding
+      emit-glsl-binding
+        bind module, module
+        bind b, binding-entry
+        bind profile, profile
+        bind stage-name, 'helper'
 
     case is-present(emitted-binding)
       binding-lines.push(emitted-binding)
@@ -1397,7 +2289,11 @@ task emit-glsl-library, mark private
 
   walk module.functions
     take helper-function
-    sections.push(emit-glsl-helper(module, profile, helper-function))
+    sections.push
+      emit-glsl-helper
+        bind module, module
+        bind profile, profile
+        bind fn, helper-function
 
   flex chunks, make list
 
@@ -1409,9 +2305,422 @@ task emit-glsl-library, mark private
 
   flex empty-footer, like list, like text
     make list
-  firm assembled, assemble-emission-file(plan, chunks, false, empty-footer)
+  firm assembled
+    assemble-emission-file
+      bind plan, plan
+      bind legacy-chunks, chunks
+      bind footer-lines, empty-footer
 
   back assembled.text
+
+# ---- profile capability validation (ES 3.00 vs OpenGL 450 vs Vulkan 450) ----
+form glsl-diag-bag, mark shared
+  link items, like list, like shader-diagnostic
+
+task push-glsl-diag
+  mark private
+  take bag, like glsl-diag-bag
+  take code, like text
+  take message, like text
+  take hint, like text
+  take at, like span
+
+  bag.items.push
+    make shader-diagnostic
+      bind code, code
+      bind message, message
+      bind hint, hint
+      bind span, at
+
+task type-contains-atomic
+  mark private
+  mark roam
+  take st, like shader-type
+  like boolean
+
+  sift st
+    case atomic-u32
+    case atomic-i32
+      back true
+    case array
+      take element
+      back type-contains-atomic(element)
+    case ptr
+      take element
+      back type-contains-atomic(element)
+    miss back false
+
+task check-es300-expr
+  mark private
+  mark roam
+  take expr, like shader-expr
+  take bag, like glsl-diag-bag
+
+  sift expr
+    case unary
+      take operand
+      check-es300-expr(operand, bag)
+    case binary
+      take left
+      take right
+      check-es300-expr(left, bag)
+      check-es300-expr(right, bag)
+    case field
+      take target
+      check-es300-expr(target, bag)
+    case index
+      take target
+      take index
+      check-es300-expr(target, bag)
+      check-es300-expr(index, bag)
+    case address-of
+      take target
+      check-es300-expr(target, bag)
+    case deref
+      take target
+      check-es300-expr(target, bag)
+    case construct
+      take args
+      walk args
+        take a
+        check-es300-expr(a, bag)
+    case fn-call
+      take args
+      walk args
+        take a
+        check-es300-expr(a, bag)
+    case select
+      take cond
+      take then-val
+      take else-val
+      check-es300-expr(cond, bag)
+      check-es300-expr(then-val, bag)
+      check-es300-expr(else-val, bag)
+    case builtin-call
+      take op
+      take args
+      take span
+
+      walk args
+        take a
+        check-es300-expr(a, bag)
+
+      sift op
+        case workgroup-barrier
+        case memory-barrier-shared
+        case storage-barrier
+        case texture-barrier
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-barrier-es300-unsupported'
+            bind message, 'Synchronization barrier `{glsl-op-name(op)}` is not supported in GLSL ES 3.00 (WebGL2).'
+            bind hint, 'Target WGSL or GLSL "450"/"vulkan" for compute barriers.'
+            bind at, span
+        case atomic-load
+        case atomic-store
+        case atomic-add
+        case atomic-sub
+        case atomic-min
+        case atomic-max
+        case atomic-and
+        case atomic-or
+        case atomic-xor
+        case atomic-exchange
+        case atomic-compare-exchange-weak
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-atomic-es300-unsupported'
+            bind message, 'Atomic operation `{glsl-op-name(op)}` is not supported in GLSL ES 3.00 (WebGL2).'
+            bind hint, 'Target WGSL or GLSL "450"/"vulkan" for GPU atomics.'
+            bind at, span
+        case count-one-bits
+        case reverse-bits
+        case first-leading-bit
+        case first-trailing-bit
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-bitop-es300-unsupported'
+            bind message, 'Bit intrinsic `{glsl-op-name(op)}` is not supported in GLSL ES 3.00 (WebGL2).'
+            bind hint, 'Target WGSL or GLSL "450"/"vulkan" for hardware bit-count/MSB/LSB intrinsics.'
+            bind at, span
+        case texture-store
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-storage-texture-es300-unsupported'
+            bind message, 'Storage image write (`texture-store`) is not supported in GLSL ES 3.00 (WebGL2).'
+            bind hint, 'Render to a framebuffer attachment on WebGL2 or target WGSL / GLSL "450".'
+            bind at, span
+        miss back
+    miss back
+
+task check-es300-block
+  mark private
+  mark roam
+  take stmts, like list, like shader-stmt
+  take bag, like glsl-diag-bag
+
+  walk stmts
+    take stmt
+
+    sift stmt
+      case var-decl
+        take init
+        check-es300-expr(init, bag)
+      case assign
+        take target
+        take value
+        check-es300-expr(target, bag)
+        check-es300-expr(value, bag)
+      case expr-stmt
+        take expr
+        check-es300-expr(expr, bag)
+      case return-stmt
+        take value
+        sift value
+          case some
+            take v
+            check-es300-expr(v, bag)
+          case none
+            turn next
+      case if-stmt
+        take branches
+        take otherwise
+        walk branches
+          take br
+          check-es300-expr(br.cond, bag)
+          check-es300-block(br.body, bag)
+        sift otherwise
+          case some
+            take db
+            check-es300-block(db, bag)
+          case none
+            turn next
+      case switch-stmt
+        take subject
+        take cases
+        take default-body
+        check-es300-expr(subject, bag)
+        walk cases
+          take sc
+          check-es300-block(sc.body, bag)
+        sift default-body
+          case some
+            take db
+            check-es300-block(db, bag)
+          case none
+            turn next
+      case while-stmt
+        take cond
+        take body
+        check-es300-expr(cond, bag)
+        check-es300-block(body, bag)
+      case for-stmt
+        take start
+        take end
+        take step
+        take body
+        check-es300-expr(start, bag)
+        check-es300-expr(end, bag)
+        check-es300-expr(step, bag)
+        check-es300-block(body, bag)
+      miss turn next
+
+task check-es300-interp
+  mark private
+  take interp, like maybe, like shader-interpolation
+  take owner, like text
+  take at, like span
+  take bag, like glsl-diag-bag
+
+  sift interp
+    case some
+      take mode
+      sift mode
+        case noperspective
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-noperspective-es300-unsupported'
+            bind message, 'Interpolation qualifier `noperspective` on "{owner}" is not supported in GLSL ES 3.00 (WebGL2).'
+            bind hint, 'Use default perspective or `flat` interpolation on WebGL2, or target WGSL / GLSL "450".'
+            bind at, at
+        case flat
+          back
+    case none
+      back
+
+task check-es300-builtin
+  mark private
+  take slot, like maybe, like shader-io-slot
+  take owner, like text
+  take at, like span
+  take bag, like glsl-diag-bag
+
+  sift slot
+    case some
+      take s
+      sift s
+        case builtin
+          take b
+          sift b
+            case sample-index
+            case num-workgroups
+            case local-invocation-index
+              push-glsl-diag
+                bind bag, bag
+                bind code, 'shader-builtin-es300-unsupported'
+                bind message, 'Built-in `{glsl-builtin-label(b)}` on "{owner}" is not supported in GLSL ES 3.00 (WebGL2).'
+                bind hint, 'Target WGSL or GLSL "450"/"vulkan" for sample-index and compute workgroup built-ins.'
+                bind at, at
+            miss back
+        case location
+          back
+    case none
+      back
+
+task check-es300-stage
+  mark private
+  take ep, like shader-function
+  take bag, like glsl-diag-bag
+
+  sift ep.stage
+    case some
+      take stg
+
+      sift stg
+        case compute
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-compute-es300-unsupported'
+            bind message, 'Compute shader "{ep.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+            bind hint, 'Target WGSL (WebGPU) or GLSL "450"/"vulkan" for compute shaders, or rewrite as a fragment pass for WebGL2.'
+            bind at, ep.span
+        miss back
+    case none
+      back
+
+task validate-glsl-profile
+  mark private
+  mark roam
+  take module, like shader-module
+  take profile, like text
+  take bag, like glsl-diag-bag
+
+  case not(is-known-glsl-profile(profile))
+    push-glsl-diag
+      bind bag, bag
+      bind code, 'shader-unknown-glsl-profile'
+      bind message, 'Unknown GLSL profile "{profile}". Expected "es300", "450", or "vulkan".'
+      bind hint, 'Pass "es300" for WebGL2, "450" for OpenGL, or "vulkan" for Vulkan GLSL 450.'
+      bind at, shader-span-zero()
+    back
+
+  case is-opengl-450-profile(profile)
+    walk module.bindings
+      take b
+      sift b.kind
+        case push-constant
+          push-glsl-diag
+            bind bag, bag
+            bind code, 'shader-push-constant-opengl-unsupported'
+            bind message, 'Push constant block "{b.name}" requires the Vulkan GLSL 450 profile ("vulkan").'
+            bind hint, 'Emit with profile "vulkan" (or "450-vulkan") for layout(push_constant), or use a uniform buffer on OpenGL 450.'
+            bind at, b.span
+        miss turn next
+    back
+
+  case not(is-es300-profile(profile))
+    back
+
+  # Profile-specific fail-closed checks for WebGL2 (`es300`)
+  walk module.entrypoints
+    take ep
+    check-es300-stage(ep, bag)
+
+    walk ep.params
+      take p
+      check-es300-interp
+        bind interp, p.interpolation
+        bind owner, p.name
+        bind at, p.span
+        bind bag, bag
+      check-es300-builtin
+        bind slot, p.slot
+        bind owner, p.name
+        bind at, p.span
+        bind bag, bag
+
+    check-es300-block(ep.body, bag)
+
+  walk module.functions
+    take fn
+    check-es300-block(fn.body, bag)
+
+  walk module.structs
+    take st
+
+    walk st.fields
+      take f
+      check-es300-interp
+        bind interp, f.interpolation
+        bind owner, '{st.name}.{f.name}'
+        bind at, st.span
+        bind bag, bag
+      check-es300-builtin
+        bind slot, f.slot
+        bind owner, '{st.name}.{f.name}'
+        bind at, st.span
+        bind bag, bag
+
+      case type-contains-atomic(f.value-type)
+        push-glsl-diag
+          bind bag, bag
+          bind code, 'shader-atomic-es300-unsupported'
+          bind message, 'Atomic field "{st.name}.{f.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+          bind hint, 'Target WGSL or GLSL "450"/"vulkan" for atomic types.'
+          bind at, st.span
+
+  walk module.bindings
+    take b
+
+    case type-contains-atomic(b.value-type)
+      push-glsl-diag
+        bind bag, bag
+        bind code, 'shader-atomic-es300-unsupported'
+        bind message, 'Atomic binding "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+        bind hint, 'Target WGSL or GLSL "450"/"vulkan" for atomic types.'
+        bind at, b.span
+
+    sift b.kind
+      case storage-read
+      case storage-read-write
+        push-glsl-diag
+          bind bag, bag
+          bind code, 'shader-storage-es300-unsupported'
+          bind message, 'Storage buffer binding "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+          bind hint, 'Use uniform blocks or textures on WebGL2, or target WGSL / GLSL "450"/"vulkan".'
+          bind at, b.span
+      case workgroup
+        push-glsl-diag
+          bind bag, bag
+          bind code, 'shader-workgroup-es300-unsupported'
+          bind message, 'Workgroup shared variable "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+          bind hint, 'Target WGSL or GLSL "450"/"vulkan" for compute shared memory.'
+          bind at, b.span
+      case storage-texture
+        push-glsl-diag
+          bind bag, bag
+          bind code, 'shader-storage-texture-es300-unsupported'
+          bind message, 'Storage image "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+          bind hint, 'Use sampled textures and framebuffer outputs on WebGL2, or target WGSL / GLSL "450"/"vulkan".'
+          bind at, b.span
+      case push-constant
+        push-glsl-diag
+          bind bag, bag
+          bind code, 'shader-push-constant-es300-unsupported'
+          bind message, 'Push constant block "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
+          bind hint, 'Use a uniform block on WebGL2 or target Vulkan GLSL "vulkan".'
+          bind at, b.span
+      miss turn next
 
 # Canonical file extension for a GLSL shader stage (`.vert`,
 # `.frag`, `.comp`, or `.glsl`).
@@ -1419,14 +2728,14 @@ task glsl-stage-extension
   take stage-name, like text
   like text
 
-  case is-equal(stage-name, 'vertex')
-    back '.vert'
-  case is-equal(stage-name, 'fragment')
-    back '.frag'
-  case is-equal(stage-name, 'compute')
-    back '.comp'
-
-  back '.glsl'
+  sift stage-name
+    case 'vertex'
+      back '.vert'
+    case 'fragment'
+      back '.frag'
+    case 'compute'
+      back '.comp'
+    miss back '.glsl'
 
 # Select a single pure compilable GLSL stage (`vertex`,
 # `fragment`, or `compute`) from an emitted `glsl-result`, or
@@ -1443,7 +2752,8 @@ task select-glsl-stage
     take entry
 
     case is-equal(entry.stage, stage-name)
-      flex selected-stages, make list
+      flex selected-stages, like list, like glsl-stage-output
+        make list
       selected-stages.push(entry)
       flex vertex-code, like maybe, like text
         make none
@@ -1472,14 +2782,13 @@ task select-glsl-stage
 
   flex missing-diagnostics, like list, like shader-diagnostic
     make list
-  firm missing-stage
+
+  missing-diagnostics.push
     make shader-diagnostic
       bind code, 'shader-stage-not-found'
       bind message, 'No "{stage-name}" shader stage was found in this program.'
       bind hint, 'Define a matching stage entrypoint (`vertex-main`, `fragment-main`, or `compute-main`) or choose an existing stage.'
       bind span, shader-span-zero()
-
-  missing-diagnostics.push(missing-stage)
 
   back
     make glsl-result
@@ -1493,84 +2802,22 @@ task select-glsl-stage
       bind diagnostics, missing-diagnostics
 
 # ---- public entrypoints ----
-# Emit GLSL ES 3.00 (`"es300"`) or GLSL 450 (`"450"`) from a
-# typed `shader-module`.
+# Emit GLSL ES 3.00 (`"es300"`), OpenGL GLSL 450 (`"450"`),
+# or Vulkan GLSL 450 (`"vulkan"` / `"450-vulkan"`) from a typed
+# `shader-module`.
 task emit-glsl-from-shader-ir
   take module, like shader-module
   take profile, like text
   like glsl-result
 
-  firm diags, validate-shader-ir(module)
-
-  case and(is-unequal(profile, 'es300'), is-unequal(profile, '450'))
-    firm bad-prof
-      make shader-diagnostic
-        bind code, 'shader-unknown-glsl-profile'
-        bind message, 'Unknown GLSL profile "{profile}". Expected "es300" or "450".'
-        bind hint, 'Pass "es300" for WebGL2 or "450" for Vulkan and desktop OpenGL.'
-        bind span, shader-span-zero()
-
-    diags.push(bad-prof)
-
-  # Profile-specific checks for WebGL2 (`es300`)
-  case is-equal(profile, 'es300')
-    walk module.entrypoints
-      take ep
-
-      sift ep.stage
-        case some
-          take stg
-
-          sift stg
-            case compute
-              firm err
-                make shader-diagnostic
-                  bind code, 'shader-compute-es300-unsupported'
-                  bind message
-                    'Compute shader "{ep.name}" is not supported in GLSL ES 3.00 (WebGL2).'
-                  bind hint
-                    'Target WGSL (WebGPU) or GLSL "450" (Vulkan/OpenGL) for compute shaders, or rewrite as a fragment pass for WebGL2.'
-                  bind span, ep.span
-
-              diags.push(err)
-
-            case vertex
-              turn next
-            case fragment
-              turn next
-
-        case none
-          turn next
-
-    walk module.bindings
-      take b
-
-      sift b.kind
-        case storage-read
-          firm err
-            make shader-diagnostic
-              bind code, 'shader-storage-es300-unsupported'
-              bind message
-                'Storage buffer binding "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
-              bind hint
-                'Use uniform blocks or textures on WebGL2, or target WGSL / GLSL "450".'
-              bind span, b.span
-
-          diags.push(err)
-
-        case storage-read-write
-          firm err
-            make shader-diagnostic
-              bind code, 'shader-storage-es300-unsupported'
-              bind message
-                'Storage buffer binding "{b.name}" is not supported in GLSL ES 3.00 (WebGL2).'
-              bind hint
-                'Use uniform blocks or textures on WebGL2, or target WGSL / GLSL "450".'
-              bind span, b.span
-
-          diags.push(err)
-
-        miss turn next
+  firm diag-bag
+    make glsl-diag-bag
+      bind items, validate-shader-ir(module)
+  validate-glsl-profile
+    bind module, module
+    bind profile, profile
+    bind bag, diag-bag
+  firm diags, diag-bag.items
 
   case is-above(diags.length, 0)
     back
@@ -1584,10 +2831,14 @@ task emit-glsl-from-shader-ir
         bind code, ''
         bind diagnostics, diags
 
-  flex stages, make list
-  flex vertex-code, make none
-  flex fragment-code, make none
-  flex compute-code, make none
+  flex stages, like list, like glsl-stage-output
+    make list
+  flex vertex-code, like maybe, like text
+    make none
+  flex fragment-code, like maybe, like text
+    make none
+  flex compute-code, like maybe, like text
+    make none
 
   walk module.entrypoints
     take ep
@@ -1595,7 +2846,12 @@ task emit-glsl-from-shader-ir
     sift ep.stage
       case some
         take stg
-        firm out-stage, emit-glsl-stage(module, ep, stg, profile)
+        firm out-stage
+          emit-glsl-stage
+            bind module, module
+            bind ep, ep
+            bind stg, stg
+            bind profile, profile
 
         stages.push(out-stage)
 
@@ -1623,8 +2879,13 @@ task emit-glsl-from-shader-ir
       case is-above(module.functions.length, 0)
         save combined, emit-glsl-library(module, profile)
     miss
-      firm combined-plan, make-emission-plan('glsl', swift-target(), 96)
+      firm combined-plan
+        make-emission-plan
+          bind owner-module, 'glsl'
+          bind target, swift-target()
+          bind line-width, 96
       flex stage-chunks, make list
+
       walk stages
         take st
         stage-chunks.push
@@ -1633,7 +2894,10 @@ task emit-glsl-from-shader-ir
       flex empty-footer, like list, like text
         make list
       firm combined-file
-        assemble-emission-file(combined-plan, stage-chunks, false, empty-footer)
+        assemble-emission-file
+          bind plan, combined-plan
+          bind legacy-chunks, stage-chunks
+          bind footer-lines, empty-footer
       save combined, combined-file.text
 
   back
@@ -1647,8 +2911,8 @@ task emit-glsl-from-shader-ir
       bind code, combined
       bind diagnostics, diags
 
-# Convenience entrypoint mirroring `emit-wgsl`: lower a Term
-# program into Shader IR and emit GLSL.
+# Convenience entrypoint: lower a Fate program into Shader IR
+# and emit GLSL (`"es300"`, `"450"`, or `"vulkan"`).
 task emit-glsl
   take input, like list, like statement
   take profile, like text

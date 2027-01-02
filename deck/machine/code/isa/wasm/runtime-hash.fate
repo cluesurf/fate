@@ -1,0 +1,1596 @@
+# Freestanding WebAssembly hash map runtime leaves for `@fate/machine`.
+#
+# Implements zero-import open-addressing hash maps with exact 64-bit
+# FNV-1a hashing, linear probing, tombstone reuse, and automatic 2x
+# rehash above 75% total-slot occupancy for both integer keys
+# (`__term_hash_*`) and UTF-8 string keys (`__term_str_hash_*`):
+#
+#   Header (32 bytes):
+#     +0:  entries-pointer (i32)
+#     +8:  length          (i32, count of live occupied entries)
+#     +16: capacity        (i32, power of two >= 16)
+#     +24: mask            (i32, capacity - 1)
+#     +28: used-slots      (i32, occupied + tombstone count)
+#
+#   Slot (24 bytes):
+#     +0:  state           (i32: 0 = empty, 1 = occupied, 2 = tombstone)
+#     +8:  key             (i64, or zero-extended NUL-terminated cstr ptr)
+#     +16: value           (i64)
+mark stable
+
+load @fate/base/list
+  find list
+
+load ./encode
+  find wasm-instruction
+  find wasm-value-type
+
+load ./module
+  find wasm-function-definition
+  find wasm-local-declaration
+
+load ./runtime-memory
+  find add-local-run
+  find push-block-void
+  find push-br
+  find push-br-if
+  find push-call
+  find push-else
+  find push-end
+  find push-i32-const
+  find push-i32-load
+  find push-i32-store
+  find push-i64-const
+  find push-i64-load
+  find push-i64-store
+  find push-if-void
+  find push-local-get
+  find push-local-set
+  find push-local-tee
+  find push-loop-void
+  find push-u8-load
+  find push-u8-store
+
+# ---- Exact 64-bit FNV-1a hash emitters (all immediates <= 53-bit safe) ----
+
+# Push FNV-1a 64-bit offset basis `0xcbf29ce484222325` onto stack
+# using 32-bit halves so dual-decoder 53-bit validation passes.
+task push-fnv1a-offset-basis, mark private
+  take items, like list, like wasm-instruction
+  like void
+
+  push-i64-const(items, 3421674724)
+  push-i64-const(items, 32)
+  items.push(make wasm-instruction.op-i64-shl)
+  push-i64-const(items, 2216829733)
+  items.push(make wasm-instruction.op-i64-or)
+
+# Compute 64-bit FNV-1a over the 8 bytes of `key-local` (`i64`) into
+# `hash-local` (`i64`), using `byte-index-local` (`i32`) and
+# `shift-local` (`i64`).
+task emit-fnv1a-hash-i64, mark private
+  take items, like list, like wasm-instruction
+  take key-local, like number
+  take hash-local, like number
+  take byte-index-local, like number
+  take scratch-i64-local, like number
+  like void
+
+  push-fnv1a-offset-basis(items)
+  push-local-set(items, hash-local)
+  push-local-get(items, key-local)
+  push-local-set(items, scratch-i64-local)
+  push-i32-const(items, 0)
+  push-local-set(items, byte-index-local)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, byte-index-local)
+  push-i32-const(items, 8)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-br-if(items, 1)
+
+  push-local-get(items, hash-local)
+  push-local-get(items, scratch-i64-local)
+  push-i64-const(items, 255)
+  items.push(make wasm-instruction.op-i64-and)
+  items.push(make wasm-instruction.op-i64-xor)
+  push-i64-const(items, 1099511628211)
+  items.push(make wasm-instruction.op-i64-mul)
+  push-local-set(items, hash-local)
+
+  push-local-get(items, scratch-i64-local)
+  push-i64-const(items, 8)
+  items.push(make wasm-instruction.op-i64-shr-u)
+  push-local-set(items, scratch-i64-local)
+
+  push-local-get(items, byte-index-local)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, byte-index-local)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+# Compute 64-bit FNV-1a over `ptr[0..len]` into `hash-local` (`i64`).
+task emit-fnv1a-hash-bytes, mark private
+  take items, like list, like wasm-instruction
+  take pointer-local, like number
+  take length-local, like number
+  take hash-local, like number
+  take byte-index-local, like number
+  like void
+
+  push-fnv1a-offset-basis(items)
+  push-local-set(items, hash-local)
+  push-i32-const(items, 0)
+  push-local-set(items, byte-index-local)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, byte-index-local)
+  push-local-get(items, length-local)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-br-if(items, 1)
+
+  push-local-get(items, hash-local)
+  push-local-get(items, pointer-local)
+  push-local-get(items, byte-index-local)
+  items.push(make wasm-instruction.op-i32-add)
+  push-u8-load(items, 0)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  items.push(make wasm-instruction.op-i64-xor)
+  push-i64-const(items, 1099511628211)
+  items.push(make wasm-instruction.op-i64-mul)
+  push-local-set(items, hash-local)
+
+  push-local-get(items, byte-index-local)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, byte-index-local)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+# Compute 64-bit FNV-1a over NUL-terminated C-string `cstr-local`
+# (`i32`) into `hash-local` (`i64`).
+task emit-fnv1a-hash-cstr, mark private
+  take items, like list, like wasm-instruction
+  take cstr-local, like number
+  take hash-local, like number
+  take cursor-local, like number
+  take byte-local, like number
+  like void
+
+  push-fnv1a-offset-basis(items)
+  push-local-set(items, hash-local)
+  push-local-get(items, cstr-local)
+  push-local-set(items, cursor-local)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, cursor-local)
+  push-u8-load(items, 0)
+  push-local-tee(items, byte-local)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, hash-local)
+  push-local-get(items, byte-local)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  items.push(make wasm-instruction.op-i64-xor)
+  push-i64-const(items, 1099511628211)
+  items.push(make wasm-instruction.op-i64-mul)
+  push-local-set(items, hash-local)
+
+  push-local-get(items, cursor-local)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, cursor-local)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+# Compare NUL-terminated `cstr-local` against `key-pointer[0..key-length]`,
+# storing `1` (equal) or `0` (different) into `result-local`.
+task emit-cstr-equals-slice, mark private
+  take items, like list, like wasm-instruction
+  take cstr-local, like number
+  take key-pointer-local, like number
+  take key-length-local, like number
+  take index-local, like number
+  take result-local, like number
+  like void
+
+  push-i32-const(items, 1)
+  push-local-set(items, result-local)
+  push-i32-const(items, 0)
+  push-local-set(items, index-local)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, index-local)
+  push-local-get(items, key-length-local)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-br-if(items, 1)
+
+  push-local-get(items, cstr-local)
+  push-local-get(items, index-local)
+  items.push(make wasm-instruction.op-i32-add)
+  push-u8-load(items, 0)
+  push-local-get(items, key-pointer-local)
+  push-local-get(items, index-local)
+  items.push(make wasm-instruction.op-i32-add)
+  push-u8-load(items, 0)
+  items.push(make wasm-instruction.op-i32-ne)
+  push-if-void(items)
+  push-i32-const(items, 0)
+  push-local-set(items, result-local)
+  push-br(items, 2)
+  push-end(items)
+
+  push-local-get(items, index-local)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, index-local)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  # Verify NUL terminator right after key-length bytes.
+  push-local-get(items, result-local)
+  push-if-void(items)
+  push-local-get(items, cstr-local)
+  push-local-get(items, key-length-local)
+  items.push(make wasm-instruction.op-i32-add)
+  push-u8-load(items, 0)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-i32-ne)
+  push-if-void(items)
+  push-i32-const(items, 0)
+  push-local-set(items, result-local)
+  push-end(items)
+  push-end(items)
+
+# ---- Integer-Keyed Hash Map Leaves ----
+
+# Emit `__term_hash_new() -> i32`.
+task build-hash-new-leaf
+  take type-index, like number
+  take alloc-func-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # Local 0: header (i32), Local 1: entries (i32)
+  add-local-run(locals, 2, make wasm-value-type.wasm-i32)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-i32-const(items, 32)
+  push-call(items, alloc-func-index)
+  push-local-set(items, 0)
+
+  # 16 slots * 24 bytes = 384 bytes, zeroed.
+  push-i32-const(items, 384)
+  push-call(items, alloc-func-index)
+  push-local-set(items, 1)
+
+  push-local-get(items, 1)
+  push-i32-const(items, 0)
+  push-i32-const(items, 384)
+  items.push(make wasm-instruction.op-memory-fill)
+
+  push-local-get(items, 0)
+  push-local-get(items, 1)
+  push-i32-store(items, 0)
+
+  push-local-get(items, 0)
+  push-i32-const(items, 0)
+  push-i32-store(items, 8)
+
+  push-local-get(items, 0)
+  push-i32-const(items, 16)
+  push-i32-store(items, 16)
+
+  push-local-get(items, 0)
+  push-i32-const(items, 15)
+  push-i32-store(items, 24)
+
+  push-local-get(items, 0)
+  push-i32-const(items, 0)
+  push-i32-store(items, 28)
+
+  push-local-get(items, 0)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_new'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_hash_set(map-pointer: i32, key: i64, value: i64) -> i64`:
+# inserts or updates `(key, value)` with 64-bit FNV-1a linear probing,
+# tombstone reuse, and automatic 2x rehash above 75% slot usage.
+task build-hash-set-leaf
+  take type-index, like number
+  take alloc-func-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # i32 locals (3..17):
+  #   3: entries, 4: length, 5: capacity, 6: mask, 7: used-slots,
+  #   8: slot-index, 9: slot-pointer, 10: state, 11: first-tombstone,
+  #   12: new-entries, 13: new-capacity, 14: new-mask, 15: old-index,
+  #   16: rehash-slot, 17: byte-index
+  add-local-run(locals, 15, make wasm-value-type.wasm-i32)
+
+  # i64 locals (18..20):
+  #   18: hash-value, 19: scratch-i64, 20: rehash-key
+  add-local-run(locals, 3, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-i64-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 3)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 8)
+  push-local-set(items, 4)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 16)
+  push-local-set(items, 5)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 6)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 28)
+  push-local-set(items, 7)
+
+  # Grow & rehash when (used-slots + 1) * 4 >= capacity * 3
+  push-local-get(items, 7)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-i32-const(items, 4)
+  items.push(make wasm-instruction.op-i32-mul)
+  push-local-get(items, 5)
+  push-i32-const(items, 3)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-if-void(items)
+
+  push-local-get(items, 5)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-shl)
+  push-local-tee(items, 13)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-sub)
+  push-local-set(items, 14)
+
+  push-local-get(items, 13)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  push-call(items, alloc-func-index)
+  push-local-set(items, 12)
+
+  push-local-get(items, 12)
+  push-i32-const(items, 0)
+  push-local-get(items, 13)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-memory-fill)
+
+  push-i32-const(items, 0)
+  push-local-set(items, 15)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 15)
+  push-local-get(items, 5)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-br-if(items, 1)
+
+  push-local-get(items, 3)
+  push-local-get(items, 15)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 9)
+  push-i32-load(items, 0)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+
+  push-local-get(items, 9)
+  push-i64-load(items, 8)
+  push-local-set(items, 20)
+
+  emit-fnv1a-hash-i64(items, 20, 18, 17, 19)
+
+  push-local-get(items, 18)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 14)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 16)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 12)
+  push-local-get(items, 16)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 8)
+  push-i32-load(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 16)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 14)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 16)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 8)
+  push-i32-const(items, 1)
+  push-i32-store(items, 0)
+  push-local-get(items, 8)
+  push-local-get(items, 20)
+  push-i64-store(items, 8)
+  push-local-get(items, 8)
+  push-local-get(items, 9)
+  push-i64-load(items, 16)
+  push-i64-store(items, 16)
+  push-end(items)
+
+  push-local-get(items, 15)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 15)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 12)
+  push-local-set(items, 3)
+  push-local-get(items, 13)
+  push-local-set(items, 5)
+  push-local-get(items, 14)
+  push-local-set(items, 6)
+  push-local-get(items, 4)
+  push-local-set(items, 7)
+
+  push-local-get(items, 0)
+  push-local-get(items, 3)
+  push-i32-store(items, 0)
+  push-local-get(items, 0)
+  push-local-get(items, 5)
+  push-i32-store(items, 16)
+  push-local-get(items, 0)
+  push-local-get(items, 6)
+  push-i32-store(items, 24)
+  push-local-get(items, 0)
+  push-local-get(items, 7)
+  push-i32-store(items, 28)
+  push-end(items)
+
+  # Probe for key or first insertion slot
+  emit-fnv1a-hash-i64(items, 1, 18, 17, 19)
+
+  push-local-get(items, 18)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 6)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 8)
+
+  push-i32-const(items, subtract(0, 1))
+  push-local-set(items, 11)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 3)
+  push-local-get(items, 8)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 9)
+  push-i32-load(items, 0)
+  push-local-set(items, 10)
+
+  # Empty slot -> insert here (or at first recorded tombstone)
+  push-local-get(items, 10)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-local-get(items, 11)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-i32-ge-s)
+  push-if-void(items)
+  push-local-get(items, 3)
+  push-local-get(items, 11)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 9)
+  push-else(items)
+  push-local-get(items, 7)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 7)
+  push-local-get(items, 0)
+  push-local-get(items, 7)
+  push-i32-store(items, 28)
+  push-end(items)
+
+  push-local-get(items, 9)
+  push-i32-const(items, 1)
+  push-i32-store(items, 0)
+  push-local-get(items, 9)
+  push-local-get(items, 1)
+  push-i64-store(items, 8)
+  push-local-get(items, 9)
+  push-local-get(items, 2)
+  push-i64-store(items, 16)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 4)
+  push-local-get(items, 0)
+  push-local-get(items, 4)
+  push-i32-store(items, 8)
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  # Occupied slot matching key -> update value in place
+  push-local-get(items, 10)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 9)
+  push-i64-load(items, 8)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i64-eq)
+  push-if-void(items)
+  push-local-get(items, 9)
+  push-local-get(items, 2)
+  push-i64-store(items, 16)
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-else(items)
+  # Tombstone -> remember first seen
+  push-local-get(items, 11)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-i32-lt-s)
+  push-if-void(items)
+  push-local-get(items, 8)
+  push-local-set(items, 11)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 8)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 6)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 8)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_set'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_hash_get(map-pointer: i32, key: i64) -> i64`.
+task build-hash-get-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # i32 locals (2..7): entries, mask, slot-index, slot-pointer, state, byte-index
+  add-local-run(locals, 6, make wasm-value-type.wasm-i32)
+  # i64 locals (8..9): hash-value, scratch-i64
+  add-local-run(locals, 2, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-i64-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 2)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 3)
+
+  emit-fnv1a-hash-i64(items, 1, 8, 7, 9)
+
+  push-local-get(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 4)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 2)
+  push-local-get(items, 4)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 5)
+  push-i32-load(items, 0)
+  push-local-tee(items, 6)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 6)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 5)
+  push-i64-load(items, 8)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i64-eq)
+  push-if-void(items)
+  push-local-get(items, 5)
+  push-i64-load(items, 16)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 4)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-i64-const(items, 0)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_get'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_hash_get_or(map-pointer: i32, key: i64, fallback: i64) -> i64`.
+task build-hash-get-or-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # i32 locals (3..8): entries, mask, slot-index, slot-pointer, state, byte-index
+  add-local-run(locals, 6, make wasm-value-type.wasm-i32)
+  # i64 locals (9..10): hash-value, scratch-i64
+  add-local-run(locals, 2, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-local-get(items, 2)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 3)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 4)
+
+  emit-fnv1a-hash-i64(items, 1, 9, 8, 10)
+
+  push-local-get(items, 9)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 5)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 3)
+  push-local-get(items, 5)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 6)
+  push-i32-load(items, 0)
+  push-local-tee(items, 7)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 7)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 6)
+  push-i64-load(items, 8)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i64-eq)
+  push-if-void(items)
+  push-local-get(items, 6)
+  push-i64-load(items, 16)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 5)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 5)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 2)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_get_or'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_hash_has(map-pointer: i32, key: i64) -> i32`.
+task build-hash-has-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  add-local-run(locals, 6, make wasm-value-type.wasm-i32)
+  add-local-run(locals, 2, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 2)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 3)
+
+  emit-fnv1a-hash-i64(items, 1, 8, 7, 9)
+
+  push-local-get(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 4)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 2)
+  push-local-get(items, 4)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 5)
+  push-i32-load(items, 0)
+  push-local-tee(items, 6)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 6)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 5)
+  push-i64-load(items, 8)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i64-eq)
+  push-if-void(items)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 4)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-i32-const(items, 0)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_has'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_hash_remove(map-pointer: i32, key: i64) -> i32`.
+task build-hash-remove-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  add-local-run(locals, 6, make wasm-value-type.wasm-i32)
+  add-local-run(locals, 2, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 2)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 3)
+
+  emit-fnv1a-hash-i64(items, 1, 8, 7, 9)
+
+  push-local-get(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 4)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 2)
+  push-local-get(items, 4)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 5)
+  push-i32-load(items, 0)
+  push-local-tee(items, 6)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 6)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 5)
+  push-i64-load(items, 8)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i64-eq)
+  push-if-void(items)
+  push-local-get(items, 5)
+  push-i32-const(items, 2)
+  push-i32-store(items, 0)
+  push-local-get(items, 0)
+  push-local-get(items, 0)
+  push-i32-load(items, 8)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-sub)
+  push-i32-store(items, 8)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 4)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-i32-const(items, 0)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_remove'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_hash_len(map-pointer: i32) -> i64`.
+task build-hash-len-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-i64-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 8)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_hash_len'
+      bind index, type-index
+      bind locals, make list
+      bind instructions, items
+
+# Emit `__term_hash_keys(map-pointer: i32) -> i32` or
+# `__term_hash_values(map-pointer: i32) -> i32`.
+task build-hash-collect-leaf
+  take type-index, like number
+  take list-new-func-index, like number
+  take list-push-func-index, like number
+  take leaf-name, like text
+  take field-offset, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # Local 1: result-list, Local 2: entries, Local 3: capacity,
+  # Local 4: index, Local 5: slot-pointer
+  add-local-run(locals, 5, make wasm-value-type.wasm-i32)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-i64-const(items, 8)
+  push-call(items, list-new-func-index)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 8)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  push-call(items, list-new-func-index)
+  push-local-set(items, 1)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 2)
+  push-local-get(items, 0)
+  push-i32-load(items, 16)
+  push-local-set(items, 3)
+  push-i32-const(items, 0)
+  push-local-set(items, 4)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 4)
+  push-local-get(items, 3)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-br-if(items, 1)
+
+  push-local-get(items, 2)
+  push-local-get(items, 4)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 5)
+  push-i32-load(items, 0)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 1)
+  push-local-get(items, 5)
+  push-i64-load(items, field-offset)
+  push-call(items, list-push-func-index)
+  items.push(make wasm-instruction.op-drop)
+  push-end(items)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 4)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 1)
+
+  back
+    make wasm-function-definition
+      bind name, leaf-name
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# ---- UTF-8 String-Keyed Hash Map Leaves ----
+
+# Emit `__term_str_hash_set(map-pointer: i32, key-span: i32, value: i64) -> i64`:
+# hashes UTF-8 span bytes with 64-bit FNV-1a, automatically grows and
+# rehashes stored C-string keys above 75% slot usage, and clones new keys
+# as NUL-terminated heap C-strings so `__term_hash_keys` works seamlessly.
+task build-str-hash-set-leaf
+  take type-index, like number
+  take alloc-func-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # i32 locals (3..22):
+  #   3: key-pointer, 4: key-length, 5: entries, 6: length,
+  #   7: capacity, 8: mask, 9: used-slots, 10: slot-index,
+  #   11: slot-pointer, 12: state, 13: first-tombstone,
+  #   14: new-entries, 15: new-capacity, 16: new-mask, 17: old-index,
+  #   18: rehash-slot, 19: scratch-a, 20: scratch-b, 21: cstr-pointer,
+  #   22: compare-result
+  add-local-run(locals, 20, make wasm-value-type.wasm-i32)
+
+  # i64 locals (23): hash-value
+  add-local-run(locals, 1, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i32-eqz)
+  items.push(make wasm-instruction.op-i32-or)
+  push-if-void(items)
+  push-i64-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 1)
+  push-i32-load(items, 0)
+  push-local-set(items, 3)
+  push-local-get(items, 1)
+  push-i32-load(items, 4)
+  push-local-set(items, 4)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 5)
+  push-local-get(items, 0)
+  push-i32-load(items, 8)
+  push-local-set(items, 6)
+  push-local-get(items, 0)
+  push-i32-load(items, 16)
+  push-local-set(items, 7)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 8)
+  push-local-get(items, 0)
+  push-i32-load(items, 28)
+  push-local-set(items, 9)
+
+  # Grow & rehash stored C-string keys when (used-slots + 1) * 4 >= capacity * 3
+  push-local-get(items, 9)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-i32-const(items, 4)
+  items.push(make wasm-instruction.op-i32-mul)
+  push-local-get(items, 7)
+  push-i32-const(items, 3)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-if-void(items)
+
+  push-local-get(items, 7)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-shl)
+  push-local-tee(items, 15)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-sub)
+  push-local-set(items, 16)
+
+  push-local-get(items, 15)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  push-call(items, alloc-func-index)
+  push-local-set(items, 14)
+
+  push-local-get(items, 14)
+  push-i32-const(items, 0)
+  push-local-get(items, 15)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-memory-fill)
+
+  push-i32-const(items, 0)
+  push-local-set(items, 17)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 17)
+  push-local-get(items, 7)
+  items.push(make wasm-instruction.op-i32-ge-u)
+  push-br-if(items, 1)
+
+  push-local-get(items, 5)
+  push-local-get(items, 17)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 11)
+  push-i32-load(items, 0)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+
+  push-local-get(items, 11)
+  push-i64-load(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-set(items, 21)
+
+  emit-fnv1a-hash-cstr(items, 21, 23, 19, 20)
+
+  push-local-get(items, 23)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 16)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 18)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 14)
+  push-local-get(items, 18)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 10)
+  push-i32-load(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 18)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 16)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 18)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 10)
+  push-i32-const(items, 1)
+  push-i32-store(items, 0)
+  push-local-get(items, 10)
+  push-local-get(items, 21)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  push-i64-store(items, 8)
+  push-local-get(items, 10)
+  push-local-get(items, 11)
+  push-i64-load(items, 16)
+  push-i64-store(items, 16)
+  push-end(items)
+
+  push-local-get(items, 17)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 17)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 14)
+  push-local-set(items, 5)
+  push-local-get(items, 15)
+  push-local-set(items, 7)
+  push-local-get(items, 16)
+  push-local-set(items, 8)
+  push-local-get(items, 6)
+  push-local-set(items, 9)
+
+  push-local-get(items, 0)
+  push-local-get(items, 5)
+  push-i32-store(items, 0)
+  push-local-get(items, 0)
+  push-local-get(items, 7)
+  push-i32-store(items, 16)
+  push-local-get(items, 0)
+  push-local-get(items, 8)
+  push-i32-store(items, 24)
+  push-local-get(items, 0)
+  push-local-get(items, 9)
+  push-i32-store(items, 28)
+  push-end(items)
+
+  # Hash target span bytes
+  emit-fnv1a-hash-bytes(items, 3, 4, 23, 19)
+
+  push-local-get(items, 23)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 8)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 10)
+
+  push-i32-const(items, subtract(0, 1))
+  push-local-set(items, 13)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 5)
+  push-local-get(items, 10)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 11)
+  push-i32-load(items, 0)
+  push-local-set(items, 12)
+
+  # Empty slot -> clone key as NUL-terminated heap string and insert
+  push-local-get(items, 12)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-if-void(items)
+  push-local-get(items, 13)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-i32-ge-s)
+  push-if-void(items)
+  push-local-get(items, 5)
+  push-local-get(items, 13)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 11)
+  push-else(items)
+  push-local-get(items, 9)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 9)
+  push-local-get(items, 0)
+  push-local-get(items, 9)
+  push-i32-store(items, 28)
+  push-end(items)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-call(items, alloc-func-index)
+  push-local-set(items, 21)
+
+  push-local-get(items, 4)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-i32-gt-u)
+  push-if-void(items)
+  push-local-get(items, 21)
+  push-local-get(items, 3)
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-memory-copy)
+  push-end(items)
+
+  push-local-get(items, 21)
+  push-local-get(items, 4)
+  items.push(make wasm-instruction.op-i32-add)
+  push-i32-const(items, 0)
+  push-u8-store(items, 0)
+
+  push-local-get(items, 11)
+  push-i32-const(items, 1)
+  push-i32-store(items, 0)
+  push-local-get(items, 11)
+  push-local-get(items, 21)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  push-i64-store(items, 8)
+  push-local-get(items, 11)
+  push-local-get(items, 2)
+  push-i64-store(items, 16)
+
+  push-local-get(items, 6)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-set(items, 6)
+  push-local-get(items, 0)
+  push-local-get(items, 6)
+  push-i32-store(items, 8)
+  push-local-get(items, 6)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  # Occupied -> check byte-for-byte string equality
+  push-local-get(items, 12)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 11)
+  push-i64-load(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-set(items, 21)
+  emit-cstr-equals-slice(items, 21, 3, 4, 19, 22)
+  push-local-get(items, 22)
+  push-if-void(items)
+  push-local-get(items, 11)
+  push-local-get(items, 2)
+  push-i64-store(items, 16)
+  push-local-get(items, 6)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-else(items)
+  push-local-get(items, 13)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-i32-lt-s)
+  push-if-void(items)
+  push-local-get(items, 10)
+  push-local-set(items, 13)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 10)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 8)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 10)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 6)
+  items.push(make wasm-instruction.op-i64-extend-i32-u)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_str_hash_set'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_str_hash_get(map-pointer: i32, key-span: i32) -> i64`.
+task build-str-hash-get-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  # i32 locals (2..11):
+  #   2: key-pointer, 3: key-length, 4: entries, 5: mask,
+  #   6: slot-index, 7: slot-pointer, 8: state, 9: byte-index,
+  #   10: cstr-pointer, 11: compare-result
+  add-local-run(locals, 10, make wasm-value-type.wasm-i32)
+  # i64 local (12): hash-value
+  add-local-run(locals, 1, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i32-eqz)
+  items.push(make wasm-instruction.op-i32-or)
+  push-if-void(items)
+  push-i64-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 1)
+  push-i32-load(items, 0)
+  push-local-set(items, 2)
+  push-local-get(items, 1)
+  push-i32-load(items, 4)
+  push-local-set(items, 3)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 4)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 5)
+
+  emit-fnv1a-hash-bytes(items, 2, 3, 12, 9)
+
+  push-local-get(items, 12)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 5)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 6)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 4)
+  push-local-get(items, 6)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 7)
+  push-i32-load(items, 0)
+  push-local-tee(items, 8)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 8)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 7)
+  push-i64-load(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-set(items, 10)
+  emit-cstr-equals-slice(items, 10, 2, 3, 9, 11)
+  push-local-get(items, 11)
+  push-if-void(items)
+  push-local-get(items, 7)
+  push-i64-load(items, 16)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 6)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 5)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 6)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-i64-const(items, 0)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_str_hash_get'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items
+
+# Emit `__term_str_hash_has(map-pointer: i32, key-span: i32) -> i32`.
+task build-str-hash-has-leaf
+  take type-index, like number
+  like wasm-function-definition
+
+  flex locals, like list, like wasm-local-declaration
+    make list
+
+  add-local-run(locals, 10, make wasm-value-type.wasm-i32)
+  add-local-run(locals, 1, make wasm-value-type.wasm-i64)
+
+  flex items, like list, like wasm-instruction
+    make list
+
+  push-local-get(items, 0)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-local-get(items, 1)
+  items.push(make wasm-instruction.op-i32-eqz)
+  items.push(make wasm-instruction.op-i32-or)
+  push-if-void(items)
+  push-i32-const(items, 0)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+
+  push-local-get(items, 1)
+  push-i32-load(items, 0)
+  push-local-set(items, 2)
+  push-local-get(items, 1)
+  push-i32-load(items, 4)
+  push-local-set(items, 3)
+
+  push-local-get(items, 0)
+  push-i32-load(items, 0)
+  push-local-set(items, 4)
+  push-local-get(items, 0)
+  push-i32-load(items, 24)
+  push-local-set(items, 5)
+
+  emit-fnv1a-hash-bytes(items, 2, 3, 12, 9)
+
+  push-local-get(items, 12)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-get(items, 5)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 6)
+
+  push-block-void(items)
+  push-loop-void(items)
+  push-local-get(items, 4)
+  push-local-get(items, 6)
+  push-i32-const(items, 24)
+  items.push(make wasm-instruction.op-i32-mul)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-tee(items, 7)
+  push-i32-load(items, 0)
+  push-local-tee(items, 8)
+  items.push(make wasm-instruction.op-i32-eqz)
+  push-br-if(items, 1)
+
+  push-local-get(items, 8)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-eq)
+  push-if-void(items)
+  push-local-get(items, 7)
+  push-i64-load(items, 8)
+  items.push(make wasm-instruction.op-i32-wrap-i64)
+  push-local-set(items, 10)
+  emit-cstr-equals-slice(items, 10, 2, 3, 9, 11)
+  push-local-get(items, 11)
+  push-if-void(items)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-return)
+  push-end(items)
+  push-end(items)
+
+  push-local-get(items, 6)
+  push-i32-const(items, 1)
+  items.push(make wasm-instruction.op-i32-add)
+  push-local-get(items, 5)
+  items.push(make wasm-instruction.op-i32-and)
+  push-local-set(items, 6)
+  push-br(items, 0)
+  push-end(items)
+  push-end(items)
+
+  push-i32-const(items, 0)
+
+  back
+    make wasm-function-definition
+      bind name, '__term_str_hash_has'
+      bind index, type-index
+      bind locals, locals
+      bind instructions, items

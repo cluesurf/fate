@@ -27,6 +27,7 @@ load @fate/base/maybe
   find maybe
 
 load @fate/base/text
+  find contains
   find starts-with
 
 load ./form
@@ -127,6 +128,21 @@ task sanitize-x64-symbol
     save index, add(index, 1)
 
   back finish-text(sink)
+
+# Format a branch/label symbol for GAS/Clang x86-64: on macOS Mach-O,
+# assembler-private local labels use `L...` (without leading `.`) so they
+# never split Mach-O subsection atoms inside `.cfi_startproc`..`.cfi_endproc`.
+task format-x64-local-symbol, mark private
+  take raw-name, like text
+  take is-macos, like boolean
+  like text
+
+  firm safe, sanitize-x64-symbol(raw-name)
+
+  case and(is-macos, starts-with(safe, '.L'))
+    back safe.slice(1, bytes-length(from-text(safe)))
+
+  back safe
 
 # Format raw bytes as comma-separated `.byte 0xHH` lines safe for
 # every GAS/Clang x86-64 assembler.
@@ -715,12 +731,14 @@ task hex-nibble, mark private
 task write-x64-inst
   take sink, like text-sink
   take inst, like x64-inst
+  take is-macos, like boolean
+    fall false
   like text-sink
 
   sift inst
     case label
       take name
-      write-text(sink, '{name}:')
+      write-text(sink, '{format-x64-local-symbol(name, is-macos)}:')
 
       back sink
     case align
@@ -776,7 +794,7 @@ task write-x64-inst
       sift symbol
         case some
           take value, name target-symbol
-          write-text(sink, target-symbol)
+          write-text(sink, sanitize-x64-symbol(target-symbol))
         case none
           write-text(sink, '0x{format-hex-32(high)}{format-hex-32(low)}')
 
@@ -1089,7 +1107,7 @@ task write-x64-inst
 
     case jmp-label
       take target
-      write-text(sink, 'jmp {sanitize-x64-symbol(target)}')
+      write-text(sink, 'jmp {format-x64-local-symbol(target, is-macos)}')
 
       back sink
     case jmp-rel8
@@ -1110,7 +1128,7 @@ task write-x64-inst
     case jcc-label
       take condition
       take target
-      write-text(sink, 'j{format-cond(condition)} {sanitize-x64-symbol(target)}')
+      write-text(sink, 'j{format-cond(condition)} {format-x64-local-symbol(target, is-macos)}')
 
       back sink
     case jcc-rel8
@@ -1528,31 +1546,352 @@ task print-x64-inst
   write-x64-inst(sink, inst)
   back finish-text(sink)
 
+# Escape a file path for a GAS/Clang `.file 1 "..."` directive.
+task escape-x64-file-path, mark private
+  take raw-path, like text
+  like text
+
+  firm raw, from-text(raw-path)
+  firm total, bytes-length(raw)
+  firm sink, make-text-sink()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+
+    fork
+      case is-equal(octet, 34)
+        write-text(sink, '\\"')
+      case is-equal(octet, 92)
+        write-text(sink, '\\\\')
+      case is-equal(octet, 10)
+        write-text(sink, '\\n')
+      case is-equal(octet, 13)
+        write-text(sink, '\\r')
+      miss
+        write-text(sink, raw-path.slice(index, add(index, 1)))
+
+    save index, add(index, 1)
+
+  back finish-text(sink)
+
+task format-x64-exported-symbol, mark private
+  take raw-name, like text
+  take is-macos, like boolean
+  like text
+
+  firm safe-name, sanitize-x64-symbol(raw-name)
+
+  fork
+    case and(is-macos, not(starts-with(safe-name, '_')))
+      back '_{safe-name}'
+    miss
+      back safe-name
+
+task is-x64-cfi-callee-saved, mark private
+  take register, like x64-reg
+  like boolean
+
+  sift register
+    case rbp
+      back true
+    case rbx
+      back true
+    case r12
+      back true
+    case r13
+      back true
+    case r14
+      back true
+    case r15
+      back true
+    miss back false
+
+task is-x64-seh-callee-saved, mark private
+  take register, like x64-reg
+  like boolean
+
+  sift register
+    case rbp
+      back true
+    case rbx
+      back true
+    case rsi
+      back true
+    case rdi
+      back true
+    case r12
+      back true
+    case r13
+      back true
+    case r14
+      back true
+    case r15
+      back true
+    miss back false
+
+task is-x64-rsp-reg, mark private
+  take register, like x64-reg
+  like boolean
+
+  sift register
+    case rsp
+      back true
+    miss back false
+
+task is-x64-rbp-reg, mark private
+  take register, like x64-reg
+  like boolean
+
+  sift register
+    case rbp
+      back true
+    miss back false
+
+task is-x64-sub-op, mark private
+  take operation, like x64-alu-op
+  like boolean
+
+  sift operation
+    case op-sub
+      back true
+    miss back false
+
 # Format a complete x86-64 function in Intel `.s` syntax (labels
-# flush left, instructions indented by two spaces).
+# flush left, instructions indented by two spaces). When
+# `symbol-name` is supplied, emits `.p2align 4`, `.globl`,
+# optional alias labels, Linux ELF `.type`/`.size`, DWARF CFI
+# directives on Darwin/Linux ELF (plus `.loc` when `source-line`
+# is set), or Win64 `.seh_*` directives on Windows PE/COFF.
 task print-x64-function
   take instructions, like list, like x64-inst
+  take symbol-name, like text
+    fall ''
+  take is-macos, like boolean
+    fall false
+  take is-linux-elf, like boolean
+    fall false
+  take is-windows, like boolean
+    fall false
+  take source-line, like number
+    fall 0
+  take symbol-aliases, like list, like text
+    fall make list
+  take emit-cfi, like boolean
+    fall true
   like text
 
   firm sink, make-text-sink()
   firm total, instructions.length
+
+  case is-equal(symbol-name, '')
+    flex index, 0
+
+    walk case, is-below(index, total)
+      firm item, instructions.get(index)
+
+      case is-above(index, 0)
+        write-line(sink)
+
+      sift item
+        case label
+          take name
+          write-text(sink, '{sanitize-x64-symbol(name)}:')
+        miss
+          write-text(sink, '  ')
+          write-x64-inst(sink, item)
+
+      save index, add(index, 1)
+
+    back finish-text(sink)
+
+  firm safe-name, sanitize-x64-symbol(symbol-name)
+  firm exported-name, format-x64-exported-symbol(symbol-name, is-macos)
+
+  write-text(sink, '.p2align 4')
+  write-line(sink)
+
+  walk symbol-aliases
+    take alias-raw
+
+    firm exported-alias, format-x64-exported-symbol(alias-raw, is-macos)
+
+    case is-unequal(exported-alias, exported-name)
+      write-text(sink, '.globl {exported-alias}')
+      write-line(sink)
+
+      case is-linux-elf
+        write-text(sink, '.type {exported-alias}, @function')
+        write-line(sink)
+
+      write-text(sink, '{exported-alias}:')
+      write-line(sink)
+
+  write-text(sink, '.globl {exported-name}')
+  write-line(sink)
+
+  case is-linux-elf
+    write-text(sink, '.type {exported-name}, @function')
+    write-line(sink)
+
+  write-text(sink, '{exported-name}:')
+  write-line(sink)
+
+  case and(emit-cfi, not(is-windows))
+    write-text(sink, '.cfi_startproc')
+    write-line(sink)
+
+    case is-above(source-line, 0)
+      write-text(sink, '  .loc 1 {source-line} 0')
+      write-line(sink)
+
+  case and(emit-cfi, is-windows)
+    write-text(sink, '.seh_proc {exported-name}')
+    write-line(sink)
+
+  flex cfa-offset, 8
+  flex cfa-uses-rbp, false
+  flex in-prologue, true
+  flex seh-ended, false
   flex index, 0
 
   walk case, is-below(index, total)
     firm item, instructions.get(index)
 
-    case is-above(index, 0)
-      write-line(sink)
-
     sift item
       case label
         take name
-        write-text(sink, '{sanitize-x64-symbol(name)}:')
+
+        firm safe-label, format-x64-local-symbol(name, is-macos)
+
+        case
+          and
+            is-unequal(safe-label, safe-name)
+            is-unequal(safe-label, exported-name)
+
+          case is-above(index, 0)
+            case and(emit-cfi, is-windows, in-prologue, not(seh-ended))
+              write-text(sink, '  .seh_endprologue')
+              write-line(sink)
+              save seh-ended, true
+
+            save in-prologue, false
+
+          write-text(sink, '{safe-label}:')
+          write-line(sink)
+
       miss
+        flex is-prologue-inst, false
+
+        case in-prologue
+          sift item
+            case push-r
+              take register
+
+              fork
+                case is-windows
+                  save is-prologue-inst, is-x64-seh-callee-saved(register)
+                miss
+                  save is-prologue-inst, true
+
+            case mov-rr
+              take destination
+              take source
+
+              save is-prologue-inst
+                and(is-x64-rbp-reg(destination), is-x64-rsp-reg(source))
+
+            case alu-ri
+              take operation
+              take destination
+              take immediate
+
+              save is-prologue-inst
+                and
+                  is-x64-sub-op(operation)
+                  is-x64-rsp-reg(destination)
+                  is-above(immediate, 0)
+                  is-equal(modulo(immediate, 8), 0)
+
+            miss
+              save is-prologue-inst, false
+
+        case and(in-prologue, not(is-prologue-inst))
+          case and(emit-cfi, is-windows, not(seh-ended))
+            write-text(sink, '  .seh_endprologue')
+            write-line(sink)
+            save seh-ended, true
+
+          save in-prologue, false
+
         write-text(sink, '  ')
-        write-x64-inst(sink, item)
+        write-x64-inst(sink, item, is-macos)
+        write-line(sink)
+
+        case and(emit-cfi, in-prologue, is-prologue-inst)
+          sift item
+            case push-r
+              take register
+
+              save cfa-offset, add(cfa-offset, 8)
+
+              fork
+                case is-windows
+                  write-text(sink, '  .seh_pushreg {format-reg-64(register)}')
+                  write-line(sink)
+                miss
+                  case not(cfa-uses-rbp)
+                    write-text(sink, '  .cfi_def_cfa_offset {cfa-offset}')
+                    write-line(sink)
+
+                  case is-x64-cfi-callee-saved(register)
+                    write-text(sink, '  .cfi_offset {format-reg-64(register)}, -{cfa-offset}')
+                    write-line(sink)
+
+            case mov-rr
+              fork
+                case is-windows
+                  write-text(sink, '  .seh_setframe rbp, 0')
+                  write-line(sink)
+                miss
+                  save cfa-uses-rbp, true
+                  write-text(sink, '  .cfi_def_cfa_register rbp')
+                  write-line(sink)
+
+            case alu-ri
+              take immediate
+
+              save cfa-offset, add(cfa-offset, immediate)
+
+              fork
+                case is-windows
+                  write-text(sink, '  .seh_stackalloc {immediate}')
+                  write-line(sink)
+                miss
+                  case not(cfa-uses-rbp)
+                    write-text(sink, '  .cfi_def_cfa_offset {cfa-offset}')
+                    write-line(sink)
+
+            miss
+              save cfa-offset, cfa-offset
 
     save index, add(index, 1)
+
+  case and(emit-cfi, not(is-windows))
+    write-text(sink, '.cfi_endproc')
+    write-line(sink)
+
+  case and(emit-cfi, is-windows)
+    case not(seh-ended)
+      write-text(sink, '  .seh_endprologue')
+      write-line(sink)
+
+    write-text(sink, '.seh_endproc')
+    write-line(sink)
+
+  case is-linux-elf
+    write-text(sink, '.size {exported-name}, .-{exported-name}')
+    write-line(sink)
 
   back finish-text(sink)
 
@@ -1570,9 +1909,9 @@ lace x64-module-header-lace
   line
 
 # Format a complete assemblable x86-64 module `.s` file in Intel
-# syntax with `.text`, `.p2align 4`, `.globl`, optional
-# `.rodata`/`.data`/`.bss` symbol sections, and non-executable
-# stack note on Linux ELF targets.
+# syntax with `.text`, `.p2align 4`, `.globl`, optional DWARF
+# `.file`, optional `.rodata`/`.rdata`/`.data`/`.bss` symbol
+# sections, and non-executable stack note on Linux ELF targets.
 task print-x64-module-assembly
   mark roam
   take entry-symbol, like text
@@ -1590,24 +1929,48 @@ task print-x64-module-assembly
   take bss-sizes, like list, like number
   take is-macos, like boolean
   take is-linux-elf, like boolean
+  take source-file, like text
+    fall ''
+  take is-windows, like boolean
+    fall false
   like text
 
   firm sink, make-text-sink()
-  firm safe-entry, sanitize-x64-symbol(entry-symbol)
+  firm safe-entry, format-x64-exported-symbol(entry-symbol, is-macos)
+  firm first-has-header
+    and
+      is-above(function-assemblies.length, 0)
+      contains(function-assemblies.get(0), '.globl ')
 
-  write-text
-    bind sink
-    bind value
-      lace x64-module-header-lace
-        bind entry-symbol, safe-entry
+  fork
+    case first-has-header
+      write-text(sink, '.intel_syntax noprefix')
+      write-line(sink)
+
+      case and(is-unequal(source-file, ''), not(is-windows))
+        firm escaped-path, escape-x64-file-path(source-file)
+        write-text(sink, '.file 1 "{escaped-path}"')
+        write-line(sink)
+
+      write-text(sink, '.text')
+      write-line(sink)
+    miss
+      write-text
+        bind sink
+        bind value
+          lace x64-module-header-lace
+            bind entry-symbol, safe-entry
 
   flex index, 0
 
   walk case, is-below(index, function-assemblies.length)
     write-line(sink)
 
-    case is-below(index, function-symbols.length)
-      firm fn-sym, sanitize-x64-symbol(function-symbols.get(index))
+    firm fn-body, function-assemblies.get(index)
+    firm has-fn-header, contains(fn-body, '.globl ')
+
+    case and(not(has-fn-header), is-below(index, function-symbols.length))
+      firm fn-sym, format-x64-exported-symbol(function-symbols.get(index), is-macos)
 
       case is-unequal(fn-sym, safe-entry)
         write-text(sink, '.p2align 4')
@@ -1615,7 +1978,6 @@ task print-x64-module-assembly
         write-text(sink, '.globl {fn-sym}')
         write-line(sink)
 
-    firm fn-body, function-assemblies.get(index)
     write-text(sink, fn-body)
     write-line(sink)
 
@@ -1627,6 +1989,8 @@ task print-x64-module-assembly
     fork
       case is-macos
         write-text(sink, '.section __TEXT,__const')
+      case is-windows
+        write-text(sink, '.section .rdata,"dr"')
       miss
         write-text(sink, '.section .rodata')
 

@@ -1,0 +1,1639 @@
+# Freestanding CLI `hook` / `dock` lowering pass for `@fate/machine`.
+#
+# Lowers declarative Fate 4.0 console `statement.dock` trees
+# (root `hook <app>`, nested subcommand `hook <cmd>`, `slot`
+# positionals, `take` flags with short codes, long aliases,
+# `--flag=value`, defaults, `--help` / `-h`, and `task <handler>`
+# calls) into pure Fate AST functions operating directly over the
+# freestanding `__term_sys_argv`, `__term_list_length`,
+# `__term_list_get`, `__term_parse_integer`, `__term_text_starts_with`,
+# `__term_text_substring`, `__term_sys_write_line`, and
+# `__term_sys_write_error_line` runtime leaves.
+#
+# HTTP and page `statement.dock` routes (`route.page == true` or
+# paths starting with `/`) are left untouched so non-CLI docks
+# remain strictly fail-closed.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-line
+  find write-text
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-count
+  find starts-with
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find boolean-type
+  find chunk-part
+  find dock-argument
+  find dock-call
+  find dock-literal
+  find dock-route
+  find dock-take
+  find expression
+  find function-param
+  find number-type
+  find statement
+  find statement-branch
+  find string-type
+  find template-part
+  find type
+  find unary-op
+  find value-part
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+# ---- AST Builder Helpers ----
+
+task cli-synthetic-span, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task cli-var, mark private
+  take name, like text
+  take source-span, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, source-span
+
+task cli-str, mark private
+  take value, like text
+  take source-span, like span
+  like expression
+
+  back
+    make expression.string
+      bind value, value
+      bind span, source-span
+
+task cli-int, mark private
+  take value, like number
+  take source-span, like span
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, source-span
+
+task cli-bool, mark private
+  take value, like boolean
+  take source-span, like span
+  like expression
+
+  back
+    make expression.boolean
+      bind value, value
+      bind span, source-span
+
+task cli-bin, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  take source-span, like span
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, source-span
+
+task cli-not, mark private
+  take operand, like expression
+  take source-span, like span
+  like expression
+
+  back
+    make expression.unary
+      bind op, make unary-op.not
+      bind operand, operand
+      bind span, source-span
+
+task cli-call, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  take source-span, like span
+  like expression
+
+  back
+    make expression.call
+      bind callee, cli-var(callee-name, source-span)
+      bind args, arguments
+      bind span, source-span
+
+task cli-call-0, mark private
+  take callee-name, like text
+  take source-span, like span
+  like expression
+
+  flex empty-args, like list, like expression
+    make list
+
+  back cli-call(callee-name, empty-args, source-span)
+
+task cli-call-1, mark private
+  take callee-name, like text
+  take first-arg, like expression
+  take source-span, like span
+  like expression
+
+  flex args, like list, like expression
+    make list
+
+  args.push(first-arg)
+  back cli-call(callee-name, args, source-span)
+
+task cli-call-2, mark private
+  take callee-name, like text
+  take first-arg, like expression
+  take second-arg, like expression
+  take source-span, like span
+  like expression
+
+  flex args, like list, like expression
+    make list
+
+  args.push(first-arg)
+  args.push(second-arg)
+  back cli-call(callee-name, args, source-span)
+
+task cli-call-3, mark private
+  take callee-name, like text
+  take first-arg, like expression
+  take second-arg, like expression
+  take third-arg, like expression
+  take source-span, like span
+  like expression
+
+  flex args, like list, like expression
+    make list
+
+  args.push(first-arg)
+  args.push(second-arg)
+  args.push(third-arg)
+  back cli-call(callee-name, args, source-span)
+
+task cli-let, mark private
+  take name, like text
+  take value-type, like maybe, like type
+  take init-expr, like expression
+  take is-mutable, like boolean
+  take source-span, like span
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init-expr
+      bind mutable, is-mutable
+      bind type, value-type
+      bind span, source-span
+
+task cli-assign, mark private
+  take variable-name, like text
+  take value-expr, like expression
+  take source-span, like span
+  like statement
+
+  back
+    make statement.assign
+      bind target, cli-var(variable-name, source-span)
+      bind op, make assign-op.set
+      bind value, value-expr
+      bind span, source-span
+
+task cli-return, mark private
+  take value-expr, like expression
+  take source-span, like span
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value-expr
+      bind span, source-span
+
+task cli-expr-stmt, mark private
+  take expr, like expression
+  take source-span, like span
+  like statement
+
+  back
+    make statement.expression
+      bind expr, expr
+      bind span, source-span
+
+task cli-if, mark private
+  take condition, like expression
+  take then-body, like list, like statement
+  take else-body, like maybe, like list, like statement
+  take source-span, like span
+  like statement
+
+  flex branches, like list, like statement-branch
+    make list
+
+  branches.push
+    make statement-branch
+      bind cond, condition
+      bind body, then-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, else-body
+      bind span, source-span
+
+task cli-text-list-type, mark private
+  like type
+
+  flex type-args, like list, like type
+    make list
+
+  type-args.push(string-type())
+
+  back
+    make type.named
+      bind name, 'list'
+      bind args, type-args
+
+# ---- Route Classification & Flattening ----
+
+# Return true when `route` is a CLI `hook` / `dock` command route
+# rather than an HTTP path or page route.
+task is-cli-dock-route
+  take route, like dock-route
+  like boolean
+
+  case route.page
+    back false
+
+  case starts-with(route.path, '/')
+    back false
+
+  back is-unequal(route.path, '')
+
+# Return true when `statements` contains at least one top-level
+# CLI `statement.dock` declaration.
+task statements-contain-cli-dock
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case dock
+        take route
+
+        case is-cli-dock-route(route)
+          back true
+      miss turn next
+
+  back false
+
+form cli-function-signature, mark hide
+  link name, like text
+  link param-names, like list, like text
+  link param-kinds, like list, like text
+  link returns-integer, like boolean
+
+form cli-flattened-route, mark hide
+  link segments, like list, like text
+  link segment-alternatives, like list, like list, like text
+  link route, like dock-route
+  link help-text, like text
+
+task classify-ast-type-kind, mark private
+  take maybe-type, like maybe, like type
+  like text
+
+  sift maybe-type
+    case none
+      back 'text'
+    case some
+      take inner
+
+      sift inner
+        case number
+          back 'number'
+        case boolean
+          back 'boolean'
+        case string
+          back 'text'
+        case named
+          take name
+
+          sift name
+            case 'number'
+              back 'number'
+            case 'integer'
+              back 'number'
+            case 'i64'
+              back 'number'
+            case 'i32'
+              back 'number'
+            case 'u64'
+              back 'number'
+            case 'u32'
+              back 'number'
+            case 'boolean'
+              back 'boolean'
+            case 'bool'
+              back 'boolean'
+            miss back 'text'
+        miss back 'text'
+
+task is-integer-return-type, mark private
+  take maybe-type, like maybe, like type
+  like boolean
+
+  sift maybe-type
+    case none
+      back false
+    case some
+      take inner
+
+      sift inner
+        case number
+          back true
+        case named
+          take name
+
+          back
+            or
+              is-equal(name, 'number')
+              is-equal(name, 'integer')
+              is-equal(name, 'i64')
+              is-equal(name, 'i32')
+        miss back false
+
+task collect-function-signatures, mark private
+  take statements, like list, like statement
+  like hash
+    like text
+    like cli-function-signature
+
+  flex signatures
+    like hash
+      like text
+      like cli-function-signature
+    make hash
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        take params
+        take result
+
+        flex param-names, like list, like text
+          make list
+
+        flex param-kinds, like list, like text
+          make list
+
+        walk params
+          take param
+
+          param-names.push(param.name)
+          param-kinds.push(classify-ast-type-kind(param.type))
+
+        signatures.set
+          bind key, name
+          bind value
+            make cli-function-signature
+              bind name, name
+              bind param-names, param-names
+              bind param-kinds, param-kinds
+              bind returns-integer, is-integer-return-type(result)
+      miss turn next
+
+  back signatures
+
+task format-route-help-text, mark private
+  take program-name, like text
+  take command-prefix, like list, like text
+  take route, like dock-route
+  like text
+
+  firm sink, make-text-sink()
+
+  fork
+    case is-unequal(route.note, '')
+      write-text(sink, route.note)
+    miss
+      write-text(sink, 'Usage: {program-name}')
+
+      case is-above(command-prefix.length, 0)
+        firm joined-prefix, join(command-prefix, ' ')
+        write-text(sink, ' {joined-prefix}')
+
+      case is-above(route.children.length, 0)
+        write-text(sink, ' <command>')
+
+      walk route.takes
+        take take-item
+
+        case and(not(take-item.hidden), take-item.positional)
+          fork
+            case take-item.required
+              write-text(sink, ' <{take-item.name}>')
+            miss
+              write-text(sink, ' [{take-item.name}]')
+
+      write-text(sink, ' [options]')
+
+  flex visible-children, like list, like dock-route
+    make list
+
+  walk route.children
+    take child
+
+    case not(child.hidden)
+      visible-children.push(child)
+
+  case is-above(visible-children.length, 0)
+    write-line(sink)
+    write-text(sink, 'Commands:')
+
+    walk visible-children
+      take child
+
+      write-line(sink)
+      write-text(sink, '  {child.path}')
+
+      case is-unequal(child.note, '')
+        write-text(sink, '  {child.note}')
+
+  flex visible-flags, like list, like dock-take
+    make list
+
+  walk route.takes
+    take take-item
+
+    case and(not(take-item.hidden), not(take-item.positional))
+      visible-flags.push(take-item)
+
+  case is-above(visible-flags.length, 0)
+    write-line(sink)
+    write-text(sink, 'Options:')
+
+    walk visible-flags
+      take flag-item
+
+      write-line(sink)
+      write-text(sink, '  --{flag-item.name}')
+
+      case is-unequal(flag-item.short, '')
+        write-text(sink, ', -{flag-item.short}')
+
+      case is-unequal(flag-item.note, '')
+        write-text(sink, '  {flag-item.note}')
+
+  back finish-text(sink)
+
+# Flatten a CLI `dock-route` tree recursively into callable leaf
+# and subcommand routes with their command-path segments and
+# alias sets. roam-reason: structural recursion over finite CLI route tree
+task flatten-cli-routes
+  mark private
+  mark roam
+  take program-name, like text
+  take route, like dock-route
+  take prefix-segments, like list, like text
+  take prefix-alternatives, like list, like list, like text
+  take output, like list, like cli-flattened-route
+  like void
+
+  case is-above(route.calls.length, 0)
+    output.push
+      make cli-flattened-route
+        bind segments, prefix-segments
+        bind segment-alternatives, prefix-alternatives
+        bind route, route
+        bind help-text, format-route-help-text(program-name, prefix-segments, route)
+
+  walk route.children
+    take child
+
+    flex child-segments, like list, like text
+      make list
+
+    walk prefix-segments
+      take seg
+
+      child-segments.push(seg)
+
+    child-segments.push(child.path)
+
+    flex child-alts, like list, like list, like text
+      make list
+
+    walk prefix-alternatives
+      take alt-group
+
+      child-alts.push(alt-group)
+
+    flex own-alts, like list, like text
+      make list
+
+    own-alts.push(child.path)
+
+    walk child.aliases
+      take alias-name
+
+      case is-unequal(alias-name, '')
+        own-alts.push(alias-name)
+
+    child-alts.push(own-alts)
+
+    flatten-cli-routes
+      bind program-name, program-name
+      bind route, child
+      bind prefix-segments, child-segments
+      bind prefix-alternatives, child-alts
+      bind output, output
+
+task resolve-take-value-kind, mark private
+  take take-item, like dock-take
+  take take-index, like number
+  take route, like dock-route
+  take signatures
+    like hash
+      like text
+      like cli-function-signature
+  like text
+
+  sift take-item.type
+    case some
+      back classify-ast-type-kind(take-item.type)
+    miss
+      save take-index, take-index
+
+  sift take-item.fallback
+    case some
+      take lit
+
+      sift lit
+        case number
+          back 'number'
+        case flag
+          back 'boolean'
+        case text
+          back 'text'
+    miss
+      save take-index, take-index
+
+  firm call-count, route.calls.length
+
+  case is-above(call-count, 0)
+    firm first-call, route.calls.get(0)
+
+    case signatures.has(first-call.name)
+      firm sig, signatures.get(first-call.name)
+      flex p-idx, 0
+
+      walk case, is-below(p-idx, sig.param-names.length)
+        case is-equal(sig.param-names.get(p-idx), take-item.name)
+          back sig.param-kinds.get(p-idx)
+
+        save p-idx, add(p-idx, 1)
+
+      case is-below(take-index, sig.param-kinds.length)
+        back sig.param-kinds.get(take-index)
+
+  back 'text'
+
+task default-expr-for-take, mark private
+  take take-item, like dock-take
+  take value-kind, like text
+  take source-span, like span
+  like expression
+
+  sift take-item.fallback
+    case some
+      take lit
+
+      sift lit
+        case number
+          take value
+          back cli-int(value, source-span)
+        case flag
+          take value
+          back cli-bool(value, source-span)
+        case text
+          take value
+          back cli-str(value, source-span)
+    case none
+      sift value-kind
+        case 'number'
+          back cli-int(0, source-span)
+        case 'boolean'
+          back cli-bool(false, source-span)
+        miss back cli-str('', source-span)
+
+task ast-type-for-kind, mark private
+  take value-kind, like text
+  like type
+
+  sift value-kind
+    case 'number'
+      back number-type()
+    case 'boolean'
+      back boolean-type()
+    miss back string-type()
+
+task convert-raw-token-expr, mark private
+  take raw-expr, like expression
+  take value-kind, like text
+  take source-span, like span
+  like expression
+
+  sift value-kind
+    case 'number'
+      back
+        cli-call-2
+          bind callee-name, 'parse-integer'
+          bind first-arg, raw-expr
+          bind second-arg, cli-int(10, source-span)
+          bind source-span, source-span
+    case 'boolean'
+      back
+        cli-bin
+          bind operator, make binary-op.equal
+          bind left, raw-expr
+          bind right, cli-str('true', source-span)
+          bind source-span, source-span
+    miss back raw-expr
+
+task build-flag-match-condition, mark private
+  take token-expr, like expression
+  take flag-item, like dock-take
+  take source-span, like span
+  like expression
+
+  flex cond
+    cli-bin
+      bind operator, make binary-op.equal
+      bind left, token-expr
+      bind right, cli-str('--{flag-item.name}', source-span)
+      bind source-span, source-span
+
+  walk flag-item.aliases
+    take alias-name
+
+    case is-unequal(alias-name, '')
+      firm alias-eq
+        cli-bin
+          bind operator, make binary-op.equal
+          bind left, token-expr
+          bind right, cli-str('--{alias-name}', source-span)
+          bind source-span, source-span
+
+      save cond
+        cli-bin
+          bind operator, make binary-op.either
+          bind left, cond
+          bind right, alias-eq
+          bind source-span, source-span
+
+  case is-unequal(flag-item.short, '')
+    firm short-eq
+      cli-bin
+        bind operator, make binary-op.equal
+        bind left, token-expr
+        bind right, cli-str('-{flag-item.short}', source-span)
+        bind source-span, source-span
+
+    save cond
+      cli-bin
+        bind operator, make binary-op.either
+        bind left, cond
+        bind right, short-eq
+        bind source-span, source-span
+
+  back cond
+
+# Build a freestanding handler function
+# `task __term_cli_route_<index>(cli-args: list<text>, start-index: number) -> number`
+# parsing flags, `--flag=value`, positionals, `--help`/`-h`,
+# required checks, and invoking the route's bound `dock-call`s.
+task build-cli-route-handler, mark private
+  take handler-name, like text
+  take flat, like cli-flattened-route
+  take signatures
+    like hash
+      like text
+      like cli-function-signature
+  take source-span, like span
+  like statement
+
+  firm route, flat.route
+
+  flex params, like list, like function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'cli-args'
+      bind type, make some, cli-text-list-type()
+
+  params.push
+    make function-param
+      bind name, 'start-index'
+      bind type, make some, number-type()
+
+  flex body, like list, like statement
+    make list
+
+  flex take-var-names, like list, like text
+    make list
+
+  flex take-has-names, like list, like text
+    make list
+
+  flex take-kinds, like list, like text
+    make list
+
+  flex take-by-name
+    like hash
+      like text
+      like text
+    make hash
+
+  flex positional-indices, like list, like number
+    make list
+
+  flex flag-indices, like list, like number
+    make list
+
+  flex t-idx, 0
+
+  walk case, is-below(t-idx, route.takes.length)
+    firm take-item, route.takes.get(t-idx)
+    firm val-kind, resolve-take-value-kind(take-item, t-idx, route, signatures)
+    firm var-name, '__cli_take_{t-idx}'
+    firm has-name, '__cli_has_{t-idx}'
+
+    take-var-names.push(var-name)
+    take-has-names.push(has-name)
+    take-kinds.push(val-kind)
+    take-by-name.set(take-item.name, var-name)
+
+    body.push
+      cli-let
+        bind name, var-name
+        bind value-type, make some, ast-type-for-kind(val-kind)
+        bind init-expr, default-expr-for-take(take-item, val-kind, source-span)
+        bind is-mutable, true
+        bind source-span, source-span
+
+    body.push
+      cli-let
+        bind name, has-name
+        bind value-type, make some, boolean-type()
+        bind init-expr, cli-bool(false, source-span)
+        bind is-mutable, true
+        bind source-span, source-span
+
+    fork
+      case take-item.positional
+        positional-indices.push(t-idx)
+      miss
+        flag-indices.push(t-idx)
+
+    save t-idx, add(t-idx, 1)
+
+  body.push
+    cli-let
+      bind name, '__cli_total'
+      bind value-type, make some, number-type()
+      bind init-expr
+        cli-call-1('length', cli-var('cli-args', source-span), source-span)
+      bind is-mutable, false
+      bind source-span, source-span
+
+  body.push
+    cli-let
+      bind name, '__cli_cursor'
+      bind value-type, make some, number-type()
+      bind init-expr, cli-var('start-index', source-span)
+      bind is-mutable, true
+      bind source-span, source-span
+
+  body.push
+    cli-let
+      bind name, '__cli_pos'
+      bind value-type, make some, number-type()
+      bind init-expr, cli-int(0, source-span)
+      bind is-mutable, true
+      bind source-span, source-span
+
+  # Loop body scanning argv[start-index .. total - 1]
+  flex loop-body, like list, like statement
+    make list
+
+  loop-body.push
+    cli-let
+      bind name, '__cli_tok'
+      bind value-type, make some, string-type()
+      bind init-expr
+        cli-call-2
+          bind callee-name, 'get'
+          bind first-arg, cli-var('cli-args', source-span)
+          bind second-arg, cli-var('__cli_cursor', source-span)
+          bind source-span, source-span
+      bind is-mutable, false
+      bind source-span, source-span
+
+  firm tok-var, cli-var('__cli_tok', source-span)
+
+  # Build if/else-if chain inside loop:
+  #   1. --help / -h
+  #   2. Each flag exact match (--name, --alias, -short)
+  #   3. Each value flag inline match (--name=value)
+  #   4. Positional slots (fallback branch)
+  flex token-branches, like list, like statement-branch
+    make list
+
+  firm help-cond
+    cli-bin
+      bind operator, make binary-op.either
+      bind left
+        cli-bin
+          bind operator, make binary-op.equal
+          bind left, tok-var
+          bind right, cli-str('--help', source-span)
+          bind source-span, source-span
+      bind right
+        cli-bin
+          bind operator, make binary-op.equal
+          bind left, tok-var
+          bind right, cli-str('-h', source-span)
+          bind source-span, source-span
+      bind source-span, source-span
+
+  flex help-body, like list, like statement
+    make list
+
+  help-body.push
+    cli-expr-stmt
+      bind expr
+        cli-call-1
+          bind callee-name, 'write-line'
+          bind first-arg, cli-str(flat.help-text, source-span)
+          bind source-span, source-span
+      bind source-span, source-span
+
+  help-body.push(cli-return(cli-int(0, source-span), source-span))
+
+  token-branches.push
+    make statement-branch
+      bind cond, help-cond
+      bind body, help-body
+
+  walk flag-indices
+    take flag-idx
+
+    firm flag-item, route.takes.get(flag-idx)
+    firm var-name, take-var-names.get(flag-idx)
+    firm has-name, take-has-names.get(flag-idx)
+    firm val-kind, take-kinds.get(flag-idx)
+
+    firm match-cond, build-flag-match-condition(tok-var, flag-item, source-span)
+
+    flex flag-body, like list, like statement
+      make list
+
+    fork
+      case is-equal(val-kind, 'boolean')
+        flag-body.push(cli-assign(var-name, cli-bool(true, source-span), source-span))
+        flag-body.push(cli-assign(has-name, cli-bool(true, source-span), source-span))
+      miss
+        firm next-idx
+          cli-bin
+            bind operator, make binary-op.plus
+            bind left, cli-var('__cli_cursor', source-span)
+            bind right, cli-int(1, source-span)
+            bind source-span, source-span
+
+        firm has-next
+          cli-bin
+            bind operator, make binary-op.below
+            bind left, next-idx
+            bind right, cli-var('__cli_total', source-span)
+            bind source-span, source-span
+
+        flex take-next-body, like list, like statement
+          make list
+
+        take-next-body.push(cli-assign('__cli_cursor', next-idx, source-span))
+
+        take-next-body.push
+          cli-let
+            bind name, '__cli_raw'
+            bind value-type, make some, string-type()
+            bind init-expr
+              cli-call-2
+                bind callee-name, 'get'
+                bind first-arg, cli-var('cli-args', source-span)
+                bind second-arg, cli-var('__cli_cursor', source-span)
+                bind source-span, source-span
+            bind is-mutable, false
+            bind source-span, source-span
+
+        take-next-body.push
+          cli-assign
+            bind variable-name, var-name
+            bind value-expr
+              convert-raw-token-expr(cli-var('__cli_raw', source-span), val-kind, source-span)
+            bind source-span, source-span
+
+        take-next-body.push(cli-assign(has-name, cli-bool(true, source-span), source-span))
+
+        flex missing-val-body, like list, like statement
+          make list
+
+        missing-val-body.push
+          cli-expr-stmt
+            bind expr
+              cli-call-1
+                bind callee-name, 'write-error-line'
+                bind first-arg, cli-str('missing value for --{flag-item.name}', source-span)
+                bind source-span, source-span
+            bind source-span, source-span
+
+        missing-val-body.push(cli-return(cli-int(2, source-span), source-span))
+
+        flag-body.push
+          cli-if
+            bind condition, has-next
+            bind then-body, take-next-body
+            bind else-body, make some, missing-val-body
+            bind source-span, source-span
+
+    token-branches.push
+      make statement-branch
+        bind cond, match-cond
+        bind body, flag-body
+
+    # Also accept `--name=value` for non-boolean flags.
+    case is-unequal(val-kind, 'boolean')
+      firm prefix-text, '--{flag-item.name}='
+      firm prefix-len, rune-count(prefix-text)
+
+      firm eq-cond
+        cli-call-2
+          bind callee-name, 'starts-with'
+          bind first-arg, tok-var
+          bind second-arg, cli-str(prefix-text, source-span)
+          bind source-span, source-span
+
+      flex eq-body, like list, like statement
+        make list
+
+      eq-body.push
+        cli-let
+          bind name, '__cli_eq_val'
+          bind value-type, make some, string-type()
+          bind init-expr
+            cli-call-3
+              bind callee-name, 'substring'
+              bind first-arg, tok-var
+              bind second-arg, cli-int(prefix-len, source-span)
+              bind third-arg, cli-call-1('rune-count', tok-var, source-span)
+              bind source-span, source-span
+          bind is-mutable, false
+          bind source-span, source-span
+
+      eq-body.push
+        cli-assign
+          bind variable-name, var-name
+          bind value-expr
+            convert-raw-token-expr(cli-var('__cli_eq_val', source-span), val-kind, source-span)
+          bind source-span, source-span
+
+      eq-body.push(cli-assign(has-name, cli-bool(true, source-span), source-span))
+
+      token-branches.push
+        make statement-branch
+          bind cond, eq-cond
+          bind body, eq-body
+
+  # Fallback: bind positional slots in order
+  flex pos-else-body, like list, like statement
+    make list
+
+  case is-above(positional-indices.length, 0)
+    flex pos-branches, like list, like statement-branch
+      make list
+
+    flex slot-num, 0
+
+    walk case, is-below(slot-num, positional-indices.length)
+      firm p-take-idx, positional-indices.get(slot-num)
+      firm p-var-name, take-var-names.get(p-take-idx)
+      firm p-has-name, take-has-names.get(p-take-idx)
+      firm p-kind, take-kinds.get(p-take-idx)
+
+      firm pos-eq
+        cli-bin
+          bind operator, make binary-op.equal
+          bind left, cli-var('__cli_pos', source-span)
+          bind right, cli-int(slot-num, source-span)
+          bind source-span, source-span
+
+      flex slot-body, like list, like statement
+        make list
+
+      slot-body.push
+        cli-assign
+          bind variable-name, p-var-name
+          bind value-expr, convert-raw-token-expr(tok-var, p-kind, source-span)
+          bind source-span, source-span
+
+      slot-body.push(cli-assign(p-has-name, cli-bool(true, source-span), source-span))
+
+      pos-branches.push
+        make statement-branch
+          bind cond, pos-eq
+          bind body, slot-body
+
+      save slot-num, add(slot-num, 1)
+
+    pos-else-body.push
+      make statement.if
+        bind branches, pos-branches
+        bind otherwise, make none
+        bind span, source-span
+
+    pos-else-body.push
+      cli-assign
+        bind variable-name, '__cli_pos'
+        bind value-expr
+          cli-bin
+            bind operator, make binary-op.plus
+            bind left, cli-var('__cli_pos', source-span)
+            bind right, cli-int(1, source-span)
+            bind source-span, source-span
+        bind source-span, source-span
+
+  firm loop-else
+    fork
+      case is-above(pos-else-body.length, 0)
+        make some, pos-else-body
+      miss
+        make none
+
+  loop-body.push
+    make statement.if
+      bind branches, token-branches
+      bind otherwise, loop-else
+      bind span, source-span
+
+  loop-body.push
+    cli-assign
+      bind variable-name, '__cli_cursor'
+      bind value-expr
+        cli-bin
+          bind operator, make binary-op.plus
+          bind left, cli-var('__cli_cursor', source-span)
+          bind right, cli-int(1, source-span)
+          bind source-span, source-span
+      bind source-span, source-span
+
+  body.push
+    make statement.while
+      bind cond
+        cli-bin
+          bind operator, make binary-op.below
+          bind left, cli-var('__cli_cursor', source-span)
+          bind right, cli-var('__cli_total', source-span)
+          bind source-span, source-span
+      bind body, loop-body
+      bind span, source-span
+
+  # Check required arguments without fallbacks.
+  flex req-idx, 0
+
+  walk case, is-below(req-idx, route.takes.length)
+    firm req-take, route.takes.get(req-idx)
+    firm has-fallback
+      sift req-take.fallback
+        case some
+          true
+        case none
+          false
+
+    case and(req-take.required, not(has-fallback))
+      flex missing-body, like list, like statement
+        make list
+
+      missing-body.push
+        cli-expr-stmt
+          bind expr
+            cli-call-1
+              bind callee-name, 'write-error-line'
+              bind first-arg, cli-str('missing required argument: {req-take.name}', source-span)
+              bind source-span, source-span
+          bind source-span, source-span
+
+      missing-body.push(cli-return(cli-int(2, source-span), source-span))
+
+      body.push
+        cli-if
+          bind condition, cli-not(cli-var(take-has-names.get(req-idx), source-span), source-span)
+          bind then-body, missing-body
+          bind else-body, make none
+          bind source-span, source-span
+
+    save req-idx, add(req-idx, 1)
+
+  # Invoke route calls and return integer exit status.
+  flex returned-exit, false
+
+  walk route.calls
+    take call-item
+
+    flex call-args, like list, like expression
+      make list
+
+    fork
+      case is-above(call-item.args.length, 0)
+        walk call-item.args
+          take dock-arg
+
+          call-args.push(dock-arg.value)
+      case signatures.has(call-item.name)
+        firm sig, signatures.get(call-item.name)
+        flex p-idx, 0
+
+        walk case, is-below(p-idx, sig.param-names.length)
+          firm p-name, sig.param-names.get(p-idx)
+
+          fork
+            case take-by-name.has(p-name)
+              call-args.push(cli-var(take-by-name.get(p-name), source-span))
+            case is-below(p-idx, take-var-names.length)
+              call-args.push(cli-var(take-var-names.get(p-idx), source-span))
+            miss
+              call-args.push(cli-int(0, source-span))
+
+          save p-idx, add(p-idx, 1)
+      miss
+        walk take-var-names
+          take var-name
+
+          call-args.push(cli-var(var-name, source-span))
+
+    firm call-expr, cli-call(call-item.name, call-args, source-span)
+
+    firm call-returns-int
+      and
+        signatures.has(call-item.name)
+        signatures.get(call-item.name).returns-integer
+
+    fork
+      case call-returns-int
+        body.push(cli-return(call-expr, source-span))
+        save returned-exit, true
+      miss
+        body.push(cli-expr-stmt(call-expr, source-span))
+
+  case not(returned-exit)
+    body.push(cli-return(cli-int(0, source-span), source-span))
+
+  back
+    make statement.function
+      bind name, handler-name
+      bind params, params
+      bind body, body
+      bind result, make some, number-type()
+      bind result-width, ''
+      bind generics, make list
+      bind private, true
+      bind span, source-span
+
+task build-segment-match-expr, mark private
+  take word-expr, like expression
+  take alternatives, like list, like text
+  take source-span, like span
+  like expression
+
+  flex cond
+    cli-bin
+      bind operator, make binary-op.equal
+      bind left, word-expr
+      bind right, cli-str(alternatives.get(0), source-span)
+      bind source-span, source-span
+
+  flex idx, 1
+
+  walk case, is-below(idx, alternatives.length)
+    firm alt-eq
+      cli-bin
+        bind operator, make binary-op.equal
+        bind left, word-expr
+        bind right, cli-str(alternatives.get(idx), source-span)
+        bind source-span, source-span
+
+    save cond
+      cli-bin
+        bind operator, make binary-op.either
+        bind left, cond
+        bind right, alt-eq
+        bind source-span, source-span
+
+    save idx, add(idx, 1)
+
+  back cond
+
+# Lower all CLI `statement.dock` declarations in `statements` into
+# freestanding pure-Fate command dispatchers and a synthesized
+# `entry-name` function (when `entry-name` is not already defined),
+# stripping the lowered CLI `statement.dock` nodes while leaving
+# HTTP/page `statement.dock` nodes intact.
+task lower-console-docks-for-machine
+  mark roam
+  take statements, like list, like statement
+  take entry-name, like text
+  like list, like statement
+
+  case not(statements-contain-cli-dock(statements))
+    back statements
+
+  firm signatures, collect-function-signatures(statements)
+
+  flex kept, like list, like statement
+    make list
+
+  flex cli-roots, like list, like dock-route
+    make list
+
+  flex has-entry-function, false
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case dock
+        take route
+
+        fork
+          case is-cli-dock-route(route)
+            cli-roots.push(route)
+          miss
+            kept.push(stmt)
+      case function
+        take name
+
+        case is-equal(name, entry-name)
+          save has-entry-function, true
+
+        kept.push(stmt)
+      miss
+        kept.push(stmt)
+
+  case or(is-equal(cli-roots.length, 0), has-entry-function)
+    back kept
+
+  firm source-span, cli-synthetic-span()
+  firm primary-root, cli-roots.get(0)
+  firm program-name, primary-root.path
+
+  flex empty-segs, like list, like text
+    make list
+
+  firm root-help-text, format-route-help-text(program-name, empty-segs, primary-root)
+
+  flex flat-routes, like list, like cli-flattened-route
+    make list
+
+  walk cli-roots
+    take root-route
+
+    flex start-segs, like list, like text
+      make list
+
+    flex start-alts, like list, like list, like text
+      make list
+
+    flatten-cli-routes
+      bind program-name, root-route.path
+      bind route, root-route
+      bind prefix-segments, start-segs
+      bind prefix-alternatives, start-alts
+      bind output, flat-routes
+
+  # Emit one helper function per callable route.
+  flex route-handler-names, like list, like text
+    make list
+
+  flex root-handler-index, subtract(0, 1)
+  flex max-depth, 0
+  flex r-idx, 0
+
+  walk case, is-below(r-idx, flat-routes.length)
+    firm flat, flat-routes.get(r-idx)
+    firm handler-name, '__term_cli_route_{r-idx}'
+
+    route-handler-names.push(handler-name)
+
+    kept.push
+      build-cli-route-handler
+        bind handler-name, handler-name
+        bind flat, flat
+        bind signatures, signatures
+        bind source-span, source-span
+
+    case is-equal(flat.segments.length, 0)
+      save root-handler-index, r-idx
+
+    case is-above(flat.segments.length, max-depth)
+      save max-depth, flat.segments.length
+
+    save r-idx, add(r-idx, 1)
+
+  # Build synthesized `entry-name` dispatcher.
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    cli-let
+      bind name, 'cli-args'
+      bind value-type, make some, cli-text-list-type()
+      bind init-expr, cli-call-0('argv', source-span)
+      bind is-mutable, false
+      bind source-span, source-span
+
+  main-body.push
+    cli-let
+      bind name, 'cli-count'
+      bind value-type, make some, number-type()
+      bind init-expr
+        cli-call-1('length', cli-var('cli-args', source-span), source-span)
+      bind is-mutable, false
+      bind source-span, source-span
+
+  # Single-command CLI (root route has direct calls and zero subcommands):
+  case and(is-equal(max-depth, 0), is-minimum(root-handler-index, 0))
+    main-body.push
+      cli-return
+        bind value-expr
+          cli-call-2
+            bind callee-name, route-handler-names.get(root-handler-index)
+            bind first-arg, cli-var('cli-args', source-span)
+            bind second-arg, cli-int(0, source-span)
+            bind source-span, source-span
+        bind source-span, source-span
+
+    kept.push
+      make statement.function
+        bind name, entry-name
+        bind params, make list
+        bind body, main-body
+        bind result, make some, number-type()
+        bind result-width, ''
+        bind generics, make list
+        bind private, false
+        bind span, source-span
+
+    back kept
+
+  # Multi-command CLI: handle empty args and root `--help` / `-h`.
+  flex empty-args-body, like list, like statement
+    make list
+
+  fork
+    case is-minimum(root-handler-index, 0)
+      empty-args-body.push
+        cli-return
+          bind value-expr
+            cli-call-2
+              bind callee-name, route-handler-names.get(root-handler-index)
+              bind first-arg, cli-var('cli-args', source-span)
+              bind second-arg, cli-int(0, source-span)
+              bind source-span, source-span
+          bind source-span, source-span
+    miss
+      empty-args-body.push
+        cli-expr-stmt
+          bind expr
+            cli-call-1
+              bind callee-name, 'write-line'
+              bind first-arg, cli-str(root-help-text, source-span)
+              bind source-span, source-span
+          bind source-span, source-span
+
+      empty-args-body.push(cli-return(cli-int(0, source-span), source-span))
+
+  main-body.push
+    cli-if
+      bind condition
+        cli-bin
+          bind operator, make binary-op.equal
+          bind left, cli-var('cli-count', source-span)
+          bind right, cli-int(0, source-span)
+          bind source-span, source-span
+      bind then-body, empty-args-body
+      bind else-body, make none
+      bind source-span, source-span
+
+  main-body.push
+    cli-let
+      bind name, 'cli-word-0'
+      bind value-type, make some, string-type()
+      bind init-expr
+        cli-call-2
+          bind callee-name, 'get'
+          bind first-arg, cli-var('cli-args', source-span)
+          bind second-arg, cli-int(0, source-span)
+          bind source-span, source-span
+      bind is-mutable, false
+      bind source-span, source-span
+
+  flex root-help-body, like list, like statement
+    make list
+
+  root-help-body.push
+    cli-expr-stmt
+      bind expr
+        cli-call-1
+          bind callee-name, 'write-line'
+          bind first-arg, cli-str(root-help-text, source-span)
+          bind source-span, source-span
+      bind source-span, source-span
+
+  root-help-body.push(cli-return(cli-int(0, source-span), source-span))
+
+  main-body.push
+    cli-if
+      bind condition
+        cli-bin
+          bind operator, make binary-op.either
+          bind left
+            cli-bin
+              bind operator, make binary-op.equal
+              bind left, cli-var('cli-word-0', source-span)
+              bind right, cli-str('--help', source-span)
+              bind source-span, source-span
+          bind right
+            cli-bin
+              bind operator, make binary-op.equal
+              bind left, cli-var('cli-word-0', source-span)
+              bind right, cli-str('-h', source-span)
+              bind source-span, source-span
+          bind source-span, source-span
+      bind then-body, root-help-body
+      bind else-body, make none
+      bind source-span, source-span
+
+  # Dispatch subcommand routes from deepest prefix down to depth 1.
+  flex depth, max-depth
+
+  walk case, is-above(depth, 0)
+    flex idx, 0
+
+    walk case, is-below(idx, flat-routes.length)
+      firm flat, flat-routes.get(idx)
+
+      case is-equal(flat.segments.length, depth)
+        flex match-cond
+          cli-bin
+            bind operator, make binary-op.at-least
+            bind left, cli-var('cli-count', source-span)
+            bind right, cli-int(depth, source-span)
+            bind source-span, source-span
+
+        flex seg-idx, 0
+
+        walk case, is-below(seg-idx, depth)
+          firm word-expr
+            fork
+              case is-equal(seg-idx, 0)
+                cli-var('cli-word-0', source-span)
+              miss
+                cli-call-2
+                  bind callee-name, 'get'
+                  bind first-arg, cli-var('cli-args', source-span)
+                  bind second-arg, cli-int(seg-idx, source-span)
+                  bind source-span, source-span
+
+          firm seg-match
+            build-segment-match-expr
+              bind word-expr, word-expr
+              bind alternatives, flat.segment-alternatives.get(seg-idx)
+              bind source-span, source-span
+
+          save match-cond
+            cli-bin
+              bind operator, make binary-op.both
+              bind left, match-cond
+              bind right, seg-match
+              bind source-span, source-span
+
+          save seg-idx, add(seg-idx, 1)
+
+        flex dispatch-body, like list, like statement
+          make list
+
+        dispatch-body.push
+          cli-return
+            bind value-expr
+              cli-call-2
+                bind callee-name, route-handler-names.get(idx)
+                bind first-arg, cli-var('cli-args', source-span)
+                bind second-arg, cli-int(depth, source-span)
+                bind source-span, source-span
+            bind source-span, source-span
+
+        main-body.push
+          cli-if
+            bind condition, match-cond
+            bind then-body, dispatch-body
+            bind else-body, make none
+            bind source-span, source-span
+
+      save idx, add(idx, 1)
+
+    save depth, subtract(depth, 1)
+
+  # Fallback when no subcommand matched.
+  fork
+    case is-minimum(root-handler-index, 0)
+      main-body.push
+        cli-return
+          bind value-expr
+            cli-call-2
+              bind callee-name, route-handler-names.get(root-handler-index)
+              bind first-arg, cli-var('cli-args', source-span)
+              bind second-arg, cli-int(0, source-span)
+              bind source-span, source-span
+          bind source-span, source-span
+    miss
+      flex err-parts, like list, like template-part
+        make list
+
+      err-parts.push(chunk-part('unknown command: '))
+      err-parts.push(value-part(cli-var('cli-word-0', source-span)))
+
+      firm err-template
+        make expression.template
+          bind parts, err-parts
+          bind span, source-span
+
+      main-body.push
+        cli-expr-stmt
+          bind expr
+            cli-call-1
+              bind callee-name, 'write-error-line'
+              bind first-arg, err-template
+              bind source-span, source-span
+          bind source-span, source-span
+
+      main-body.push(cli-return(cli-int(2, source-span), source-span))
+
+  kept.push
+    make statement.function
+      bind name, entry-name
+      bind params, make list
+      bind body, main-body
+      bind result, make some, number-type()
+      bind result-width, ''
+      bind generics, make list
+      bind private, false
+      bind span, source-span
+
+  back kept

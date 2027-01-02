@@ -1,0 +1,2619 @@
+# Comprehensive Stable-State Real-Oracle Verification Suite for
+# `@fate/machine` Direct WebAssembly Backend (`--emit wasm` / `--emit wat`).
+#
+# Verifies EVERY compiled fixture against four independent oracles:
+#   1. Built-in dual-decoder validator (`validate-wasm-module`, `decoders-agree`)
+#   2. External WABT `/opt/homebrew/bin/wasm-validate` on emitted `.wasm`
+#   3. External WABT `/opt/homebrew/bin/wat2wasm` on emitted `.wat` ->
+#      `/opt/homebrew/bin/wasm-validate` on the round-tripped `.wasm`
+#   4. Live Node v24 `WebAssembly.instantiate` AND real `node:wasi` preview1
+#
+# Coverage:
+#   1. Numeric math, width casts, float conversions, freestanding math
+#      (`ceil`/`round`/`tan`/`atan2`/`f64_is_finite`), and checked arithmetic
+#      overflow traps (`add-checked`, `sub-checked`, `mul-checked`, `neg-checked`
+#      on both `i32` and `i64`).
+#   2. Real Fate 4.0 AST structs, tagged ADTs, and `sift` (`statement.match`)
+#      compiled via `compile-statements-to-wasm`.
+#   3. Recursion, `while` loops, and multi-arm `match` dispatch via
+#      `compile-statements-to-wasm`.
+#   4. Closures and higher-order indirect calls via `funcref` table (`const-symbol`
+#      + `call-indirect` + active `elem` segment).
+#   5. UTF-8 strings, runtime text library (multi-byte runes, search, trim,
+#      case, split, replace, formatting, integer parsing), and Fate templates
+#      (`expression.template`).
+#   6. Growable lists (`memory.copy` doubling), automatic `memory.grow` past
+#      1 page (10,000 `i64` elements > 80 KiB), and WIT `cabi_realloc`.
+#   7. Integer-keyed and string-keyed hash maps with 64-bit FNV-1a, tombstone
+#      reuse, and 2x rehash past 75% load factor.
+#   8. Cross-function `throw` -> propagate -> `guard` recovery AND uncaught
+#      `__term_panic` trapping cleanly via `compile-statements-to-wasm`.
+#   9. Full WASI preview1 surface under real Node v24 `node:wasi` (`_start`,
+#      `fd_write`, `args_sizes_get`/`args_get`, `environ_sizes_get`/`environ_get`,
+#      `clock_time_get`, `random_get`, `path_open`/`fd_read`/`fd_seek`/`fd_close`,
+#      and clean non-zero `proc_exit(42)`).
+#  10. Bytes, byte-builder, runtime-initialized module globals, and `syscall`.
+#  11. Full `.wat` <-> `.wasm` bit-exact execution round-trip across features.
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find to-hex
+  find to-text, name bytes-to-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/text
+  find contains, name text-contains
+  find split
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find catch-clause
+  find chunk-part
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find match-case
+  find statement
+  find statement-branch
+  find template-part
+  find type
+  find value-part
+  find variant-field
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/machine/driver/emit-wasm
+  find compile-statements-to-wasm
+  find compile-tir-module-to-wasm
+  find default-wasm-compile-options
+  find wasm-compile-options
+  find wasm-compile-result
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-global
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-rodata-blob
+  find tir-terminator
+  find tir-type
+  find tir-typed-ptr
+
+load @fate/machine/wasm/profile
+  find wasm-target-profile
+
+load @fate/machine/wasm/validate
+  find default-wasm-validation-options
+  find validate-wasm-module
+
+# ---- Brace expansion & external oracle harnesses ----
+
+task expand-js-braces, mark private
+  take source, like text
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  firm with-open, split(source, '<:').join(open-brace)
+
+  back split(with-open, ':>').join(close-brace)
+
+task run-node-with-input
+  mark private
+  mark unsafe
+  take script, like text
+  take standard-input, like text
+  like wait-result
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('-e')
+  arguments.push(script)
+
+  back run-wait('node', arguments, standard-input)
+
+task wait-stdout, mark private
+  take result, like wait-result
+  like text
+
+  back bytes-to-text(result.output)
+
+task wait-stderr, mark private
+  take result, like wait-result
+  like text
+
+  back bytes-to-text(result.error)
+
+# Validate binary `.wasm` via `/opt/homebrew/bin/wasm-validate`, assemble `.wat`
+# via `/opt/homebrew/bin/wat2wasm`, validate the round-tripped `.wasm` via
+# `/opt/homebrew/bin/wasm-validate`, and return `OK:<roundtrip-hex>` on stdout.
+task run-wabt-oracles
+  mark private
+  mark unsafe
+  take binary, like bytes
+  take wat-source, like text
+  take fixture-tag, like text
+  like wait-result
+
+  firm separator, '===FATE_WAT_BOUNDARY==='
+  firm payload, '{to-hex(binary)}\n{separator}\n{wat-source}'
+
+  firm script
+    expand-js-braces('const fs=require("fs");const os=require("os");const path=require("path");const cp=require("child_process");const raw=fs.readFileSync(0,"utf8");const marker="===FATE_WAT_BOUNDARY===";const cut=raw.indexOf(marker);const wasmHex=raw.slice(0,cut).trim();const watText=raw.slice(cut+marker.length+1);const dir=path.join(os.tmpdir(),"fate-wasm-stable-oracle");fs.mkdirSync(dir,<:recursive:true:>);const wasmPath=path.join(dir,"{fixture-tag}.wasm");const watPath=path.join(dir,"{fixture-tag}.wat");const rtPath=path.join(dir,"{fixture-tag}-rt.wasm");fs.writeFileSync(wasmPath,Buffer.from(wasmHex,"hex"));fs.writeFileSync(watPath,watText,"utf8");const wasmValidate=fs.existsSync("/opt/homebrew/bin/wasm-validate")?"/opt/homebrew/bin/wasm-validate":"wasm-validate";const wat2wasm=fs.existsSync("/opt/homebrew/bin/wat2wasm")?"/opt/homebrew/bin/wat2wasm":"wat2wasm";cp.execFileSync(wasmValidate,[wasmPath],<:stdio:"pipe":>);cp.execFileSync(wat2wasm,[watPath,"-o",rtPath],<:stdio:"pipe":>);cp.execFileSync(wasmValidate,[rtPath],<:stdio:"pipe":>);const rtBytes=fs.readFileSync(rtPath);console.log("OK:"+rtBytes.toString("hex"));')
+
+  back run-node-with-input(script, payload)
+
+form static-oracle-outcome, mark hide
+  link ok, like boolean
+  link failure-reason, like text
+  link roundtrip-hex, like text
+
+task verify-all-static-oracles
+  mark private
+  mark unsafe
+  take compiled, like wasm-compile-result
+  take profile, like wasm-target-profile
+  take fixture-tag, like text
+  like static-oracle-outcome
+
+  case not(compiled.ok)
+    firm diag-text, compiled.diagnostics.join(' | ')
+
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'compile failed: {diag-text}'
+        bind roundtrip-hex, ''
+
+  case is-above(compiled.diagnostics.length, 0)
+    firm diag-text, compiled.diagnostics.join(' | ')
+
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'unexpected diagnostics: {diag-text}'
+        bind roundtrip-hex, ''
+
+  case is-maximum(bytes-length(compiled.binary), 8)
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'binary too small'
+        bind roundtrip-hex, ''
+
+  case not(text-contains(compiled.wat, '(module'))
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'wat missing module header'
+        bind roundtrip-hex, ''
+
+  firm validation
+    validate-wasm-module
+      bind binary, compiled.binary
+      bind options, default-wasm-validation-options(profile)
+
+  case or(not(validation.ok), not(validation.decoders-agree), is-above(validation.errors.length, 0))
+    firm err-text, validation.errors.join(' | ')
+
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'dual-decoder failed: {err-text}'
+        bind roundtrip-hex, ''
+
+  firm wabt-result, run-wabt-oracles(compiled.binary, compiled.wat, fixture-tag)
+
+  case is-unequal(wabt-result.code, 0)
+    firm err-text, wait-stderr(wabt-result)
+
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'wabt failed (code {wabt-result.code}): {err-text}'
+        bind roundtrip-hex, ''
+
+  firm trimmed, trim(wait-stdout(wabt-result))
+
+  case not(text-contains(trimmed, 'OK:'))
+    back
+      make static-oracle-outcome
+        bind ok, false
+        bind failure-reason, 'wabt missing OK marker: {trimmed}'
+        bind roundtrip-hex, ''
+
+  back
+    make static-oracle-outcome
+      bind ok, true
+      bind failure-reason, ''
+      bind roundtrip-hex, split(trimmed, 'OK:').get(1)
+
+task run-v8-with-hex
+  mark private
+  mark unsafe
+  take binary-hex, like text
+  take body-js, like text
+  like wait-result
+
+  firm script
+    expand-js-braces('const fs=require("fs");const bytes=Buffer.from(fs.readFileSync(0,"utf8").trim(),"hex");WebAssembly.instantiate(bytes,<::>).then((<:instance:>)=><:const ex=instance.exports;const mem=ex.memory;const readSpan=(h)=><:const v=new DataView(mem.buffer);const p=v.getUint32(h,true);const l=v.getUint32(h+4,true);return Buffer.from(new Uint8Array(mem.buffer,p,l)).toString("utf8");:>;{body-js}:>).catch((error)=><:console.error(String(error));process.exit(1);:>);')
+
+  back run-node-with-input(script, binary-hex)
+
+task run-v8
+  mark private
+  mark unsafe
+  take binary, like bytes
+  take body-js, like text
+  like wait-result
+
+  back run-v8-with-hex(to-hex(binary), body-js)
+
+# Execute a standalone WASI preview1 `.wasm` module via Node v24's real
+# `node:wasi` runtime in a child process (capturing real fd 1 stdout,
+# preopened temp directory filesystem I/O, args, env, and exit code).
+task run-node-wasi-child
+  mark private
+  mark unsafe
+  take binary, like bytes
+  take fixture-tag, like text
+  take args-json, like text
+  take env-json, like text
+  take setup-fs-js, like text
+  like wait-result
+
+  firm payload, '{to-hex(binary)}\n{args-json}\n{expand-js-braces(env-json)}'
+
+  firm script
+    expand-js-braces('const fs=require("fs");const os=require("os");const path=require("path");const cp=require("child_process");const nl=String.fromCharCode(10);const lines=fs.readFileSync(0,"utf8").split(nl);const hex=lines[0].trim();const argsJson=lines[1].trim();const envJson=lines[2].trim();const dir=path.join(os.tmpdir(),"fate-wasm-wasi-run-{fixture-tag}");fs.mkdirSync(dir,<:recursive:true:>);const wasmPath=path.join(dir,"module.wasm");const runnerPath=path.join(dir,"runner.js");fs.writeFileSync(wasmPath,Buffer.from(hex,"hex"));{setup-fs-js}const runnerSource=["const fs=require(String.fromCharCode(102,115));","const <:WASI:>=require(String.fromCharCode(110,111,100,101,58,119,97,115,105));","const wasi=new WASI(<:version:process.argv[6],args:JSON.parse(process.argv[4]),env:JSON.parse(process.argv[5]),preopens:<:[String.fromCharCode(47)]:process.argv[3]:>,returnOnExit:true:>);","const bytes=fs.readFileSync(process.argv[2]);","WebAssembly.instantiate(bytes,wasi.getImportObject()).then((<:instance:>)=><:const code=wasi.start(instance);process.exit(code|0);:>).catch((err)=><:console.error(String(err));process.exit(99);:>);"].join(nl);fs.writeFileSync(runnerPath,runnerSource,"utf8");const res=cp.spawnSync(process.execPath,["--no-warnings",runnerPath,wasmPath,dir,argsJson,envJson,"preview1"],<:encoding:"utf8":>);let probeText="";const probePath=path.join(dir,"written.txt");if(fs.existsSync(probePath))<:probeText=fs.readFileSync(probePath,"utf8");:>console.log(JSON.stringify(<:status:res.status,stdout:res.stdout,stderr:res.stderr,probeText:>));')
+
+  back run-node-with-input(script, payload)
+
+# ---- TIR type & IR builders ----
+
+task ty-i8, mark private
+  like tir-type
+  back make tir-type.i8
+
+task ty-u8, mark private
+  like tir-type
+  back make tir-type.u8
+
+task ty-i32, mark private
+  like tir-type
+  back make tir-type.i32
+
+task ty-i64, mark private
+  like tir-type
+  back make tir-type.i64
+
+task ty-f64, mark private
+  like tir-type
+  back make tir-type.f64
+
+task ty-bool, mark private
+  like tir-type
+  back make tir-type.bool
+
+task ty-void, mark private
+  like tir-type
+  back make tir-type.void
+
+task ty-u8-span, mark private
+  like tir-type
+
+  back
+    make tir-type.span
+      bind element, ty-u8()
+
+task ty-i64-ptr, mark private
+  like tir-type
+
+  back tir-typed-ptr(ty-i64())
+
+task ty-u8-ptr, mark private
+  like tir-type
+
+  back tir-typed-ptr(ty-u8())
+
+task profile-core, mark private
+  like wasm-target-profile
+  back make wasm-target-profile.wasm32-core
+
+task profile-wasi, mark private
+  like wasm-target-profile
+  back make wasm-target-profile.wasm32-wasi
+
+task make-instruction, mark private
+  take result-id, like number
+  take result-type, like tir-type
+  take operation, like tir-op
+  take proven-safe, like boolean
+  like tir-instruction
+
+  back
+    make tir-instruction
+      bind result, result-id
+      bind result-type, result-type
+      bind op, operation
+      bind proof-proven-safe, proven-safe
+      bind source-label, ''
+
+task make-param, mark private
+  take value-id, like number
+  take param-type, like tir-type
+  take name, like text
+  like tir-block-param
+
+  back
+    make tir-block-param
+      bind value-id, value-id
+      bind param-type, param-type
+      bind name, name
+
+task make-block, mark private
+  take block-id, like number
+  take label, like text
+  take parameters, like list, like tir-block-param
+  take instructions, like list, like tir-instruction
+  take terminator, like tir-terminator
+  like tir-block
+
+  back
+    make tir-block
+      bind id, block-id
+      bind label, label
+      bind parameters, parameters
+      bind instructions, instructions
+      bind terminator, terminator
+
+task make-function, mark private
+  take name, like text
+  take parameters, like list, like tir-block-param
+  take return-type, like tir-type
+  take blocks, like list, like tir-block
+  take next-value-id, like number
+  take is-exported, like boolean
+  like tir-function
+
+  back
+    make tir-function
+      bind name, name
+      bind parameters, parameters
+      bind return-type, return-type
+      bind blocks, blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, false
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.wasm
+      bind proof-facts, make list
+      bind is-exported, is-exported
+
+task make-tir-module, mark private
+  take name, like text
+  take functions, like list, like tir-function
+  take globals, like list, like tir-global
+  take rodata, like list, like tir-rodata-blob
+  like tir-module
+
+  back
+    make tir-module
+      bind name, name
+      bind rodata, rodata
+      bind globals, globals
+      bind records, make list
+      bind functions, functions
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+task emit-ret-value, mark private
+  take value-id, like number
+  like tir-terminator
+
+  back
+    make tir-terminator.ret
+      bind has-value, true
+      bind value, value-id
+
+task emit-jump, mark private
+  take target, like number
+  take arguments, like list, like number
+  like tir-terminator
+
+  back
+    make tir-terminator.jump
+      bind target, target
+      bind arguments, arguments
+
+task emit-branch, mark private
+  take condition, like number
+  take then-target, like number
+  take then-arguments, like list, like number
+  take else-target, like number
+  take else-arguments, like list, like number
+  like tir-terminator
+
+  back
+    make tir-terminator.branch
+      bind condition, condition
+      bind then-target, then-target
+      bind then-arguments, then-arguments
+      bind else-target, else-target
+      bind else-arguments, else-arguments
+
+task emit-const-i64, mark private
+  take result-id, like number
+  take value, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.const-int
+          bind value, value
+          bind result-type, ty-i64()
+      bind proven-safe, true
+
+task emit-const-rodata, mark private
+  take result-id, like number
+  take blob-index, like number
+  take byte-length, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-u8-ptr()
+      bind operation
+        make tir-op.const-rodata
+          bind blob-index, blob-index
+          bind byte-length, byte-length
+      bind proven-safe, true
+
+task emit-call, mark private
+  take result-id, like number
+  take result-type, like tir-type
+  take callee, like text
+  take arguments, like list, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, result-type
+      bind operation
+        make tir-op.call
+          bind callee, callee
+          bind arguments, arguments
+      bind proven-safe, true
+
+task emit-add-i64, mark private
+  take result-id, like number
+  take left, like number
+  take right, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.add-unchecked
+          bind left, left
+          bind right, right
+      bind proven-safe, true
+
+task emit-mul-i64, mark private
+  take result-id, like number
+  take left, like number
+  take right, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.mul-unchecked
+          bind left, left
+          bind right, right
+      bind proven-safe, true
+
+task emit-fadd, mark private
+  take result-id, like number
+  take left, like number
+  take right, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-f64()
+      bind operation
+        make tir-op.fadd
+          bind left, left
+          bind right, right
+      bind proven-safe, true
+
+task emit-cmp-lt, mark private
+  take result-id, like number
+  take left, like number
+  take right, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-bool()
+      bind operation
+        make tir-op.cmp-lt
+          bind left, left
+          bind right, right
+      bind proven-safe, true
+
+task emit-cmp-gt, mark private
+  take result-id, like number
+  take left, like number
+  take right, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-bool()
+      bind operation
+        make tir-op.cmp-gt
+          bind left, left
+          bind right, right
+      bind proven-safe, true
+
+task emit-zext-i64, mark private
+  take result-id, like number
+  take operand, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.zext
+          bind operand, operand
+          bind target-type, ty-i64()
+      bind proven-safe, true
+
+task emit-sext-i64, mark private
+  take result-id, like number
+  take operand, like number
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.sext
+          bind operand, operand
+          bind target-type, ty-i64()
+      bind proven-safe, true
+
+task emit-trunc, mark private
+  take result-id, like number
+  take operand, like number
+  take target-type, like tir-type
+  like tir-instruction
+
+  back
+    make-instruction
+      bind result-id, result-id
+      bind result-type, target-type
+      bind operation
+        make tir-op.trunc
+          bind operand, operand
+          bind target-type, target-type
+      bind proven-safe, true
+
+task make-rodata-string, mark private
+  take blob-id, like number
+  take name, like text
+  take content, like text
+  like tir-rodata-blob
+
+  firm raw, from-text(content)
+  flex octets, like list, like number
+    make list
+
+  flex cursor, 0
+  firm total, bytes-length(raw)
+
+  walk case, is-below(cursor, total)
+    octets.push(byte-at-or(raw, cursor, 0))
+    save cursor, add(cursor, 1)
+
+  octets.push(0)
+
+  back
+    make tir-rodata-blob
+      bind id, blob-id
+      bind name, name
+      bind octets, octets
+      bind alignment, 1
+      bind is-string, true
+      bind text-preview, content
+
+task make-empty-params, mark private
+  like list, like tir-block-param
+  back make list
+
+task make-empty-ids, mark private
+  like list, like number
+  back make list
+
+task make-ids-1, mark private
+  take first, like number
+  like list, like number
+
+  flex items, like list, like number
+    make list
+
+  items.push(first)
+  back items
+
+task make-ids-2, mark private
+  take first, like number
+  take second, like number
+  like list, like number
+
+  flex items, like list, like number
+    make list
+
+  items.push(first)
+  items.push(second)
+  back items
+
+task make-ids-3, mark private
+  take first, like number
+  take second, like number
+  take third, like number
+  like list, like number
+
+  flex items, like list, like number
+    make list
+
+  items.push(first)
+  items.push(second)
+  items.push(third)
+  back items
+
+task make-compile-options, mark private
+  take profile, like wasm-target-profile
+  take entry-name, like text
+  like wasm-compile-options
+
+  firm base-options, default-wasm-compile-options(profile)
+
+  back
+    make wasm-compile-options
+      bind profile, base-options.profile
+      bind entry-name, entry-name
+      bind emit-wat, true
+      bind padded-slots, false
+      bind slot-capacity, base-options.slot-capacity
+      bind initial-memory-pages, base-options.initial-memory-pages
+      bind maximum-memory-pages, base-options.maximum-memory-pages
+      bind export-all-functions, true
+      bind include-math-leaves, false
+      bind include-bump-allocator, base-options.include-bump-allocator
+      bind include-wasi-write, base-options.include-wasi-write
+      bind release-mode, false
+      bind enable-gc, false
+      bind dead-code-eliminate, true
+      bind stackify-locals, true
+
+# ---- AST node builders ----
+
+task make-ast-span, mark private
+  like span
+
+  firm start-position
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'wasm-stable-oracle.fate'
+      bind start, start-position
+      bind end, start-position
+
+task ast-int, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, make-ast-span()
+
+task ast-bool, mark private
+  take value, like boolean
+  like expression
+
+  back
+    make expression.boolean
+      bind value, value
+      bind span, make-ast-span()
+
+task ast-variable, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, make-ast-span()
+
+task ast-binary, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, make-ast-span()
+
+task ast-call, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, ast-variable(callee-name)
+      bind args, arguments
+      bind span, make-ast-span()
+
+task ast-member, mark private
+  take target, like expression
+  take field-name, like text
+  like expression
+
+  back
+    make expression.member
+      bind target, target
+      bind name, field-name
+      bind span, make-ast-span()
+
+task ast-record, mark private
+  take record-name, like text
+  take fields, like list, like field-value
+  like expression
+
+  back
+    make expression.record
+      bind name, record-name
+      bind fields, fields
+      bind span, make-ast-span()
+
+task ast-let, mark private
+  take name, like text
+  take initial, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, initial
+      bind mutable, mutable
+      bind span, make-ast-span()
+
+task ast-assign, mark private
+  take name, like text
+  take value, like expression
+  like statement
+
+  back
+    make statement.assign
+      bind target, ast-variable(name)
+      bind op, make assign-op.set
+      bind value, value
+      bind span, make-ast-span()
+
+task ast-return, mark private
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, make-ast-span()
+
+task ast-type-number, mark private
+  like type
+  back make type.number
+
+task ast-type-boolean, mark private
+  like type
+  back make type.boolean
+
+task ast-type-string, mark private
+  like type
+  back make type.string
+
+task ast-op-plus, mark private
+  like binary-op
+  back make binary-op.plus
+
+task ast-op-minus, mark private
+  like binary-op
+  back make binary-op.minus
+
+task ast-op-times, mark private
+  like binary-op
+  back make binary-op.times
+
+task ast-op-above, mark private
+  like binary-op
+  back make binary-op.above
+
+task ast-op-at-most, mark private
+  like binary-op
+  back make binary-op.at-most
+
+task ast-typed-param, mark private
+  take name, like text
+  take param-type, like type
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, param-type
+
+task ast-number-param, mark private
+  take name, like text
+  like function-param
+
+  back ast-typed-param(name, ast-type-number())
+
+task ast-function, mark private
+  take name, like text
+  take parameters, like list, like function-param
+  take return-type, like type
+  take body, like list, like statement
+  like statement
+
+  flex empty-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, name
+      bind params, parameters
+      bind body, body
+      bind result, make some, return-type
+      bind generics, empty-generics
+      bind span, make-ast-span()
+
+task push-rodata-span, mark private
+  take instructions, like list, like tir-instruction
+  take ptr-id, like number
+  take len-id, like number
+  take span-id, like number
+  take blob-index, like number
+  take byte-length, like number
+
+  instructions.push(emit-const-rodata(ptr-id, blob-index, add(byte-length, 1)))
+  instructions.push(emit-const-i64(len-id, byte-length))
+
+  instructions.push
+    make-instruction
+      bind result-id, span-id
+      bind result-type, ty-u8-span()
+      bind operation
+        make tir-op.span-make
+          bind pointer, ptr-id
+          bind length, len-id
+      bind proven-safe, true
+
+# ====================================================================
+# Test 1: Numeric math, bitwise, casts, conversions, checked overflow
+# ====================================================================
+
+test '1. Numeric math, width conversions, freestanding math, and checked overflow traps'
+  flex functions, like list, like tir-function
+    make list
+
+  flex add32-params, like list, like tir-block-param
+    make list
+  add32-params.push(make-param(0, ty-i32(), 'left'))
+  add32-params.push(make-param(1, ty-i32(), 'right'))
+  flex add32-insts, like list, like tir-instruction
+    make list
+  add32-insts.push
+    make-instruction
+      bind result-id, 2
+      bind result-type, ty-i32()
+      bind operation
+        make tir-op.add-checked
+          bind left, 0
+          bind right, 1
+      bind proven-safe, false
+  flex add32-blocks, like list, like tir-block
+    make list
+  add32-blocks.push(make-block(0, 'entry', make-empty-params(), add32-insts, emit-ret-value(2)))
+  functions.push(make-function('checked_add32', add32-params, ty-i32(), add32-blocks, 3, true))
+
+  flex sub32-params, like list, like tir-block-param
+    make list
+  sub32-params.push(make-param(0, ty-i32(), 'left'))
+  sub32-params.push(make-param(1, ty-i32(), 'right'))
+  flex sub32-insts, like list, like tir-instruction
+    make list
+  sub32-insts.push
+    make-instruction
+      bind result-id, 2
+      bind result-type, ty-i32()
+      bind operation
+        make tir-op.sub-checked
+          bind left, 0
+          bind right, 1
+      bind proven-safe, false
+  flex sub32-blocks, like list, like tir-block
+    make list
+  sub32-blocks.push(make-block(0, 'entry', make-empty-params(), sub32-insts, emit-ret-value(2)))
+  functions.push(make-function('checked_sub32', sub32-params, ty-i32(), sub32-blocks, 3, true))
+
+  flex mul32-params, like list, like tir-block-param
+    make list
+  mul32-params.push(make-param(0, ty-i32(), 'left'))
+  mul32-params.push(make-param(1, ty-i32(), 'right'))
+  flex mul32-insts, like list, like tir-instruction
+    make list
+  mul32-insts.push
+    make-instruction
+      bind result-id, 2
+      bind result-type, ty-i32()
+      bind operation
+        make tir-op.mul-checked
+          bind left, 0
+          bind right, 1
+      bind proven-safe, false
+  flex mul32-blocks, like list, like tir-block
+    make list
+  mul32-blocks.push(make-block(0, 'entry', make-empty-params(), mul32-insts, emit-ret-value(2)))
+  functions.push(make-function('checked_mul32', mul32-params, ty-i32(), mul32-blocks, 3, true))
+
+  flex neg32-params, like list, like tir-block-param
+    make list
+  neg32-params.push(make-param(0, ty-i32(), 'operand'))
+  flex neg32-insts, like list, like tir-instruction
+    make list
+  neg32-insts.push
+    make-instruction
+      bind result-id, 1
+      bind result-type, ty-i32()
+      bind operation
+        make tir-op.neg-checked
+          bind operand, 0
+      bind proven-safe, false
+  flex neg32-blocks, like list, like tir-block
+    make list
+  neg32-blocks.push(make-block(0, 'entry', make-empty-params(), neg32-insts, emit-ret-value(1)))
+  functions.push(make-function('checked_neg32', neg32-params, ty-i32(), neg32-blocks, 2, true))
+
+  flex add64-params, like list, like tir-block-param
+    make list
+  add64-params.push(make-param(0, ty-i64(), 'left'))
+  add64-params.push(make-param(1, ty-i64(), 'right'))
+  flex add64-insts, like list, like tir-instruction
+    make list
+  add64-insts.push
+    make-instruction
+      bind result-id, 2
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.add-checked
+          bind left, 0
+          bind right, 1
+      bind proven-safe, false
+  flex add64-blocks, like list, like tir-block
+    make list
+  add64-blocks.push(make-block(0, 'entry', make-empty-params(), add64-insts, emit-ret-value(2)))
+  functions.push(make-function('checked_add64', add64-params, ty-i64(), add64-blocks, 3, true))
+
+  flex cast-params, like list, like tir-block-param
+    make list
+  cast-params.push(make-param(0, ty-i64(), 'raw'))
+  flex cast-insts, like list, like tir-instruction
+    make list
+  cast-insts.push(emit-trunc(1, 0, ty-i8()))
+  cast-insts.push(emit-sext-i64(2, 1))
+  cast-insts.push(emit-trunc(3, 0, ty-u8()))
+  cast-insts.push(emit-zext-i64(4, 3))
+  cast-insts.push(emit-add-i64(5, 2, 4))
+  flex cast-blocks, like list, like tir-block
+    make list
+  cast-blocks.push(make-block(0, 'entry', make-empty-params(), cast-insts, emit-ret-value(5)))
+  functions.push(make-function('width_casts', cast-params, ty-i64(), cast-blocks, 6, true))
+
+  flex math-params, like list, like tir-block-param
+    make list
+  math-params.push(make-param(0, ty-f64(), 'x'))
+  math-params.push(make-param(1, ty-f64(), 'y'))
+  flex math-insts, like list, like tir-instruction
+    make list
+  math-insts.push(emit-call(2, ty-f64(), '__term_ceil', make-ids-1(0)))
+  math-insts.push(emit-call(3, ty-f64(), '__term_round', make-ids-1(1)))
+  math-insts.push(emit-call(4, ty-bool(), '__term_f64_is_finite', make-ids-1(0)))
+  math-insts.push
+    make-instruction
+      bind result-id, 5
+      bind result-type, ty-f64()
+      bind operation
+        make tir-op.int-to-float
+          bind operand, 4
+          bind target-type, ty-f64()
+      bind proven-safe, true
+  math-insts.push(emit-fadd(6, 2, 3))
+  math-insts.push(emit-fadd(7, 6, 5))
+  flex math-blocks, like list, like tir-block
+    make list
+  math-blocks.push(make-block(0, 'entry', make-empty-params(), math-insts, emit-ret-value(7)))
+  functions.push(make-function('math_suite', math-params, ty-f64(), math-blocks, 8, true))
+
+  flex trig-params, like list, like tir-block-param
+    make list
+  trig-params.push(make-param(0, ty-f64(), 'a'))
+  trig-params.push(make-param(1, ty-f64(), 'b'))
+  flex trig-insts, like list, like tir-instruction
+    make list
+  trig-insts.push(emit-call(2, ty-f64(), '__term_tan', make-ids-1(0)))
+  trig-insts.push(emit-call(3, ty-f64(), '__term_atan2', make-ids-2(0, 1)))
+  trig-insts.push(emit-fadd(4, 2, 3))
+  flex trig-blocks, like list, like tir-block
+    make list
+  trig-blocks.push(make-block(0, 'entry', make-empty-params(), trig-insts, emit-ret-value(4)))
+  functions.push(make-function('math_trig', trig-params, ty-f64(), trig-blocks, 5, true))
+
+  firm module-ir
+    make-tir-module('oracle-numeric', functions, make(list), make(list))
+
+  firm compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, module-ir
+      bind options, make-compile-options(profile-core(), 'checked_add32')
+
+  firm static-check, verify-all-static-oracles(compiled, profile-core(), 'oracle-numeric')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+
+  firm v8-res
+    run-v8
+      bind binary, compiled.binary
+      bind body-js, 'const mustTrap=(fn)=><:try<:fn();return false;:>catch(e)<:return true;:>:>;const out=<:add32:ex.checked_add32(10,32),sub32:ex.checked_sub32(50,8),mul32:ex.checked_mul32(6,7),neg32:ex.checked_neg32(-42),add64:String(ex.checked_add64(100n,23n)),trapAdd32:mustTrap(()=>ex.checked_add32(2147483647,1)),trapSub32:mustTrap(()=>ex.checked_sub32(-2147483648,1)),trapMul32:mustTrap(()=>ex.checked_mul32(-2147483648,-1)),trapNeg32:mustTrap(()=>ex.checked_neg32(-2147483648)),trapAdd64:mustTrap(()=>ex.checked_add64(9223372036854775807n,1n)),casts:String(ex.width_casts(255n)),mathSuite:ex.math_suite(2.2,3.6),trigOk:Math.abs(ex.math_trig(0.5,1.0)-(Math.tan(0.5)+Math.atan2(0.5,1.0)))<1e-6:>;console.log(JSON.stringify(out));'
+
+  firm v8-out, wait-stdout(v8-res)
+
+  want is-equal(v8-res.code, 0)
+  want text-contains(v8-out, '"add32":42')
+  want text-contains(v8-out, '"sub32":42')
+  want text-contains(v8-out, '"mul32":42')
+  want text-contains(v8-out, '"neg32":42')
+  want text-contains(v8-out, '"add64":"123"')
+  want text-contains(v8-out, '"trapAdd32":true')
+  want text-contains(v8-out, '"trapSub32":true')
+  want text-contains(v8-out, '"trapMul32":true')
+  want text-contains(v8-out, '"trapNeg32":true')
+  want text-contains(v8-out, '"trapAdd64":true')
+  want text-contains(v8-out, '"casts":"254"')
+  want text-contains(v8-out, '"mathSuite":8')
+  want text-contains(v8-out, '"trigOk":true')
+
+# ====================================================================
+# Test 2: Real Fate AST structs, tagged ADTs, and `sift` matching
+# ====================================================================
+
+test '2. Real Fate AST structs, tagged ADTs, and sift pattern matching execute live in V8'
+  flex point-fields, like list, like form-field
+    make list
+  point-fields.push
+    make form-field
+      bind name, 'x'
+      bind type, ast-type-number()
+  point-fields.push
+    make form-field
+      bind name, 'y'
+      bind type, ast-type-number()
+
+  firm point-decl
+    make statement.record-type
+      bind name, 'point'
+      bind params, make list
+      bind fields, point-fields
+      bind variants, make list
+      bind pins, make list
+      bind chain, make list
+      bind span, make-ast-span()
+
+  flex circle-fields, like list, like variant-field
+    make list
+  circle-fields.push
+    make variant-field
+      bind name, 'radius'
+      bind type, ast-type-number()
+
+  flex rect-fields, like list, like variant-field
+    make list
+  rect-fields.push
+    make variant-field
+      bind name, 'width'
+      bind type, ast-type-number()
+  rect-fields.push
+    make variant-field
+      bind name, 'height'
+      bind type, ast-type-number()
+
+  flex shape-variants, like list, like form-variant
+    make list
+  shape-variants.push
+    make form-variant
+      bind name, 'circle'
+      bind fields, circle-fields
+  shape-variants.push
+    make form-variant
+      bind name, 'rectangle'
+      bind fields, rect-fields
+  shape-variants.push
+    make form-variant
+      bind name, 'empty'
+      bind fields, make list
+
+  firm shape-decl
+    make statement.record-type
+      bind name, 'shape'
+      bind params, make list
+      bind fields, make list
+      bind variants, shape-variants
+      bind pins, make list
+      bind chain, make list
+      bind span, make-ast-span()
+
+  flex score-params, like list, like function-param
+    make list
+  score-params.push
+    ast-typed-param
+      bind name, 'item'
+      bind param-type
+        make type.named
+          bind name, 'shape'
+
+  flex circle-binds, like list, like text
+    make list
+  circle-binds.push('radius')
+  flex circle-body, like list, like statement
+    make list
+  circle-body.push(ast-return(ast-binary(ast-op-times(), ast-variable('radius'), ast-variable('radius'))))
+
+  flex rect-binds, like list, like text
+    make list
+  rect-binds.push('width')
+  rect-binds.push('height')
+  flex rect-body, like list, like statement
+    make list
+  rect-body.push(ast-return(ast-binary(ast-op-times(), ast-variable('width'), ast-variable('height'))))
+
+  flex empty-body, like list, like statement
+    make list
+  empty-body.push(ast-return(ast-int(0)))
+
+  flex match-cases, like list, like match-case
+    make list
+  match-cases.push
+    make match-case
+      bind label, 'circle'
+      bind body, circle-body
+      bind binds, circle-binds
+  match-cases.push
+    make match-case
+      bind label, 'rectangle'
+      bind body, rect-body
+      bind binds, rect-binds
+  match-cases.push
+    make match-case
+      bind label, 'empty'
+      bind body, empty-body
+      bind binds, make list
+
+  flex score-body, like list, like statement
+    make list
+  score-body.push
+    make statement.match
+      bind subject, ast-variable('item')
+      bind cases, match-cases
+      bind otherwise, make none
+      bind span, make-ast-span()
+  score-body.push(ast-return(ast-int(0)))
+
+  flex origin-vals, like list, like field-value
+    make list
+  origin-vals.push
+    make field-value
+      bind name, 'x'
+      bind value, ast-int(5)
+  origin-vals.push
+    make field-value
+      bind name, 'y'
+      bind value, ast-int(7)
+
+  flex c-vals, like list, like field-value
+    make list
+  c-vals.push
+    make field-value
+      bind name, 'radius'
+      bind value, ast-int(4)
+
+  flex r-vals, like list, like field-value
+    make list
+  r-vals.push
+    make field-value
+      bind name, 'width'
+      bind value, ast-int(6)
+  r-vals.push
+    make field-value
+      bind name, 'height'
+      bind value, ast-int(8)
+
+  flex s1-args, like list, like expression
+    make list
+  s1-args.push(ast-variable('s1'))
+  flex s2-args, like list, like expression
+    make list
+  s2-args.push(ast-variable('s2'))
+  flex s3-args, like list, like expression
+    make list
+  s3-args.push(ast-variable('s3'))
+
+  flex main-body, like list, like statement
+    make list
+  main-body.push(ast-let('origin', ast-record('point', origin-vals), false))
+  main-body.push(ast-let('s1', ast-record('circle', c-vals), false))
+  main-body.push(ast-let('s2', ast-record('rectangle', r-vals), false))
+  main-body.push(ast-let('s3', ast-record('empty', make(list)), false))
+  main-body.push
+    ast-return
+      ast-binary
+        ast-op-plus()
+        ast-binary
+          ast-op-plus()
+          ast-member(ast-variable('origin'), 'x')
+          ast-member(ast-variable('origin'), 'y')
+        ast-binary
+          ast-op-plus()
+          ast-call('shape_score', s1-args)
+          ast-binary
+            ast-op-plus()
+            ast-call('shape_score', s2-args)
+            ast-call('shape_score', s3-args)
+
+  flex program, like list, like statement
+    make list
+  program.push(point-decl)
+  program.push(shape-decl)
+  program.push(ast-function('shape_score', score-params, ast-type-number(), score-body))
+  program.push(ast-function('main', make(list), ast-type-number(), main-body))
+
+  firm compiled
+    compile-statements-to-wasm
+      bind program, program
+      bind options, make-compile-options(profile-core(), 'main')
+
+  firm static-check, verify-all-static-oracles(compiled, profile-core(), 'oracle-adt')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+
+  # 5 + 7 + 16 + 48 + 0 = 76
+  firm v8-res
+    run-v8(compiled.binary, 'console.log(String(ex.main()));')
+
+  want is-equal(v8-res.code, 0)
+  want is-equal(trim(wait-stdout(v8-res)), '76')
+
+# ====================================================================
+# Test 3: Recursion, loops, and multi-arm switch dispatch
+# ====================================================================
+
+test '3. Recursion, while loops, and multi-arm match dispatch execute live in V8'
+  flex fib-params, like list, like function-param
+    make list
+  fib-params.push(ast-number-param('n'))
+
+  flex base-body, like list, like statement
+    make list
+  base-body.push(ast-return(ast-variable('n')))
+  flex fib-branches, like list, like statement-branch
+    make list
+  fib-branches.push
+    make statement-branch
+      bind cond, ast-binary(ast-op-at-most(), ast-variable('n'), ast-int(1))
+      bind body, base-body
+
+  flex n1-args, like list, like expression
+    make list
+  n1-args.push(ast-binary(ast-op-minus(), ast-variable('n'), ast-int(1)))
+  flex n2-args, like list, like expression
+    make list
+  n2-args.push(ast-binary(ast-op-minus(), ast-variable('n'), ast-int(2)))
+
+  flex fib-body, like list, like statement
+    make list
+  fib-body.push
+    make statement.if
+      bind branches, fib-branches
+      bind otherwise, make none
+      bind span, make-ast-span()
+  fib-body.push
+    ast-return
+      ast-binary
+        ast-op-plus()
+        ast-call('fibonacci', n1-args)
+        ast-call('fibonacci', n2-args)
+
+  flex cls-params, like list, like function-param
+    make list
+  cls-params.push(ast-number-param('code'))
+
+  flex c0-body, like list, like statement
+    make list
+  c0-body.push(ast-return(ast-int(10)))
+  flex c1-body, like list, like statement
+    make list
+  c1-body.push(ast-return(ast-int(20)))
+  flex c2-body, like list, like statement
+    make list
+  c2-body.push(ast-return(ast-int(30)))
+  flex cdef-body, like list, like statement
+    make list
+  cdef-body.push(ast-return(ast-int(99)))
+
+  flex cls-cases, like list, like match-case
+    make list
+  cls-cases.push
+    make match-case
+      bind label, '0'
+      bind body, c0-body
+  cls-cases.push
+    make match-case
+      bind label, '1'
+      bind body, c1-body
+  cls-cases.push
+    make match-case
+      bind label, '2'
+      bind body, c2-body
+
+  flex cls-body, like list, like statement
+    make list
+  cls-body.push
+    make statement.match
+      bind subject, ast-variable('code')
+      bind cases, cls-cases
+      bind otherwise, make some, cdef-body
+      bind span, make-ast-span()
+  cls-body.push(ast-return(ast-int(0)))
+
+  flex loop-body, like list, like statement
+    make list
+  loop-body.push(ast-assign('total', ast-binary(ast-op-plus(), ast-variable('total'), ast-variable('index'))))
+  loop-body.push(ast-assign('index', ast-binary(ast-op-plus(), ast-variable('index'), ast-int(1))))
+
+  flex fib12-args, like list, like expression
+    make list
+  fib12-args.push(ast-int(12))
+  flex a0, like list, like expression
+    make list
+  a0.push(ast-int(0))
+  flex a2, like list, like expression
+    make list
+  a2.push(ast-int(2))
+  flex a7, like list, like expression
+    make list
+  a7.push(ast-int(7))
+
+  flex main-body, like list, like statement
+    make list
+  main-body.push(ast-let('total', ast-int(0), true))
+  main-body.push(ast-let('index', ast-int(1), true))
+  main-body.push
+    make statement.while
+      bind cond, ast-binary(ast-op-at-most(), ast-variable('index'), ast-int(100))
+      bind body, loop-body
+      bind span, make-ast-span()
+  main-body.push
+    ast-return
+      ast-binary
+        ast-op-plus()
+        ast-binary
+          ast-op-plus()
+          ast-variable('total')
+          ast-call('fibonacci', fib12-args)
+        ast-binary
+          ast-op-plus()
+          ast-call('classify', a0)
+          ast-binary
+            ast-op-plus()
+            ast-call('classify', a2)
+            ast-call('classify', a7)
+
+  flex program, like list, like statement
+    make list
+  program.push(ast-function('fibonacci', fib-params, ast-type-number(), fib-body))
+  program.push(ast-function('classify', cls-params, ast-type-number(), cls-body))
+  program.push(ast-function('main', make(list), ast-type-number(), main-body))
+
+  firm compiled
+    compile-statements-to-wasm
+      bind program, program
+      bind options, make-compile-options(profile-core(), 'main')
+
+  firm static-check, verify-all-static-oracles(compiled, profile-core(), 'oracle-control')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+
+  # 5050 + 144 + (10 + 30 + 99) = 5333
+  firm v8-res
+    run-v8(compiled.binary, 'console.log(String(ex.main()));')
+
+  want is-equal(v8-res.code, 0)
+  want is-equal(trim(wait-stdout(v8-res)), '5333')
+
+# ====================================================================
+# Test 4: Closures & higher-order indirect calls via funcref table
+# ====================================================================
+
+test '4. Closures and higher-order indirect calls via funcref table pass WABT and V8'
+  flex functions, like list, like tir-function
+    make list
+
+  # closure_body(env_ptr: ptr, value: i64) -> i64: *(i64*)env_ptr + value * 2
+  flex body-params, like list, like tir-block-param
+    make list
+  body-params.push(make-param(0, ty-i64-ptr(), 'environment'))
+  body-params.push(make-param(1, ty-i64(), 'argument'))
+  flex body-insts, like list, like tir-instruction
+    make list
+  body-insts.push
+    make-instruction
+      bind result-id, 2
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.load
+          bind address, 0
+          bind value-type, ty-i64()
+          bind alignment, 8
+      bind proven-safe, true
+  body-insts.push(emit-const-i64(3, 2))
+  body-insts.push(emit-mul-i64(4, 1, 3))
+  body-insts.push(emit-add-i64(5, 2, 4))
+  flex body-blocks, like list, like tir-block
+    make list
+  body-blocks.push(make-block(0, 'entry', make-empty-params(), body-insts, emit-ret-value(5)))
+  functions.push(make-function('closure_body', body-params, ty-i64(), body-blocks, 6, false))
+
+  # apply_closure(closure_ptr: ptr, value: i64) -> i64
+  flex apply-params, like list, like tir-block-param
+    make list
+  apply-params.push(make-param(0, ty-i64-ptr(), 'closure'))
+  apply-params.push(make-param(1, ty-i64(), 'argument'))
+  flex apply-insts, like list, like tir-instruction
+    make list
+  apply-insts.push
+    make-instruction
+      bind result-id, 2
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.load
+          bind address, 0
+          bind value-type, ty-i64()
+          bind alignment, 8
+      bind proven-safe, true
+  apply-insts.push
+    make-instruction
+      bind result-id, 3
+      bind result-type, ty-i64-ptr()
+      bind operation
+        make tir-op.gep
+          bind base, 0
+          bind index, subtract(0, 1)
+          bind stride, 0
+          bind field-offset, 8
+          bind field-name, 'env'
+      bind proven-safe, true
+  apply-insts.push
+    make-instruction
+      bind result-id, 4
+      bind result-type, ty-i64-ptr()
+      bind operation
+        make tir-op.load
+          bind address, 3
+          bind value-type, ty-i64-ptr()
+          bind alignment, 4
+      bind proven-safe, true
+  apply-insts.push
+    make-instruction
+      bind result-id, 5
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.call-indirect
+          bind callee-pointer, 2
+          bind arguments, make-ids-2(4, 1)
+      bind proven-safe, true
+  flex apply-blocks, like list, like tir-block
+    make list
+  apply-blocks.push(make-block(0, 'entry', make-empty-params(), apply-insts, emit-ret-value(5)))
+  functions.push(make-function('apply_closure', apply-params, ty-i64(), apply-blocks, 6, false))
+
+  # main(captured: i64, x: i64) -> i64
+  flex main-params, like list, like tir-block-param
+    make list
+  main-params.push(make-param(0, ty-i64(), 'captured'))
+  main-params.push(make-param(1, ty-i64(), 'input'))
+  flex main-insts, like list, like tir-instruction
+    make list
+  main-insts.push(emit-const-i64(2, 8))
+  main-insts.push(emit-call(3, ty-i64-ptr(), '__term_heap_alloc', make-ids-1(2)))
+  main-insts.push
+    make-instruction
+      bind result-id, 4
+      bind result-type, ty-void()
+      bind operation
+        make tir-op.store
+          bind address, 3
+          bind value, 0
+          bind value-type, ty-i64()
+          bind alignment, 8
+      bind proven-safe, true
+  main-insts.push(emit-const-i64(5, 16))
+  main-insts.push(emit-call(6, ty-i64-ptr(), '__term_heap_alloc', make-ids-1(5)))
+  main-insts.push
+    make-instruction
+      bind result-id, 7
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.const-symbol
+          bind symbol-name, 'closure_body'
+      bind proven-safe, true
+  main-insts.push
+    make-instruction
+      bind result-id, 8
+      bind result-type, ty-void()
+      bind operation
+        make tir-op.store
+          bind address, 6
+          bind value, 7
+          bind value-type, ty-i64()
+          bind alignment, 8
+      bind proven-safe, true
+  main-insts.push
+    make-instruction
+      bind result-id, 9
+      bind result-type, ty-i64-ptr()
+      bind operation
+        make tir-op.gep
+          bind base, 6
+          bind index, subtract(0, 1)
+          bind stride, 0
+          bind field-offset, 8
+          bind field-name, 'env'
+      bind proven-safe, true
+  main-insts.push
+    make-instruction
+      bind result-id, 10
+      bind result-type, ty-void()
+      bind operation
+        make tir-op.store
+          bind address, 9
+          bind value, 3
+          bind value-type, ty-i64-ptr()
+          bind alignment, 4
+      bind proven-safe, true
+  main-insts.push(emit-call(11, ty-i64(), 'apply_closure', make-ids-2(6, 1)))
+  flex main-blocks, like list, like tir-block
+    make list
+  main-blocks.push(make-block(0, 'entry', make-empty-params(), main-insts, emit-ret-value(11)))
+  functions.push(make-function('main', main-params, ty-i64(), main-blocks, 12, true))
+
+  firm module-ir
+    make-tir-module('oracle-closures', functions, make(list), make(list))
+
+  firm compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, module-ir
+      bind options, make-compile-options(profile-core(), 'main')
+
+  want text-contains(compiled.wat, '(table ')
+  want text-contains(compiled.wat, '(elem ')
+  want text-contains(compiled.wat, 'call_indirect')
+
+  firm static-check
+    verify-all-static-oracles(compiled, profile-core(), 'oracle-closures')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+  firm rt-hex, static-check.roundtrip-hex
+
+  firm v8-direct
+    run-v8(compiled.binary, 'console.log(String(ex.main(100n,21n)));')
+
+  firm v8-roundtrip
+    run-v8-with-hex(rt-hex, 'console.log(String(ex.main(100n,21n)));')
+
+  want is-equal(v8-direct.code, 0)
+  want is-equal(trim(wait-stdout(v8-direct)), '142')
+  want is-equal(v8-roundtrip.code, 0)
+  want is-equal(trim(wait-stdout(v8-roundtrip)), '142')
+
+# ====================================================================
+# Test 5: UTF-8 strings, text runtime leaves, and Fate templates
+# ====================================================================
+
+test '5. UTF-8 strings, runtime text operations, and Fate templates match V8'
+  flex render-params, like list, like function-param
+    make list
+  render-params.push(ast-number-param('count'))
+  render-params.push(ast-typed-param('flag', ast-type-boolean()))
+
+  flex tpl-parts, like list, like template-part
+    make list
+  tpl-parts.push(chunk-part('count='))
+  tpl-parts.push(value-part(ast-variable('count')))
+  tpl-parts.push(chunk-part(' ok='))
+  tpl-parts.push(value-part(ast-variable('flag')))
+
+  flex render-body, like list, like statement
+    make list
+  render-body.push
+    ast-return
+      make expression.template
+        bind parts, tpl-parts
+        bind span, make-ast-span()
+
+  flex call-args, like list, like expression
+    make list
+  call-args.push(ast-int(42))
+  call-args.push(ast-bool(true))
+  flex tpl-main-body, like list, like statement
+    make list
+  tpl-main-body.push(ast-return(ast-call('render_label', call-args)))
+
+  flex tpl-program, like list, like statement
+    make list
+  tpl-program.push(ast-function('render_label', render-params, ast-type-string(), render-body))
+  tpl-program.push(ast-function('main', make(list), ast-type-string(), tpl-main-body))
+
+  firm tpl-compiled
+    compile-statements-to-wasm
+      bind program, tpl-program
+      bind options, make-compile-options(profile-core(), 'main')
+
+  firm tpl-static
+    verify-all-static-oracles(tpl-compiled, profile-core(), 'oracle-template')
+  want is-equal(tpl-static.failure-reason, '')
+  want tpl-static.ok
+  firm tpl-rt-hex, tpl-static.roundtrip-hex
+
+  firm tpl-v8
+    run-v8(tpl-compiled.binary, 'console.log(readSpan(ex.main()));')
+
+  firm tpl-v8-rt
+    run-v8-with-hex(tpl-rt-hex, 'console.log(readSpan(ex.main()));')
+
+  want is-equal(tpl-v8.code, 0)
+  want is-equal(trim(wait-stdout(tpl-v8)), 'count=42 ok=true')
+  want is-equal(tpl-v8-rt.code, 0)
+  want is-equal(trim(wait-stdout(tpl-v8-rt)), 'count=42 ok=true')
+
+  # 5B. Full UTF-8 text runtime leaves
+  flex rodata, like list, like tir-rodata-blob
+    make list
+
+  firm utf8-sample, 'a{rune-to-text(233)}{rune-to-text(128640)}'
+  rodata.push(make-rodata-string(0, 'utf8_sample', utf8-sample))
+  rodata.push(make-rodata-string(1, 'padded', '  Hello, World!  '))
+  rodata.push(make-rodata-string(2, 'needle', 'World'))
+  rodata.push(make-rodata-string(3, 'replacement', 'Fate'))
+  rodata.push(make-rodata-string(4, 'prefix', 'Hello'))
+  rodata.push(make-rodata-string(5, 'suffix', 'World!'))
+  rodata.push(make-rodata-string(6, 'csv', 'red,green,blue'))
+  rodata.push(make-rodata-string(7, 'comma', ','))
+  rodata.push(make-rodata-string(8, 'num_text', '-12345'))
+  rodata.push(make-rodata-string(9, 'hex_text', '2a'))
+
+  flex text-fns, like list, like tir-function
+    make list
+
+  flex m-insts, like list, like tir-instruction
+    make list
+  push-rodata-span(m-insts, 0, 1, 2, 0, 7)
+  m-insts.push(emit-call(3, ty-i64(), '__term_text_span_length', make-ids-1(2)))
+  m-insts.push(emit-call(4, ty-i64(), '__term_text_rune_count', make-ids-1(2)))
+  m-insts.push(emit-const-i64(5, 2))
+  m-insts.push(emit-call(6, ty-i64(), '__term_text_rune_code_at', make-ids-2(2, 5)))
+  m-insts.push(emit-const-i64(7, 1000000))
+  m-insts.push(emit-mul-i64(8, 3, 7))
+  m-insts.push(emit-const-i64(9, 100000))
+  m-insts.push(emit-mul-i64(10, 4, 9))
+  m-insts.push(emit-add-i64(11, 8, 10))
+  m-insts.push(emit-add-i64(12, 11, 6))
+  flex m-blocks, like list, like tir-block
+    make list
+  m-blocks.push(make-block(0, 'entry', make-empty-params(), m-insts, emit-ret-value(12)))
+  text-fns.push(make-function('utf8_metrics', make-empty-params(), ty-i64(), m-blocks, 13, true))
+
+  flex p-insts, like list, like tir-instruction
+    make list
+  push-rodata-span(p-insts, 0, 1, 2, 1, 17)
+  push-rodata-span(p-insts, 3, 4, 5, 2, 5)
+  push-rodata-span(p-insts, 6, 7, 8, 3, 4)
+  p-insts.push(emit-call(9, ty-u8-span(), '__term_text_trim', make-ids-1(2)))
+  p-insts.push(emit-call(10, ty-u8-span(), '__term_text_replace', make-ids-3(9, 5, 8)))
+  p-insts.push(emit-call(11, ty-u8-span(), '__term_text_to_upper', make-ids-1(10)))
+  flex p-blocks, like list, like tir-block
+    make list
+  p-blocks.push(make-block(0, 'entry', make-empty-params(), p-insts, emit-ret-value(11)))
+  text-fns.push(make-function('text_pipeline', make-empty-params(), ty-u8-span(), p-blocks, 12, true))
+
+  flex q-insts, like list, like tir-instruction
+    make list
+  push-rodata-span(q-insts, 0, 1, 2, 1, 17)
+  push-rodata-span(q-insts, 3, 4, 5, 2, 5)
+  push-rodata-span(q-insts, 6, 7, 8, 4, 5)
+  push-rodata-span(q-insts, 9, 10, 11, 5, 6)
+  push-rodata-span(q-insts, 12, 13, 14, 6, 14)
+  push-rodata-span(q-insts, 15, 16, 17, 7, 1)
+  q-insts.push(emit-call(18, ty-u8-span(), '__term_text_trim', make-ids-1(2)))
+  q-insts.push(emit-call(19, ty-bool(), '__term_text_starts_with', make-ids-2(18, 8)))
+  q-insts.push(emit-call(20, ty-bool(), '__term_text_ends_with', make-ids-2(18, 11)))
+  q-insts.push(emit-call(21, ty-bool(), '__term_text_contains', make-ids-2(18, 5)))
+  q-insts.push(emit-call(22, ty-i64(), '__term_text_index_of', make-ids-2(18, 5)))
+  q-insts.push(emit-const-rodata(23, 8, 7))
+  q-insts.push(emit-const-i64(24, 10))
+  q-insts.push(emit-call(25, ty-i64(), '__term_parse_integer', make-ids-2(23, 24)))
+  q-insts.push(emit-const-rodata(26, 9, 3))
+  q-insts.push(emit-const-i64(27, 16))
+  q-insts.push(emit-call(28, ty-i64(), '__term_parse_integer', make-ids-2(26, 27)))
+  q-insts.push(emit-call(29, ty-i64-ptr(), '__term_text_split', make-ids-2(14, 17)))
+  q-insts.push(emit-call(30, ty-i64(), '__term_list_length', make-ids-1(29)))
+  q-insts.push(emit-zext-i64(31, 19))
+  q-insts.push(emit-zext-i64(32, 20))
+  q-insts.push(emit-zext-i64(33, 21))
+  q-insts.push(emit-add-i64(34, 31, 32))
+  q-insts.push(emit-add-i64(35, 34, 33))
+  q-insts.push(emit-add-i64(36, 35, 22))
+  q-insts.push(emit-add-i64(37, 36, 25))
+  q-insts.push(emit-add-i64(38, 37, 28))
+  q-insts.push(emit-add-i64(39, 38, 30))
+  flex q-blocks, like list, like tir-block
+    make list
+  q-blocks.push(make-block(0, 'entry', make-empty-params(), q-insts, emit-ret-value(39)))
+  text-fns.push(make-function('text_queries', make-empty-params(), ty-i64(), q-blocks, 40, true))
+
+  flex fmt-params, like list, like tir-block-param
+    make list
+  fmt-params.push(make-param(0, ty-i64(), 'value'))
+  flex fmt-insts, like list, like tir-instruction
+    make list
+  fmt-insts.push(emit-call(1, ty-u8-span(), '__term_text_from_number', make-ids-1(0)))
+  flex fmt-blocks, like list, like tir-block
+    make list
+  fmt-blocks.push(make-block(0, 'entry', make-empty-params(), fmt-insts, emit-ret-value(1)))
+  text-fns.push(make-function('format_num', fmt-params, ty-u8-span(), fmt-blocks, 2, true))
+
+  firm text-mod
+    make-tir-module('oracle-text', text-fns, make(list), rodata)
+
+  firm text-compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, text-mod
+      bind options, make-compile-options(profile-core(), 'utf8_metrics')
+
+  firm text-static, verify-all-static-oracles(text-compiled, profile-core(), 'oracle-text')
+  want is-equal(text-static.failure-reason, '')
+  want text-static.ok
+
+  firm text-v8
+    run-v8
+      bind binary, text-compiled.binary
+      bind body-js, 'console.log(JSON.stringify(<:metrics:String(ex.utf8_metrics()),pipe:readSpan(ex.text_pipeline()),queries:String(ex.text_queries()),formatted:readSpan(ex.format_num(-987654n)):>));'
+
+  firm text-out, wait-stdout(text-v8)
+
+  want is-equal(text-v8.code, 0)
+  want text-contains(text-out, '"metrics":"7428640"')
+  want text-contains(text-out, '"pipe":"HELLO, FATE!"')
+  want text-contains(text-out, '"queries":"-12290"')
+  want text-contains(text-out, '"formatted":"-987654"')
+
+# ====================================================================
+# Test 6: Growable lists, automatic memory.grow, and WIT cabi_realloc
+# ====================================================================
+
+test '6. Growable lists trigger 2x copy growth and memory.grow, and cabi_realloc preserves data'
+  flex functions, like list, like tir-function
+    make list
+
+  flex p-list, like list, like tir-block-param
+    make list
+  p-list.push(make-param(0, ty-i64(), 'count'))
+
+  flex b0-insts, like list, like tir-instruction
+    make list
+  b0-insts.push(emit-const-i64(1, 8))
+  b0-insts.push(emit-call(2, ty-i64-ptr(), '__term_list_new', make-ids-1(1)))
+  b0-insts.push(emit-const-i64(3, 0))
+
+  flex b1-params, like list, like tir-block-param
+    make list
+  b1-params.push(make-param(4, ty-i64(), 'index'))
+  flex b1-insts, like list, like tir-instruction
+    make list
+  b1-insts.push(emit-cmp-lt(5, 4, 0))
+
+  flex b2-insts, like list, like tir-instruction
+    make list
+  b2-insts.push(emit-call(6, ty-void(), '__term_list_push', make-ids-2(2, 4)))
+  b2-insts.push(emit-const-i64(7, 1))
+  b2-insts.push(emit-add-i64(8, 4, 7))
+
+  flex b3-insts, like list, like tir-instruction
+    make list
+  b3-insts.push(emit-call(9, ty-i64(), '__term_list_length', make-ids-1(2)))
+  b3-insts.push(emit-const-i64(10, 500))
+  b3-insts.push(emit-const-i64(11, 12345))
+  b3-insts.push(emit-call(12, ty-void(), '__term_list_set', make-ids-3(2, 10, 11)))
+  b3-insts.push(emit-call(13, ty-i64(), '__term_list_pop', make-ids-1(2)))
+  b3-insts.push(emit-const-i64(14, 99999))
+  b3-insts.push(emit-const-i64(15, subtract(0, 7)))
+  b3-insts.push(emit-call(16, ty-i64(), '__term_list_get_or', make-ids-3(2, 14, 15)))
+  b3-insts.push(emit-const-i64(17, 10))
+  b3-insts.push(emit-const-i64(18, 15))
+  b3-insts.push(emit-call(19, ty-i64-ptr(), '__term_list_slice', make-ids-3(2, 17, 18)))
+  b3-insts.push(emit-call(20, ty-i64(), '__term_list_length', make-ids-1(19)))
+  b3-insts.push(emit-call(21, ty-i64(), '__term_list_get', make-ids-2(2, 10)))
+  b3-insts.push(emit-add-i64(22, 9, 13))
+  b3-insts.push(emit-add-i64(23, 22, 16))
+  b3-insts.push(emit-add-i64(24, 23, 20))
+  b3-insts.push(emit-add-i64(25, 24, 21))
+
+  flex blocks, like list, like tir-block
+    make list
+  blocks.push(make-block(0, 'entry', make-empty-params(), b0-insts, emit-jump(1, make-ids-1(3))))
+  blocks.push(make-block(1, 'push_loop', b1-params, b1-insts, emit-branch(5, 2, make-empty-ids(), 3, make-empty-ids())))
+  blocks.push(make-block(2, 'push_body', make-empty-params(), b2-insts, emit-jump(1, make-ids-1(8))))
+  blocks.push(make-block(3, 'after_push', make-empty-params(), b3-insts, emit-ret-value(25)))
+
+  functions.push(make-function('stress_list', p-list, ty-i64(), blocks, 26, true))
+
+  firm list-mod
+    make-tir-module('oracle-list-grow', functions, make(list), make(list))
+
+  firm compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, list-mod
+      bind options, make-compile-options(profile-core(), 'stress_list')
+
+  want text-contains(compiled.wat, 'memory.grow')
+  want text-contains(compiled.wat, 'cabi_realloc')
+
+  firm static-check, verify-all-static-oracles(compiled, profile-core(), 'oracle-list-grow')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+
+  firm v8-res
+    run-v8
+      bind binary, compiled.binary
+      bind body-js, 'const beforeBytes=mem.buffer.byteLength;const checksum=ex.stress_list(10000n);const afterListBytes=mem.buffer.byteLength;const p1=ex.cabi_realloc(0,0,16,32);const aligned=(p1%16)===0;const view1=new Uint8Array(mem.buffer,p1,32);for(let i=0;i<32;i++)view1[i]=(i*7+3)&255;const p2=ex.cabi_realloc(p1,32,16,96);const view2=new Uint8Array(mem.buffer,p2,32);let preserved=true;for(let i=0;i<32;i++)if(view2[i]!==((i*7+3)&255))preserved=false;const bigPtr=ex.cabi_realloc(0,0,8,70000);const afterBigBytes=mem.buffer.byteLength;console.log(JSON.stringify(<:checksum:String(checksum),beforeBytes,afterListBytes,grewOnList:afterListBytes>beforeBytes,aligned,preserved,bigOk:bigPtr>0,afterBigBytes,grewOnBig:afterBigBytes>afterListBytes:>));'
+
+  firm v8-out, wait-stdout(v8-res)
+
+  want is-equal(v8-res.code, 0)
+  want text-contains(v8-out, '"checksum":"32342"')
+  want text-contains(v8-out, '"grewOnList":true')
+  want text-contains(v8-out, '"aligned":true')
+  want text-contains(v8-out, '"preserved":true')
+  want text-contains(v8-out, '"bigOk":true')
+  want text-contains(v8-out, '"grewOnBig":true')
+
+# ====================================================================
+# Test 7: Hash maps (integer + string-keyed FNV-1a, tombstones, rehash)
+# ====================================================================
+
+test '7. Integer and string-keyed hash maps support FNV-1a probing, tombstones, and 2x rehash'
+  flex functions, like list, like tir-function
+    make list
+
+  flex b0-insts, like list, like tir-instruction
+    make list
+  b0-insts.push(emit-call(0, ty-i64-ptr(), '__term_hash_new', make-empty-ids()))
+  b0-insts.push(emit-const-i64(1, 0))
+
+  flex b1-params, like list, like tir-block-param
+    make list
+  b1-params.push(make-param(2, ty-i64(), 'i'))
+  flex b1-insts, like list, like tir-instruction
+    make list
+  b1-insts.push(emit-const-i64(3, 50))
+  b1-insts.push(emit-cmp-lt(4, 2, 3))
+
+  flex b2-insts, like list, like tir-instruction
+    make list
+  b2-insts.push(emit-const-i64(5, 10))
+  b2-insts.push(emit-mul-i64(6, 2, 5))
+  b2-insts.push(emit-const-i64(7, 1))
+  b2-insts.push(emit-add-i64(8, 6, 7))
+  b2-insts.push(emit-call(9, ty-void(), '__term_hash_set', make-ids-3(0, 2, 8)))
+  b2-insts.push(emit-add-i64(10, 2, 7))
+
+  flex b3-params, like list, like tir-block-param
+    make list
+  b3-params.push(make-param(11, ty-i64(), 'j'))
+  flex b3-insts, like list, like tir-instruction
+    make list
+  b3-insts.push(emit-const-i64(12, 15))
+  b3-insts.push(emit-cmp-lt(13, 11, 12))
+
+  flex b4-insts, like list, like tir-instruction
+    make list
+  b4-insts.push(emit-call(14, ty-bool(), '__term_hash_remove', make-ids-2(0, 11)))
+  b4-insts.push(emit-const-i64(15, 1))
+  b4-insts.push(emit-add-i64(16, 11, 15))
+
+  flex b5-insts, like list, like tir-instruction
+    make list
+  b5-insts.push(emit-const-i64(17, 100))
+
+  flex b6-params, like list, like tir-block-param
+    make list
+  b6-params.push(make-param(18, ty-i64(), 'k'))
+  flex b6-insts, like list, like tir-instruction
+    make list
+  b6-insts.push(emit-const-i64(19, 120))
+  b6-insts.push(emit-cmp-lt(20, 18, 19))
+
+  flex b7-insts, like list, like tir-instruction
+    make list
+  b7-insts.push(emit-const-i64(21, 2))
+  b7-insts.push(emit-mul-i64(22, 18, 21))
+  b7-insts.push(emit-call(23, ty-void(), '__term_hash_set', make-ids-3(0, 18, 22)))
+  b7-insts.push(emit-const-i64(24, 1))
+  b7-insts.push(emit-add-i64(25, 18, 24))
+
+  flex b8-insts, like list, like tir-instruction
+    make list
+  b8-insts.push(emit-call(26, ty-i64(), '__term_hash_len', make-ids-1(0)))
+  b8-insts.push(emit-const-i64(27, 25))
+  b8-insts.push(emit-const-i64(28, 5))
+  b8-insts.push(emit-const-i64(29, 115))
+  b8-insts.push(emit-const-i64(30, subtract(0, 9)))
+  b8-insts.push(emit-call(31, ty-bool(), '__term_hash_has', make-ids-2(0, 27)))
+  b8-insts.push(emit-call(32, ty-bool(), '__term_hash_has', make-ids-2(0, 28)))
+  b8-insts.push(emit-call(33, ty-i64(), '__term_hash_get', make-ids-2(0, 27)))
+  b8-insts.push(emit-call(34, ty-i64(), '__term_hash_get_or', make-ids-3(0, 28, 30)))
+  b8-insts.push(emit-call(35, ty-i64(), '__term_hash_get', make-ids-2(0, 29)))
+  b8-insts.push(emit-call(36, ty-i64-ptr(), '__term_hash_keys', make-ids-1(0)))
+  b8-insts.push(emit-call(37, ty-i64-ptr(), '__term_hash_values', make-ids-1(0)))
+  b8-insts.push(emit-call(38, ty-i64(), '__term_list_length', make-ids-1(36)))
+  b8-insts.push(emit-call(39, ty-i64(), '__term_list_length', make-ids-1(37)))
+  b8-insts.push(emit-zext-i64(40, 31))
+  b8-insts.push(emit-zext-i64(41, 32))
+  b8-insts.push(emit-add-i64(42, 26, 40))
+  b8-insts.push(emit-add-i64(43, 42, 41))
+  b8-insts.push(emit-add-i64(44, 43, 33))
+  b8-insts.push(emit-add-i64(45, 44, 34))
+  b8-insts.push(emit-add-i64(46, 45, 35))
+  b8-insts.push(emit-add-i64(47, 46, 38))
+  b8-insts.push(emit-add-i64(48, 47, 39))
+
+  flex ih-blocks, like list, like tir-block
+    make list
+  ih-blocks.push(make-block(0, 'entry', make-empty-params(), b0-insts, emit-jump(1, make-ids-1(1))))
+  ih-blocks.push(make-block(1, 'ins_cond', b1-params, b1-insts, emit-branch(4, 2, make-empty-ids(), 3, make-ids-1(1))))
+  ih-blocks.push(make-block(2, 'ins_body', make-empty-params(), b2-insts, emit-jump(1, make-ids-1(10))))
+  ih-blocks.push(make-block(3, 'rem_cond', b3-params, b3-insts, emit-branch(13, 4, make-empty-ids(), 5, make-empty-ids())))
+  ih-blocks.push(make-block(4, 'rem_body', make-empty-params(), b4-insts, emit-jump(3, make-ids-1(16))))
+  ih-blocks.push(make-block(5, 'reins_prep', make-empty-params(), b5-insts, emit-jump(6, make-ids-1(17))))
+  ih-blocks.push(make-block(6, 'reins_cond', b6-params, b6-insts, emit-branch(20, 7, make-empty-ids(), 8, make-empty-ids())))
+  ih-blocks.push(make-block(7, 'reins_body', make-empty-params(), b7-insts, emit-jump(6, make-ids-1(25))))
+  ih-blocks.push(make-block(8, 'done', make-empty-params(), b8-insts, emit-ret-value(48)))
+
+  functions.push(make-function('int_hash_stress', make-empty-params(), ty-i64(), ih-blocks, 49, true))
+
+  flex sh-rodata, like list, like tir-rodata-blob
+    make list
+  sh-rodata.push(make-rodata-string(0, 'k7', '7'))
+  sh-rodata.push(make-rodata-string(1, 'k29', '29'))
+  sh-rodata.push(make-rodata-string(2, 'k999', '999'))
+
+  flex sb0, like list, like tir-instruction
+    make list
+  sb0.push(emit-call(0, ty-i64-ptr(), '__term_hash_new', make-empty-ids()))
+  sb0.push(emit-const-i64(1, 0))
+
+  flex sb1-params, like list, like tir-block-param
+    make list
+  sb1-params.push(make-param(2, ty-i64(), 'i'))
+  flex sb1, like list, like tir-instruction
+    make list
+  sb1.push(emit-const-i64(3, 30))
+  sb1.push(emit-cmp-lt(4, 2, 3))
+
+  flex sb2, like list, like tir-instruction
+    make list
+  sb2.push(emit-call(5, ty-u8-span(), '__term_text_from_number', make-ids-1(2)))
+  sb2.push(emit-const-i64(6, 3))
+  sb2.push(emit-mul-i64(7, 2, 6))
+  sb2.push(emit-call(8, ty-void(), '__term_str_hash_set', make-ids-3(0, 5, 7)))
+  sb2.push(emit-const-i64(9, 1))
+  sb2.push(emit-add-i64(10, 2, 9))
+
+  flex sb3, like list, like tir-instruction
+    make list
+  push-rodata-span(sb3, 11, 12, 13, 0, 1)
+  push-rodata-span(sb3, 14, 15, 16, 1, 2)
+  push-rodata-span(sb3, 17, 18, 19, 2, 3)
+  sb3.push(emit-const-i64(20, 777))
+  sb3.push(emit-call(21, ty-void(), '__term_str_hash_set', make-ids-3(0, 13, 20)))
+  sb3.push(emit-call(22, ty-i64(), '__term_hash_len', make-ids-1(0)))
+  sb3.push(emit-call(23, ty-bool(), '__term_str_hash_has', make-ids-2(0, 13)))
+  sb3.push(emit-call(24, ty-bool(), '__term_str_hash_has', make-ids-2(0, 19)))
+  sb3.push(emit-call(25, ty-i64(), '__term_str_hash_get', make-ids-2(0, 13)))
+  sb3.push(emit-call(26, ty-i64(), '__term_str_hash_get', make-ids-2(0, 16)))
+  sb3.push(emit-zext-i64(27, 23))
+  sb3.push(emit-zext-i64(28, 24))
+  sb3.push(emit-add-i64(29, 22, 27))
+  sb3.push(emit-add-i64(30, 29, 28))
+  sb3.push(emit-add-i64(31, 30, 25))
+  sb3.push(emit-add-i64(32, 31, 26))
+
+  flex sh-blocks, like list, like tir-block
+    make list
+  sh-blocks.push(make-block(0, 'entry', make-empty-params(), sb0, emit-jump(1, make-ids-1(1))))
+  sh-blocks.push(make-block(1, 'cond', sb1-params, sb1, emit-branch(4, 2, make-empty-ids(), 3, make-empty-ids())))
+  sh-blocks.push(make-block(2, 'body', make-empty-params(), sb2, emit-jump(1, make-ids-1(10))))
+  sh-blocks.push(make-block(3, 'done', make-empty-params(), sb3, emit-ret-value(32)))
+
+  functions.push(make-function('str_hash_stress', make-empty-params(), ty-i64(), sh-blocks, 33, true))
+
+  firm hash-mod
+    make-tir-module('oracle-hash', functions, make(list), sh-rodata)
+
+  firm compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, hash-mod
+      bind options, make-compile-options(profile-core(), 'int_hash_stress')
+
+  firm static-check, verify-all-static-oracles(compiled, profile-core(), 'oracle-hash')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+
+  firm v8-res
+    run-v8
+      bind binary, compiled.binary
+      bind body-js, 'console.log(JSON.stringify(<:intSum:String(ex.int_hash_stress()),strSum:String(ex.str_hash_stress()):>));'
+
+  firm v8-out, wait-stdout(v8-res)
+
+  want is-equal(v8-res.code, 0)
+  want text-contains(v8-out, '"intSum":"638"')
+  want text-contains(v8-out, '"strSum":"895"')
+
+# ====================================================================
+# Test 8: Cross-function `throw`/`guard` unwinding + uncaught panic
+# ====================================================================
+
+test '8. Cross-function throw/guard recovers cleanly in V8 without trapping, while uncaught panic traps'
+  flex inner-params, like list, like function-param
+    make list
+  inner-params.push(ast-number-param('x'))
+
+  flex throw-body, like list, like statement
+    make list
+  throw-body.push
+    make statement.throw
+      bind value, ast-int(42)
+      bind span, make-ast-span()
+
+  flex inner-branches, like list, like statement-branch
+    make list
+  inner-branches.push
+    make statement-branch
+      bind cond, ast-binary(ast-op-above(), ast-variable('x'), ast-int(0))
+      bind body, throw-body
+
+  flex inner-body, like list, like statement
+    make list
+  inner-body.push
+    make statement.if
+      bind branches, inner-branches
+      bind otherwise, make none
+      bind span, make-ast-span()
+  inner-body.push(ast-return(ast-int(7)))
+
+  flex middle-params, like list, like function-param
+    make list
+  middle-params.push(ast-number-param('x'))
+  flex inner-args, like list, like expression
+    make list
+  inner-args.push(ast-variable('x'))
+  flex middle-body, like list, like statement
+    make list
+  middle-body.push
+    ast-return
+      ast-binary(ast-op-plus(), ast-call('inner', inner-args), ast-int(1))
+
+  flex guarded-params, like list, like function-param
+    make list
+  guarded-params.push(ast-number-param('flag'))
+  flex middle-args, like list, like expression
+    make list
+  middle-args.push(ast-variable('flag'))
+  flex guard-body, like list, like statement
+    make list
+  guard-body.push(ast-return(ast-call('middle', middle-args)))
+  flex catch-body, like list, like statement
+    make list
+  catch-body.push(ast-return(ast-binary(ast-op-plus(), ast-variable('err'), ast-int(100))))
+  flex catches, like list, like catch-clause
+    make list
+  catches.push
+    make catch-clause
+      bind name, 'err'
+      bind body, catch-body
+      bind span, make-ast-span()
+  flex guarded-body, like list, like statement
+    make list
+  guarded-body.push
+    make statement.guard
+      bind body, guard-body
+      bind catches, catches
+      bind finally, make none
+      bind span, make-ast-span()
+  guarded-body.push(ast-return(ast-int(0)))
+
+  flex uncaught-body, like list, like statement
+    make list
+  uncaught-body.push
+    make statement.throw
+      bind value, ast-int(99)
+      bind span, make-ast-span()
+
+  flex program, like list, like statement
+    make list
+  program.push(ast-function('inner', inner-params, ast-type-number(), inner-body))
+  program.push(ast-function('middle', middle-params, ast-type-number(), middle-body))
+  program.push(ast-function('guarded', guarded-params, ast-type-number(), guarded-body))
+
+  firm compiled
+    compile-statements-to-wasm
+      bind program, program
+      bind options, make-compile-options(profile-core(), 'guarded')
+
+  firm static-check, verify-all-static-oracles(compiled, profile-core(), 'oracle-unwind')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+
+  firm v8-res
+    run-v8
+      bind binary, compiled.binary
+      bind body-js, 'console.log(JSON.stringify(<:caught:String(ex.guarded(1n)),normal:String(ex.guarded(0n)),secondNormal:String(ex.guarded(0n)):>));'
+
+  firm v8-out, wait-stdout(v8-res)
+
+  want is-equal(v8-res.code, 0)
+  want text-contains(v8-out, '"caught":"142"')
+  want text-contains(v8-out, '"normal":"8"')
+  want text-contains(v8-out, '"secondNormal":"8"')
+
+  # Uncaught throw in a module without any guard lowers to __term_panic + trap
+  flex uncaught-program, like list, like statement
+    make list
+  uncaught-program.push(ast-function('main', make(list), ast-type-number(), uncaught-body))
+
+  firm panic-compiled
+    compile-statements-to-wasm
+      bind program, uncaught-program
+      bind options, make-compile-options(profile-core(), 'main')
+
+  firm panic-static, verify-all-static-oracles(panic-compiled, profile-core(), 'oracle-panic')
+  want is-equal(panic-static.failure-reason, '')
+  want panic-static.ok
+
+  firm panic-v8
+    run-v8
+      bind binary, panic-compiled.binary
+      bind body-js, 'let trapped=false;try<:ex.main();:>catch(e)<:trapped=true;:>console.log(JSON.stringify(<:trapped:>));'
+
+  want is-equal(panic-v8.code, 0)
+  want text-contains(wait-stdout(panic-v8), '"trapped":true')
+
+# ====================================================================
+# Test 9: Full WASI Preview1 under real Node v24 `node:wasi`
+# ====================================================================
+
+test '9. Standalone WASI preview1 binaries execute live under Node v24 node:wasi'
+  # 9A. _start + stdout + args + env + clock_ns + clock_ms + random_bytes
+  flex rodata-a, like list, like tir-rodata-blob
+    make list
+  rodata-a.push(make-rodata-string(0, 'banner', 'WASI-OK:'))
+  rodata-a.push(make-rodata-string(1, 'env_key', 'FATE_MODE'))
+  rodata-a.push(make-rodata-string(2, 'sep', '|'))
+
+  flex a-insts, like list, like tir-instruction
+    make list
+  push-rodata-span(a-insts, 0, 1, 2, 0, 8)
+  push-rodata-span(a-insts, 3, 4, 5, 1, 9)
+  push-rodata-span(a-insts, 6, 7, 8, 2, 1)
+  a-insts.push(emit-call(9, ty-void(), '__term_sys_write_text', make-ids-1(2)))
+  a-insts.push(emit-call(10, ty-i64-ptr(), '__term_sys_argv', make-empty-ids()))
+  a-insts.push(emit-call(11, ty-i64(), '__term_list_length', make-ids-1(10)))
+  a-insts.push(emit-call(12, ty-u8-span(), '__term_text_from_number', make-ids-1(11)))
+  a-insts.push(emit-call(13, ty-void(), '__term_sys_write_text', make-ids-1(12)))
+  a-insts.push(emit-call(14, ty-void(), '__term_sys_write_text', make-ids-1(8)))
+  a-insts.push(emit-call(15, ty-u8-span(), '__term_sys_getenv', make-ids-1(5)))
+  a-insts.push(emit-call(16, ty-void(), '__term_sys_write_text', make-ids-1(15)))
+  a-insts.push(emit-call(17, ty-void(), '__term_sys_write_text', make-ids-1(8)))
+  a-insts.push(emit-call(18, ty-bool(), '__term_sys_hasenv', make-ids-1(5)))
+  a-insts.push(emit-call(19, ty-i64(), '__term_sys_clock_ns', make-empty-ids()))
+  a-insts.push(emit-const-i64(20, 0))
+  a-insts.push(emit-cmp-gt(21, 19, 20))
+  a-insts.push(emit-call(22, ty-i64(), '__term_sys_clock_ms', make-empty-ids()))
+  a-insts.push(emit-cmp-gt(23, 22, 20))
+  a-insts.push(emit-const-i64(24, 16))
+  a-insts.push(emit-call(25, ty-u8-span(), '__term_sys_random_bytes', make-ids-1(24)))
+  a-insts.push
+    make-instruction
+      bind result-id, 26
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.span-len
+          bind span-value, 25
+      bind proven-safe, true
+  a-insts.push(emit-zext-i64(27, 18))
+  a-insts.push(emit-zext-i64(28, 21))
+  a-insts.push(emit-zext-i64(29, 23))
+  a-insts.push(emit-add-i64(30, 27, 28))
+  a-insts.push(emit-add-i64(31, 30, 29))
+  a-insts.push(emit-add-i64(32, 31, 26))
+  a-insts.push(emit-call(33, ty-u8-span(), '__term_text_from_number', make-ids-1(32)))
+  a-insts.push(emit-call(34, ty-void(), '__term_sys_write_line', make-ids-1(33)))
+
+  flex a-blocks, like list, like tir-block
+    make list
+  a-blocks.push(make-block(0, 'entry', make-empty-params(), a-insts, emit-ret-value(20)))
+  flex a-fns, like list, like tir-function
+    make list
+  a-fns.push(make-function('main', make-empty-params(), ty-i64(), a-blocks, 35, true))
+
+  firm wasi-mod-a
+    make-tir-module('oracle-wasi-core', a-fns, make(list), rodata-a)
+
+  firm wasi-a
+    compile-tir-module-to-wasm
+      bind tir-mod, wasi-mod-a
+      bind options, make-compile-options(profile-wasi(), 'main')
+
+  want text-contains(wasi-a.wat, '(export "_start"')
+  want text-contains(wasi-a.wat, 'args_sizes_get')
+  want text-contains(wasi-a.wat, 'environ_get')
+  want text-contains(wasi-a.wat, 'clock_time_get')
+  want text-contains(wasi-a.wat, 'random_get')
+
+  firm static-a, verify-all-static-oracles(wasi-a, profile-wasi(), 'oracle-wasi-core')
+  want is-equal(static-a.failure-reason, '')
+  want static-a.ok
+
+  firm run-a
+    run-node-wasi-child
+      bind binary, wasi-a.binary
+      bind fixture-tag, 'core'
+      bind args-json, '["prog","alpha","beta"]'
+      bind env-json, '<:"FATE_MODE":"stable":>'
+      bind setup-fs-js, ''
+
+  firm run-a-out, wait-stdout(run-a)
+
+  want is-equal(run-a.code, 0)
+  want text-contains(run-a-out, '"status":0')
+  want text-contains(run-a-out, 'WASI-OK:3|stable|19')
+
+  # 9B. Filesystem WASI (`path_open`, `fd_write`, `fd_read`, `fd_seek`, `fd_close`)
+  flex rodata-b, like list, like tir-rodata-blob
+    make list
+  rodata-b.push(make-rodata-string(0, 'file_name', 'written.txt'))
+  rodata-b.push(make-rodata-string(1, 'file_body', 'hello-wasi-fs'))
+  rodata-b.push(make-rodata-string(2, 'sep', ':'))
+
+  flex b-insts, like list, like tir-instruction
+    make list
+  push-rodata-span(b-insts, 0, 1, 2, 0, 11)
+  push-rodata-span(b-insts, 3, 4, 5, 1, 13)
+  push-rodata-span(b-insts, 6, 7, 8, 2, 1)
+  b-insts.push(emit-call(9, ty-void(), '__term_sys_write_file', make-ids-2(2, 5)))
+  b-insts.push(emit-call(10, ty-u8-span(), '__term_sys_read_file', make-ids-1(2)))
+  b-insts.push(emit-call(11, ty-void(), '__term_sys_write_text', make-ids-1(10)))
+  b-insts.push(emit-call(12, ty-void(), '__term_sys_write_text', make-ids-1(8)))
+  b-insts.push(emit-const-i64(13, 0))
+  b-insts.push(emit-const-i64(14, 6))
+  b-insts.push(emit-call(15, ty-i64(), '__term_sys_openat', make-ids-3(2, 13, 14)))
+  b-insts.push(emit-call(16, ty-i64(), '__term_sys_seek', make-ids-3(15, 14, 13)))
+  b-insts.push(emit-call(17, ty-void(), '__term_sys_close', make-ids-1(15)))
+  b-insts.push(emit-call(18, ty-u8-span(), '__term_text_from_number', make-ids-1(16)))
+  b-insts.push(emit-call(19, ty-void(), '__term_sys_write_line', make-ids-1(18)))
+
+  flex b-blocks, like list, like tir-block
+    make list
+  b-blocks.push(make-block(0, 'entry', make-empty-params(), b-insts, emit-ret-value(13)))
+  flex b-fns, like list, like tir-function
+    make list
+  b-fns.push(make-function('main', make-empty-params(), ty-i64(), b-blocks, 20, true))
+
+  firm wasi-mod-b
+    make-tir-module('oracle-wasi-fs', b-fns, make(list), rodata-b)
+
+  firm wasi-b
+    compile-tir-module-to-wasm
+      bind tir-mod, wasi-mod-b
+      bind options, make-compile-options(profile-wasi(), 'main')
+
+  want text-contains(wasi-b.wat, 'path_open')
+  want text-contains(wasi-b.wat, 'fd_read')
+  want text-contains(wasi-b.wat, 'fd_seek')
+  want text-contains(wasi-b.wat, 'fd_close')
+
+  firm static-b, verify-all-static-oracles(wasi-b, profile-wasi(), 'oracle-wasi-fs')
+  want is-equal(static-b.failure-reason, '')
+  want static-b.ok
+
+  firm run-b
+    run-node-wasi-child
+      bind binary, wasi-b.binary
+      bind fixture-tag, 'fs'
+      bind args-json, '["fs-prog"]'
+      bind env-json, '<::>'
+      bind setup-fs-js, ''
+
+  firm run-b-out, wait-stdout(run-b)
+
+  want is-equal(run-b.code, 0)
+  want text-contains(run-b-out, '"status":0')
+  want text-contains(run-b-out, 'hello-wasi-fs:6')
+  want text-contains(run-b-out, '"probeText":"hello-wasi-fs"')
+
+  # 9C. Clean non-zero exit code via `_start` -> `proc_exit(42)`
+  flex c-insts, like list, like tir-instruction
+    make list
+  c-insts.push(emit-const-i64(0, 42))
+  flex c-blocks, like list, like tir-block
+    make list
+  c-blocks.push(make-block(0, 'entry', make-empty-params(), c-insts, emit-ret-value(0)))
+  flex c-fns, like list, like tir-function
+    make list
+  c-fns.push(make-function('main', make-empty-params(), ty-i64(), c-blocks, 1, true))
+
+  firm wasi-mod-c
+    make-tir-module('oracle-wasi-exit', c-fns, make(list), make(list))
+
+  firm wasi-c
+    compile-tir-module-to-wasm
+      bind tir-mod, wasi-mod-c
+      bind options, make-compile-options(profile-wasi(), 'main')
+
+  want text-contains(wasi-c.wat, 'proc_exit')
+
+  firm static-c, verify-all-static-oracles(wasi-c, profile-wasi(), 'oracle-wasi-exit')
+  want is-equal(static-c.failure-reason, '')
+  want static-c.ok
+
+  firm run-c
+    run-node-wasi-child
+      bind binary, wasi-c.binary
+      bind fixture-tag, 'exit42'
+      bind args-json, '["exit-prog"]'
+      bind env-json, '<::>'
+      bind setup-fs-js, ''
+
+  firm run-c-out, wait-stdout(run-c)
+
+  want is-equal(run-c.code, 0)
+  want text-contains(run-c-out, '"status":42')
+
+# ====================================================================
+# Test 10: Bytes, byte-builder, module globals, and syscall lowering
+# ====================================================================
+
+test '10. Bytes, byte-builder, module globals, and syscall lowering execute live in V8'
+  flex rodata, like list, like tir-rodata-blob
+    make list
+  rodata.push(make-rodata-string(0, 'chunk', 'XYZ'))
+
+  flex globals, like list, like tir-global
+    make list
+  globals.push
+    make tir-global
+      bind name, 'counter'
+      bind global-type, ty-i64()
+      bind mutable, true
+      bind initial-integer, 0
+      bind initial-rodata, subtract(0, 1)
+
+  flex fns, like list, like tir-function
+    make list
+
+  flex insts, like list, like tir-instruction
+    make list
+  push-rodata-span(insts, 0, 1, 2, 0, 3)
+  insts.push(emit-const-i64(3, 0))
+  insts.push(emit-const-i64(4, 500))
+  insts.push(emit-call(5, ty-void(), '__term_global_set', make-ids-2(3, 4)))
+  insts.push(emit-call(6, ty-i64(), '__term_global_get', make-ids-1(3)))
+
+  insts.push(emit-const-i64(7, 4))
+  insts.push(emit-call(8, ty-u8-span(), '__term_bytes_make', make-ids-1(7)))
+  insts.push(emit-const-i64(9, 2))
+  insts.push(emit-const-i64(10, 77))
+  insts.push(emit-call(11, ty-void(), '__term_bytes_set', make-ids-3(8, 9, 10)))
+  insts.push(emit-call(12, ty-i64(), '__term_bytes_at_or', make-ids-3(8, 9, 3)))
+
+  insts.push(emit-call(13, ty-i64-ptr(), '__term_builder_new', make-empty-ids()))
+  insts.push(emit-const-i64(14, 65))
+  insts.push(emit-call(15, ty-void(), '__term_builder_push_byte', make-ids-2(13, 14)))
+  insts.push(emit-call(16, ty-void(), '__term_builder_push_bytes', make-ids-2(13, 2)))
+  insts.push(emit-call(17, ty-u8-span(), '__term_builder_to_bytes', make-ids-1(13)))
+  insts.push
+    make-instruction
+      bind result-id, 18
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.span-len
+          bind span-value, 17
+      bind proven-safe, true
+  insts.push(emit-call(19, ty-i64(), '__term_bytes_at_or', make-ids-3(17, 3, 3)))
+  insts.push(emit-const-i64(20, 3))
+  insts.push(emit-call(21, ty-i64(), '__term_bytes_at_or', make-ids-3(17, 20, 3)))
+
+  insts.push
+    make-instruction
+      bind result-id, 22
+      bind result-type, ty-i64()
+      bind operation
+        make tir-op.syscall
+          bind syscall-number, 999
+          bind arguments, make-empty-ids()
+      bind proven-safe, true
+
+  insts.push(emit-add-i64(23, 6, 12))
+  insts.push(emit-add-i64(24, 23, 18))
+  insts.push(emit-add-i64(25, 24, 19))
+  insts.push(emit-add-i64(26, 25, 21))
+  insts.push(emit-add-i64(27, 26, 22))
+
+  flex blocks, like list, like tir-block
+    make list
+  blocks.push(make-block(0, 'entry', make-empty-params(), insts, emit-ret-value(27)))
+  fns.push(make-function('main', make-empty-params(), ty-i64(), blocks, 28, true))
+
+  firm sys-mod
+    make-tir-module('oracle-bytes-globals', fns, globals, rodata)
+
+  firm compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, sys-mod
+      bind options, make-compile-options(profile-core(), 'main')
+
+  firm static-check
+    verify-all-static-oracles(compiled, profile-core(), 'oracle-bytes-globals')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+  firm rt-hex, static-check.roundtrip-hex
+
+  firm v8-direct
+    run-v8(compiled.binary, 'console.log(String(ex.main()));')
+
+  firm v8-rt
+    run-v8-with-hex(rt-hex, 'console.log(String(ex.main()));')
+
+  want is-equal(v8-direct.code, 0)
+  want is-equal(trim(wait-stdout(v8-direct)), '698')
+  want is-equal(v8-rt.code, 0)
+  want is-equal(trim(wait-stdout(v8-rt)), '698')
+
+# ====================================================================
+# Test 11: WAT <-> binary .wasm round-trip with .rodata list_join
+# ====================================================================
+
+test '11. WAT <-> binary .wasm round-trip preserves rodata, tables, memory, and runtime leaves bit-identically'
+  flex rodata, like list, like tir-rodata-blob
+    make list
+  rodata.push(make-rodata-string(0, 'part_a', 'alpha'))
+  rodata.push(make-rodata-string(1, 'part_b', 'beta'))
+  rodata.push(make-rodata-string(2, 'part_c', 'gamma'))
+  rodata.push(make-rodata-string(3, 'glue', '::'))
+
+  flex insts, like list, like tir-instruction
+    make list
+  insts.push(emit-const-i64(0, 4))
+  insts.push(emit-call(1, ty-i64-ptr(), '__term_list_new', make-ids-1(0)))
+  insts.push(emit-const-rodata(2, 0, 6))
+  insts.push(emit-const-rodata(3, 1, 5))
+  insts.push(emit-const-rodata(4, 2, 6))
+  insts.push(emit-call(5, ty-void(), '__term_list_push', make-ids-2(1, 2)))
+  insts.push(emit-call(6, ty-void(), '__term_list_push', make-ids-2(1, 3)))
+  insts.push(emit-call(7, ty-void(), '__term_list_push', make-ids-2(1, 4)))
+  push-rodata-span(insts, 8, 9, 10, 3, 2)
+  insts.push(emit-call(11, ty-u8-span(), '__term_list_join', make-ids-2(1, 10)))
+
+  flex blocks, like list, like tir-block
+    make list
+  blocks.push(make-block(0, 'entry', make-empty-params(), insts, emit-ret-value(11)))
+  flex fns, like list, like tir-function
+    make list
+  fns.push(make-function('join_all', make-empty-params(), ty-u8-span(), blocks, 12, true))
+
+  firm rt-mod
+    make-tir-module('oracle-roundtrip', fns, make(list), rodata)
+
+  firm compiled
+    compile-tir-module-to-wasm
+      bind tir-mod, rt-mod
+      bind options, make-compile-options(profile-core(), 'join_all')
+
+  want text-contains(compiled.wat, '(data ')
+
+  firm static-check
+    verify-all-static-oracles(compiled, profile-core(), 'oracle-roundtrip')
+  want is-equal(static-check.failure-reason, '')
+  want static-check.ok
+  firm rt-hex, static-check.roundtrip-hex
+
+  firm v8-direct
+    run-v8(compiled.binary, 'console.log(readSpan(ex.join_all()));')
+
+  firm v8-roundtrip
+    run-v8-with-hex(rt-hex, 'console.log(readSpan(ex.join_all()));')
+
+  want is-equal(v8-direct.code, 0)
+  want is-equal(trim(wait-stdout(v8-direct)), 'alpha::beta::gamma')
+  want is-equal(v8-roundtrip.code, 0)
+  want is-equal(trim(wait-stdout(v8-roundtrip)), 'alpha::beta::gamma')

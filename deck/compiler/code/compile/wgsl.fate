@@ -1,13 +1,14 @@
-# The GPU backend: emit the numeric functional + imperative
-# fragment as WGSL (the WebGPU shading language). WGSL is the
-# data-parallel target: structured, C-like, monomorphic (run
-# monomorphization first), and numeric (no strings, no
-# closures). Numbers map to i32, booleans to bool. Pure,
-# browser-safe.
+# The WebGPU WGSL backend: emits validated Typed Shader IR
+# (`ir/shader.fate`) into spec-compliant WGSL supporting vertex,
+# fragment, and compute shaders, workgroup shared memory,
+# synchronization barriers, atomics, pipeline overrides, pointers,
+# full math/bitwise/derivative/texture intrinsics, MRT outputs,
+# interpolation qualifiers, and atomic CAS fail-stop guards.
 #
-# Ported from compile/wgsl.ts (self-hosting, 2026-10-05). The
-# marker for a form outside the fragment is written here as
-# compile/backend.ts writes it, word for word.
+# All WGSL emission (`emit-wgsl`, `emit-wgsl-shader`,
+# `emit-wgsl-from-shader-ir`, `emit-wgsl-guarded`,
+# `emit-wgsl-shader-guarded`, `emit-wgsl-from-shader-ir-guarded`)
+# routes strictly through the validated Typed Shader IR.
 load @fate/base/list
   find list
   find get
@@ -18,27 +19,21 @@ load @fate/base/maybe
 
 load @fate/base/text
   find contains
-  find replace-all
+  find index-of
+  find rune-count
   find split
-  find trim
+  find substring
   find trim-end
 
 load ./node
   find assign-op
-  find expression
-  find expression-span
   find statement
-  find statement-span
   find to-text, name op-text
-  find type
-  find value-branch
   find unary-op
-
-load @fate/compiler/ir/monomorphize
-  find monomorphize
 
 load @fate/compiler/ir/shader
   find lower-to-shader-ir
+  find shader-address-space
   find shader-binding
   find shader-binding-kind
   find shader-branch
@@ -47,9 +42,11 @@ load @fate/compiler/ir/shader
   find shader-expr
   find shader-float-text
   find shader-function
+  find shader-interpolation
   find shader-io-slot
   find shader-module
   find shader-op
+  find shader-override
   find shader-param
   find shader-pascal
   find shader-snake
@@ -57,6 +54,7 @@ load @fate/compiler/ir/shader
   find shader-stmt
   find shader-struct
   find shader-struct-field
+  find shader-switch-case
   find shader-type
   find validate-shader-ir
 
@@ -72,223 +70,36 @@ load ./emission/file
 load ./backend/registry
   find experimental-banner
 
-load ./type-text
-  find integer-text
-
 load ./hvm
   find fragment-gap
 
 load @fate/compiler/parser/diagnostic
   find span
 
-# a construct the target cannot lower, where it was written
-# (compile/hvm.tree)
-form wgsl-state, mark shared
-  # the caller's list of gaps, handed every construct outside
-  # the GPU fragment with its span
-  link gaps, like list, like fragment-gap
+# ---- public result form ----
+form wgsl-result
+  link ok, like boolean
+  link code, like text
+  link diagnostics, like list, like shader-diagnostic
 
-# a gap recorded, then marked in the text as before
-task gap, mark private
-  take state, like wgsl-state
-  take form, like text
-  take at, like span
-  take text, like text
-  like text
-
-  firm found
-    make fragment-gap
-      bind form, form
-      bind span, make some, at
-
-  state.gaps.push(found)
-  back text
-
-task snake, mark private
-  take name, like text
-  like text
-
-  back replace-all(name, '-', '_')
-
-# A target that cannot express a form emits this marker instead
-# of silently dropping or miscompiling the construct
-# (compile/backend.ts `unsupported`)
-task unsupported-marker, mark private
-  take form, like text
-  take comment, like text
-  like text
-
-  back '{comment} SEED-UNSUPPORTED on WGSL: "{form}" is outside this target\'s fragment'
-
-task span-of, mark private
-  take node, like statement
-  like span
-
-  back statement-span(node)
-
-task wgsl-type, mark private
-  take state, like wgsl-state
-  take given, like maybe, like type
-  take at, like span
-  like text
-
-  sift given
-    case some
-      take known
-
-      sift known
-        case number
-          take width
-
-          case
-            or
-              is-equal(width, 'u32')
-              is-equal(width, 'u16')
-              is-equal(width, 'u8')
-
-            back 'u32'
-
-          back 'i32'
-
-        case boolean
-          back 'bool'
-        case array
-          firm element-type, make some, element
-          firm inner, wgsl-type(state, element-type, at)
-          back 'array<{inner}\>'
-        case float
-          back 'f32'
-        case unit
-          back ''
-
-        miss
-          firm marker, trim(unsupported-marker('type', ''))
-          back gap(state, 'type', at, '/* {marker} */')
-
-    case none
-      firm marker, trim(unsupported-marker('untyped-parameter', ''))
-      back gap(state, 'untyped-parameter', at, '/* {marker} */')
-
-task pad, mark private
+# ---- shared formatting & operator helpers ----
+task pad
+  mark private
   take depth, like number
   like text
 
-  flex out, ''
+  flex parts, like list, like text
+    make list
   flex at, 0
 
   walk case, is-below(at, depth)
-    save out, '{out}  '
+    parts.push('  ')
     save at, add(at, 1)
 
-  back out
+  back join(parts, '')
 
-# an f32 literal needs a decimal point so it is a float, not an
-# i32: a whole value is written with `.0`. Whole is read off the
-# value's own text: `1e+21` and above are whole, and anything
-# else is whole when it has no point, no exponent and is a
-# number at all
-task float-text, mark private
-  take value, like float
-  like text
-
-  firm shown, '{value}'
-  flex whole, contains(shown, 'e+')
-
-  case
-    and
-      not(contains(shown, '.'))
-      not(contains(shown, 'e'))
-      not(contains(shown, 'N'))
-      not(contains(shown, 'I'))
-
-    save whole, true
-
-  case whole
-    back '{shown}.0'
-
-  back shown
-
-task wgsl-expression, mark private
-  take state, like wgsl-state
-  take node, like expression
-  like text
-
-  sift node
-    case integer
-      back integer-text(node)
-    case float
-      back float-text(value)
-    case boolean
-      case value
-        back 'true'
-
-      back 'false'
-    case variable
-      back snake(name)
-    case hole
-      back snake(name)
-    case unary
-      flex word, unary-text(op)
-      firm inner, wgsl-expression(state, operand)
-
-      back '{word}{inner}'
-    case binary
-      firm left-text, wgsl-expression(state, left)
-      firm right-text, wgsl-expression(state, right)
-      flex word, op-text(op)
-
-      back '({left-text} {word} {right-text})'
-
-    case call
-      firm callee-text, wgsl-expression(state, callee)
-      flex parts, make list
-      walk args
-        take arg
-        parts.push(wgsl-expression(state, arg))
-
-      firm joined, join(parts, ', ')
-      back '{callee-text}({joined})'
-
-    case array
-      flex parts, make list
-      walk items
-        take item
-        parts.push(wgsl-expression(state, item))
-
-      firm joined, join(parts, ', ')
-      back 'array({joined})'
-
-    case conditional
-      # a value-position conditional lowers to a chain of
-      # `select(falseValue, trueValue, condition)`
-      flex rest, '0'
-
-      sift otherwise
-        case some
-          take fallback
-          save rest, wgsl-expression(state, fallback)
-        miss save rest, '0'
-
-      flex at, subtract(branches.length, 1)
-
-      walk case, is-minimum(at, 0)
-        firm branch, get(branches, at)
-        firm value-text, wgsl-expression(state, branch.value)
-        firm cond-text, wgsl-expression(state, branch.cond)
-        save rest, 'select({rest}, {value-text}, {cond-text})'
-        save at, subtract(at, 1)
-
-      back rest
-
-    # strings, maps, records, closures, and host awaits are
-    # outside the data-parallel GPU fragment (no heap, no
-    # dynamic dispatch). They surface as a marked poison value,
-    # never silently miscompiled to 0.
-    miss
-      firm marker, trim(unsupported-marker(node.form, ''))
-      back gap(state, node.form, expression-span(node), '0 /* {marker} */')
-
-task unary-text, mark private
+task unary-text
+  mark private
   take op, like unary-op
   like text
 
@@ -298,440 +109,28 @@ task unary-text, mark private
     case not
       back '!'
 
-task assign-text, mark private
+task assign-text
+  mark private
   take op, like assign-op
   like text
 
   back op-text(op)
 
-task wgsl-block, mark private
-  take state, like wgsl-state
-  take body, like list, like statement
-  take depth, like number
-  like text
-
-  flex lines, make list
-
-  walk body
-    take one
-    firm line, '{pad(depth)}{wgsl-statement(state, one, depth)}'
-    case is-present(line)
-      lines.push(line)
-
-  back join(lines, '\n')
-
-task wgsl-statement, mark private
-  take state, like wgsl-state
-  take node, like statement
-  take depth, like number
-  like text
-
-  firm indent, pad(depth)
-
-  sift node
-    case let
-      flex word, 'let'
-
-      case mutable
-        save word, 'var'
-
-      firm local, snake(name)
-      firm value, wgsl-expression(state, init)
-
-      back '{word} {local} = {value};'
-
-    case assign
-      firm target-text, wgsl-expression(state, target)
-      firm value-text, wgsl-expression(state, value)
-      flex word, assign-text(op)
-
-      case is-equal(word, '=')
-        back '{target-text} = {value-text};'
-
-      back '{target-text} {word} {value-text};'
-
-    case expression
-      firm value, wgsl-expression(state, expr)
-      back '{value};'
-
-    case return
-      sift value
-        case some
-          take returned
-          firm value-text, wgsl-expression(state, returned)
-
-          back 'return {value-text};'
-        miss back 'return;'
-
-    case while
-      firm cond-text, wgsl-expression(state, cond)
-      firm inner, wgsl-block(state, body, add(depth, 1))
-
-      back 'while ({cond-text}) \{\n{inner}\n{indent}\}'
-    case guard
-      # shaders cannot raise, so a guard is its body followed by any finally block
-      take body, name guard-body
-      take finally, name guard-finally
-      flex statements, make list
-
-      walk guard-body
-        take item
-        statements.push(item)
-
-      sift guard-finally
-        case some
-          take finally-body
-
-          walk finally-body
-            take item
-            statements.push(item)
-
-        case none
-          firm nothing, 0
-
-      firm inner
-        wgsl-block
-          bind state, state
-          bind body, statements
-          bind depth, add(depth, 1)
-
-      back '\{\n{inner}\n{indent}\}'
-
-    case if
-      flex out, ''
-
-      walk branches
-        take branch
-        take index
-        firm cond-text, wgsl-expression(state, branch.cond)
-        firm inner, wgsl-block(state, branch.body, add(depth, 1))
-        flex joiner, ''
-
-        case is-above(index, 0)
-          save joiner, ' else '
-
-        save out, '{out}{joiner}if ({cond-text}) \{\n{inner}\n{indent}\}'
-
-      sift otherwise
-        case some
-          take fallback
-          firm inner, wgsl-block(state, fallback, add(depth, 1))
-          save out, '{out} else \{\n{inner}\n{indent}\}'
-        miss firm nothing, 0
-
-      back out
-
-    case break
-      back 'break;'
-    case continue
-      back 'continue;'
-    case exit
-      back gap(state, 'exit', span-of(node), unsupported-marker('exit', '//'))
-    case debug
-      back gap(state, 'debug', span-of(node), unsupported-marker('debug', '//'))
-
-    # coverage is refused for WGSL, so a probe writes nothing
-    case probe
-      back ''
-
-    # WGSL has no iterator protocol; a ranged `for` over an
-    # array index is the data-parallel form. Emit a marker until
-    # the front-end lowers `for-each` to an indexed loop.
-    case for-each
-      back gap(state, 'for-each', span-of(node), unsupported-marker('for-each', '//'))
-    case hold
-      back '// hold: verified at compile time'
-
-    # exceptions, pattern match on tagged records, and nested
-    # definitions are outside the GPU fragment
-    case throw
-      back gap(state, 'throw', span-of(node), unsupported-marker('throw', '//'))
-    case match
-      back gap(state, 'match', span-of(node), unsupported-marker('match', '//'))
-    case function
-      back gap(state, 'function', span-of(node), unsupported-marker('function', '//'))
-    case record-type
-      back
-        gap state, 'record-type', span-of(node), unsupported-marker('record-type', '//')
-    case mask
-      back gap(state, 'mask', span-of(node), unsupported-marker('mask', '//'))
-    case instance
-      back gap(state, 'instance', span-of(node), unsupported-marker('instance', '//'))
-    case native
-      back gap(state, 'native', span-of(node), unsupported-marker('native', '//'))
-
-    miss
-      back gap(state, node.form, span-of(node), unsupported-marker(node.form, '//'))
-
-# ---- legacy WGSL recursion detection (direct and mutual) ----
-form wgsl-call-bag, mark shared
-  link items, like list, like text
-
-task wgsl-find-name-index, mark private
-  take names, like list, like text
-  take wanted, like text
-  like number
-
-  flex at, 0
-
-  walk names
-    take one
-
-    case is-equal(one, wanted)
-      back at
-
-    save at, add(at, 1)
-
-  back -1
-
-task wgsl-collect-calls-expr
-  mark private
-  mark roam
-  take expr, like expression
-  take bag, like wgsl-call-bag
-
-  sift expr
-    case call
-      sift callee
-        case variable
-          take name, name callee-name
-          bag.items.push(callee-name)
-        case hole
-          take name, name hole-name
-          bag.items.push(hole-name)
-        miss wgsl-collect-calls-expr(callee, bag)
-
-      walk args
-        take arg
-        wgsl-collect-calls-expr(arg, bag)
-
-    case unary
-      wgsl-collect-calls-expr(operand, bag)
-    case binary
-      wgsl-collect-calls-expr(left, bag)
-      wgsl-collect-calls-expr(right, bag)
-    case array
-      walk items
-        take item
-        wgsl-collect-calls-expr(item, bag)
-
-    case conditional
-      walk branches
-        take branch
-        wgsl-collect-calls-expr(branch.cond, bag)
-        wgsl-collect-calls-expr(branch.value, bag)
-
-      sift otherwise
-        case some
-          take fallback
-          wgsl-collect-calls-expr(fallback, bag)
-        case none
-          firm nothing, 0
-
-    case member
-      wgsl-collect-calls-expr(target, bag)
-
-      sift index
-        case some
-          take idx
-          wgsl-collect-calls-expr(idx, bag)
-        case none
-          firm nothing, 0
-
-    case await
-      take expr, name awaited
-      wgsl-collect-calls-expr(awaited, bag)
-    case record
-      walk fields
-        take field
-        wgsl-collect-calls-expr(field.value, bag)
-    case map
-      walk entries
-        take entry
-        wgsl-collect-calls-expr(entry.key, bag)
-        wgsl-collect-calls-expr(entry.value, bag)
-    miss firm nothing, 0
-
-task wgsl-collect-calls-block
-  mark private
-  mark roam
-  take stmts, like list, like statement
-  take bag, like wgsl-call-bag
-
-  walk stmts
-    take stmt
-
-    sift stmt
-      case let
-        wgsl-collect-calls-expr(init, bag)
-      case assign
-        wgsl-collect-calls-expr(target, bag)
-        wgsl-collect-calls-expr(value, bag)
-      case expression
-        wgsl-collect-calls-expr(expr, bag)
-
-      case return
-        sift value
-          case some
-            take returned
-            wgsl-collect-calls-expr(returned, bag)
-          case none
-            firm nothing, 0
-
-      case while
-        wgsl-collect-calls-expr(cond, bag)
-        wgsl-collect-calls-block(body, bag)
-      case for-each
-        wgsl-collect-calls-expr(iterable, bag)
-        wgsl-collect-calls-block(body, bag)
-      case guard
-        take body, name guard-body
-        take finally, name guard-finally
-        wgsl-collect-calls-block(guard-body, bag)
-
-        sift guard-finally
-          case some
-            take finally-body
-            wgsl-collect-calls-block(finally-body, bag)
-          case none
-            firm nothing, 0
-
-      case if
-        walk branches
-          take branch
-          wgsl-collect-calls-expr(branch.cond, bag)
-          wgsl-collect-calls-block(branch.body, bag)
-
-        sift otherwise
-          case some
-            take fallback
-            wgsl-collect-calls-block(fallback, bag)
-          case none
-            firm nothing, 0
-
-      case match
-        wgsl-collect-calls-expr(subject, bag)
-
-        walk cases
-          take arm
-          wgsl-collect-calls-block(arm.body, bag)
-
-        sift otherwise
-          case some
-            take fallback
-            wgsl-collect-calls-block(fallback, bag)
-          case none
-            firm nothing, 0
-
-      case throw
-        wgsl-collect-calls-expr(value, bag)
-      miss firm nothing, 0
-
-# Detect direct and mutual recursion across all monomorphic
-# functions in a legacy WGSL program (Floyd-Warshall transitive
-# closure, matching `validate-shader-ir`), returning a map of
-# recursive function names to `'direct'` or `'mutual'`.
-task wgsl-detect-recursion, mark private
-  take program, like list, like statement
-  like hash
-    like text
-    like text
-
-  flex names, make list
-  flex bodies, make list
-
-  walk program
-    take one
-
-    sift one
-      case function
-        case is-above(generics.length, 0)
-          turn next
-
-        names.push(name)
-        bodies.push(body)
-      miss turn next
-
-  firm n, names.length
-  flex result, make hash
-
-  case is-equal(n, 0)
-    back result
-
-  flex direct, make list
-  flex reach, make list
-  firm total, multiply(n, n)
-  flex idx, 0
-
-  walk case, is-below(idx, total)
-    direct.push(false)
-    reach.push(false)
-
-    save idx, add(idx, 1)
-
-  flex i, 0
-
-  walk bodies
-    take fn-body
-    firm bag, make wgsl-call-bag, bind items, make list
-
-    wgsl-collect-calls-block(fn-body, bag)
-
-    walk bag.items
-      take callee
-      firm j, wgsl-find-name-index(names, callee)
-      case is-minimum(j, 0)
-        firm cell, add(multiply(i, n), j)
-        save direct.{cell}, true
-        save reach.{cell}, true
-
-    save i, add(i, 1)
-
-  flex k, 0
-
-  walk case, is-below(k, n)
-    flex r, 0
-
-    walk case, is-below(r, n)
-      case get(reach, add(multiply(r, n), k))
-        flex c, 0
-
-        walk case, is-below(c, n)
-          case get(reach, add(multiply(k, n), c))
-            save reach.{add(multiply(r, n), c)}, true
-
-          save c, add(c, 1)
-
-      save r, add(r, 1)
-
-    save k, add(k, 1)
-
-  flex fi, 0
-
-  walk names
-    take fn-name
-    firm diag, add(multiply(fi, n), fi)
-    case get(reach, diag)
-      fork
-        case get(direct, diag)
-          save result.{fn-name}, 'direct'
-        miss
-          save result.{fn-name}, 'mutual'
-
-    save fi, add(fi, 1)
-
-  back result
-
 # Assemble final WGSL source through `emission-plan` +
 # `emission-file` with 2-space indentation, 96-column width,
 # single-LF line endings, and zero trailing spaces.
-task assemble-wgsl-file, mark private
+task assemble-wgsl-file
+  mark private
   take sections, like list, like text
   take banner, like text
   take format-chunks, like boolean
   like text
 
-  firm plan, make-emission-plan('wgsl', swift-target(), 96)
+  firm plan
+    make-emission-plan
+      bind owner-module, 'wgsl'
+      bind target, swift-target()
+      bind line-width, 96
   firm trimmed-banner, trim-end(banner)
 
   case is-present(trimmed-banner)
@@ -751,108 +150,15 @@ task assemble-wgsl-file, mark private
 
   flex empty-footer, like list, like text
     make list
-  firm assembled, assemble-emission-file(plan, chunks, false, empty-footer)
+  firm assembled
+    assemble-emission-file
+      bind plan, plan
+      bind legacy-chunks, chunks
+      bind footer-lines, empty-footer
 
   back assembled.text
 
-# `gaps`, when given, is handed every construct outside the GPU
-# fragment with its span, which `term make --emit wgsl` refuses
-# on (call/code/emit.ts). Without it the emitter writes the
-# marked poison value it always did
-task emit-wgsl
-  take input, like list, like statement
-  take gaps, like list, like fragment-gap
-    fall make list
-  like text
-
-  # WGSL is monomorphic: specialize generic functions at their
-  # concrete call types and drop the generic originals first, so
-  # a generic call resolves to a real function instead of being
-  # skipped.
-  firm program, monomorphize(input)
-  firm state, make wgsl-state, bind gaps, gaps
-  firm recursive-fns, wgsl-detect-recursion(program)
-  flex out, make list
-
-  walk program
-    take one
-
-    sift one
-      case function
-        # WGSL is monomorphic: run monomorphization first
-        case is-above(generics.length, 0)
-          turn next
-
-        case recursive-fns.has(name)
-          firm rec-kind, recursive-fns.get(name)
-          flex rec-msg
-            '// SEED-UNSUPPORTED on WGSL: direct recursion in "{name}" is not allowed on the GPU (rewrite as a bounded loop)'
-
-          case is-equal(rec-kind, 'mutual')
-            save rec-msg
-              '// SEED-UNSUPPORTED on WGSL: mutual recursion involving "{name}" is not allowed on the GPU (break the call cycle)'
-
-          firm rec-marker, gap(state, 'recursion', span-of(one), rec-msg)
-
-          out.push(rec-marker)
-          turn next
-
-        flex parts, make list
-        firm function-span, span-of(one)
-
-        walk params
-          take param
-          firm param-name, snake(param.name)
-          flex param-span, function-span
-
-          sift param.span
-            case some
-              take located
-              save param-span, located
-            case none
-              save param-span, function-span
-
-          firm param-type, wgsl-type(state, param.type, param-span)
-
-          parts.push('{param-name}: {param-type}')
-
-        firm joined, join(parts, ', ')
-        flex returns, ''
-
-        sift result
-          case some
-            take known
-
-            case is-unequal(known.kind, 'unit')
-              firm shown, wgsl-type(state, result, function-span)
-              save returns, ' -> {shown}'
-
-          case none
-            save returns, ''
-
-        firm fn-name, snake(name)
-        firm inner, wgsl-block(state, body, 1)
-
-        out.push('fn {fn-name}({joined}){returns} \{\n{inner}\n\}')
-
-      case hold
-        turn next
-      case probe
-        turn next
-      miss
-        firm unsupported-line
-          gap state, one.form, span-of(one), unsupported-marker(one.form, '//')
-        out.push(unsupported-line)
-
-  firm banner, experimental-banner('wgsl', '//')
-  back assemble-wgsl-file(out, banner, false)
-
 # ---- Typed Shader IR -> WebGPU WGSL emitter ----
-form wgsl-result
-  link ok, like boolean
-  link code, like text
-  link diagnostics, like list, like shader-diagnostic
-
 task wgsl-ir-type
   mark private
   mark roam
@@ -870,6 +176,10 @@ task wgsl-ir-type
       back 'bool'
     case void-type
       back ''
+    case atomic-u32
+      back 'atomic<u32>'
+    case atomic-i32
+      back 'atomic<i32>'
     case vec2
       back 'vec2<f32>'
     case vec3
@@ -896,9 +206,36 @@ task wgsl-ir-type
       back 'mat4x4<f32>'
     case texture-2d
       back 'texture_2d<f32>'
+    case texture-3d
+      back 'texture_3d<f32>'
+    case texture-cube
+      back 'texture_cube<f32>'
+    case texture-depth-2d
+      back 'texture_depth_2d'
+    case texture-storage-2d
+      take format
+      take access
+      back 'texture_storage_2d<{format}, {access}>'
     case sampler
       back 'sampler'
+    case sampler-comparison
+      back 'sampler_comparison'
+    case ptr
+      take space
+      take element
+      firm inner, wgsl-ir-type(element)
 
+      sift space
+        case function
+          back 'ptr<function, {inner}>'
+        case private-space
+          back 'ptr<private, {inner}>'
+        case workgroup
+          back 'ptr<workgroup, {inner}>'
+        case storage-read
+          back 'ptr<storage, {inner}, read>'
+        case storage-read-write
+          back 'ptr<storage, {inner}, read_write>'
     case array
       take element
       take size
@@ -907,15 +244,15 @@ task wgsl-ir-type
       sift size
         case some
           take count
-          back 'array<{inner}, {count}\>'
+          back 'array<{inner}, {count}>'
         case none
-          back 'array<{inner}\>'
-
+          back 'array<{inner}>'
     case struct
       take name
       back shader-pascal(name)
 
-task wgsl-builtin-attr, mark private
+task wgsl-builtin-attr
+  mark private
   take b, like shader-builtin
   like text
 
@@ -928,14 +265,25 @@ task wgsl-builtin-attr, mark private
       back '@builtin(instance_index)'
     case frag-coord
       back '@builtin(position)'
+    case frag-depth
+      back '@builtin(frag_depth)'
+    case front-facing
+      back '@builtin(front_facing)'
+    case sample-index
+      back '@builtin(sample_index)'
     case global-invocation-id
       back '@builtin(global_invocation_id)'
     case local-invocation-id
       back '@builtin(local_invocation_id)'
+    case local-invocation-index
+      back '@builtin(local_invocation_index)'
     case workgroup-id
       back '@builtin(workgroup_id)'
+    case num-workgroups
+      back '@builtin(num_workgroups)'
 
-task wgsl-slot-attr, mark private
+task wgsl-slot-attr
+  mark private
   take slot, like shader-io-slot
   like text
 
@@ -947,7 +295,55 @@ task wgsl-slot-attr, mark private
       take name
       back wgsl-builtin-attr(name)
 
-task wgsl-op-name, mark private
+task wgsl-interpolation-attr
+  mark private
+  take interp, like maybe, like shader-interpolation
+  like text
+
+  sift interp
+    case some
+      take mode
+
+      sift mode
+        case flat
+          back '@interpolate(flat) '
+        case noperspective
+          back '@interpolate(linear) '
+    case none
+      back ''
+
+task is-wgsl-atomic-op
+  mark private
+  take op, like shader-op
+  like boolean
+
+  sift op
+    case atomic-load
+    case atomic-store
+    case atomic-add
+    case atomic-sub
+    case atomic-min
+    case atomic-max
+    case atomic-and
+    case atomic-or
+    case atomic-xor
+    case atomic-exchange
+    case atomic-compare-exchange-weak
+      back true
+    miss back false
+
+task is-address-of-expr
+  mark private
+  take expr, like shader-expr
+  like boolean
+
+  sift expr
+    case address-of
+      back true
+    miss back false
+
+task wgsl-op-name
+  mark private
   take op, like shader-op
   like text
 
@@ -958,10 +354,30 @@ task wgsl-op-name, mark private
       back 'cos'
     case tan
       back 'tan'
+    case asin
+      back 'asin'
+    case acos
+      back 'acos'
+    case atan
+      back 'atan'
+    case atan2
+      back 'atan2'
+    case sinh
+      back 'sinh'
+    case cosh
+      back 'cosh'
+    case tanh
+      back 'tanh'
+    case fma
+      back 'fma'
     case sqrt
       back 'sqrt'
+    case inverse-sqrt
+      back 'inverseSqrt'
     case abs
       back 'abs'
+    case sign
+      back 'sign'
     case min
       back 'min'
     case max
@@ -978,24 +394,163 @@ task wgsl-op-name, mark private
       back 'normalize'
     case length
       back 'length'
+    case distance
+      back 'distance'
+    case reflect
+      back 'reflect'
+    case refract
+      back 'refract'
+    case face-forward
+      back 'faceForward'
+    case determinant
+      back 'determinant'
+    case transpose
+      back 'transpose'
     case pow
       back 'pow'
     case exp
       back 'exp'
+    case exp2
+      back 'exp2'
     case log
       back 'log'
+    case log2
+      back 'log2'
     case floor
       back 'floor'
     case ceil
       back 'ceil'
+    case trunc
+      back 'trunc'
+    case round
+      back 'round'
     case fract
       back 'fract'
+    case degrees
+      back 'degrees'
+    case radians
+      back 'radians'
     case step-edge
       back 'step'
     case smoothstep
       back 'smoothstep'
+    case dpdx
+      back 'dpdx'
+    case dpdy
+      back 'dpdy'
+    case fwidth
+      back 'fwidth'
+    case count-one-bits
+      back 'countOneBits'
+    case reverse-bits
+      back 'reverseBits'
+    case first-leading-bit
+      back 'firstLeadingBit'
+    case first-trailing-bit
+      back 'firstTrailingBit'
+    case workgroup-barrier
+    case memory-barrier-shared
+      back 'workgroupBarrier'
+    case storage-barrier
+      back 'storageBarrier'
+    case texture-barrier
+      back 'textureBarrier'
+    case atomic-load
+      back 'atomicLoad'
+    case atomic-store
+      back 'atomicStore'
+    case atomic-add
+      back 'atomicAdd'
+    case atomic-sub
+      back 'atomicSub'
+    case atomic-min
+      back 'atomicMin'
+    case atomic-max
+      back 'atomicMax'
+    case atomic-and
+      back 'atomicAnd'
+    case atomic-or
+      back 'atomicOr'
+    case atomic-xor
+      back 'atomicXor'
+    case atomic-exchange
+      back 'atomicExchange'
+    case atomic-compare-exchange-weak
+      back 'atomicCompareExchangeWeak'
     case texture-sample
       back 'textureSample'
+    case texture-sample-level
+      back 'textureSampleLevel'
+    case texture-sample-grad
+      back 'textureSampleGrad'
+    case texture-sample-compare
+      back 'textureSampleCompare'
+    case texture-load
+      back 'textureLoad'
+    case texture-store
+      back 'textureStore'
+    case texture-dimensions
+      back 'textureDimensions'
+    miss back ''
+
+task emit-wgsl-builtin-call
+  mark private
+  take op, like shader-op
+  take args, like list, like shader-expr
+  take rendered-args, like list, like text
+  like text
+
+  sift op
+    case bit-and
+      case is-minimum(rendered-args.length, 2)
+        back '({get(rendered-args, 0)} & {get(rendered-args, 1)})'
+    case bit-or
+      case is-minimum(rendered-args.length, 2)
+        back '({get(rendered-args, 0)} | {get(rendered-args, 1)})'
+    case bit-xor
+      case is-minimum(rendered-args.length, 2)
+        back '({get(rendered-args, 0)} ^ {get(rendered-args, 1)})'
+    case bit-not
+      case is-minimum(rendered-args.length, 1)
+        back '(~{get(rendered-args, 0)})'
+    case shift-left
+      case is-minimum(rendered-args.length, 2)
+        back '({get(rendered-args, 0)} << {get(rendered-args, 1)})'
+    case shift-right
+      case is-minimum(rendered-args.length, 2)
+        back '({get(rendered-args, 0)} >> {get(rendered-args, 1)})'
+    case bitcast-f32
+    case bitcast-f32-from-u32
+    case bitcast-f32-from-i32
+      back 'bitcast<f32>({join(rendered-args, ', ')})'
+    case bitcast-u32
+    case bitcast-u32-from-f32
+      back 'bitcast<u32>({join(rendered-args, ', ')})'
+    case bitcast-i32
+    case bitcast-i32-from-f32
+      back 'bitcast<i32>({join(rendered-args, ', ')})'
+    miss firm normal-call, true
+
+  case and(is-wgsl-atomic-op(op), is-above(rendered-args.length, 0))
+    flex atomic-parts, like list, like text
+      make list
+    firm first-raw, get(rendered-args, 0)
+
+    fork
+      case is-address-of-expr(get(args, 0))
+        atomic-parts.push(first-raw)
+      miss
+        atomic-parts.push('&{first-raw}')
+
+    flex index, 1
+
+    walk case, is-below(index, rendered-args.length)
+      atomic-parts.push(get(rendered-args, index))
+      save index, add(index, 1)
+
+    back '{wgsl-op-name(op)}({join(atomic-parts, ', ')})'
+
+  back '{wgsl-op-name(op)}({join(rendered-args, ', ')})'
 
 task wgsl-ir-expr
   mark private
@@ -1043,39 +598,52 @@ task wgsl-ir-expr
       take target
       take index
       back '{wgsl-ir-expr(target)}[{wgsl-ir-expr(index)}]'
+    case address-of
+      take target
+      back '&{wgsl-ir-expr(target)}'
+    case deref
+      take target
+      back '(*{wgsl-ir-expr(target)})'
 
     case construct
       take value-type
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take arg
         parts.push(wgsl-ir-expr(arg))
 
-      firm joined, join(parts, ', ')
-      back '{wgsl-ir-type(value-type)}({joined})'
+      back '{wgsl-ir-type(value-type)}({join(parts, ', ')})'
 
     case builtin-call
       take op
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take arg
         parts.push(wgsl-ir-expr(arg))
 
-      firm joined, join(parts, ', ')
-      back '{wgsl-op-name(op)}({joined})'
+      back
+        emit-wgsl-builtin-call
+          bind op, op
+          bind args, args
+          bind rendered-args, parts
 
     case fn-call
       take name
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take arg
         parts.push(wgsl-ir-expr(arg))
 
-      firm joined, join(parts, ', ')
-      back '{shader-snake(name)}({joined})'
+      back '{shader-snake(name)}({join(parts, ', ')})'
 
     case select
       take cond
@@ -1086,6 +654,26 @@ task wgsl-ir-expr
       take reason
       back '0 /* invalid shader expr: {reason} */'
 
+task wgsl-assign-target-text
+  mark private
+  take target, like shader-expr
+  take guarded, like boolean
+  like text
+
+  sift target
+    case deref
+      take target, name inner
+
+      case guarded
+        back '*{wgsl-guarded-ir-expr(inner)}'
+
+      back '*{wgsl-ir-expr(inner)}'
+    miss
+      case guarded
+        back wgsl-guarded-ir-expr(target)
+
+      back wgsl-ir-expr(target)
+
 task wgsl-ir-block
   mark private
   mark roam
@@ -1093,13 +681,12 @@ task wgsl-ir-block
   take depth, like number
   like text
 
-  flex lines, make list
+  flex lines, like list, like text
+    make list
 
   walk stmts
     take stmt
-    firm line, '{pad(depth)}{wgsl-ir-stmt(stmt, depth)}'
-
-    lines.push(line)
+    lines.push('{pad(depth)}{wgsl-ir-stmt(stmt, depth)}')
 
   back join(lines, '\n')
 
@@ -1143,7 +730,7 @@ task wgsl-ir-stmt
       take target
       take op
       take value
-      firm t-text, wgsl-ir-expr(target)
+      firm t-text, wgsl-assign-target-text(target, false)
       firm v-text, wgsl-ir-expr(value)
       firm op-word, assign-text(op)
 
@@ -1166,7 +753,8 @@ task wgsl-ir-stmt
     case if-stmt
       take branches
       take otherwise
-      flex out, ''
+      flex parts, like list, like text
+        make list
 
       walk branches
         take br
@@ -1178,17 +766,53 @@ task wgsl-ir-stmt
         case is-above(index, 0)
           save joiner, ' else '
 
-        save out, '{out}{joiner}if ({cond-text}) \{\n{inner}\n{indent}\}'
+        parts.push('{joiner}if ({cond-text}) \{\n{inner}\n{indent}\}')
 
       sift otherwise
         case some
           take else-body
           firm inner, wgsl-ir-block(else-body, add(depth, 1))
-          save out, '{out} else \{\n{inner}\n{indent}\}'
+          parts.push(' else \{\n{inner}\n{indent}\}')
         case none
-          save out, out
+          firm _no-else, true
 
-      back out
+      back join(parts, '')
+
+    case switch-stmt
+      take subject
+      take cases
+      take default-body
+      firm inner-pad, pad(add(depth, 1))
+      flex lines, like list, like text
+        make list
+
+      lines.push('switch ({wgsl-ir-expr(subject)}) \{')
+
+      walk cases
+        take sc
+        firm arm-body, wgsl-ir-block(sc.body, add(depth, 2))
+        lines.push('{inner-pad}case {join(sc.selectors, ', ')}: \{')
+
+        case is-present(arm-body)
+          lines.push(arm-body)
+
+        lines.push('{inner-pad}\}')
+
+      sift default-body
+        case some
+          take db
+          firm def-body, wgsl-ir-block(db, add(depth, 2))
+          lines.push('{inner-pad}default: \{')
+
+          case is-present(def-body)
+            lines.push(def-body)
+
+          lines.push('{inner-pad}\}')
+        case none
+          lines.push('{inner-pad}default: \{\}')
+
+      lines.push('{indent}\}')
+      back join(lines, '\n')
 
     case while-stmt
       take cond
@@ -1198,16 +822,41 @@ task wgsl-ir-stmt
 
       back 'while ({cond-text}) \{\n{inner}\n{indent}\}'
 
+    case for-stmt
+      take var-name
+      take var-type
+      take start
+      take end
+      take step
+      take inclusive
+      take body
+      firm loop-var, shader-snake(var-name)
+      firm loop-type, wgsl-ir-type(var-type)
+      flex cmp, '<'
+
+      case inclusive
+        save cmp, '<='
+
+      firm inner, wgsl-ir-block(body, add(depth, 1))
+      firm header
+        'for (var {loop-var}: {loop-type} = {wgsl-ir-expr(start)}; {loop-var} {cmp} {wgsl-ir-expr(end)}; {loop-var} += {wgsl-ir-expr(step)})'
+
+      back '{header} \{\n{inner}\n{indent}\}'
+
     case break-stmt
       back 'break;'
     case continue-stmt
       back 'continue;'
+    case discard-stmt
+      back 'discard;'
 
-task emit-wgsl-struct, mark private
+task emit-wgsl-struct
+  mark private
   take st, like shader-struct
   like text
 
-  flex lines, make list
+  flex lines, like list, like text
+    make list
 
   lines.push('struct {shader-pascal(st.name)} \{')
 
@@ -1218,7 +867,7 @@ task emit-wgsl-struct, mark private
     sift f.slot
       case some
         take slot
-        save prefix, '{wgsl-slot-attr(slot)} '
+        save prefix, '{wgsl-slot-attr(slot)} {wgsl-interpolation-attr(f.interpolation)}'
       case none
         save prefix, ''
 
@@ -1227,13 +876,14 @@ task emit-wgsl-struct, mark private
   lines.push('\};')
   back join(lines, '\n')
 
-task emit-wgsl-binding, mark private
+task emit-wgsl-binding
+  mark private
   take b, like shader-binding
   like text
 
   firm bind-name, shader-snake(b.name)
   firm bind-type, wgsl-ir-type(b.value-type)
-  flex prefix, '@group({b.group}) @binding({b.binding})'
+  firm prefix, '@group({b.group}) @binding({b.binding})'
 
   sift b.kind
     case uniform
@@ -1244,14 +894,45 @@ task emit-wgsl-binding, mark private
       back '{prefix} var<storage, read_write> {bind-name}: {bind-type};'
     case texture
       back '{prefix} var {bind-name}: {bind-type};'
+    case storage-texture
+      back '{prefix} var {bind-name}: {bind-type};'
     case sampler
-      back '{prefix} var {bind-name}: sampler;'
+      back '{prefix} var {bind-name}: {bind-type};'
+    case workgroup
+      back 'var<workgroup> {bind-name}: {bind-type};'
+    case push-constant
+      back 'var<push_constant> {bind-name}: {bind-type};'
 
-task emit-wgsl-fn, mark private
+task emit-wgsl-override
+  mark private
+  take ov, like shader-override
+  like text
+
+  firm ov-name, shader-snake(ov.name)
+  firm ov-type, wgsl-ir-type(ov.value-type)
+  flex id-prefix, ''
+
+  sift ov.id
+    case some
+      take const-id
+      save id-prefix, '@id({const-id}) '
+    case none
+      save id-prefix, ''
+
+  sift ov.default-value
+    case some
+      take expr
+      back '{id-prefix}override {ov-name}: {ov-type} = {wgsl-ir-expr(expr)};'
+    case none
+      back '{id-prefix}override {ov-name}: {ov-type};'
+
+task emit-wgsl-fn
+  mark private
   take fn, like shader-function
   like text
 
-  flex header-lines, make list
+  flex header-lines, like list, like text
+    make list
 
   sift fn.stage
     case some
@@ -1271,9 +952,10 @@ task emit-wgsl-fn, mark private
             '@compute @workgroup_size({workgroup-x}, {workgroup-y}, {workgroup-z})'
 
     case none
-      save header-lines, header-lines
+      firm helper-fn, true
 
-  flex param-parts, make list
+  flex param-parts, like list, like text
+    make list
 
   walk fn.params
     take p
@@ -1282,7 +964,7 @@ task emit-wgsl-fn, mark private
     sift p.slot
       case some
         take slot
-        save attr, '{wgsl-slot-attr(slot)} '
+        save attr, '{wgsl-slot-attr(slot)} {wgsl-interpolation-attr(p.interpolation)}'
       case none
         save attr, ''
 
@@ -1330,12 +1012,26 @@ task emit-wgsl-from-shader-ir
         bind code, ''
         bind diagnostics, diags
 
-  flex sections, make list
+  flex sections, like list, like text
+    make list
+
   walk module.structs
     take st
     sections.push(emit-wgsl-struct(st))
 
-  flex bind-lines, make list
+  flex override-lines, like list, like text
+    make list
+
+  walk module.overrides
+    take ov
+    override-lines.push(emit-wgsl-override(ov))
+
+  case is-above(override-lines.length, 0)
+    sections.push(join(override-lines, '\n'))
+
+  flex bind-lines, like list, like text
+    make list
+
   walk module.bindings
     take b
     bind-lines.push(emit-wgsl-binding(b))
@@ -1351,7 +1047,11 @@ task emit-wgsl-from-shader-ir
     take ep
     sections.push(emit-wgsl-fn(ep))
 
-  firm formatted, assemble-wgsl-file(sections, '', true)
+  firm formatted
+    assemble-wgsl-file
+      bind sections, sections
+      bind banner, ''
+      bind format-chunks, true
 
   back
     make wgsl-result
@@ -1359,7 +1059,7 @@ task emit-wgsl-from-shader-ir
       bind code, formatted
       bind diagnostics, diags
 
-# Convenience entrypoint: lower a Term program into Shader IR
+# Convenience entrypoint: lower a Fate program into Shader IR
 # and emit WebGPU WGSL.
 task emit-wgsl-shader
   take input, like list, like statement
@@ -1369,9 +1069,6 @@ task emit-wgsl-shader
   back emit-wgsl-from-shader-ir(module)
 
 # ---- GPU Atomic CAS Error-Word Fail-Stop Protocol ----
-# Computes the next free `@binding(N)` slot in `@group(0)` so
-# the atomic error word never collides with user uniform or
-# storage buffer bindings.
 task next-group-zero-binding
   take bindings, like list, like shader-binding
   like number
@@ -1387,17 +1084,12 @@ task next-group-zero-binding
 
   back next-slot
 
-# Emit the WGSL atomic CAS error-word storage buffer and
-# fail-stop trap helpers. The first faulting lane atomically
-# claims `fate_error_code` via
-# `atomicCompareExchangeWeak(&fate_error_code, 0u, code)` while
-# subsequent lanes observe `fate_has_error()` and short-circuit
-# without corrupting output buffers.
 task wgsl-fail-stop-prelude
   take binding-index, like number
   like text
 
-  flex lines, make list
+  flex lines, like list, like text
+    make list
 
   lines.push('const FATE_ERROR_NONE: u32 = 0u;')
   lines.push('const FATE_ERROR_DIVISION_BY_ZERO: u32 = 1u;')
@@ -1462,6 +1154,10 @@ task shader-expr-has-trap
     case unary
       back shader-expr-has-trap(operand)
     case field
+      back shader-expr-has-trap(target)
+    case address-of
+      back shader-expr-has-trap(target)
+    case deref
       back shader-expr-has-trap(target)
     case index
       back true
@@ -1558,6 +1254,25 @@ task shader-block-has-trap
           case none
             firm idle, 0
 
+      case switch-stmt
+        case shader-expr-has-trap(subject)
+          back true
+
+        walk cases
+          take sc
+
+          case shader-block-has-trap(sc.body)
+            back true
+
+        sift default-body
+          case some
+            take db
+
+            case shader-block-has-trap(db)
+              back true
+          case none
+            firm idle, 0
+
       case while-stmt
         case
           or
@@ -1566,13 +1281,20 @@ task shader-block-has-trap
 
           back true
 
+      case for-stmt
+        case
+          or
+            shader-expr-has-trap(start)
+            shader-expr-has-trap(end)
+            shader-expr-has-trap(step)
+            shader-block-has-trap(body)
+
+          back true
+
       miss firm idle, 0
 
   back false
 
-# True when any function or entrypoint in `module` contains
-# division, remainder, or indexed buffer accesses that benefit
-# from atomic CAS fail-stop guards.
 task shader-needs-fail-stop
   take module, like shader-module
   like boolean
@@ -1625,11 +1347,19 @@ task wgsl-guarded-ir-expr
       take target
       take index
       back '{wgsl-guarded-ir-expr(target)}[{wgsl-guarded-ir-expr(index)}]'
+    case address-of
+      take target
+      back '&{wgsl-guarded-ir-expr(target)}'
+    case deref
+      take target
+      back '(*{wgsl-guarded-ir-expr(target)})'
 
     case construct
       take value-type
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take argument
         parts.push(wgsl-guarded-ir-expr(argument))
@@ -1639,17 +1369,25 @@ task wgsl-guarded-ir-expr
     case builtin-call
       take op
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take argument
         parts.push(wgsl-guarded-ir-expr(argument))
 
-      back '{wgsl-op-name(op)}({join(parts, ', ')})'
+      back
+        emit-wgsl-builtin-call
+          bind op, op
+          bind args, args
+          bind rendered-args, parts
 
     case fn-call
       take name
       take args
-      flex parts, make list
+      flex parts, like list, like text
+        make list
+
       walk args
         take argument
         parts.push(wgsl-guarded-ir-expr(argument))
@@ -1670,7 +1408,9 @@ task wgsl-guarded-ir-block
   take depth, like number
   like text
 
-  flex lines, make list
+  flex lines, like list, like text
+    make list
+
   walk statements
     take current
     lines.push('{pad(depth)}{wgsl-guarded-ir-stmt(current, depth)}')
@@ -1717,7 +1457,7 @@ task wgsl-guarded-ir-stmt
       take target
       take op
       take value
-      firm target-text, wgsl-guarded-ir-expr(target)
+      firm target-text, wgsl-assign-target-text(target, true)
       firm value-text, wgsl-guarded-ir-expr(value)
       firm op-word, assign-text(op)
 
@@ -1740,7 +1480,8 @@ task wgsl-guarded-ir-stmt
     case if-stmt
       take branches
       take otherwise
-      flex lines, make list
+      flex lines, like list, like text
+        make list
 
       walk branches
         take branch
@@ -1770,12 +1511,49 @@ task wgsl-guarded-ir-stmt
 
       back join(lines, '\n')
 
+    case switch-stmt
+      take subject
+      take cases
+      take default-body
+      firm inner-pad, pad(add(depth, 1))
+      flex lines, like list, like text
+        make list
+
+      lines.push('switch ({wgsl-guarded-ir-expr(subject)}) \{')
+
+      walk cases
+        take sc
+        firm arm-body, wgsl-guarded-ir-block(sc.body, add(depth, 2))
+        lines.push('{inner-pad}case {join(sc.selectors, ', ')}: \{')
+
+        case is-present(arm-body)
+          lines.push(arm-body)
+
+        lines.push('{inner-pad}\}')
+
+      sift default-body
+        case some
+          take db
+          firm def-body, wgsl-guarded-ir-block(db, add(depth, 2))
+          lines.push('{inner-pad}default: \{')
+
+          case is-present(def-body)
+            lines.push(def-body)
+
+          lines.push('{inner-pad}\}')
+        case none
+          lines.push('{inner-pad}default: \{\}')
+
+      lines.push('{indent}\}')
+      back join(lines, '\n')
+
     case while-stmt
       take cond
       take body
       firm cond-text, wgsl-guarded-ir-expr(cond)
       firm inner, wgsl-guarded-ir-block(body, add(depth, 1))
-      flex lines, make list
+      flex lines, like list, like text
+        make list
 
       lines.push('while (!fate_has_error() && ({cond-text})) \{')
       lines.push(inner)
@@ -1783,17 +1561,42 @@ task wgsl-guarded-ir-stmt
 
       back join(lines, '\n')
 
+    case for-stmt
+      take var-name
+      take var-type
+      take start
+      take end
+      take step
+      take inclusive
+      take body
+      firm loop-var, shader-snake(var-name)
+      firm loop-type, wgsl-ir-type(var-type)
+      flex cmp, '<'
+
+      case inclusive
+        save cmp, '<='
+
+      firm inner, wgsl-guarded-ir-block(body, add(depth, 1))
+      firm header
+        'for (var {loop-var}: {loop-type} = {wgsl-guarded-ir-expr(start)}; !fate_has_error() && ({loop-var} {cmp} {wgsl-guarded-ir-expr(end)}); {loop-var} += {wgsl-guarded-ir-expr(step)})'
+
+      back '{header} \{\n{inner}\n{indent}\}'
+
     case break-stmt
       back 'break;'
     case continue-stmt
       back 'continue;'
+    case discard-stmt
+      back 'discard;'
 
-task emit-wgsl-guarded-fn, mark private
+task emit-wgsl-guarded-fn
+  mark private
   take fn, like shader-function
   take short-circuit-entry, like boolean
   like text
 
-  flex header-lines, make list
+  flex header-lines, like list, like text
+    make list
 
   sift fn.stage
     case some
@@ -1815,7 +1618,8 @@ task emit-wgsl-guarded-fn, mark private
     case none
       firm idle, 0
 
-  flex parameter-parts, make list
+  flex parameter-parts, like list, like text
+    make list
 
   walk fn.params
     take parameter
@@ -1824,7 +1628,7 @@ task emit-wgsl-guarded-fn, mark private
     sift parameter.slot
       case some
         take slot
-        save attribute, '{wgsl-slot-attr(slot)} '
+        save attribute, '{wgsl-slot-attr(slot)} {wgsl-interpolation-attr(parameter.interpolation)}'
       case none
         save attribute, ''
 
@@ -1879,12 +1683,26 @@ task emit-wgsl-from-shader-ir-guarded
         bind code, ''
         bind diagnostics, diagnostics
 
-  flex sections, make list
+  flex sections, like list, like text
+    make list
+
   walk module.structs
     take struct-def
     sections.push(emit-wgsl-struct(struct-def))
 
-  flex binding-lines, make list
+  flex override-lines, like list, like text
+    make list
+
+  walk module.overrides
+    take ov
+    override-lines.push(emit-wgsl-override(ov))
+
+  case is-above(override-lines.length, 0)
+    sections.push(join(override-lines, '\n'))
+
+  flex binding-lines, like list, like text
+    make list
+
   walk module.bindings
     take binding-entry
     binding-lines.push(emit-wgsl-binding(binding-entry))
@@ -1904,7 +1722,11 @@ task emit-wgsl-from-shader-ir-guarded
     take entrypoint
     sections.push(emit-wgsl-guarded-fn(entrypoint, true))
 
-  firm formatted, assemble-wgsl-file(sections, '', true)
+  firm formatted
+    assemble-wgsl-file
+      bind sections, sections
+      bind banner, ''
+      bind format-chunks, true
 
   back
     make wgsl-result
@@ -1912,9 +1734,6 @@ task emit-wgsl-from-shader-ir-guarded
       bind code, formatted
       bind diagnostics, diagnostics
 
-# Convenience entrypoint: lower a Term program into Shader IR
-# and emit guarded WGSL with atomic CAS error-word fail-stop
-# protection.
 task emit-wgsl-shader-guarded
   take input, like list, like statement
   like wgsl-result
@@ -1922,202 +1741,121 @@ task emit-wgsl-shader-guarded
   firm module, lower-to-shader-ir(input)
   back emit-wgsl-from-shader-ir-guarded(module)
 
-# Emit WGSL from AST statements with atomic CAS error-word
-# fail-stop guards on integer division and remainder operations.
-task wgsl-guarded-expression, mark private
-  take state, like wgsl-state
-  take node, like expression
+# ---- Unified Typed Shader IR adapters for `emit-wgsl` & `emit-wgsl-guarded` ----
+task extract-quoted-name
+  mark private
+  take message, like text
   like text
 
-  sift node
-    case binary
-      firm symbol, op-text(op)
-      firm left-text, wgsl-guarded-expression(state, left)
-      firm right-text, wgsl-guarded-expression(state, right)
+  firm first-quote, index-of(message, '"')
 
-      case is-equal(symbol, '/')
-        back 'fate_safe_divide_i32({left-text}, {right-text})'
-      case is-equal(symbol, '%')
-        back 'fate_safe_remainder_i32({left-text}, {right-text})'
+  case is-below(first-quote, 0)
+    back ''
 
-      back '({left-text} {symbol} {right-text})'
+  firm tail
+    substring
+      bind value, message
+      bind start-index, add(first-quote, 1)
+      bind end-index, rune-count(message)
+  firm second-quote, index-of(tail, '"')
 
-    case unary
-      back '{unary-text(op)}{wgsl-guarded-expression(state, operand)}'
+  case is-below(second-quote, 0)
+    back ''
 
-    case call
-      firm callee-text, wgsl-guarded-expression(state, callee)
-      flex parts, make list
-      walk args
-        take argument
-        parts.push(wgsl-guarded-expression(state, argument))
+  back
+    substring
+      bind value, tail
+      bind start-index, 0
+      bind end-index, second-quote
 
-      back '{callee-text}({join(parts, ', ')})'
-
-    miss back wgsl-expression(state, node)
-
-task wgsl-guarded-block, mark private
-  take state, like wgsl-state
-  take body, like list, like statement
-  take depth, like number
+task gap-form-for-diagnostic
+  mark private
+  take code, like text
   like text
 
-  flex lines, make list
+  sift code
+    case 'shader-recursion-forbidden'
+      back 'recursion'
+    case 'shader-string-forbidden'
+      back 'string'
+    case 'shader-heap-forbidden'
+      back 'heap'
+    miss back code
 
-  walk body
-    take current
-    firm line, '{pad(depth)}{wgsl-guarded-statement(state, current, depth)}'
-    case is-present(line)
-      lines.push(line)
-
-  back join(lines, '\n')
-
-task wgsl-guarded-statement, mark private
-  take state, like wgsl-state
-  take node, like statement
-  take depth, like number
+task marker-line-for-diagnostic
+  mark private
+  take diag, like shader-diagnostic
   like text
 
-  firm indent, pad(depth)
+  case is-equal(diag.code, 'shader-recursion-forbidden')
+    firm fn-name, extract-quoted-name(diag.message)
 
-  sift node
-    case let
-      flex keyword, 'let'
+    case contains(diag.message, 'Direct recursion')
+      back '// SEED-UNSUPPORTED on WGSL: direct recursion in "{fn-name}" is not allowed on the GPU (rewrite as a bounded loop)'
 
-      case mutable
-        save keyword, 'var'
+    case contains(diag.message, 'Mutual recursion')
+      back '// SEED-UNSUPPORTED on WGSL: mutual recursion involving "{fn-name}" is not allowed on the GPU (break the call cycle)'
 
-      back '{keyword} {snake(name)} = {wgsl-guarded-expression(state, init)};'
+  back '// SEED-UNSUPPORTED on WGSL: [{diag.code}] {diag.message}'
 
-    case assign
-      firm target-text, wgsl-guarded-expression(state, target)
-      firm value-text, wgsl-guarded-expression(state, value)
-      firm op-word, assign-text(op)
+task assemble-wgsl-from-result
+  mark private
+  take result, like wgsl-result
+  take gaps, like list, like fragment-gap
+  like text
 
-      back 'if (!fate_has_error()) \{ {target-text} {op-word} {value-text}; \}'
+  firm banner, experimental-banner('wgsl', '//')
 
-    case return
-      sift value
-        case some
-          take returned
-          back 'return {wgsl-guarded-expression(state, returned)};'
-        miss back 'return;'
+  case result.ok
+    flex sections, like list, like text
+      make list
 
-    case if
-      flex lines, make list
+    sections.push(result.code)
 
-      walk branches
-        take branch
-        take index
-        firm cond-text, wgsl-guarded-expression(state, branch.cond)
-        firm inner, wgsl-guarded-block(state, branch.body, add(depth, 1))
-        flex prefix, ''
+    back
+      assemble-wgsl-file
+        bind sections, sections
+        bind banner, banner
+        bind format-chunks, false
 
-        case is-above(index, 0)
-          save prefix, ' else '
+  flex markers, like list, like text
+    make list
 
-        lines.push('{prefix}if ({cond-text}) \{')
-        lines.push(inner)
-        lines.push('{indent}\}')
+  walk result.diagnostics
+    take diag
 
-      sift otherwise
-        case some
-          take fallback
-          firm inner, wgsl-guarded-block(state, fallback, add(depth, 1))
+    gaps.push
+      make fragment-gap
+        bind form, gap-form-for-diagnostic(diag.code)
+        bind span, make some, diag.span
+    markers.push(marker-line-for-diagnostic(diag))
 
-          lines.push(' else \{')
-          lines.push(inner)
-          lines.push('{indent}\}')
+  back
+    assemble-wgsl-file
+      bind sections, markers
+      bind banner, banner
+      bind format-chunks, false
 
-        case none
-          firm idle, 0
+# Emit validated WebGPU WGSL directly through Typed Shader IR
+# (`lower-to-shader-ir` -> `emit-wgsl-from-shader-ir`). Any
+# GPU-safety diagnostic is recorded in `gaps` and emitted as an
+# explicit `SEED-UNSUPPORTED` marker so callers fail closed.
+task emit-wgsl
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+  like text
 
-      back join(lines, '\n')
+  firm result, emit-wgsl-shader(input)
+  back assemble-wgsl-from-result(result, gaps)
 
-    case while
-      firm cond-text, wgsl-guarded-expression(state, cond)
-      firm inner, wgsl-guarded-block(state, body, add(depth, 1))
-      flex lines, make list
-
-      lines.push('while (!fate_has_error() && ({cond-text})) \{')
-      lines.push(inner)
-      lines.push('{indent}\}')
-
-      back join(lines, '\n')
-
-    case throw
-      back 'fate_record_error(FATE_ERROR_TRAP); return;'
-    miss back wgsl-statement(state, node, depth)
-
+# Emit guarded WebGPU WGSL (atomic CAS fail-stop protocol)
+# directly through Typed Shader IR.
 task emit-wgsl-guarded
   take input, like list, like statement
   take gaps, like list, like fragment-gap
     fall make list
   like text
 
-  firm program, monomorphize(input)
-  firm state, make wgsl-state, bind gaps, gaps
-  flex sections, make list
-
-  sections.push(wgsl-fail-stop-prelude(0))
-
-  walk program
-    take current
-
-    sift current
-      case function
-        case is-above(generics.length, 0)
-          turn next
-
-        flex parameter-parts, make list
-        firm function-span, span-of(current)
-        walk params
-          take parameter
-          flex parameter-span, function-span
-
-          sift parameter.span
-            case some
-              take located
-              save parameter-span, located
-            case none
-              save parameter-span, function-span
-
-          parameter-parts.push('{snake(parameter.name)}: {wgsl-type(state, parameter.type, parameter-span)}')
-
-        flex return-clause, ''
-
-        sift result
-          case some
-            take known
-
-            case is-unequal(known.kind, 'unit')
-              firm shown, wgsl-type(state, result, function-span)
-              save return-clause, ' -> {shown}'
-
-          case none
-            save return-clause, ''
-
-        flex function-lines, make list
-
-        function-lines.push
-          'fn {snake(name)}({join(parameter-parts, ', ')}){return-clause} \{'
-
-        firm inner, wgsl-guarded-block(state, body, 1)
-
-        case is-present(inner)
-          function-lines.push(inner)
-
-        function-lines.push('\}')
-        sections.push(join(function-lines, '\n'))
-
-      case hold
-        turn next
-      case probe
-        turn next
-      miss
-        firm unsupported-line
-          gap state, current.form, span-of(current), unsupported-marker(current.form, '//')
-        sections.push(unsupported-line)
-
-  firm banner, experimental-banner('wgsl', '//')
-  back assemble-wgsl-file(sections, banner, false)
+  firm result, emit-wgsl-shader-guarded(input)
+  back assemble-wgsl-from-result(result, gaps)

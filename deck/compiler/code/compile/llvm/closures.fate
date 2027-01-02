@@ -1,0 +1,411 @@
+# Pure-Fate AST analysis helpers for the direct standalone LLVM
+# IR backend:
+#
+# - Module-wide structured error (`throw` / `guard`) detection
+# - Lexical free-variable capture analysis for first-class closures
+# - Shared mutable capture detection (heap-boxed cells)
+# - Container element/key/value and function AST type inspection
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find closure-param
+  find expression
+  find statement
+  find type
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+  find statements-in
+
+# ---- Program-wide error-handling detection ----
+
+task statements-use-errors, mark roam
+  take statements, like list statement
+  like boolean
+
+  walk statements-in(statements)
+    take current
+
+    sift current
+      case throw
+        back true
+      case guard
+        back true
+      miss turn next
+
+  back false
+
+# ---- Closure free-variable capture analysis ----
+
+task collect-closure-captures, mark roam
+  take parameters, like list closure-param
+  take body, like list statement
+  take outer-locals, like hash text, boolean
+  like list text
+
+  flex bound-names, like hash text, boolean
+    make hash
+
+  walk parameters
+    take parameter
+
+    bound-names.set(parameter.name, true)
+
+  # Collect every name bound inside the closure body (local
+  # lets, loop variables, match arm bindings, catch bindings,
+  # inner closure parameters).
+  walk statements-in(body)
+    take current
+
+    sift current
+      case let
+        bound-names.set(name, true)
+
+      case for-each
+        bound-names.set(item, true)
+
+        case is-present(index)
+          bound-names.set(index, true)
+
+      case match
+        walk cases
+          take arm
+
+          walk arm.binds
+            take bind-name
+
+            bound-names.set(bind-name, true)
+
+          walk arm.bind-fields
+            take field-name
+
+            bound-names.set(field-name, true)
+
+      case guard
+        walk catches
+          take clause
+
+          case is-present(clause.name)
+            bound-names.set(clause.name, true)
+
+      miss turn next
+
+  walk expressions-in(body)
+    take expr
+
+    sift expr
+      case closure
+        walk params
+          take inner-parameter
+
+          bound-names.set(inner-parameter.name, true)
+
+      miss turn next
+
+  flex seen-captures, like hash text, boolean
+    make hash
+
+  flex ordered-captures, like list text
+    make list
+
+  walk expressions-in(body)
+    take expr
+
+    sift expr
+      case variable
+        case
+          and
+            not(bound-names.has(name))
+            outer-locals.has(name)
+            not(seen-captures.has(name))
+
+          seen-captures.set(name, true)
+          ordered-captures.push(name)
+
+      miss turn next
+
+  back ordered-captures
+
+# ---- Shared mutable capture detection (heap-boxed cells) ----
+
+task root-variable-name, mark private
+  take target, like expression
+  like text
+
+  flex current, target
+  flex depth, 0
+
+  walk case, is-below(depth, 64)
+    sift current
+      case variable
+        back name
+      case member
+        save current, target
+      miss back ''
+
+    save depth, add(depth, 1)
+
+  back ''
+
+# Returns the set of local/parameter names in a function body
+# that are BOTH captured by an inner closure AND mutated
+# anywhere (either in the enclosing function or inside the
+# closure), so those slots are allocated as heap cells shared by
+# pointer across closure envs.
+task collect-boxed-locals, mark roam
+  take parameter-names, like list text
+  take body, like list statement
+  like hash text, boolean
+
+  flex scope-names, like hash text, boolean
+    make hash
+
+  walk parameter-names
+    take parameter-name
+
+    scope-names.set(parameter-name, true)
+
+  flex mutated, like hash text, boolean
+    make hash
+
+  walk statements-in(body)
+    take current
+
+    sift current
+      case let
+        scope-names.set(name, true)
+
+      case for-each
+        scope-names.set(item, true)
+
+        case is-present(index)
+          scope-names.set(index, true)
+
+      case assign
+        firm root-name, root-variable-name(target)
+
+        case is-present(root-name)
+          mutated.set(root-name, true)
+
+      miss turn next
+
+  flex captured, like hash text, boolean
+    make hash
+
+  walk expressions-in(body)
+    take expr
+
+    sift expr
+      case closure
+        firm closure-captures
+          collect-closure-captures
+            bind parameters, params
+            bind body
+            bind outer-locals, scope-names
+
+        walk closure-captures
+          take capture-name
+
+          captured.set(capture-name, true)
+
+      miss turn next
+
+  flex boxed, like hash text, boolean
+    make hash
+
+  walk captured.keys()
+    take name
+
+    case mutated.has(name)
+      boxed.set(name, true)
+
+  back boxed
+
+# ---- AST type inspection helpers ----
+
+task ast-type-list-element
+  take given, like maybe type
+  like maybe type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case array
+          back make some, element
+
+        case named
+          case
+            and
+              or is-same(name, 'list'), is-same(name, 'slice')
+              is-above(args.length, 0)
+
+            back make some, args.get(0)
+
+          back make none
+
+        miss back make none
+
+    case none
+      back make none
+
+task ast-type-map-key
+  take given, like maybe type
+  like maybe type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case map
+          back make some, key
+
+        case named
+          case
+            and
+              or is-same(name, 'hash'), is-same(name, 'map')
+              is-above(args.length, 0)
+
+            back make some, args.get(0)
+
+          back make none
+
+        miss back make none
+
+    case none
+      back make none
+
+task ast-type-map-value
+  take given, like maybe type
+  like maybe type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case map
+          back make some, value
+
+        case named
+          case
+            and
+              or is-same(name, 'hash'), is-same(name, 'map')
+              is-above(args.length, 1)
+
+            back make some, args.get(1)
+
+          back make none
+
+        miss back make none
+
+    case none
+      back make none
+
+task ast-type-is-map
+  take given, like maybe type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case map
+          back true
+        case named
+          back or(is-same(name, 'hash'), is-same(name, 'map'))
+        miss back false
+
+    case none
+      back false
+
+task ast-type-is-bytes
+  take given, like maybe type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case bytes
+          back true
+        case named
+          back is-same(name, 'bytes')
+        miss back false
+
+    case none
+      back false
+
+task ast-type-dispatch-name
+  take given, like maybe type
+  like text
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          back name
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case boolean
+          back 'boolean'
+        case string
+          back 'text'
+        case bytes
+          back 'bytes'
+        case array
+          back 'list'
+        case map
+          back 'hash'
+        miss back ''
+
+    case none
+      back ''
+
+task ast-type-function-result
+  take given, like maybe type
+  like maybe type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case function
+          back make some, result
+        miss back make none
+
+    case none
+      back make none
+
+task ast-type-function-params
+  take given, like maybe type
+  like list type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case function
+          back params
+        miss back make list
+
+    case none
+      back make list
