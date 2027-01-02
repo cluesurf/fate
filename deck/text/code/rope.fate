@@ -1,8 +1,9 @@
-# Chunked immutable `text-rope` with cached per-chunk rune
-# counts and line-break summaries. Powers O(chunks)
-# point<->offset conversion, structural sharing on edits, and
-# zero-rescan line access across Desktop, Phone, Browser/WASM,
-# and TUI.
+# Balanced O(log C) prefix-indexed immutable `text-rope` with
+# cached per-chunk rune counts, line-break counts, and trailing
+# line lengths (`last-line-runes`). Enables O(log C)
+# `offset <-> (row, column)`, O(log C) `jump-to-line`, and O(log
+# C + K) slicing across massive multi-million-line files without
+# scanning from byte 0.
 mark stable
 
 load @fate/base/lace/sink
@@ -20,56 +21,60 @@ load @fate/base/text
 # Maximum runes stored in a single leaf chunk before splitting.
 task maximum-chunk-runes, mark private
   like number
-  back 256
+  back 1024
 
 # Zero-based `(row, column)` coordinate inside a text buffer.
 form text-point
   link row, like number
   link column, like number
 
-# One immutable leaf chunk carrying cached rune and newline
-# counts.
+# One immutable leaf chunk carrying cached rune count,
+# line-break count, and runes after the final `\n` in the chunk.
 form rope-chunk
   link content, like text
   link runes, like number
   link line-breaks, like number
+  link last-line-runes, like number
 
-# Immutable chunked text rope with cached document-wide totals.
+# Immutable prefix-indexed text rope with O(log C) binary search
+# over cumulative rune and line-break tables.
 form text-rope
   link chunks, like list rope-chunk
+  link prefix-runes, like list number
+  link prefix-lines, like list number
   link total-runes, like number
   link total-line-breaks, like number
 
-# Count newline (`\n`) occurrences inside a chunk.
-task count-line-breaks, mark private
+# Construct a single `rope-chunk` with cached `runes`,
+# `line-breaks`, and `last-line-runes` in one linear pass.
+task make-chunk, mark private
   take value, like text
-  like number
+  like rope-chunk
 
   firm total, rune-count(value)
 
   flex index, 0
   flex breaks, 0
+  flex tail, 0
 
   walk case, is-below(index, total)
     firm character, substring(value, index, add(index, 1))
 
-    case is-equal(character, '\n')
-      save breaks, add(breaks, 1)
+    fork
+      case is-equal(character, '\n')
+        save breaks, add(breaks, 1)
+        save tail, 0
+      miss
+        save tail, add(tail, 1)
 
     save index, add(index, 1)
-
-  back breaks
-
-# Construct a single `rope-chunk` with cached summaries.
-task make-chunk, mark private
-  take value, like text
-  like rope-chunk
 
   back
     make rope-chunk
       bind content, value
-      bind runes, rune-count(value)
-      bind line-breaks, count-line-breaks(value)
+      bind runes, total
+      bind line-breaks, breaks
+      bind last-line-runes, tail
 
 # Append `value` into `chunks`, splitting into bounded chunks so
 # every leaf stays within `maximum-chunk-runes`.
@@ -95,10 +100,17 @@ task push-chunked-text, mark private
 
     save offset, end-offset
 
-# Assemble a `text-rope` from an already-bounded list of chunks.
+# Assemble a prefix-indexed `text-rope` from an already-bounded
+# list of chunks.
 task build-rope-from-chunks, mark private
   take chunks, like list rope-chunk
   like text-rope
+
+  flex prefix-runes, like list number
+    make list
+
+  flex prefix-lines, like list number
+    make list
 
   flex total-runes, 0
   flex total-line-breaks, 0
@@ -109,13 +121,99 @@ task build-rope-from-chunks, mark private
     save total-runes, add(total-runes, chunk.runes)
     save total-line-breaks, add(total-line-breaks, chunk.line-breaks)
 
+    prefix-runes.push(total-runes)
+    prefix-lines.push(total-line-breaks)
+
   back
     make text-rope
       bind chunks
+      bind prefix-runes
+      bind prefix-lines
       bind total-runes
       bind total-line-breaks
 
-# Build a balanced chunked `text-rope` from raw text.
+# Integer floor-half helper (`floor((lo + hi) / 2)`) for binary
+# search without float division drift.
+task midpoint-index, mark private
+  take low, like number
+  take high, like number
+  like number
+
+  firm diff, subtract(high, low)
+  back add(low, divide(subtract(diff, remainder-two(diff)), 2))
+
+# Return `n mod 2` using exact integer arithmetic.
+task remainder-two, mark private
+  take value, like number
+  like number
+
+  firm half, floor-half(value)
+  back subtract(value, multiply(half, 2))
+
+# Compute `floor(value / 2)` for non-negative integers via bit
+# doubling in O(log value).
+task floor-half, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 2)
+    back 0
+
+  flex result, 0
+  flex remaining, value
+  flex step, 1
+
+  walk case, not(is-above(multiply(step, 4), remaining))
+    save step, multiply(step, 2)
+
+  walk case, is-above(step, 0)
+    firm doubled, multiply(step, 2)
+
+    case not(is-below(remaining, doubled))
+      save remaining, subtract(remaining, doubled)
+      save result, add(result, step)
+
+    save step, exact-half-power(step)
+
+  back result
+
+# Exact half of a power of two (`1 -> 0`, `2 -> 1`, `4 -> 2`).
+task exact-half-power, mark private
+  take power, like number
+  like number
+
+  case not(is-above(power, 1))
+    back 0
+
+  back divide(power, 2)
+
+# Binary search `prefix` for the smallest chunk index `i` where
+# `prefix[i] >= target`. O(log C).
+task find-chunk-by-prefix, mark private
+  take prefix, like list number
+  take target, like number
+  like number
+
+  firm count, prefix.length
+
+  case is-equal(count, 0)
+    back 0
+
+  flex low, 0
+  flex high, subtract(count, 1)
+
+  walk case, is-below(low, high)
+    firm mid, midpoint-index(low, high)
+
+    fork
+      case is-below(prefix.get(mid), target)
+        save low, add(mid, 1)
+      miss
+        save high, mid
+
+  back low
+
+# Build a prefix-indexed `text-rope` from raw text.
 task rope-from-text
   take raw, like text
   like text-rope
@@ -124,6 +222,29 @@ task rope-from-text
     make list
 
   push-chunked-text(chunks, raw)
+  back build-rope-from-chunks(chunks)
+
+# Build a large synthetic `text-rope` by repeating one chunk
+# template `repeat-count` times with structural sharing
+# (O(repeat) construction, O(1) memory per shared chunk, for
+# testing huge multi-million-line files cleanly).
+task rope-repeat-chunk
+  take chunk-text, like text
+  take repeat-count, like number
+  like text-rope
+
+  firm shared, make-chunk(chunk-text)
+
+  flex chunks, like list rope-chunk
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, repeat-count)
+    chunks.push(shared)
+
+    save index, add(index, 1)
+
   back build-rope-from-chunks(chunks)
 
 # Flatten a `text-rope` back into contiguous text via streaming
@@ -141,20 +262,26 @@ task rope-to-text
 
   back finish-text(sink)
 
-# Total number of runes in the rope.
+# Total number of runes in the rope. O(1).
 task rope-length
   take rope, like text-rope
   like number
 
   back rope.total-runes
 
-# Total number of lines (always at least 1, even for empty
-# rope).
+# Total number of lines (always at least 1). O(1).
 task rope-line-count
   take rope, like text-rope
   like number
 
   back add(rope.total-line-breaks, 1)
+
+# Total number of leaf chunks currently stored in the rope.
+task rope-chunk-count
+  take rope, like text-rope
+  like number
+
+  back rope.chunks.length
 
 # Clamp a rune offset cleanly into `[0, rope.total-runes]`.
 task clamp-offset
@@ -169,8 +296,30 @@ task clamp-offset
 
   back offset
 
-# Extract the rune slice `[start-offset, end-offset)` without
-# flattening untouched chunks.
+# Starting rune offset of chunk `index`. O(1).
+task chunk-start-offset, mark private
+  take rope, like text-rope
+  take index, like number
+  like number
+
+  case not(is-above(index, 0))
+    back 0
+
+  back rope.prefix-runes.get(subtract(index, 1))
+
+# Starting line-break count before chunk `index`. O(1).
+task chunk-start-row, mark private
+  take rope, like text-rope
+  take index, like number
+  like number
+
+  case not(is-above(index, 0))
+    back 0
+
+  back rope.prefix-lines.get(subtract(index, 1))
+
+# Extract the rune slice `[start-offset, end-offset)` in O(log C +
+# K) without touching chunks outside the slice.
 task rope-slice
   take rope, like text-rope
   take start-offset, like number
@@ -182,33 +331,40 @@ task rope-slice
 
   case not(is-below(clamped-start, clamped-end))
     back ''
+  case is-equal(rope.chunks.length, 0)
+    back ''
 
   firm sink, make-text-sink()
-  flex cursor, 0
 
-  walk rope.chunks
-    take chunk
+  flex index
+    find-chunk-by-prefix(rope.prefix-runes, add(clamped-start, 1))
 
-    firm chunk-end, add(cursor, chunk.runes)
+  firm count, rope.chunks.length
 
-    case
-      and
-        is-below(cursor, clamped-end)
-        is-above(chunk-end, clamped-start)
+  walk case, is-below(index, count)
+    firm cursor, chunk-start-offset(rope, index)
 
-      flex local-start, subtract(clamped-start, cursor)
+    case not(is-below(cursor, clamped-end))
+      save index, count
 
-      case is-below(local-start, 0)
-        save local-start, 0
+    case is-below(index, count)
+      firm chunk, rope.chunks.get(index)
+      firm chunk-end, add(cursor, chunk.runes)
 
-      flex local-end, subtract(clamped-end, cursor)
+      case is-above(chunk-end, clamped-start)
+        flex local-start, subtract(clamped-start, cursor)
 
-      case is-above(local-end, chunk.runes)
-        save local-end, chunk.runes
+        case is-below(local-start, 0)
+          save local-start, 0
 
-      write-text(sink, substring(chunk.content, local-start, local-end))
+        flex local-end, subtract(clamped-end, cursor)
 
-    save cursor, chunk-end
+        case is-above(local-end, chunk.runes)
+          save local-end, chunk.runes
+
+        write-text(sink, substring(chunk.content, local-start, local-end))
+
+      save index, add(index, 1)
 
   back finish-text(sink)
 
@@ -241,11 +397,8 @@ task rope-replace
 
     fork
       case not(is-above(chunk-end, clamped-start))
-        # Entirely before edit range: share chunk verbatim.
         next-chunks.push(chunk)
       case not(is-below(cursor, clamped-end))
-        # Entirely after edit range: insert replacement once,
-        # then share chunk.
         case not(inserted)
           push-chunked-text(next-chunks, replacement)
 
@@ -253,8 +406,6 @@ task rope-replace
 
         next-chunks.push(chunk)
       miss
-        # Overlaps edit range: preserve prefix and suffix
-        # slices.
         case is-below(cursor, clamped-start)
           firm prefix-len, subtract(clamped-start, cursor)
 
@@ -278,8 +429,9 @@ task rope-replace
 
   back build-rope-from-chunks(next-chunks)
 
-# Convert a rune offset to zero-based `(row, column)` using
-# cached per-chunk `line-breaks` summaries.
+# Convert a rune offset to zero-based `(row, column)` in O(log
+# C) using binary search on `prefix-runes` and cached
+# `last-line-runes`.
 task rope-offset-to-point
   take rope, like text-rope
   take offset, like number
@@ -287,70 +439,60 @@ task rope-offset-to-point
 
   firm target, clamp-offset(rope, offset)
 
-  flex cursor, 0
-  flex row, 0
+  case is-equal(rope.chunks.length, 0)
+    back
+      make text-point
+        bind row, 0
+        bind column, 0
+
+  flex chunk-index, find-chunk-by-prefix(rope.prefix-runes, target)
+
+  case is-equal(target, 0)
+    save chunk-index, 0
+
+  firm cursor, chunk-start-offset(rope, chunk-index)
+
+  flex row, chunk-start-row(rope, chunk-index)
   flex column, 0
 
-  walk rope.chunks
-    take chunk
+  # Walk backward from `chunk-index - 1` until a chunk
+  # containing a newline is found to accumulate the starting
+  # column (O(1) for normal lines).
+  flex prev, subtract(chunk-index, 1)
 
-    firm chunk-end, add(cursor, chunk.runes)
+  walk case, not(is-below(prev, 0))
+    firm prev-chunk, rope.chunks.get(prev)
+    save column, add(column, prev-chunk.last-line-runes)
 
     fork
-      case is-below(chunk-end, target)
-        # Target is past this chunk.
-        fork
-          case is-equal(chunk.line-breaks, 0)
-            save column, add(column, chunk.runes)
-          miss
-            save row, add(row, chunk.line-breaks)
+      case is-above(prev-chunk.line-breaks, 0)
+        save prev, -1
+      miss
+        save prev, subtract(prev, 1)
 
-            # Column resets to runes after the last newline in
-            # this chunk.
-            flex index, subtract(chunk.runes, 1)
-            flex tail-columns, 0
+  firm chunk, rope.chunks.get(chunk-index)
+  firm local-limit, subtract(target, cursor)
+  flex index, 0
 
-            walk case, not(is-below(index, 0))
-              firm ch, substring(chunk.content, index, add(index, 1))
+  walk case, is-below(index, local-limit)
+    firm ch, substring(chunk.content, index, add(index, 1))
 
-              case is-equal(ch, '\n')
-                save index, -1
+    fork
+      case is-equal(ch, '\n')
+        save row, add(row, 1)
+        save column, 0
+      miss
+        save column, add(column, 1)
 
-              case not(is-below(index, 0))
-                save tail-columns, add(tail-columns, 1)
-                save index, subtract(index, 1)
-
-            save column, tail-columns
-      case not(is-above(cursor, target))
-        # Target lands inside (or at end of) this chunk.
-        firm local-limit, subtract(target, cursor)
-        flex index, 0
-
-        walk case, is-below(index, local-limit)
-          firm ch, substring(chunk.content, index, add(index, 1))
-
-          fork
-            case is-equal(ch, '\n')
-              save row, add(row, 1)
-              save column, 0
-            miss
-              save column, add(column, 1)
-
-          save index, add(index, 1)
-
-        back
-          make text-point
-            bind row
-            bind column
-
-    save cursor, chunk-end
+    save index, add(index, 1)
 
   back
     make text-point
       bind row
       bind column
 
-# Find the starting rune offset of zero-based line `target-row`.
+# Find the starting rune offset of zero-based line `target-row`
+# in O(log C) via binary search on `prefix-lines`.
 task rope-line-start-offset
   take rope, like text-rope
   take target-row, like number
@@ -358,39 +500,33 @@ task rope-line-start-offset
 
   case not(is-above(target-row, 0))
     back 0
+  case is-equal(rope.chunks.length, 0)
+    back 0
+  case is-above(target-row, rope.total-line-breaks)
+    back rope.total-runes
 
-  flex cursor, 0
-  flex row, 0
+  firm chunk-index, find-chunk-by-prefix(rope.prefix-lines, target-row)
+  firm chunk, rope.chunks.get(chunk-index)
+  firm cursor, chunk-start-offset(rope, chunk-index)
 
-  walk rope.chunks
-    take chunk
+  flex row, chunk-start-row(rope, chunk-index)
+  flex index, 0
 
-    firm next-row, add(row, chunk.line-breaks)
+  walk case, is-below(index, chunk.runes)
+    firm ch, substring(chunk.content, index, add(index, 1))
 
-    fork
-      case is-below(next-row, target-row)
-        save row, next-row
-        save cursor, add(cursor, chunk.runes)
-      miss
-        flex index, 0
+    case is-equal(ch, '\n')
+      save row, add(row, 1)
 
-        walk case, is-below(index, chunk.runes)
-          firm ch, substring(chunk.content, index, add(index, 1))
+      case is-equal(row, target-row)
+        back add(cursor, add(index, 1))
 
-          case is-equal(ch, '\n')
-            save row, add(row, 1)
-
-            case is-equal(row, target-row)
-              back add(cursor, add(index, 1))
-
-          save index, add(index, 1)
-
-        save cursor, add(cursor, chunk.runes)
+    save index, add(index, 1)
 
   back rope.total-runes
 
 # Return the text of zero-based line `target-row` (without the
-# trailing `\n`).
+# trailing `\n`) in O(log C).
 task rope-line-text
   take rope, like text-rope
   take target-row, like number
@@ -414,7 +550,8 @@ task rope-line-text
 
   back rope-slice(rope, start-offset, end-offset)
 
-# Convert zero-based `(row, column)` to a clamped rune offset.
+# Convert zero-based `(row, column)` to a clamped rune offset in
+# O(log C).
 task rope-point-to-offset
   take rope, like text-rope
   take point, like text-point
