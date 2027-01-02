@@ -725,14 +725,119 @@ task is-mutating-method, mark private
       is-equal(method-name, 'reverse')
       is-equal(method-name, 'sort')
 
-# true if any statement writes through or mutates a collection
-# rooted at any name in `targets`
-task mutates-target-handle, mark private
-  take handle, like node-handle
-  take targets
+# Shared collector state forms for D1 value-semantics safety.
+form flag-set-state, mark shared
+  link flags
     like hash
       like text
       like boolean
+
+form owned-collect-state, mark shared
+  link fresh, like hash text, boolean
+  link declared, like hash text, number
+  link candidates, like hash text, boolean
+
+form reach-state, mark shared
+  link records, like hash text, statement
+  link flags, like hash text, boolean
+
+form return-values-state, mark shared
+  link values, like list, like maybe, like expression
+
+form target-mutation-scope
+  link targets, like hash text, boolean
+  link lend
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  link pure, like hash text, boolean
+
+task is-pure-read-call, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'get')
+      is-equal(name, 'has')
+      is-equal(name, 'keys')
+      is-equal(name, 'values')
+      is-equal(name, 'contains')
+      is-equal(name, 'length')
+      is-equal(name, 'size')
+      is-equal(name, 'count')
+      is-equal(name, 'index-of')
+      is-equal(name, 'slice')
+      is-equal(name, 'is-empty')
+      is-equal(name, 'is-equal')
+      is-equal(name, 'is-unequal')
+      is-equal(name, 'is-same')
+      is-equal(name, 'is-different')
+      is-equal(name, 'is-above')
+      is-equal(name, 'is-below')
+      is-equal(name, 'is-minimum')
+      is-equal(name, 'is-maximum')
+      is-equal(name, 'add')
+      is-equal(name, 'subtract')
+      is-equal(name, 'multiply')
+      is-equal(name, 'divide')
+      is-equal(name, 'modulo')
+      is-equal(name, 'and')
+      is-equal(name, 'or')
+      is-equal(name, 'not')
+
+task collect-aliased-targets, mark private
+  # roam-reason: structural recursion over finite statement/expression AST
+  mark roam
+  take handle, like node-handle
+  take target-state, like flag-set-state
+  take is-free
+    like task
+      take given, like maybe, like type
+      like boolean
+
+  sift handle
+    case statement-handle
+      take node
+
+      sift node
+        case let
+          take name, name let-name
+          take init, name let-init
+          take type, name let-type
+          firm root, root-var-of(let-init)
+
+          case
+            and
+              is-present(root)
+              target-state.flags.has(root)
+              not(is-free(expression-type(let-init)))
+              not(is-free(let-type))
+
+            save target-state.flags.{let-name}, true
+
+        # miss-safe: only let bindings introduce local aliases
+        miss firm idle, 0
+    # miss-safe: alias declarations only live in statement handles
+    miss firm idle, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    collect-aliased-targets
+      bind handle, child
+      bind target-state
+      bind is-free
+
+# true if any statement writes through or mutates a collection
+# rooted at any name in `targets` (directly, via free-function
+# mutators, via non-pure/non-read-lent callees, or via local alias).
+task mutates-target-handle, mark private
+  # roam-reason: structural recursion over finite AST node handles
+  mark roam
+  take handle, like node-handle
+  take scope, like target-mutation-scope
   like boolean
 
   sift handle
@@ -744,10 +849,11 @@ task mutates-target-handle, mark private
           take target, name assign-target
           firm root, root-var-of(assign-target)
 
-          case and(is-present(root), targets.has(root))
+          case and(is-present(root), scope.targets.has(root))
             back true
 
-        miss firm nothing, 0
+        # miss-safe: non-assign statements recurse into children below
+        miss firm idle, 0
 
     case expression-handle
       take node
@@ -755,6 +861,7 @@ task mutates-target-handle, mark private
       sift node
         case call
           take callee, name call-callee
+          take args, name call-args
 
           sift call-callee
             case member
@@ -765,36 +872,127 @@ task mutates-target-handle, mark private
               case
                 and
                   is-present(root)
-                  targets.has(root)
-                  is-mutating-method(member-name)
+                  scope.targets.has(root)
+                  or
+                    is-mutating-method(member-name)
+                    and(not(is-pure-read-call(member-name)), not(scope.pure.has(member-name)))
+
                 back true
 
-            miss firm nothing, 0
+              case and(not(is-pure-read-call(member-name)), not(scope.pure.has(member-name)))
+                walk call-args
+                  take arg
+                  firm arg-root, root-var-of(arg)
 
-        miss firm nothing, 0
+                  case and(is-present(arg-root), scope.targets.has(arg-root))
+                    back true
 
-    miss firm nothing, 0
+            case variable
+              take name, name callee-name
+
+              case and(is-mutating-method(callee-name), is-above(call-args.length, 0))
+                firm first-root, root-var-of(get(call-args, 0))
+
+                case and(is-present(first-root), scope.targets.has(first-root))
+                  back true
+
+              case and(not(scope.pure.has(callee-name)), not(is-pure-read-call(callee-name)))
+                flex arg-index, 0
+
+                walk call-args
+                  take arg
+                  firm arg-root, root-var-of(arg)
+
+                  case and(is-present(arg-root), scope.targets.has(arg-root))
+                    flex read-only-lent, false
+
+                    case scope.lend.has(callee-name)
+                      firm callee-modes, scope.lend.get(callee-name)
+
+                      case and(callee-modes.has(arg-index), is-equal(callee-modes.get(arg-index), 'read'))
+                        save read-only-lent, true
+
+                    case not(read-only-lent)
+                      back true
+
+                  save arg-index, add(arg-index, 1)
+
+            # miss-safe: dynamic or closure callee conservatively treats any target argument as mutated
+            miss
+              walk call-args
+                take arg
+                firm arg-root, root-var-of(arg)
+
+                case and(is-present(arg-root), scope.targets.has(arg-root))
+                  back true
+
+        # miss-safe: non-call expressions recurse into children below
+        miss firm idle, 0
+
+    # miss-safe: non-statement/expression handles recurse into children below
+    miss firm idle, 0
 
   walk node-children(handle, type-and-span())
     take child
 
-    case mutates-target-handle(child, targets)
+    case mutates-target-handle(child, scope)
       back true
 
   back false
 
 task body-mutates-targets, mark private
   take body, like list, like statement
-  take targets
+  take targets, like hash text, boolean
+  take lend
     like hash
       like text
+      like hash
+        like number
+        like text
+  take pure, like hash text, boolean
+  take is-free
+    like task
+      take given, like maybe, like type
       like boolean
   like boolean
+
+  flex expanded-flags, text-flags()
+
+  walk targets.keys()
+    take name
+    save expanded-flags.{name}, true
+
+  firm target-state
+    make flag-set-state
+      bind flags, expanded-flags
+
+  flex pass, 0
+
+  walk case, is-below(pass, 4)
+    firm before-count, target-state.flags.keys().length
+
+    walk block-handles(body)
+      take handle
+      collect-aliased-targets
+        bind handle
+        bind target-state
+        bind is-free
+
+    case is-equal(target-state.flags.keys().length, before-count)
+      halt
+
+    save pass, add(pass, 1)
+
+  firm scope
+    make target-mutation-scope
+      bind targets, target-state.flags
+      bind lend
+      bind pure
 
   walk block-handles(body)
     take handle
 
-    case mutates-target-handle(handle, targets)
+    case mutates-target-handle(handle, scope)
       back true
 
   back false
@@ -957,7 +1155,13 @@ task lendable-params
       case
         and
           not(has-write)
-          not(body-mutates-targets(fn-body, other-targets))
+          not
+            body-mutates-targets
+              bind body, fn-body
+              bind targets, other-targets
+              bind lend
+              bind pure
+              bind is-free
         back lent
 
       back index-modes()
@@ -1073,19 +1277,10 @@ task made-fresh
     miss back false
 
 task owned-collect
+  # roam-reason: structural recursion over finite AST node handles
+  mark roam
   take handle, like node-handle
-  take fresh
-    like hash
-      like text
-      like boolean
-  take declared
-    like hash
-      like text
-      like number
-  take candidates
-    like hash
-      like text
-      like boolean
+  take collect-st, like owned-collect-state
   mark private
 
   sift handle
@@ -1101,25 +1296,27 @@ task owned-collect
           take type, name let-type
           flex count, 0
 
-          case declared.has(let-name)
-            save count, declared.get(let-name)
+          case collect-st.declared.has(let-name)
+            save count, collect-st.declared.get(let-name)
 
-          save declared.{let-name}, add(count, 1)
+          save collect-st.declared.{let-name}, add(count, 1)
 
           case
             and
               is-equal(let-effective-kind(let-type, let-init), 'array')
-              made-fresh(let-init, fresh)
+              made-fresh(let-init, collect-st.fresh)
 
-            save candidates.{let-name}, false
+            save collect-st.candidates.{let-name}, false
 
+        # miss-safe: non-let statements recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: non-statement handles recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    owned-collect(child, fresh, declared, candidates)
+    owned-collect(child, collect-st)
 
 task owned-visit-all
   take values, like list, like expression
@@ -1660,12 +1857,18 @@ task owned-locals-precomputed, mark private
       take name, name fn-name
       take params, name fn-params
       take body, name fn-body
-      flex candidates, text-flags()
-      flex declared, text-number-table()
+      firm collect-st
+        make owned-collect-state
+          bind fresh
+          bind declared, text-number-table()
+          bind candidates, text-flags()
 
       walk block-handles(fn-body)
         take handle
-        owned-collect(handle, fresh, declared, candidates)
+        owned-collect(handle, collect-st)
+
+      flex candidates, collect-st.candidates
+      flex declared, collect-st.declared
 
       walk candidates.keys()
         take name
@@ -1995,15 +2198,10 @@ task only-reads
 
 # ---- the forms whose values cross into native code ----
 task reach-type
+  # roam-reason: visited-set-guarded DFS over finite type/record graph
+  mark roam
   take given, like type
-  take records
-    like hash
-      like text
-      like statement
-  take out
-    like hash
-      like text
-      like boolean
+  take out-st, like reach-state
   mark private
 
   sift given
@@ -2011,12 +2209,12 @@ task reach-type
       take name, name type-name
       take args, name type-args
 
-      case out.has(type-name)
+      case out-st.flags.has(type-name)
         back
 
-      case records.has(type-name)
-        save out.{type-name}, true
-        flex record, records.get(type-name)
+      case out-st.records.has(type-name)
+        save out-st.flags.{type-name}, true
+        flex record, out-st.records.get(type-name)
 
         sift record
           case record-type
@@ -2028,26 +2226,27 @@ task reach-type
 
             walk record-fields
               take field
-              reach-type(field.type, records, out)
+              reach-type(field.type, out-st)
 
             walk record-variants
               take variant
 
               walk variant.fields
                 take field
-                reach-type(field.type, records, out)
+                reach-type(field.type, out-st)
 
+          # miss-safe: records map stores only record-type statements
           miss flex nothing, 0
 
       walk type-args
         take arg
-        reach-type(arg, records, out)
+        reach-type(arg, out-st)
 
     case array
-      reach-type(element, records, out)
+      reach-type(element, out-st)
     case map
-      reach-type(key, records, out)
-      reach-type(value, records, out)
+      reach-type(key, out-st)
+      reach-type(value, out-st)
 
     case function
       take params, name fn-params
@@ -2055,41 +2254,30 @@ task reach-type
 
       walk fn-params
         take param
-        reach-type(param, records, out)
+        reach-type(param, out-st)
 
-      reach-type(fn-result, records, out)
+      reach-type(fn-result, out-st)
 
+    # miss-safe: primitive leaf types hold no record references
     miss flex nothing, 0
 
 task reach-maybe
   take given, like maybe, like type
-  take records
-    like hash
-      like text
-      like statement
-  take out
-    like hash
-      like text
-      like boolean
+  take out-st, like reach-state
   mark private
 
   sift given
     case some
       take known
-      reach-type(known, records, out)
+      reach-type(known, out-st)
     case none
       flex nothing, 0
 
 task native-visit
+  # roam-reason: structural recursion over finite AST node handles
+  mark roam
   take handle, like node-handle
-  take records
-    like hash
-      like text
-      like statement
-  take out
-    like hash
-      like text
-      like boolean
+  take out-st, like reach-state
   mark private
 
   sift handle
@@ -2104,17 +2292,19 @@ task native-visit
           case native-call(call-callee)
             walk call-args
               take arg
-              reach-maybe(expression-type(arg), records, out)
+              reach-maybe(expression-type(arg), out-st)
 
-            reach-maybe(expression-type(node), records, out)
+            reach-maybe(expression-type(node), out-st)
 
+        # miss-safe: non-call expressions recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: non-expression handles recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    native-visit(child, records, out)
+    native-visit(child, out-st)
 
 # The forms whose values cross into native code: an argument or
 # the result of a native call, or a parameter or the result of a
@@ -2133,9 +2323,13 @@ task native-forms
       case record-type
         take name, name record-name
         save records.{record-name}, one
+      # miss-safe: only record-type declarations define record fields
       miss flex nothing, 0
 
-  flex out, text-flags()
+  firm out-st
+    make reach-state
+      bind records
+      bind flags, text-flags()
 
   walk program
     take one
@@ -2150,17 +2344,18 @@ task native-forms
         case is-equal(fn-body.length, 0)
           walk fn-params
             take param
-            reach-maybe(param.type, records, out)
+            reach-maybe(param.type, out-st)
 
-          reach-maybe(fn-result, records, out)
+          reach-maybe(fn-result, out-st)
 
+      # miss-safe: only bodyless extern functions cross into native code
       miss flex nothing, 0
 
   walk block-handles(program)
     take handle
-    native-visit(handle, records, out)
+    native-visit(handle, out-st)
 
-  back out.keys()
+  back out-st.flags.keys()
 
 # ---- the fields that own their lists ----
 # the forms a record of which is ever HELD whole by a name or
@@ -2169,12 +2364,11 @@ task native-forms
 # `path-start`: the handle is the target of a member read with
 # no index
 task holds-visit
+  # roam-reason: structural recursion over finite AST node handles
+  mark roam
   take handle, like node-handle
   take path-start, like boolean
-  take held
-    like hash
-      like text
-      like boolean
+  take held-st, like flag-set-state
   mark private
 
   sift handle
@@ -2185,7 +2379,7 @@ task holds-visit
       sift node
         case variable
           case is-present(form-name)
-            save held.{form-name}, true
+            save held-st.flags.{form-name}, true
 
         case member
           take target, name member-target
@@ -2197,21 +2391,25 @@ task holds-visit
               and is-present(form-name), or(has-index(member-index), is-digits(member-name))
               not(path-start)
 
-            save held.{form-name}, true
+            save held-st.flags.{form-name}, true
 
           holds-visit expression-handle-of(member-target)
             not(has-index(member-index))
-            held
+            held-st
 
           sift member-index
             case some
               take index-node
-              holds-visit(expression-handle-of(index-node), false, held)
+              holds-visit
+                bind handle, expression-handle-of(index-node)
+                bind path-start, false
+                bind held-st
             case none
               flex nothing, 0
 
           back
 
+        # miss-safe: non-variable/member expressions recurse into child handles
         miss flex nothing, 0
 
     case statement-handle
@@ -2226,15 +2424,20 @@ task holds-visit
             take param
             flex form-name, form-name-of(param.type)
             case is-present(form-name)
-              save held.{form-name}, true
+              save held-st.flags.{form-name}, true
 
+        # miss-safe: non-function statements recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: other handle kinds recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    holds-visit(child, false, held)
+    holds-visit
+      bind handle, child
+      bind path-start, false
+      bind held-st
 
 form field-store
   link fn-at, like number
@@ -2801,11 +3004,18 @@ task owned-fields
   case is-equal(keys.keys().length, 0)
     back keys.keys()
 
-  flex held, text-flags()
+  firm held-st
+    make flag-set-state
+      bind flags, text-flags()
 
   walk block-handles(program)
     take handle
-    holds-visit(handle, false, held)
+    holds-visit
+      bind handle
+      bind path-start, false
+      bind held-st
+
+  flex held, held-st.flags
 
   flex st
     make fields-state
@@ -2862,8 +3072,10 @@ task owned-fields
 # ---- the tasks that answer a fresh list ----
 # every value a `send back` answers, a closure's own not counted
 task returns-into
+  # roam-reason: structural recursion over finite AST node handles
+  mark roam
   take handle, like node-handle
-  take values, like list, like maybe, like expression
+  take out-st, like return-values-state
   mark private
 
   sift handle
@@ -2873,6 +3085,7 @@ task returns-into
       sift node
         case closure
           back
+        # miss-safe: non-closure expressions recurse into child handles
         miss flex nothing, 0
 
     case statement-handle
@@ -2881,14 +3094,16 @@ task returns-into
       sift node
         case return
           take value, name return-value
-          values.push(return-value)
+          out-st.values.push(return-value)
+        # miss-safe: non-return statements recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: other handle kinds recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    returns-into(child, values)
+    returns-into(child, out-st)
 
 # The tasks that answer a FRESH list: every `send back` hands
 # back a list the task owns. Hoists loop-invariant per-function
@@ -2926,11 +3141,15 @@ task fresh-tasks
         take result, name fn-result
 
         case is-equal(type-kind(fn-result), 'array')
-          flex values, make list
+          firm values-st
+            make return-values-state
+              bind values, make list
 
           walk block-handles(fn-body)
             take handle
-            returns-into(handle, values)
+            returns-into(handle, values-st)
+
+          flex values, values-st.values
 
           flex returned-names, like list, like text
             make list
@@ -3218,6 +3437,8 @@ task text-flags-of
   back out
 
 task refusals-visit
+  # roam-reason: structural recursion over finite AST node handles
+  mark roam
   take handle, like node-handle
   take lend
     like hash
@@ -3237,10 +3458,7 @@ task refusals-visit
     like hash
       like text
       like boolean
-  take bad
-    like hash
-      like text
-      like boolean
+  take bad-st, like flag-set-state
   mark private
 
   sift handle
@@ -3291,15 +3509,23 @@ task refusals-visit
                   is-unequal(distinct.keys().length, named.length)
                   is-above(cells, 1)
 
-                save bad.{callee-name}, true
+                save bad-st.flags.{callee-name}, true
 
+        # miss-safe: non-call expressions recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: non-expression handles recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    refusals-visit(child, lend, fresh, owned, lent-here, bad)
+    refusals-visit
+      bind handle, child
+      bind lend
+      bind fresh
+      bind owned
+      bind lent-here
+      bind bad-st
 
 # an argument that is its own storage: an owned local, a lent
 # parameter, or a call to a fresh task
@@ -3346,7 +3572,9 @@ task lend-refusals
       like boolean
   like list, like text
 
-  flex bad, text-flags()
+  firm bad-st
+    make flag-set-state
+      bind flags, text-flags()
 
   walk program
     take one
@@ -3377,11 +3605,18 @@ task lend-refusals
 
         walk block-handles(fn-body)
           take handle
-          refusals-visit(handle, lend, fresh, owned, lent-here, bad)
+          refusals-visit
+            bind handle
+            bind lend
+            bind fresh
+            bind owned
+            bind lent-here
+            bind bad-st
 
+      # miss-safe: only function bodies contain lent call sites
       miss flex nothing, 0
 
-  back bad.keys()
+  back bad-st.flags.keys()
 
 # whether two answers for one task lend the same positions the
 # same way
@@ -4074,7 +4309,13 @@ task lendable-map-params
       case
         and
           not(has-write)
-          not(body-mutates-targets(fn-body, other-targets))
+          not
+            body-mutates-targets
+              bind body, fn-body
+              bind targets, other-targets
+              bind lend
+              bind pure
+              bind is-free
 
         back lent
 
@@ -4106,20 +4347,10 @@ task made-fresh-map, mark private
     miss back false
 
 task owned-map-collect, mark private
+  # roam-reason: structural recursion over finite AST node handles
   mark roam
   take handle, like node-handle
-  take fresh
-    like hash
-      like text
-      like boolean
-  take declared
-    like hash
-      like text
-      like number
-  take candidates
-    like hash
-      like text
-      like boolean
+  take collect-st, like owned-collect-state
 
   sift handle
     case statement-handle
@@ -4132,25 +4363,27 @@ task owned-map-collect, mark private
           take type, name let-type
           flex count, 0
 
-          case declared.has(let-name)
-            save count, declared.get(let-name)
+          case collect-st.declared.has(let-name)
+            save count, collect-st.declared.get(let-name)
 
-          save declared.{let-name}, add(count, 1)
+          save collect-st.declared.{let-name}, add(count, 1)
 
           case
             and
               is-equal(let-effective-kind(let-type, let-init), 'map')
-              made-fresh-map(let-init, fresh)
+              made-fresh-map(let-init, collect-st.fresh)
 
-            save candidates.{let-name}, false
+            save collect-st.candidates.{let-name}, false
 
+        # miss-safe: non-let statements recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: non-statement handles recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    owned-map-collect(child, fresh, declared, candidates)
+    owned-map-collect(child, collect-st)
 
 task owned-map-visit-all, mark private
   mark roam
@@ -4595,12 +4828,18 @@ task owned-map-locals-precomputed, mark private
     case function
       take name, name fn-name
       take body, name fn-body
-      flex candidates, text-flags()
-      flex declared, text-number-table()
+      firm collect-st
+        make owned-collect-state
+          bind fresh
+          bind declared, text-number-table()
+          bind candidates, text-flags()
 
       walk block-handles(fn-body)
         take handle
-        owned-map-collect(handle, fresh, declared, candidates)
+        owned-map-collect(handle, collect-st)
+
+      flex candidates, collect-st.candidates
+      flex declared, collect-st.declared
 
       walk candidates.keys()
         take name
@@ -4684,12 +4923,10 @@ task owned-map-locals
     miss back text-flags()
 
 task collect-called-tasks-visit, mark private
+  # roam-reason: structural recursion over finite AST node handles
   mark roam
   take handle, like node-handle
-  take called
-    like hash
-      like text
-      like boolean
+  take called-st, like flag-set-state
 
   sift handle
     case expression-handle
@@ -4701,15 +4938,17 @@ task collect-called-tasks-visit, mark private
           flex callee-name, variable-name-of(call-callee)
 
           case is-present(callee-name)
-            save called.{callee-name}, true
+            save called-st.flags.{callee-name}, true
 
+        # miss-safe: non-call expressions recurse into child handles
         miss flex nothing, 0
 
+    # miss-safe: non-expression handles recurse into child handles
     miss flex nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    collect-called-tasks-visit(child, called)
+    collect-called-tasks-visit(child, called-st)
 
 task fresh-map-tasks
   take program, like list, like statement
@@ -4722,11 +4961,15 @@ task fresh-map-tasks
         like text
   like list, like text
 
-  flex called, text-flags()
+  firm called-st
+    make flag-set-state
+      bind flags, text-flags()
 
   walk block-handles(program)
     take handle
-    collect-called-tasks-visit(handle, called)
+    collect-called-tasks-visit(handle, called-st)
+
+  flex called, called-st.flags
 
   flex fresh, text-flags()
   flex active-candidates, like list, like fresh-candidate-info
@@ -4747,11 +4990,15 @@ task fresh-map-tasks
             is-equal(type-kind(fn-result), 'map')
             called.has(fn-name)
 
-          flex values, make list
+          firm values-st
+            make return-values-state
+              bind values, make list
 
           walk block-handles(fn-body)
             take handle
-            returns-into(handle, values)
+            returns-into(handle, values-st)
+
+          flex values, values-st.values
 
           flex returned-names, like list, like text
             make list
@@ -4840,7 +5087,9 @@ task map-lend-refusals
       like boolean
   like list, like text
 
-  flex bad, text-flags()
+  firm bad-st
+    make flag-set-state
+      bind flags, text-flags()
 
   walk program
     take one
@@ -4871,11 +5120,18 @@ task map-lend-refusals
 
         walk block-handles(fn-body)
           take handle
-          refusals-visit(handle, lend, fresh, owned, lent-here, bad)
+          refusals-visit
+            bind handle
+            bind lend
+            bind fresh
+            bind owned
+            bind lent-here
+            bind bad-st
 
+      # miss-safe: only function bodies contain lent call sites
       miss flex nothing, 0
 
-  back bad.keys()
+  back bad-st.flags.keys()
 
 task map-facts-of
   take program, like list, like statement
@@ -5586,11 +5842,18 @@ task owned-map-fields
   case is-equal(keys.keys().length, 0)
     back keys.keys()
 
-  flex held, text-flags()
+  firm held-st
+    make flag-set-state
+      bind flags, text-flags()
 
   walk block-handles(program)
     take handle
-    holds-visit(handle, false, held)
+    holds-visit
+      bind handle
+      bind path-start, false
+      bind held-st
+
+  flex held, held-st.flags
 
   flex st
     make fields-state

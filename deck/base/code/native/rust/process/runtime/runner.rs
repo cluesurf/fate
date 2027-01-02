@@ -13,27 +13,28 @@ mod runner {
     pub fn result_error(raw: RawRunResult) -> String { raw.error }
     pub fn result_signal(raw: RawRunResult) -> i64 { raw.signal }
 
-    type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
+    type Environment = std::rc::Rc<std::cell::RefCell<crate::OrderedMap<String, String>>>;
+
+    fn snapshot_inputs(
+        args: &std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        env: &Environment,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        (args.borrow().clone(), env.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
 
     fn shaped(
         command: &str,
-        argument_list: &std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        arguments: &[String],
         directory: &str,
-        environment: &Environment,
+        env_pairs: &[(String, String)],
         group: bool,
         clear_environment: bool,
     ) -> std::process::Command {
         let mut shaped = std::process::Command::new(command);
-        shaped.args(argument_list.borrow().iter());
-        if !directory.is_empty() {
-            shaped.current_dir(directory);
-        }
-        if clear_environment {
-            shaped.env_clear();
-        }
-        for (name, value) in environment.borrow().iter() {
-            shaped.env(name.as_str(), value.as_str());
-        }
+        shaped.args(arguments);
+        if !directory.is_empty() { shaped.current_dir(directory); }
+        if clear_environment { shaped.env_clear(); }
+        for (name, value) in env_pairs { shaped.env(name.as_str(), value.as_str()); }
         #[cfg(unix)]
         if group {
             use std::os::unix::process::CommandExt;
@@ -190,14 +191,8 @@ mod runner {
             Ok(child) => child,
             Err(cause) => return refused(cause),
         };
-        let (output, output_reader) = match child.stdout.take() {
-            Some(stream) => reading(stream),
-            None => reading(std::io::empty()),
-        };
-        let (error, error_reader) = match child.stderr.take() {
-            Some(stream) => reading(stream),
-            None => reading(std::io::empty()),
-        };
+        let (output, output_reader) = child.stdout.take().map_or_else(|| reading(std::io::empty()), reading);
+        let (error, error_reader) = child.stderr.take().map_or_else(|| reading(std::io::empty()), reading);
         feed_stdin(child.stdin.take(), input);
         let (status, ended) = wait_limited(&mut child, limit, 10, group, &mut |_| {});
         let drained = std::time::Instant::now();
@@ -223,8 +218,9 @@ mod runner {
         group: bool,
         clear_environment: bool,
     ) -> RawRunResult {
-        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group, clear_environment);
-        crate::__term_hand_back(move || {
+        let (arguments, env_pairs) = snapshot_inputs(&argument_list, &environment);
+        crate::offload_blocking(move || {
+            let mut cmd = shaped(&command, &arguments, &directory, &env_pairs, group, clear_environment);
             if limit > 0 {
                 return captured_limited(cmd, None, limit, group);
             }
@@ -338,8 +334,9 @@ mod runner {
         limit: i64,
         clear_environment: bool,
     ) -> i64 {
-        let mut cmd = shaped(&command, &argument_list, &directory, &environment, false, clear_environment);
-        crate::__term_hand_back(move || {
+        let (arguments, env_pairs) = snapshot_inputs(&argument_list, &environment);
+        crate::offload_blocking(move || {
+            let mut cmd = shaped(&command, &arguments, &directory, &env_pairs, false, clear_environment);
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(_) => return -1,
@@ -366,8 +363,9 @@ mod runner {
         group: bool,
         clear_environment: bool,
     ) -> RawRunResult {
-        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group, clear_environment);
-        crate::__term_hand_back(move || {
+        let (arguments, env_pairs) = snapshot_inputs(&argument_list, &environment);
+        crate::offload_blocking(move || {
+            let mut cmd = shaped(&command, &arguments, &directory, &env_pairs, group, clear_environment);
             if limit > 0 {
                 return captured_limited(cmd, Some(input), limit, group);
             }

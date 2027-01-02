@@ -19,7 +19,7 @@ mod wait_runner {
     pub fn result_error(raw: RawWaitResult) -> Vec<u8> { raw.error }
     pub fn result_signal(raw: RawWaitResult) -> i64 { raw.signal }
 
-    type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
+    type Environment = std::rc::Rc<std::cell::RefCell<crate::OrderedMap<String, String>>>;
 
     // the errno name libuv gives a refused start, so the words are node's on every backend. A number with no name
     // here reads UNKNOWN

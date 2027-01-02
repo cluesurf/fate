@@ -1,9 +1,9 @@
 // Kotlin standard input as bytes handed back to the runtime worker pool via
-// `fateLoop.handBack`. Returns what arrived up to 64 KiB, or empty bytes on
+// `eventLoop.handBack`. Returns what arrived up to 64 KiB, or empty bytes on
 // EOF or error. Reached only through `@fate/base/process/input`.
 object processInput {
     suspend fun readChunk(): ByteArray =
-        fateLoop.handBack {
+        eventLoop.handBack {
             try {
                 val bytes = ByteArray(65536)
                 val count = System.`in`.read(bytes)

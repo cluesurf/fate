@@ -15,7 +15,7 @@ mod env_variable {
 
     // the Term hash representation: a reference-counted mutable map, insertion-ordered (the emitted `TermMap`). The
     // variables are sorted by name first, so a walk over them is the same on every run and every backend
-    pub fn list() -> std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>> {
+    pub fn list() -> std::rc::Rc<std::cell::RefCell<crate::OrderedMap<String, String>>> {
         let mut vars: Vec<(String, String)> = std::env::vars().collect();
         vars.sort();
         std::rc::Rc::new(std::cell::RefCell::new(vars.into_iter().collect()))

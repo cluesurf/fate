@@ -32,7 +32,7 @@ mod watch_file {
 
     #[cfg(unix)]
     fn ring() {
-        crate::__term_ring();
+        crate::wake_executor();
     }
 
     #[cfg(not(unix))]
@@ -102,7 +102,7 @@ mod watch_file {
 
         #[cfg(unix)]
         {
-            crate::__term_ring_made();
+            crate::ensure_executor_wake();
         }
 
         let mut refusal = carried();
@@ -179,21 +179,21 @@ mod watch_file {
         ) -> std::task::Poll<RawWatchEvent> {
             let this = self.get_mut();
             if this.watcher.shut.load(Ordering::SeqCst) {
-                crate::__term_progressed();
+                crate::record_executor_progress();
                 return std::task::Poll::Ready(empty());
             }
 
             let received = match this.watcher.take.lock() {
                 Ok(take) => take.try_recv(),
                 Err(_) => {
-                    crate::__term_progressed();
+                    crate::record_executor_progress();
                     return std::task::Poll::Ready(empty());
                 }
             };
 
             match received {
                 Ok(event) => {
-                    crate::__term_progressed();
+                    crate::record_executor_progress();
                     if this.watcher.shut.load(Ordering::SeqCst) {
                         std::task::Poll::Ready(empty())
                     } else {
@@ -201,18 +201,18 @@ mod watch_file {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    crate::__term_progressed();
+                    crate::record_executor_progress();
                     std::task::Poll::Ready(empty())
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     #[cfg(unix)]
                     {
                         let _ = &mut this.tries;
-                        crate::__term_wait_ring();
+                        crate::wait_executor_wake();
                     }
                     #[cfg(not(unix))]
                     {
-                        crate::__fate_mark_reactor_wait();
+                        crate::mark_reactor_wait();
                         // the first look again on the next round, then 50 us doubling up to QUIET_MOST
                         let quiet = if this.tries == 0 {
                             0
@@ -221,7 +221,7 @@ mod watch_file {
                         };
                         this.tries = this.tries.saturating_add(1);
                         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-                        crate::__FATE_WAKE.with(|wake| {
+                        crate::EXECUTOR_NEXT_WAKE.with(|wake| {
                             wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
                         });
                     }

@@ -239,7 +239,7 @@ mod current {
                 WATCHING.with(|watching| watching.set(false));
                 return;
             }
-            crate::__term_sleep(5).await;
+            crate::sleep_millis(5).await;
         }
     }
 
@@ -268,7 +268,7 @@ mod current {
             }
         }
         if !WATCHING.with(|watching| watching.replace(true)) {
-            crate::__term_spawn(watch());
+            crate::spawn_task(watch());
         }
         id
     }

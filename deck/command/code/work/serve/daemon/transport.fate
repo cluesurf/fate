@@ -74,6 +74,7 @@ load @fate/base/system/ipc
   find ipc-close-connection
   find ipc-close-server
   find ipc-connect
+  find ipc-connection
   find ipc-listen
   find ipc-receive-frame
   find ipc-send-frame
@@ -84,6 +85,7 @@ load @fate/base/system/ipc
 load @fate/base/task
   find handle
   find spawn
+  find wait-all
 
 load @fate/base/text
   find contains, name daemon-ipc-contains
@@ -92,6 +94,9 @@ load @fate/base/text
   find substring, name daemon-ipc-substring
   find to-lower-case, name daemon-ipc-to-lower-case
   find trim, name daemon-ipc-trim
+
+load @fate/base/text/number
+  find parse-integer, name daemon-ipc-parse-integer
 
 load @fate/base/time
   find now-instant, name daemon-ipc-now-instant
@@ -571,6 +576,290 @@ task start-daemon-socket-server, mark async
 
       back make okay, started
 
+# Default worker pool concurrency and bounded accept queue size
+# so 20+ parallel coding agents never serialize behind a single
+# connection.
+firm default-daemon-worker-pool-size, 24
+
+firm maximum-daemon-worker-pool-size, 64
+
+firm default-daemon-queue-capacity, 128
+
+firm maximum-daemon-queue-capacity, 512
+
+# One accepted UDS client connection queued for a concurrent
+# daemon worker.
+form daemon-connection-job
+  link connection, like ipc-connection
+  link receive-timeout-milliseconds, like number
+
+# Shared bounded worker-pool state for concurrent UDS connection
+# dispatch, backpressure accounting, and clean shutdown draining.
+form daemon-worker-pool-state, mark shared
+  link jobs, like channel daemon-connection-job
+  link pending-connections, like atomic
+  link in-flight-connections, like atomic
+  link handled-connections, like atomic
+  link rejected-connections, like atomic
+  link worker-count, like number
+  link queue-capacity, like number
+
+task parse-positive-daemon-integer, mark private
+  take raw-text, like text
+  like number
+
+  firm cleaned, daemon-ipc-trim(raw-text)
+
+  case is-absent(cleaned)
+    back 0
+
+  flex parsed, 0
+
+  fork
+    mark unsafe
+    save parsed, daemon-ipc-parse-integer(cleaned)
+
+  halt take
+    take ignored-parse
+    save parsed, 0
+
+  case is-maximum(parsed, 0)
+    back 0
+
+  back parsed
+
+# Resolve the bounded UDS worker pool size from an explicit
+# argument, `FATE_DAEMON_WORKERS`, or the default (`24`),
+# clamped to `[1, maximum-daemon-worker-pool-size]`.
+task resolve-daemon-worker-count
+  take requested, like number
+    fall 0
+  like number
+
+  flex count, requested
+
+  case is-maximum(count, 0)
+    case daemon-ipc-has-variable('FATE_DAEMON_WORKERS')
+      firm env-value, daemon-ipc-variable('FATE_DAEMON_WORKERS')
+      save count, parse-positive-daemon-integer(env-value)
+
+  case is-maximum(count, 0)
+    save count, default-daemon-worker-pool-size
+
+  case is-above(count, maximum-daemon-worker-pool-size)
+    save count, maximum-daemon-worker-pool-size
+
+  back count
+
+# Resolve the bounded pending-connection queue capacity from an
+# explicit argument, `FATE_DAEMON_QUEUE_CAPACITY`, or the
+# default (`128`), bounded by `[worker-count, maximum-daemon-queue-capacity]`.
+task resolve-daemon-queue-capacity
+  take requested, like number
+    fall 0
+  take worker-count, like number
+    fall 24
+  like number
+
+  flex effective-workers, worker-count
+
+  case is-maximum(effective-workers, 0)
+    save effective-workers, 1
+
+  flex capacity, requested
+
+  case is-maximum(capacity, 0)
+    case daemon-ipc-has-variable('FATE_DAEMON_QUEUE_CAPACITY')
+      firm env-value, daemon-ipc-variable('FATE_DAEMON_QUEUE_CAPACITY')
+      save capacity, parse-positive-daemon-integer(env-value)
+
+  case is-maximum(capacity, 0)
+    save capacity, default-daemon-queue-capacity
+
+  case is-below(capacity, effective-workers)
+    save capacity, effective-workers
+
+  case is-above(capacity, maximum-daemon-queue-capacity)
+    save capacity, maximum-daemon-queue-capacity
+
+  back capacity
+
+# Create the shared bounded worker-pool state for the UDS daemon
+# accept loop.
+task make-daemon-worker-pool-state
+  take worker-count, like number
+    fall 0
+  take queue-capacity, like number
+    fall 0
+  like daemon-worker-pool-state
+
+  firm effective-workers, resolve-daemon-worker-count(worker-count)
+  firm effective-capacity
+    resolve-daemon-queue-capacity
+      bind requested, queue-capacity
+      bind worker-count, effective-workers
+
+  firm job-channel, like channel daemon-connection-job
+    make-channel()
+
+  back
+    make daemon-worker-pool-state
+      bind jobs, job-channel
+      bind pending-connections, make-atomic(0)
+      bind in-flight-connections, make-atomic(0)
+      bind handled-connections, make-atomic(0)
+      bind rejected-connections, make-atomic(0)
+      bind worker-count, effective-workers
+      bind queue-capacity, effective-capacity
+
+# Handle one already-accepted UDS client connection end to end
+# with error isolation so a bad client never disrupts other
+# concurrent workers.
+task handle-accepted-daemon-connection, mark async
+  take socket-server, like daemon-socket-server
+  take connection, like ipc-connection
+  take timeout-milliseconds, like number
+    fall 5000
+  like boolean
+
+  save socket-server.last-activity-milliseconds
+    daemon-ipc-now-instant().to-epoch-milliseconds()
+
+  flex receive-timeout, timeout-milliseconds
+
+  case is-below(receive-timeout, 5000)
+    save receive-timeout, 5000
+
+  flex handled-ok, false
+
+  fork
+    mark unsafe
+    firm received
+      ipc-receive-frame
+        bind connection
+        bind timeout-milliseconds, receive-timeout
+
+    sift received
+      case error
+        ipc-close-connection(connection)
+        save handled-ok, false
+
+      case okay
+        take value, name request-bytes
+
+        firm request-line, daemon-ipc-bytes-to-text(request-bytes)
+
+        firm response-line
+          dispatch-daemon-ndjson-line-async(socket-server.state, request-line)
+
+        firm response-bytes, daemon-ipc-bytes-from-text(response-line)
+
+        firm sent
+          ipc-send-frame
+            bind connection
+            bind payload, response-bytes
+
+        ipc-close-connection(connection)
+
+        save socket-server.last-activity-milliseconds
+          daemon-ipc-now-instant().to-epoch-milliseconds()
+
+        case socket-server.state.shutdown-requested
+          save socket-server.running, false
+
+        sift sent
+          case okay
+            save handled-ok, true
+          case error
+            save handled-ok, false
+
+  halt take
+    take ignored-connection-problem
+
+    firm dropped-problem, ignored-connection-problem
+
+    fork
+      mark unsafe
+      ipc-close-connection(connection)
+
+    halt take
+      take ignored-close
+      firm dropped-close, ignored-close
+
+    save handled-ok, false
+
+  back handled-ok
+
+task reject-overloaded-daemon-connection
+  mark async
+  mark private
+  take connection, like ipc-connection
+
+  fork
+    mark unsafe
+    firm overload-line
+      '\{"id":"","ok":false,"error":"daemon worker pool saturated; retry"\}\n'
+    firm overload-bytes, daemon-ipc-bytes-from-text(overload-line)
+
+    ipc-send-frame
+      bind connection
+      bind payload, overload-bytes
+
+    ipc-close-connection(connection)
+
+  halt take
+    take ignored-overload
+
+    firm dropped-overload, ignored-overload
+
+    fork
+      mark unsafe
+      ipc-close-connection(connection)
+
+    halt take
+      take ignored-close
+      firm dropped-close, ignored-close
+
+# Worker task pulling accepted connections from the shared
+# bounded job channel until the channel closes and drains.
+task daemon-connection-worker
+  mark async
+  # roam-reason: worker drains accepted UDS connections until channel closes
+  mark roam
+  mark private
+  take socket-server, like daemon-socket-server
+  take pool, like daemon-worker-pool-state
+  like boolean
+
+  walk case, true
+    firm next-job, pool.jobs.receive-maybe()
+
+    sift next-job
+      case none
+        halt
+
+      case some
+        take job
+
+        pool.pending-connections.add(-1)
+        pool.in-flight-connections.add(1)
+
+        fork
+          mark unsafe
+          handle-accepted-daemon-connection
+            bind socket-server
+            bind connection, job.connection
+            bind timeout-milliseconds, job.receive-timeout-milliseconds
+
+        halt take
+          take ignored-worker-problem
+          firm dropped-worker-problem, ignored-worker-problem
+
+        pool.in-flight-connections.add(-1)
+        pool.handled-connections.add(1)
+
+  back true
+
 # Accept and handle one NDJSON request/response exchange over
 # the UDS listener. Returns true when one client exchange
 # completed cleanly.
@@ -599,51 +888,15 @@ task serve-one-daemon-connection, mark async
     case okay
       take value, name connection
 
-      save socket-server.last-activity-milliseconds
-        daemon-ipc-now-instant().to-epoch-milliseconds()
-
-      flex receive-timeout, timeout-milliseconds
-
-      case is-below(receive-timeout, 5000)
-        save receive-timeout, 5000
-
-      firm received
-        ipc-receive-frame
+      back
+        handle-accepted-daemon-connection
+          bind socket-server
           bind connection
-          bind timeout-milliseconds, receive-timeout
+          bind timeout-milliseconds
 
-      sift received
-        case error
-          ipc-close-connection(connection)
-          back false
-
-        case okay
-          take value, name request-bytes
-
-          firm request-line, daemon-ipc-bytes-to-text(request-bytes)
-
-          firm response-line
-            dispatch-daemon-ndjson-line-async(socket-server.state, request-line)
-
-          firm response-bytes, daemon-ipc-bytes-from-text(response-line)
-
-          firm sent
-            ipc-send-frame
-              bind connection
-              bind payload, response-bytes
-
-          ipc-close-connection(connection)
-
-          case socket-server.state.shutdown-requested
-            save socket-server.running, false
-
-          sift sent
-            case okay
-              back true
-            case error
-              back false
-
-# Continuously accept and serve UDS requests until shutdown or
+# Continuously accept UDS client connections and dispatch them
+# concurrently across a bounded worker pool with backpressure
+# and clean shutdown draining until shutdown or
 # `idle-milliseconds` inactivity elapses.
 task run-daemon-socket-server-loop
   mark async
@@ -654,28 +907,127 @@ task run-daemon-socket-server-loop
     fall 600000
   take poll-milliseconds, like number
     fall 500
+  take worker-count, like number
+    fall 0
+  take queue-capacity, like number
+    fall 0
 
   flex effective-poll, poll-milliseconds
 
   case is-maximum(effective-poll, 0)
     save effective-poll, 500
 
+  firm pool
+    make-daemon-worker-pool-state
+      bind worker-count
+      bind queue-capacity
+
+  flex workers, like list, like handle boolean
+    make list
+
+  flex worker-index, 0
+
+  walk case, is-below(worker-index, pool.worker-count)
+    firm worker-handle
+      spawn
+        task run-pool-worker, mark async
+          like boolean
+
+          back daemon-connection-worker(socket-server, pool)
+
+    workers.push(worker-handle)
+    save worker-index, add(worker-index, 1)
+
+  flex receive-timeout, effective-poll
+
+  case is-below(receive-timeout, 5000)
+    save receive-timeout, 5000
+
   walk case
     and
       socket-server.running
       not(socket-server.state.shutdown-requested)
 
-    serve-one-daemon-connection
-      bind socket-server
-      bind timeout-milliseconds, effective-poll
+    firm accepted
+      ipc-accept
+        bind server, socket-server.server
+        bind timeout-milliseconds, effective-poll
 
-    case is-above(idle-milliseconds, 0)
+    sift accepted
+      case error
+        void
+
+      case okay
+        take value, name connection
+
+        save socket-server.last-activity-milliseconds
+          daemon-ipc-now-instant().to-epoch-milliseconds()
+
+        flex backpressure-waits, 0
+
+        walk case
+          and
+            is-minimum(pool.pending-connections.load(), pool.queue-capacity)
+            is-below(backpressure-waits, 20)
+            socket-server.running
+            not(socket-server.state.shutdown-requested)
+
+          daemon-ipc-sleep(5)
+          save backpressure-waits, add(backpressure-waits, 1)
+
+        fork
+          case
+            or
+              not(socket-server.running)
+              socket-server.state.shutdown-requested
+              is-minimum(pool.pending-connections.load(), pool.queue-capacity)
+
+            pool.rejected-connections.add(1)
+            reject-overloaded-daemon-connection(connection)
+
+          miss
+            pool.pending-connections.add(1)
+
+            firm job
+              make daemon-connection-job
+                bind connection
+                bind receive-timeout-milliseconds, receive-timeout
+
+            firm enqueued, pool.jobs.send-result(job)
+
+            sift enqueued
+              case okay
+                void
+
+              case error
+                pool.pending-connections.add(-1)
+                pool.rejected-connections.add(1)
+                ipc-close-connection(connection)
+
+    case
+      and
+        is-above(idle-milliseconds, 0)
+        is-equal(pool.pending-connections.load(), 0)
+        is-equal(pool.in-flight-connections.load(), 0)
+
       firm now-ms, daemon-ipc-now-instant().to-epoch-milliseconds()
       firm elapsed, subtract(now-ms, socket-server.last-activity-milliseconds)
 
       case is-minimum(elapsed, idle-milliseconds)
         save socket-server.state.shutdown-requested, true
         save socket-server.running, false
+
+  save socket-server.running, false
+  save socket-server.state.shutdown-requested, true
+  pool.jobs.close()
+
+  fork
+    mark unsafe
+    wait-all(workers)
+
+  halt take
+    take ignored-drain
+    firm dropped-drain, ignored-drain
 
   stop-daemon-socket-server(socket-server)
 

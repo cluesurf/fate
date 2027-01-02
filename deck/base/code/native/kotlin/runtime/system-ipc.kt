@@ -17,7 +17,7 @@ object systemIpc {
     private val servers = ConcurrentHashMap<Long, Pair<ServerSocketChannel, String>>()
     private val connections = ConcurrentHashMap<Long, SocketChannel>()
 
-    suspend fun listen(path: String): Long = fateLoop.handBack {
+    suspend fun listen(path: String): Long = eventLoop.handBack {
         try {
             val target = Paths.get(path)
             try {
@@ -35,7 +35,7 @@ object systemIpc {
         }
     }
 
-    suspend fun accept(serverId: Long, timeoutMilliseconds: Long): Long = fateLoop.handBack {
+    suspend fun accept(serverId: Long, timeoutMilliseconds: Long): Long = eventLoop.handBack {
         try {
             val server = servers[serverId]?.first ?: return@handBack 0L
             server.configureBlocking(false)
@@ -60,7 +60,7 @@ object systemIpc {
     }
 
     suspend fun connect(path: String, @Suppress("UNUSED_PARAMETER") timeoutMilliseconds: Long): Long =
-        fateLoop.handBack {
+        eventLoop.handBack {
             try {
                 val channel = SocketChannel.open(StandardProtocolFamily.UNIX)
                 channel.connect(UnixDomainSocketAddress.of(Paths.get(path)))
@@ -72,7 +72,7 @@ object systemIpc {
             }
         }
 
-    suspend fun write(connectionId: Long, payload: ByteArray): Long = fateLoop.handBack {
+    suspend fun write(connectionId: Long, payload: ByteArray): Long = eventLoop.handBack {
         try {
             val channel = connections[connectionId] ?: return@handBack -1L
             val buffer = ByteBuffer.wrap(payload)
@@ -90,7 +90,7 @@ object systemIpc {
         connectionId: Long,
         maximumBytes: Long,
         timeoutMilliseconds: Long,
-    ): ByteArray = fateLoop.handBack {
+    ): ByteArray = eventLoop.handBack {
         try {
             val channel = connections[connectionId] ?: return@handBack ByteArray(0)
             channel.configureBlocking(false)
@@ -109,7 +109,7 @@ object systemIpc {
         }
     }
 
-    suspend fun closeConnection(connectionId: Long): Boolean = fateLoop.handBack {
+    suspend fun closeConnection(connectionId: Long): Boolean = eventLoop.handBack {
         val channel = connections.remove(connectionId) ?: return@handBack false
         try {
             channel.close()
@@ -119,7 +119,7 @@ object systemIpc {
         true
     }
 
-    suspend fun closeServer(serverId: Long): Boolean = fateLoop.handBack {
+    suspend fun closeServer(serverId: Long): Boolean = eventLoop.handBack {
         val entry = servers.remove(serverId) ?: return@handBack false
         try {
             entry.first.close()

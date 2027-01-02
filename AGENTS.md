@@ -21,8 +21,8 @@ Run `fate teach --print` (or read `note/authoring-prompt.md`) for the single-fil
 Concise `.fate` syntax is the default everywhere. Add `mark base` inside a `role code` entry only when a file explicitly opts into legacy verbose base spelling (`read`, `call`, `code`, `text`, `send back`).
 
 - Three tree layout rules: a space nests the next word under the previous word, a comma pops one level to a sibling (never past the line head or outside parentheses), and 2-space indentation opens children under the line above. Literals (`'...'`, `42`) and closed calls `f(a, b)` open no nesting level.
-- Always parenthesize nested calls in value and condition positions (`add(double(n), 1)`, `fork test, is-above(x, 0)`).
-- Strings use single quotes with `{expr}` interpolation (`'hello {name}'`). Concatenate text with interpolation, never `add`. Use indented `text` blocks for multi-line strings (never `\n`-escaped single-line blobs), and indented `role <language>` (`typescript`, `rust`, `swift`, `kotlin`, `code`) for verbatim host code.
+- Always parenthesize nested calls in value and condition positions (`add(double(n), 1)`, `case is-above(x, 0)`).
+- Strings use single quotes with `{expr}` interpolation (`'hello {name}'`). Concatenate text with interpolation, never `add`. Use indented `text` blocks for multi-line strings (never `\n`-escaped single-line blobs), and keep `.fate` code 100% pure Fate without inline host language blocks.
 - Immutable bindings and module constants use `firm <name>, <value>`. Mutable locals use `flex <name>, <value>`, and `save <name>, <value>` reassigns an existing `flex` binding without shadowing inside inner blocks.
 - Dot-member access reads fields and dynamic indices (`user.name`, `items.{index}`). Slash `/` stays for import paths, file paths, globs, URL routes, and math division (never `user/name`).
 - Imports: `load @fate/base/list` with `find get`, or `load @fate/base/list, find get, name fetch-item` (never `find get as fetch-item`).
@@ -30,13 +30,13 @@ Concise `.fate` syntax is the default everywhere. Add `mark base` inside a `role
 - Hash literals use `make hash` with indented `save 'key', value` entries, never `bind`.
 - Forms, traits, and tasks: `form` defines records (`link` fields, `slot` positional fields) or tagged unions (`case` arms), declares generic type parameters with `suit <param>` (optional `need <mask>`), and implements traits inline with `wear <mask>`. Construct with `make user` + `bind field, value` (or `make ok, bind value, value`). `task` takes optional `suit` type parameters, `take` parameters (trailing `mark rest` for variadics, `rest xs` at call sites), a standalone `like` return type, and returns with `back value`.
 - Calls: use positional calls `foo(a, b)` for 1 or 2 clear arguments and named `bind` arguments for 3 or more arguments or non-obvious flags. A bare task name `foo` is the function value, while `foo()` calls it. Built-in operators (`add`, `subtract`, `multiply`, `divide`, `modulo`, `is-equal`, `is-unequal`, `is-below`, `is-above`, `is-minimum`, `is-maximum`, `and`, `or`, `not`, with variadic `or`/`and` on 2+ operands) need no `load`.
-- Branching and matching: `fork test, cond` with `hold`, optional `hook test, cond`, and `miss`. `sift value` matches every `case` exhaustively (or finishes with `miss`) and unpacks fields with exact `link field` (or `link field, name local`).
-- Loops: `walk items` (`take item`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk test` (`hook test, cond`, `hook hold`). `turn next` continues and `halt` breaks.
+- Branching and matching: single-branch `case <cond>`, multi-branch `fork` with `case <cond>` arms and `miss` else arm. `sift value` matches every `case` exhaustively (or finishes with `miss`) and unpacks variant fields with `take field` (or `take field, name local`).
+- Loops: `walk items` (`take item`), `walk size` (`take index`, `bind base, 0`, `bind head, count`, `hook next`), or `walk case, <cond>`. `turn next` continues and `halt` breaks.
 - Async: mark async tasks `mark async`. Calling a `mark async` Fate task awaits automatically without `wait`. A higher-order task parameter accepting an async callback must carry `mark async` inside its `like task` type. Only unmarked host promises (`dock load`) require `wait`. Use `tick f(x)` to spawn without waiting.
-- Built-in value heads (`text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`, `term`) match before local names, so read a colliding local as `read name`.
+- Built-in value heads (`text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`) match before local names, so read a colliding local as `read name`.
 - Exceptions: raise with `halt <form>` or `halt 'message'`, catch with `fork` + `mark unsafe` followed by `halt take` and `take problem`. Exception names are nouns (`absence`, `excess`), never `-error`.
-- Contracts and proofs: `have <pred>` preconditions, `must <pred>` postconditions (`back`) or loop invariants, `down <expr>` termination measures, and `rule <name>` theorems with `seat`, `have`, `find`, and `show`.
-- Declarative DSLs first: `hook <verb>` for CLIs, `hook /path` for HTTP routes, `view` and `style` for UI/CSS, `tree`/`fuse` for templates, `mine`/`mint` for grammars, and grammar literals (`math(...)`, `glob(...)`, `pattern(...)`, `query(...)`, `schedule(...)`).
+- Contracts and proofs: `lead <pred>` preconditions, `land <pred>` postconditions (`back`), `fall <expr>` termination measures, `hold <pred>` loop invariants, and `rule <name>` theorems with `take`, `lead`, `land`, and `show` (`mark base` for trusted axioms).
+- Declarative DSLs first: `hook <verb>` for CLIs, `hook /path` for HTTP routes, `view` and `look` for UI/CSS, `tree`/`fuse` for templates, `mine`/`mint` for grammars, `lace` for string/binary emitters, and grammar literals (`math(...)`, `glob(...)`, `pattern(...)`, `query(...)`, `schedule(...)`).
 
 ### Agent verification loop
 
@@ -99,14 +99,14 @@ Environment variables read by repo tools: `FATE_ROOT` (the root), `FATE_PARENT_R
 
 ### Compiler internals and legacy `mark base` rules
 
-- Files opted into verbose base spelling via `mark base` inside `role code` write `send back, read x`, `text 'hello'`, `code 42`, `read x`, `call add, read(a), read(b)`, and `fork test` / `hook test` / `hook hold` / `hook miss`. Prefer concise default syntax for all new code.
+- Modern Fate 4.0+ syntax (`firm`/`flex`/`save`, `case`/`fork`/`miss`, `sift`/`case`/`take`, `walk case`, `lead`/`land`/`fall`/`hold`, `back`, receiver methods) is mandatory for all new code. Legacy `mark base` files exist only in historical bootstrap mirrors.
 - A numeric literal is never a method receiver. Write `subtract(24, x)`.
 - Re-raising errors: `halt kink` passes a callee's exception on unchanged, and `halt kink, e` inside a `halt take` handler re-raises the caught `e`.
 - Metadata is always `mark` (`mark async`, `mark private`, `mark unsafe`, `mark draft`, `mark open`, `mark base`). Never write `note` as metadata, never write `mark native` under a `dock load`, and never use `mark x` as a variable.
 - Native host interop: `dock load` with `load 'node:fs/promises', name fs-promise`, then `fs-promise.read-file(...)`. Public stdlib modules load `.../native/{platform}/<name>`.
-- Theorem variables are `seat <name>, like <type>` inside a `rule`. A proof is a `task` or `rule` body, never `test <name>`.
+- Theorem variables are `take <name>, like <type>` inside a `rule` with `lead` assumptions, `land` goals, and `show` proof steps. A proof is a `task` or `rule` body, never `test <name>`.
 - Types: `like unknown` is gradual, `like dynamic` is the host's `any`, mixed lists use `like list, like unknown`, and generic forms apply their own arguments (`like linked-list t`).
-- Templates: `fuse` / `tree` substitute parameters by `{param}` (use `{param}` inside `role <lang>` blocks for `bind` templates, never `$param`).
+- Templates: `fuse` / `tree` substitute parameters by `{param}`.
 - Data files containing only `firm`, `list`, `mesh`, `tree`, `fuse`, and literals compile to JSON.
 
 ### File resolution

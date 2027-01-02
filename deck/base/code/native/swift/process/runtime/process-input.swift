@@ -11,7 +11,7 @@ import Darwin
 
 enum processInput {
     static func readChunk() async -> Data {
-        let held = fateLoop.hold()
+        let held = eventLoop.hold()
         let readBytes = await withCheckedContinuation { (waiting: CheckedContinuation<Data, Never>) in
             Thread.detachNewThread {
                 var bytes = [UInt8](repeating: 0, count: 65536)
@@ -23,7 +23,7 @@ enum processInput {
                 waiting.resume(returning: result)
             }
         }
-        fateLoop.release(held)
+        eventLoop.release(held)
         return readBytes
     }
 }

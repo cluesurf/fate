@@ -11,7 +11,7 @@
 //
 // WHAT CANCEL DOES HERE. A job's work runs inside an AsyncLocalStorage that names its job, and every runtime wait
 // (clock `delay`, job `settle*`) checks it on entry, on exit, and when `cancel` fires its `stops` callbacks: a
-// cancelled wait rejects with `__FateJobCancelled` so `try/finally` (`hook end` and `sole-drop:`) unwinds cleanly
+// cancelled wait rejects with `JobCancelledError` so `try/finally` (`hook end` and `sole-drop:`) unwinds cleanly
 // while `job.spawn` settles the job as `cancelled` with zero unhandled rejections and clears any pending timers.
 import { AsyncLocalStorage as JobAsyncLocalStorage } from 'node:async_hooks'
 
@@ -29,15 +29,15 @@ const __termJobCurrent: JobAsyncLocalStorage<SeedJob> =
   (__termJobGlobals.__term_job_current ??=
     new JobAsyncLocalStorage<SeedJob>())
 
-class __FateJobCancelled extends Error {
+class JobCancelledError extends Error {
   constructor() {
     super('job cancelled')
-    this.name = '__FateJobCancelled'
+    this.name = 'JobCancelledError'
   }
 }
 
 const __termJobCancel = (): Promise<void> =>
-  Promise.reject(new __FateJobCancelled())
+  Promise.reject(new JobCancelledError())
 
 // what every runtime wait does as it ends: unwind when the job running it was cancelled
 const __termJobStop = (): Promise<void> | undefined =>
@@ -61,7 +61,7 @@ const __termJobWait = (ms: number): Promise<void> => {
     }, Math.max(0, ms))
     const stop = (): void => {
       clearTimeout(timer)
-      reject(new __FateJobCancelled())
+      reject(new JobCancelledError())
     }
     self.stops.add(stop)
   })
@@ -159,7 +159,7 @@ const job = {
         },
         error => {
           if (self.state === 'running') {
-            if (error instanceof Error && error.name === '__FateJobCancelled') {
+            if (error instanceof Error && error.name === 'JobCancelledError') {
               self.state = 'cancelled'
             } else {
               self.state = 'failed'
@@ -204,7 +204,7 @@ const job = {
 
           over = true
           self.waiting.delete(wake)
-          reject(new __FateJobCancelled())
+          reject(new JobCancelledError())
         })
         self.waiting.add(wake)
       })
@@ -223,7 +223,7 @@ const job = {
     const caller = __termJobCurrent.getStore()
 
     if (caller !== undefined && caller.state === 'cancelled') {
-      throw new __FateJobCancelled()
+      throw new JobCancelledError()
     }
 
     const settled = await new Promise<boolean>((resolve, reject) => {
@@ -253,7 +253,7 @@ const job = {
         }
         over = true
         detach()
-        reject(new __FateJobCancelled())
+        reject(new JobCancelledError())
       })
       timer = setTimeout(() => {
         if (over) {
@@ -332,7 +332,7 @@ const job = {
         }
         over = true
         detachAll()
-        reject(new __FateJobCancelled())
+        reject(new JobCancelledError())
       })
 
       for (let i = 0; i < pending.length; i++) {
@@ -398,7 +398,7 @@ const job = {
         }
         over = true
         detachAll()
-        reject(new __FateJobCancelled())
+        reject(new JobCancelledError())
       })
 
       for (let i = 0; i < unique.length; i++) {

@@ -6,7 +6,7 @@
 mod shape {
     use std::any::Any;
     use std::cell::RefCell;
-    use crate::{TermHash, TermMap};
+    use crate::{KeyHash, OrderedMap};
     use std::rc::Rc;
 
     fn inner(value: &dyn Any) -> &dyn Any {
@@ -68,9 +68,9 @@ mod shape {
     pub fn is_hash<T: 'static>(value: T) -> bool {
         let v = inner(&value);
 
-        v.is::<Rc<RefCell<TermMap<String, Rc<dyn Any>>>>>()
-            || v.is::<Rc<RefCell<TermMap<String, String>>>>()
-            || v.is::<Rc<RefCell<TermMap<String, i64>>>>()
+        v.is::<Rc<RefCell<OrderedMap<String, Rc<dyn Any>>>>>()
+            || v.is::<Rc<RefCell<OrderedMap<String, String>>>>()
+            || v.is::<Rc<RefCell<OrderedMap<String, i64>>>>()
     }
 
     // Term's words, the same on every backend: `null`, `list`, `text`, `boolean`, `number` or `object` (item
@@ -95,13 +95,13 @@ mod shape {
     }
 
     pub fn hash_lookup<K, V, R>(
-        map: Rc<RefCell<TermMap<K, V>>>,
+        map: Rc<RefCell<OrderedMap<K, V>>>,
         key: K,
         on_found: Rc<dyn Fn(V) -> R>,
         missing: R,
     ) -> R
     where
-        K: TermHash + Clone,
+        K: KeyHash + Clone,
         V: Clone,
     {
         let found = map.borrow().get(&key).cloned();
@@ -112,12 +112,12 @@ mod shape {
     }
 
     pub fn hash_lookup_or<K, V>(
-        map: Rc<RefCell<TermMap<K, V>>>,
+        map: Rc<RefCell<OrderedMap<K, V>>>,
         key: K,
         fallback: V,
     ) -> V
     where
-        K: TermHash + Clone,
+        K: KeyHash + Clone,
         V: Clone,
     {
         match map.borrow().get(&key) {
@@ -127,22 +127,22 @@ mod shape {
     }
 
     pub fn hash_clear<K, V>(
-        map: Rc<RefCell<TermMap<K, V>>>,
-    ) -> Rc<RefCell<TermMap<K, V>>>
+        map: Rc<RefCell<OrderedMap<K, V>>>,
+    ) -> Rc<RefCell<OrderedMap<K, V>>>
     where
-        K: TermHash + Clone,
+        K: KeyHash + Clone,
     {
         map.borrow_mut().clear();
         map
     }
 
     pub fn hash_map_values<K, V, W>(
-        source: Rc<RefCell<TermMap<K, V>>>,
-        target: Rc<RefCell<TermMap<K, W>>>,
+        source: Rc<RefCell<OrderedMap<K, V>>>,
+        target: Rc<RefCell<OrderedMap<K, W>>>,
         transform: Rc<dyn Fn(V) -> W>,
-    ) -> Rc<RefCell<TermMap<K, W>>>
+    ) -> Rc<RefCell<OrderedMap<K, W>>>
     where
-        K: TermHash + Clone,
+        K: KeyHash + Clone,
         V: Clone,
     {
         for (entry_key, entry_value) in source.borrow().iter() {
@@ -153,12 +153,12 @@ mod shape {
     }
 
     pub fn hash_fold_entries<K, V, S>(
-        map: Rc<RefCell<TermMap<K, V>>>,
+        map: Rc<RefCell<OrderedMap<K, V>>>,
         initial: S,
         combine: Rc<dyn Fn(S, K, V) -> S>,
     ) -> S
     where
-        K: TermHash + Clone,
+        K: KeyHash + Clone,
         V: Clone,
     {
         let mut state = initial;

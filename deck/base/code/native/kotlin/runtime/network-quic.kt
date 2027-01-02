@@ -24,6 +24,7 @@ object networkQuic {
         timeoutMilliseconds: Long,
         verifyPeer: Boolean,
     ): Any {
+        if (!verifyPeer) throw IllegalStateException("TLS peer verification cannot be disabled")
         val timeoutMs = kotlin.math.max(100L, timeoutMilliseconds)
         val cronetClass = try {
             Class.forName("org.chromium.net.CronetEngine")
@@ -31,9 +32,7 @@ object networkQuic {
             null
         }
         if (cronetClass == null) {
-            throw IllegalStateException(
-                "kotlin-quic-transport-requires-cronet: add org.chromium.net.CronetEngine to classpath for raw QUIC connections to $host:$port",
-            )
+            throw IllegalStateException("kotlin-quic-transport-requires-cronet: add org.chromium.net.CronetEngine to classpath for raw QUIC connections to $host:$port")
         }
         val client = java.net.http.HttpClient.newBuilder()
             .connectTimeout(java.time.Duration.ofMillis(timeoutMs))
@@ -87,9 +86,8 @@ object networkQuic {
         timeoutMilliseconds: Long,
         verifyPeer: Boolean,
     ): MutableList<String> {
-        if (verifyPeer && url.isEmpty()) {
-            return mutableListOf("error", "empty HTTP/3 URL")
-        }
+        if (!verifyPeer) return mutableListOf("error", "TLS peer verification cannot be disabled")
+        if (url.isEmpty()) return mutableListOf("error", "empty HTTP/3 URL")
         return try {
             val timeoutMs = kotlin.math.max(100L, timeoutMilliseconds)
             val client = java.net.http.HttpClient.newBuilder()

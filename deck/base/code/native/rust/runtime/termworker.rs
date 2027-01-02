@@ -55,7 +55,7 @@ mod termworker {
                 OWN.with(|own| {
                     *own.borrow_mut() = Some(Own { inbox: inbox_read, outbox: outbox_write, taken: None, closed: false })
                 });
-                let form = crate::__term_worker_run(&entry);
+                let form = crate::run_worker_entry(&entry);
                 // the outbox closes here, after the entry's last message
                 OWN.with(|own| *own.borrow_mut() = None);
                 form
@@ -87,7 +87,7 @@ mod termworker {
     // true once the worker sent a message, false once it ended with none left
     pub async fn take(source: SeedWorker) -> bool {
         let outbox = source.0.outbox.clone();
-        let got = crate::__term_hand_back(move || outbox.lock().ok().and_then(|read| read.recv().ok())).await;
+        let got = crate::offload_blocking(move || outbox.lock().ok().and_then(|read| read.recv().ok())).await;
         match got {
             Some(text) => {
                 *source.0.taken.borrow_mut() = Some(text);
@@ -109,7 +109,7 @@ mod termworker {
         }
         let thread = source.0.thread.borrow_mut().take();
         let form = match thread {
-            Some(running) => crate::__term_hand_back(move || running.join().unwrap_or_else(|_| "defect".to_string())).await,
+            Some(running) => crate::offload_blocking(move || running.join().unwrap_or_else(|_| "defect".to_string())).await,
             None => String::new(),
         };
         *source.0.outcome.borrow_mut() = Some(form.clone());

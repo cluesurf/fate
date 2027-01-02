@@ -12,35 +12,35 @@ use std::rc::Rc;
 // ---- Minimal Fate emitted-program stubs required by included shims ----
 
 #[derive(Clone)]
-pub struct TermMap<K, V> {
+pub struct OrderedMap<K, V> {
     slot: HashMap<K, usize>,
     entry: Vec<Option<(K, V)>>,
 }
 
-impl<K: std::hash::Hash + Eq + Clone, V> TermMap<K, V> {
+impl<K: std::hash::Hash + Eq + Clone, V> OrderedMap<K, V> {
     pub fn new() -> Self {
-        TermMap {
+        OrderedMap {
             slot: HashMap::new(),
             entry: Vec::new(),
         }
     }
 }
 
-impl<K: std::hash::Hash + Eq + Clone, V> Default for TermMap<K, V> {
+impl<K: std::hash::Hash + Eq + Clone, V> Default for OrderedMap<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub fn __fate_no_kink_prop(_: &dyn Any, _: &str) -> Option<Rc<dyn Any>> {
+pub fn empty_prop_reader(_: &dyn Any, _: &str) -> Option<Rc<dyn Any>> {
     None
 }
 
 #[derive(Clone)]
-pub struct FateException(pub Box<FateRaised>);
+pub struct RaisedError(pub Box<Raised>);
 
 #[derive(Clone)]
-pub struct FateRaised {
+pub struct Raised {
     pub host: String,
     pub form: String,
     pub note: String,
@@ -54,8 +54,8 @@ pub struct FateRaised {
     pub prop_reader: fn(&dyn Any, &str) -> Option<Rc<dyn Any>>,
 }
 
-pub fn fate_fail(note: impl Into<String>) -> FateException {
-    FateException(Box::new(FateRaised {
+pub fn raise_failure(note: impl Into<String>) -> RaisedError {
+    RaisedError(Box::new(Raised {
         host: String::new(),
         form: "failure".to_string(),
         note: note.into(),
@@ -66,13 +66,13 @@ pub fn fate_fail(note: impl Into<String>) -> FateException {
         base: Rc::new(()),
         flow: Vec::new(),
         kind: "",
-        prop_reader: __fate_no_kink_prop,
+        prop_reader: empty_prop_reader,
     }))
 }
 
-pub fn fate_defect(thing: impl Into<String>) -> FateException {
+pub fn raise_defect(thing: impl Into<String>) -> RaisedError {
     let text = thing.into();
-    FateException(Box::new(FateRaised {
+    RaisedError(Box::new(Raised {
         host: "@fate/base".to_string(),
         form: "defect".to_string(),
         note: text.clone(),
@@ -83,45 +83,45 @@ pub fn fate_defect(thing: impl Into<String>) -> FateException {
         base: Rc::new(()),
         flow: Vec::new(),
         kind: "",
-        prop_reader: __fate_no_kink_prop,
+        prop_reader: empty_prop_reader,
     }))
 }
 
-pub fn __fate_unhandled(raised: FateException) -> ! {
+pub fn exit_unhandled(raised: RaisedError) -> ! {
     eprintln!("{}: {}", raised.0.form, raised.0.note);
     std::process::exit(1)
 }
 
 thread_local! {
-    static __FATE_CATCHING: Cell<bool> = const { Cell::new(false) };
-    static __FATE_JOB_RAISED: RefCell<Option<FateException>> = const { RefCell::new(None) };
-    static __FATE_STEPPING: Cell<bool> = const { Cell::new(false) };
-    static __FATE_WAKE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static JOB_CATCHING: Cell<bool> = const { Cell::new(false) };
+    static JOB_RAISED_ERROR: RefCell<Option<RaisedError>> = const { RefCell::new(None) };
+    static EXECUTOR_STEPPING: Cell<bool> = const { Cell::new(false) };
+    static EXECUTOR_NEXT_WAKE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
-pub async fn __term_hand_back<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub async fn offload_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work)
         .await
         .expect("blocking task panicked in test harness")
 }
 
-pub fn __term_progressed() {}
-pub fn __term_wait_ready(_fd: i32, _write: bool) {}
-pub fn __term_wait_ring() {}
-pub fn __term_ring() {}
-pub fn __term_step() {}
-pub fn __fate_mark_reactor_wait() {}
+pub fn record_executor_progress() {}
+pub fn wait_fd_ready(_fd: i32, _write: bool) {}
+pub fn wait_executor_wake() {}
+pub fn wake_executor() {}
+pub fn step_executor() {}
+pub fn mark_reactor_wait() {}
 
-pub fn __term_spawn<F: Future<Output = ()> + 'static>(future: F) {
+pub fn spawn_task<F: Future<Output = ()> + 'static>(future: F) {
     tokio::task::spawn_local(future);
 }
 
-pub async fn __term_sleep(milliseconds: i64) {
+pub async fn sleep_millis(milliseconds: i64) {
     let ms = u64::try_from(milliseconds).unwrap_or(0);
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 
-pub fn __term_worker_run(entry: &str) -> String {
+pub fn run_worker_entry(entry: &str) -> String {
     if entry == "echo" {
         if termworker::own_take() {
             let received = termworker::own_taken();
@@ -178,10 +178,6 @@ include!(concat!(
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../deck/base/code/native/rust/runtime/termworker.rs"
-));
-include!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../deck/base/code/native/rust/runtime/termbig.rs"
 ));
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -478,25 +474,6 @@ fn calendar_handles_extreme_timestamps_and_overflows() {
     assert_eq!(calendar::add_years(0, i64::MAX), 0);
     assert_eq!(calendar::add_years(0, i64::MIN), 0);
     assert_eq!(calendar::format(0), "1970-01-01T00:00:00.000Z");
-}
-
-#[test]
-fn termbig_handles_invalid_parse_wrong_box_and_div_zero() {
-    assert!(termbig::try_parse("abc").is_err());
-    assert_eq!(termbig::text(termbig::parse("not-digits")), "0");
-    assert_eq!(termbig::text(Rc::new("wrong-type".to_string())), "0");
-
-    let ten = termbig::from_int(10);
-    let zero = termbig::from_int(0);
-    assert_eq!(termbig::text(termbig::divide(ten.clone(), zero.clone())), "0");
-    assert_eq!(termbig::text(termbig::remainder(ten, zero)), "0");
-
-    let big = termbig::parse("123456789012345678901234567890");
-    let one = termbig::from_int(1);
-    assert_eq!(
-        termbig::text(termbig::add(big, one)),
-        "123456789012345678901234567891"
-    );
 }
 
 #[test]

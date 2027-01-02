@@ -19,7 +19,7 @@ mod websocket_host {
 
     pub fn connect(
         url: String,
-        headers: Rc<RefCell<crate::TermMap<String, String>>>,
+        headers: Rc<RefCell<crate::OrderedMap<String, String>>>,
         protocols: Rc<RefCell<Vec<String>>>,
     ) -> Rc<dyn Any> {
         let _ = (&headers, &protocols);

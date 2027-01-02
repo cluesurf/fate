@@ -2,23 +2,23 @@
 // and close semantics. `send` hands a value to the longest-waiting receiver, or buffers it; `receive`
 // takes the oldest buffered value, returns closed once drained and closed, or SUSPENDS until a send
 // or close arrives.
-class TermDelivery(val ok: Boolean, val item: Any?)
+class ChannelDeliveryBox(val ok: Boolean, val item: Any?)
 
-class TermChannel {
-    private class Waiter(val receiver: kotlin.coroutines.Continuation<TermDelivery>, val thread: Thread)
+class ChannelBox {
+    private class Waiter(val receiver: kotlin.coroutines.Continuation<ChannelDeliveryBox>, val thread: Thread)
 
     private val buffer = java.util.ArrayDeque<Any>()
     private val waiting = java.util.ArrayDeque<Waiter>()
     private var closed = false
 
-    fun send(item: Any): Boolean {
+    fun send(item: Any?): Boolean {
         val first = kotlin.synchronized(this) {
             if (closed) {
                 return false
             }
             val next = waiting.pollFirst()
             if (next == null) {
-                buffer.addLast(item)
+                buffer.addLast(item ?: Unit)
             }
             next
         }
@@ -26,21 +26,21 @@ class TermChannel {
         if (first == null) {
             return true
         }
-        val delivery = TermDelivery(true, item)
+        val delivery = ChannelDeliveryBox(true, item ?: Unit)
         if (first.thread === Thread.currentThread()) {
             first.receiver.resumeWith(Result.success(delivery))
         } else {
-            fateLoop.post { first.receiver.resumeWith(Result.success(delivery)) }
+            eventLoop.post { first.receiver.resumeWith(Result.success(delivery)) }
         }
         return true
     }
 
-    suspend fun receive(): TermDelivery =
+    suspend fun receive(): ChannelDeliveryBox =
         kotlin.coroutines.suspendCoroutine { receiver ->
             val immediate = kotlin.synchronized(this) {
                 val first = buffer.pollFirst()
                 if (first != null) {
-                    TermDelivery(true, first)
+                    ChannelDeliveryBox(true, first)
                 } else if (closed) {
                     CLOSED_DELIVERY
                 } else {
@@ -54,11 +54,11 @@ class TermChannel {
             }
         }
 
-    fun tryReceive(): TermDelivery {
+    fun tryReceive(): ChannelDeliveryBox {
         val first = kotlin.synchronized(this) {
             buffer.pollFirst()
         }
-        return if (first != null) TermDelivery(true, first) else CLOSED_DELIVERY
+        return if (first != null) ChannelDeliveryBox(true, first) else CLOSED_DELIVERY
     }
 
     fun close() {
@@ -80,7 +80,7 @@ class TermChannel {
             if (waiter.thread === current) {
                 waiter.receiver.resumeWith(Result.success(CLOSED_DELIVERY))
             } else {
-                fateLoop.post { waiter.receiver.resumeWith(Result.success(CLOSED_DELIVERY)) }
+                eventLoop.post { waiter.receiver.resumeWith(Result.success(CLOSED_DELIVERY)) }
             }
         }
     }
@@ -88,28 +88,28 @@ class TermChannel {
     fun isClosed(): Boolean = kotlin.synchronized(this) { closed }
 
     companion object {
-        private val CLOSED_DELIVERY = TermDelivery(false, null)
+        private val CLOSED_DELIVERY = ChannelDeliveryBox(false, null)
     }
 }
 
 object channel {
-    fun make(): TermChannel = TermChannel()
+    fun make(): ChannelBox = ChannelBox()
 
-    suspend fun send(target: TermChannel, item: Any): Boolean = target.send(item)
+    suspend fun send(target: ChannelBox, item: Any?): Boolean = target.send(item)
 
-    fun sendNow(target: TermChannel, item: Any): Boolean = target.send(item)
+    fun sendNow(target: ChannelBox, item: Any?): Boolean = target.send(item)
 
-    suspend fun receive(source: TermChannel): TermDelivery = source.receive()
+    suspend fun receive(source: ChannelBox): ChannelDeliveryBox = source.receive()
 
-    fun tryReceive(source: TermChannel): TermDelivery = source.tryReceive()
+    fun tryReceive(source: ChannelBox): ChannelDeliveryBox = source.tryReceive()
 
-    suspend fun close(target: TermChannel) {
+    suspend fun close(target: ChannelBox) {
         target.close()
     }
 
-    fun isClosed(target: TermChannel): Boolean = target.isClosed()
+    fun isClosed(target: ChannelBox): Boolean = target.isClosed()
 
-    fun deliveryOk(delivery: TermDelivery): Boolean = delivery.ok
+    fun deliveryOk(delivery: ChannelDeliveryBox): Boolean = delivery.ok
 
-    fun deliveryItem(delivery: TermDelivery): Any = delivery.item!!
+    fun deliveryItem(delivery: ChannelDeliveryBox): Any = delivery.item!!
 }

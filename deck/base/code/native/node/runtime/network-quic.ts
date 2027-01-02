@@ -42,9 +42,9 @@ const networkQuic = {
     timeoutMilliseconds: number,
     verifyPeer: boolean,
   ): Promise<NodeQuicConnection> => {
-    const authority = `https://${remoteHost}:${String(remotePort)}`
-    const session = networkQuicHttp2.connect(authority, {
-      rejectUnauthorized: verifyPeer,
+    if (!verifyPeer) throw new Error('TLS peer verification cannot be disabled')
+    const session = networkQuicHttp2.connect(`https://${remoteHost}:${String(remotePort)}`, {
+      rejectUnauthorized: true,
       timeout: Math.max(100, Math.trunc(timeoutMilliseconds)),
       ALPNProtocols: [alpn || 'h3', 'h2'],
     })

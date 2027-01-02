@@ -45,9 +45,9 @@ final class SeedMutex: @unchecked Sendable {
             state.unlock()
             waiter.resume()
         } else {
-            waiting.append((waiter, fateLoop.counted))
+            waiting.append((waiter, eventLoop.counted))
             state.unlock()
-            _ = fateLoop.leave()
+            _ = eventLoop.leave()
         }
     }
 
@@ -61,7 +61,7 @@ final class SeedMutex: @unchecked Sendable {
         if let (next, counted) = popWaiter() {
             // the mutex stays held: it passes to the next waiter
             state.unlock()
-            fateLoop.wake(counted)
+            eventLoop.wake(counted)
             next.resume()
         } else {
             held = false

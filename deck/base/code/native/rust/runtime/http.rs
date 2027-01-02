@@ -24,7 +24,7 @@ mod http {
         method: String,
         url: String,
         body: String,
-        header: ::std::rc::Rc<::std::cell::RefCell<crate::TermMap<String, String>>>,
+        header: ::std::rc::Rc<::std::cell::RefCell<crate::OrderedMap<String, String>>>,
         timeout: i64,
     ) -> Vec<String> {
         let allow_loopback = default_allow_loopback_for_url(&url);
@@ -35,7 +35,7 @@ mod http {
         method: String,
         url: String,
         body: String,
-        header: ::std::rc::Rc<::std::cell::RefCell<crate::TermMap<String, String>>>,
+        header: ::std::rc::Rc<::std::cell::RefCell<crate::OrderedMap<String, String>>>,
         timeout: i64,
         allow_loopback: bool,
     ) -> Vec<String> {
@@ -43,7 +43,7 @@ mod http {
         let pairs: Vec<(String, String)> =
             header.borrow().iter().map(|(name, value)| (name.clone(), value.clone())).collect();
 
-        crate::__term_hand_back(move || send(method, url, body, pairs, timeout, allow_loopback)).await
+        crate::offload_blocking(move || send(method, url, body, pairs, timeout, allow_loopback)).await
     }
 
     fn send(

@@ -7,7 +7,7 @@ mod network_quic {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    type HeaderMap = Rc<RefCell<crate::TermMap<String, String>>>;
+    type HeaderMap = Rc<RefCell<crate::OrderedMap<String, String>>>;
 
     pub fn make_endpoint(host: String, port: i64) -> Rc<dyn Any> {
         #[cfg(feature = "quic")]

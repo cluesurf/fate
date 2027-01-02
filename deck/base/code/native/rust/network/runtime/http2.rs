@@ -20,12 +20,12 @@ mod http2 {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     use std::cell::RefCell;
-    use crate::TermMap;
+    use crate::OrderedMap;
     use std::rc::Rc;
     use tokio::net::TcpListener;
 
     type Texts = Rc<RefCell<Vec<String>>>;
-    type Headers = Rc<RefCell<TermMap<String, String>>>;
+    type Headers = Rc<RefCell<OrderedMap<String, String>>>;
 
     pub type Handler =
         Rc<dyn Fn(String, String, String, String, Headers, String, Rc<dyn std::any::Any>) -> Texts>;
@@ -208,7 +208,7 @@ mod http2 {
             })
             .unwrap_or_default();
 
-        let mut headers = TermMap::new();
+        let mut headers = OrderedMap::new();
 
         for (name, value) in request.headers().iter() {
             headers.insert(

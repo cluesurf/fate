@@ -66,7 +66,7 @@ mod job {
     pub struct Job {
         state: &'static str,
         result: Option<Rc<dyn Any>>,
-        raised: Option<super::FateException>,
+        raised: Option<super::RaisedError>,
         waiters: Vec<Waker>,
         group_waiters: Vec<Rc<GroupWaiter>>,
     }
@@ -97,7 +97,7 @@ mod job {
         }
 
         // the job's outcome, once: a cancel that came first keeps the job cancelled
-        fn settle(&self, state: &'static str, result: Option<Rc<dyn Any>>, raised: Option<super::FateException>) {
+        fn settle(&self, state: &'static str, result: Option<Rc<dyn Any>>, raised: Option<super::RaisedError>) {
             let (waiters, group_waiters) = {
                 let mut job = self.0.borrow_mut();
                 if job.state != "running" {
@@ -134,16 +134,16 @@ mod job {
             if !self.job.running() {
                 return Poll::Ready(());
             }
-            let held = super::__FATE_CATCHING.with(|c| c.replace(true));
-            let prev = super::__FATE_JOB_RAISED.with(|slot| slot.borrow_mut().take());
+            let held = super::JOB_CATCHING.with(|c| c.replace(true));
+            let prev = super::JOB_RAISED_ERROR.with(|slot| slot.borrow_mut().take());
             let polled = self.work.as_mut().poll(context);
-            let raised = super::__FATE_JOB_RAISED.with(|slot| {
+            let raised = super::JOB_RAISED_ERROR.with(|slot| {
                 let mut slot = slot.borrow_mut();
                 let got = slot.take();
                 *slot = prev;
                 got
             });
-            super::__FATE_CATCHING.with(|c| c.set(held));
+            super::JOB_CATCHING.with(|c| c.set(held));
             if let Some(raised) = raised {
                 self.job.settle("failed", None, Some(raised));
                 return Poll::Ready(());
@@ -171,7 +171,7 @@ mod job {
         // the work's future is made inside the catch too: an async closure runs nothing until it is polled, but a
         // synchronous part of the call that builds it may raise
         let held = job.clone();
-        super::__term_spawn(Run { job: held, work: Box::pin(async move { work().await }) });
+        super::spawn_task(Run { job: held, work: Box::pin(async move { work().await }) });
         job
     }
 
@@ -184,14 +184,14 @@ mod job {
 
         fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
             if !self.job.running() {
-                super::__term_progressed();
+                super::record_executor_progress();
                 return Poll::Ready(());
             }
             self.job.register_waiter(context.waker());
-            if !super::__FATE_STEPPING.with(|s| s.get()) {
-                super::__term_step();
+            if !super::EXECUTOR_STEPPING.with(|s| s.get()) {
+                super::step_executor();
                 if !self.job.running() {
-                    super::__term_progressed();
+                    super::record_executor_progress();
                     return Poll::Ready(());
                 }
                 self.job.register_waiter(context.waker());
@@ -219,7 +219,7 @@ mod job {
 
         fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<bool> {
             if !self.job.running() {
-                super::__term_progressed();
+                super::record_executor_progress();
                 return Poll::Ready(true);
             }
             if std::time::Instant::now() >= self.deadline {
@@ -239,7 +239,7 @@ mod job {
             return true;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(milliseconds.max(0) as u64);
-        let timer = Box::pin(super::__term_sleep(milliseconds));
+        let timer = Box::pin(super::sleep_millis(milliseconds));
         SettleWithin {
             job,
             deadline,
@@ -257,14 +257,14 @@ mod job {
 
         fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
             if self.waiter.is_done() {
-                super::__term_progressed();
+                super::record_executor_progress();
                 return Poll::Ready(());
             }
             self.waiter.register_waker(context.waker());
-            if !super::__FATE_STEPPING.with(|s| s.get()) {
-                super::__term_step();
+            if !super::EXECUTOR_STEPPING.with(|s| s.get()) {
+                super::step_executor();
                 if self.waiter.is_done() {
-                    super::__term_progressed();
+                    super::record_executor_progress();
                     return Poll::Ready(());
                 }
                 self.waiter.register_waker(context.waker());
@@ -351,12 +351,12 @@ mod job {
     pub fn result<R: Clone + 'static>(job: SeedJob) -> R {
         match try_result::<R>(job) {
             Some(value) => value,
-            None => super::__fate_unhandled(super::fate_defect("job result type mismatch")),
+            None => super::exit_unhandled(super::raise_defect("job result type mismatch")),
         }
     }
 
     // Re-raises a failed job's typed exception unchanged via native/rust/job.fate.
-    pub fn raised(job: SeedJob) -> Option<super::FateException> {
+    pub fn raised(job: SeedJob) -> Option<super::RaisedError> {
         job.0.borrow().raised.clone()
     }
 
@@ -364,12 +364,12 @@ mod job {
         job.0.borrow().raised.is_some()
     }
 
-    pub fn take_raised(job: SeedJob) -> super::FateException {
+    pub fn take_raised(job: SeedJob) -> super::RaisedError {
         job.0
             .borrow()
             .raised
             .clone()
-            .unwrap_or_else(|| super::fate_fail("a job that did not fail was asked for its raise"))
+            .unwrap_or_else(|| super::raise_failure("a job that did not fail was asked for its raise"))
     }
 
     pub fn cancel(job: SeedJob) {

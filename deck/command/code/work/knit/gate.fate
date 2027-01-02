@@ -4,6 +4,13 @@
 # The summary `term hold --json` printed is a JSON value, read key
 # by key through @fate/base/json as the original read it, the same
 # on every backend.
+load @fate/base/file/blocking
+  find exists, name gate-changed-path-exists
+  find read, name gate-changed-read-file
+
+load @fate/base/hash
+  find hash
+
 load @fate/base/maybe
   find maybe
 
@@ -26,7 +33,51 @@ load @fate/base/json
 load @fate/base/path
   find join, name path-join
   find is-absolute
+  find relative-path, name gate-changed-relative-path
   find resolve-path
+
+load @fate/command/work/build/input
+  find buildable
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/build/role-reading
+  find lean-of
+  find make-role-reader
+  find role-of
+
+load @fate/command/work/build/tree/gathering
+  find collect-tree-files
+
+load @fate/command/work/hold/project-hold
+  find hold-failure
+  find hold-project
+  find new-found
+
+load @fate/command/work/inspect/linting
+  find discover-git-changed-fate-files
+  find lint-findings-from-analysis
+  find lint-format-cache-entry
+  find lint-format-content-key
+  find read-lint-format-cache
+  find write-lint-format-cache
+
+load @fate/command/work/serve/daemon-client
+  find daemon-check-changed, name gate-changed-daemon-check
+
+load @fate/command/work/serve/mcp/tools
+  find compile-with-mcp-session-cache
+
+load @fate/compiler/analyzer
+  find analyze
+  find apply-format
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+
+load @fate/compiler/parser/token
+  find token-source
 
 load @fate/command/work/knit/hold-reading
   find hold-read
@@ -639,3 +690,433 @@ task or-none, mark private
     back 'none'
 
   back joined
+
+# ---- Unified Single-Pass `fate gate --changed` ----
+
+# Input configuration for unified single-pass `fate gate --changed`
+# (check + lint + format-check + soundness/proof gate).
+form changed-gate-ask
+  link root, like text
+  link paths, like list, like text
+    fall make list
+  link changed, like boolean
+    fall true
+  link no-cache, like boolean
+    fall false
+  link require-proofs, like boolean
+    fall true
+  link explicit-files, like list, like text
+    fall make list
+
+# Outcome of one stage inside `fate gate --changed`.
+form changed-gate-stage
+  link name, like text
+  link ok, like boolean
+  link checked-files, like number
+  link skipped-cached-files, like number
+  link issues, like list, like text
+
+# Aggregated outcome of a unified single-pass `fate gate --changed`
+# invocation.
+form changed-gate-outcome
+  link ok, like boolean
+  link files, like list, like text
+  link engine, like text
+  link check-stage, like changed-gate-stage
+  link lint-stage, like changed-gate-stage
+  link format-stage, like changed-gate-stage
+  link proof-stage, like changed-gate-stage
+  link reasons, like list, like text
+
+task gate-role-dynamic, mark private
+  take found, like maybe, like text
+  like unknown
+
+  sift found
+    case some
+      take value
+      back value
+    case none
+      back void
+
+task gate-empty-catalog, mark private
+  like unknown
+
+  back void
+
+# Execute check + lint + format-check + soundness/proof gate over
+# changed `.fate` files in one unified invocation, using the
+# resident daemon fail-open for type-check (falling back to
+# persistent `base-store.rack` + shared session `parse-memo`),
+# a single `analyze(...)` pass per uncached file for lint and
+# format-check with `.fate/cache/lint-format-cache.json` skips,
+# and `hold-project` for the soundness/proof gate.
+task run-changed-gate, mark async
+  take input, like changed-gate-ask
+  like changed-gate-outcome
+
+  firm root, resolve-path(input.root, '.')
+  flex target-files, like list, like text
+    make list
+
+  fork
+    case is-above(input.explicit-files.length, 0)
+      walk input.explicit-files
+        take explicit-file
+        firm resolved-file, resolve-path(root, explicit-file)
+
+        case gate-changed-path-exists(resolved-file)
+          target-files.push(resolved-file)
+    case input.changed
+      save target-files, discover-git-changed-fate-files(root, input.paths)
+    miss
+      save target-files, collect-tree-files(input.paths, root)
+
+  case is-equal(target-files.length, 0)
+    firm empty-check
+      make changed-gate-stage
+        bind name, 'check'
+        bind ok, true
+        bind checked-files, 0
+        bind skipped-cached-files, 0
+        bind issues, make list
+    firm empty-lint
+      make changed-gate-stage
+        bind name, 'lint'
+        bind ok, true
+        bind checked-files, 0
+        bind skipped-cached-files, 0
+        bind issues, make list
+    firm empty-format
+      make changed-gate-stage
+        bind name, 'format'
+        bind ok, true
+        bind checked-files, 0
+        bind skipped-cached-files, 0
+        bind issues, make list
+    firm empty-proof
+      make changed-gate-stage
+        bind name, 'proof'
+        bind ok, true
+        bind checked-files, 0
+        bind skipped-cached-files, 0
+        bind issues, make list
+
+    back
+      make changed-gate-outcome
+        bind ok, true
+        bind files, target-files
+        bind engine, 'empty'
+        bind check-stage, empty-check
+        bind lint-stage, empty-lint
+        bind format-stage, empty-format
+        bind proof-stage, empty-proof
+        bind reasons, make list
+
+  firm reader, make-role-reader(root)
+  firm resolve, make-project-resolver(root)
+
+  # Stage 1: Type-check (resident daemon primary, persistent
+  # `base-store.rack` + shared session `parse-memo` fallback)
+  flex check-issues, like list, like text
+    make list
+  flex check-ok, true
+  flex check-engine, 'session_cache'
+  flex daemon-answered, false
+
+  fork
+    mark unsafe
+    firm daemon-maybe
+      gate-changed-daemon-check
+        bind root
+        bind files, target-files
+        bind maximum-errors, 50
+        bind show-all, false
+        bind fail-fast, false
+        bind group-by, 'location'
+        bind include-reverse-dependents, true
+
+    sift daemon-maybe
+      case some
+        take daemon-reply
+        save daemon-answered, true
+        save check-engine, 'daemon'
+        save check-ok, daemon-reply.ok
+
+        walk daemon-reply.diagnostics
+          take item, like diagnostic
+
+          case is-equal(item.severity, make error)
+            check-issues.push('{item.file}:{item.span.start.line}: [{item.name}] {item.message}')
+      case none
+        save daemon-answered, false
+
+  halt take
+    take ignored-daemon-gate
+    firm dropped-daemon-gate, ignored-daemon-gate
+    save daemon-answered, false
+
+  case not(daemon-answered)
+    walk target-files
+      take file
+      firm source-text, gate-changed-read-file(file)
+      flex role-name, ''
+
+      sift role-of(reader, file)
+        case some
+          take given-role
+          save role-name, given-role
+        case none
+          save role-name, ''
+
+      flex compiled-text, source-text
+      firm built
+        buildable
+          bind file
+          bind source, source-text
+          bind role, role-name
+
+      sift built
+        case refused
+          save compiled-text, source-text
+        case readable
+          take text, name unit-text
+          save compiled-text, unit-text
+
+      firm compiled
+        compile-with-mcp-session-cache
+          bind effective-root, root
+          bind target-file, file
+          bind compiled-text
+          bind in-memory-override, false
+
+      case not(compiled.ok)
+        save check-ok, false
+
+        walk compiled.diagnostics
+          take item, like diagnostic
+          firm rel-label, gate-changed-relative-path(root, file)
+          check-issues.push('{rel-label}:{item.span.start.line}: [{item.name}] {item.message}')
+
+  firm check-stage
+    make changed-gate-stage
+      bind name, 'check'
+      bind ok, check-ok
+      bind checked-files, target-files.length
+      bind skipped-cached-files, 0
+      bind issues, check-issues
+
+  # Stages 2 & 3: Single-pass lint + format-check with
+  # `.fate/cache/lint-format-cache.json` content-hash skipping
+  flex lint-issues, like list, like text
+    make list
+  flex format-issues, like list, like text
+    make list
+  flex lint-checked, 0
+  flex lint-skipped, 0
+  flex format-checked, 0
+  flex format-skipped, 0
+  flex lint-ok, true
+  flex format-ok, true
+
+  flex cache-entries, like hash text, lint-format-cache-entry
+    make hash
+
+  case not(input.no-cache)
+    save cache-entries, read-lint-format-cache(root)
+
+  flex cache-dirty, false
+
+  walk target-files
+    take file
+    firm source-text, gate-changed-read-file(file)
+    firm relative, gate-changed-relative-path(root, file)
+    firm content-key, lint-format-content-key(source-text)
+
+    flex skip-lint, false
+    flex skip-format, false
+
+    case and(not(input.no-cache), cache-entries.has(relative))
+      firm cached-entry, cache-entries.get(relative)
+
+      case is-equal(cached-entry.content-hash, content-key)
+        save skip-lint, cached-entry.lint-clean
+        save skip-format, cached-entry.format-clean
+
+    case and(skip-lint, skip-format)
+      save lint-skipped, add(lint-skipped, 1)
+      save format-skipped, add(format-skipped, 1)
+      turn next
+
+    firm file-role, gate-role-dynamic(role-of(reader, file))
+    firm file-lean, lean-of(reader, file)
+    firm single-analysis
+      analyze
+        make token-source
+          bind file, relative
+          bind text, source-text
+        file-role
+        file-lean
+        gate-empty-catalog()
+
+    flex file-lint-clean, skip-lint
+    flex file-format-clean, skip-format
+
+    fork
+      case skip-lint
+        save lint-skipped, add(lint-skipped, 1)
+      miss
+        save lint-checked, add(lint-checked, 1)
+
+        firm findings
+          lint-findings-from-analysis
+            bind existing-analysis, single-analysis
+            bind text, source-text
+            bind absolute, file
+            bind resolve
+
+        save file-lint-clean, is-equal(findings.length, 0)
+
+        walk findings
+          take finding
+
+          case is-equal(finding.severity, make error)
+            save lint-ok, false
+            lint-issues.push('{relative}:{finding.span.start.line}: [{finding.code} {finding.rule}] {finding.message}')
+
+    fork
+      case skip-format
+        save format-skipped, add(format-skipped, 1)
+      miss
+        save format-checked, add(format-checked, 1)
+
+        flex parse-errors, 0
+
+        walk single-analysis.diagnostics
+          take diag
+
+          case is-equal(diag.severity, make error)
+            save parse-errors, add(parse-errors, 1)
+
+        fork
+          case is-above(parse-errors, 0)
+            save format-ok, false
+            save file-format-clean, false
+            format-issues.push('{relative} could not be parsed for formatting')
+          miss
+            firm formatted, apply-format(single-analysis.held)
+
+            fork
+              case is-equal(formatted, source-text)
+                save file-format-clean, true
+              miss
+                save format-ok, false
+                save file-format-clean, false
+                format-issues.push('{relative} is not formatted (run `fate format`)')
+
+    case not(input.no-cache)
+      cache-entries.set
+        relative
+        make lint-format-cache-entry
+          bind content-hash, content-key
+          bind lint-clean, file-lint-clean
+          bind format-clean, file-format-clean
+      save cache-dirty, true
+
+  case and(not(input.no-cache), cache-dirty)
+    write-lint-format-cache(root, cache-entries)
+
+  firm lint-stage
+    make changed-gate-stage
+      bind name, 'lint'
+      bind ok, lint-ok
+      bind checked-files, lint-checked
+      bind skipped-cached-files, lint-skipped
+      bind issues, lint-issues
+
+  firm format-stage
+    make changed-gate-stage
+      bind name, 'format'
+      bind ok, format-ok
+      bind checked-files, format-checked
+      bind skipped-cached-files, format-skipped
+      bind issues, format-issues
+
+  # Stage 4: Soundness / proof gate (`hold-project`)
+  flex proof-issues, like list, like text
+    make list
+  flex proof-ok, true
+  flex proof-checked, 0
+
+  case input.require-proofs
+    save proof-checked, target-files.length
+
+    firm summary
+      hold-project
+        bind root
+        bind files, target-files
+        bind found, new-found()
+        bind use-cache, not(input.no-cache)
+        bind force-fresh, false
+        bind minimum-cache-milliseconds, -1
+
+    walk summary.failed
+      take failed-file
+      save proof-ok, false
+      proof-issues.push('proof check failed to compile: {failed-file}')
+
+    walk summary.open
+      take open-claim
+      save proof-ok, false
+      proof-issues.push('open unproven claim: {open-claim}')
+
+    walk summary.fresh
+      take failure, like hold-failure
+      save proof-ok, false
+      proof-issues.push('unproven obligation {failure.key}: {failure.message}')
+
+    case is-above(summary.uncertified, 0)
+      save proof-ok, false
+      proof-issues.push('{summary.uncertified} proof obligation(s) lacked kernel certification')
+
+    case is-above(summary.ledger.axioms.length, 0)
+      save proof-ok, false
+      proof-issues.push('proof rests on axioms: {summary.ledger.axioms.join(', ')}')
+
+  firm proof-stage
+    make changed-gate-stage
+      bind name, 'proof'
+      bind ok, proof-ok
+      bind checked-files, proof-checked
+      bind skipped-cached-files, 0
+      bind issues, proof-issues
+
+  flex reasons, like list, like text
+    make list
+
+  walk check-stage.issues
+    take reason
+    reasons.push('check: {reason}')
+
+  walk lint-stage.issues
+    take reason
+    reasons.push('lint: {reason}')
+
+  walk format-stage.issues
+    take reason
+    reasons.push('format: {reason}')
+
+  walk proof-stage.issues
+    take reason
+    reasons.push('proof: {reason}')
+
+  back
+    make changed-gate-outcome
+      bind ok, and(check-stage.ok, lint-stage.ok, format-stage.ok, proof-stage.ok)
+      bind files, target-files
+      bind engine, check-engine
+      bind check-stage
+      bind lint-stage
+      bind format-stage
+      bind proof-stage
+      bind reasons

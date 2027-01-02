@@ -74,7 +74,7 @@ mod stat {
     }
 
     pub async fn meta_read(path: String, follow: bool) -> RawMetadata {
-        crate::__term_hand_back(move || meta_of(path, follow)).await
+        crate::offload_blocking(move || meta_of(path, follow)).await
     }
 
     fn meta_of(path: String, follow: bool) -> RawMetadata {

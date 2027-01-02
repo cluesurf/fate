@@ -33,7 +33,7 @@ mod mutex {
             state.ready = true;
             state.waker.take()
         };
-        crate::__term_progressed();
+        crate::record_executor_progress();
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -60,7 +60,7 @@ mod mutex {
             };
             if ready {
                 self.completed = true;
-                crate::__term_progressed();
+                crate::record_executor_progress();
                 return Poll::Ready(());
             }
             Poll::Pending

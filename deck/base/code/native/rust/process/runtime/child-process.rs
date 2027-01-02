@@ -18,7 +18,7 @@
 mod child_process {
     use std::io::{Read, Write};
 
-    type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
+    type Environment = std::rc::Rc<std::cell::RefCell<crate::OrderedMap<String, String>>>;
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
     type WatchPair = std::sync::Arc<(std::sync::Mutex<Watch>, std::sync::Condvar)>;
     type StdinSlot = std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>;
@@ -527,7 +527,7 @@ mod child_process {
                     return line;
                 }
             }
-            super::__term_sleep(2).await;
+            super::sleep_millis(2).await;
         }
     }
 
@@ -563,7 +563,7 @@ mod child_process {
                     return String::new();
                 }
             }
-            super::__term_sleep(2).await;
+            super::sleep_millis(2).await;
         }
     }
 
@@ -608,7 +608,7 @@ mod child_process {
                 });
                 return text;
             }
-            super::__term_sleep(2).await;
+            super::sleep_millis(2).await;
         }
     }
 
@@ -634,7 +634,7 @@ mod child_process {
                     return Vec::new();
                 }
             }
-            super::__term_sleep(2).await;
+            super::sleep_millis(2).await;
         }
     }
 
@@ -655,7 +655,7 @@ mod child_process {
     pub async fn write(handle: i64, data: String) {
         let stdin = HELD.with(|all| all.borrow().get(&handle).and_then(|held| held.stdin.clone()));
         if let Some(stdin) = stdin {
-            crate::__term_hand_back(move || {
+            crate::offload_blocking(move || {
                 if let Ok(mut guard) = stdin.lock() {
                     if let Some(pipe) = guard.as_mut() {
                         let _ = pipe.write_all(data.as_bytes());
@@ -712,7 +712,7 @@ mod child_process {
             if let Some(code) = answer {
                 return code;
             }
-            super::__term_sleep(5).await;
+            super::sleep_millis(5).await;
         }
     }
 

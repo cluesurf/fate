@@ -1,5 +1,5 @@
 // HTTP over java.net.http: whole requests and streaming exchanges with fail-closed DNS SSRF pinning,
-// manual redirect downgrade/credential guards, and a 16 MiB default body cap. All waits use fateLoop.await.
+// manual redirect downgrade/credential guards, and a 16 MiB default body cap. All waits use eventLoop.await.
 class HttpExchangeBody : java.net.http.HttpResponse.BodySubscriber<HttpExchangeBody> {
     private val lock = Any()
     private var subscription: java.util.concurrent.Flow.Subscription? = null
@@ -135,7 +135,7 @@ class HttpExchangeBody : java.net.http.HttpResponse.BodySubscriber<HttpExchangeB
                 throw java.util.concurrent.TimeoutException("timed out after $timeoutMs ms")
             }
             try {
-                fateLoop.await(future!!.orTimeout(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS))
+                eventLoop.await(future!!.orTimeout(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS))
             } catch (err: Throwable) {
                 synchronized(lock) {
                     if (waiter === future) waiter = null
@@ -371,7 +371,7 @@ object httpExchange {
 
     private suspend fun <T> within(future: java.util.concurrent.CompletableFuture<T>, limit: Long): T {
         return try {
-            fateLoop.await(future.orTimeout(limit, java.util.concurrent.TimeUnit.MILLISECONDS))
+            eventLoop.await(future.orTimeout(limit, java.util.concurrent.TimeUnit.MILLISECONDS))
         } catch (error: Throwable) {
             future.cancel(true)
             throw error
@@ -420,7 +420,7 @@ object httpExchange {
         var currentUrl = url; var currentMethod = method.uppercase(); var currentBody = body
         val outgoing = kotlin.collections.LinkedHashMap<String, String>(header)
         for (hop in 0..10) {
-            val (pinnedUrl, refusal) = fateLoop.handBack { validateAndPin(currentUrl, allowLoopback) }
+            val (pinnedUrl, refusal) = eventLoop.handBack { validateAndPin(currentUrl, allowLoopback) }
             if (refusal != null || pinnedUrl == null) return kotlin.collections.mutableListOf("refused", refusal ?: "SSRF blocked")
             val leftMs = (deadline - System.nanoTime()) / 1_000_000L
             if (leftMs <= 0L) return late(limit)

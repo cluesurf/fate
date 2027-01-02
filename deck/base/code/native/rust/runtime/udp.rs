@@ -88,7 +88,7 @@ mod udp {
                         return std::task::Poll::Pending;
                     }
                     answer => {
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
                         return std::task::Poll::Ready(answer);
                     }
                 }
@@ -99,13 +99,13 @@ mod udp {
     // a socket that would block waits until the loop's poll(2) says it is ready
     #[cfg(unix)]
     fn wait(fd: i32, write: bool, _tries: &mut u32) {
-        crate::__term_wait_ready(fd, write);
+        crate::wait_fd_ready(fd, write);
     }
 
     // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
     #[cfg(not(unix))]
     fn wait(_fd: i32, _write: bool, tries: &mut u32) {
-        crate::__fate_mark_reactor_wait();
+        crate::mark_reactor_wait();
         let quiet = if *tries == 0 {
             0
         } else {
@@ -113,7 +113,7 @@ mod udp {
         };
         *tries = tries.saturating_add(1);
         let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-        crate::__FATE_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+        crate::EXECUTOR_NEXT_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
     }
 
     #[cfg(unix)]
@@ -135,7 +135,7 @@ mod udp {
             return Err(format!("udp bind: invalid port {}", port));
         }
         let at = format!("{}:{}", host, port);
-        let socket = crate::__term_hand_back(move || {
+        let socket = crate::offload_blocking(move || {
             let socket = UdpSocket::bind(&at)
                 .map_err(|error| format!("udp bind {}: {}", at, error))?;
             socket
@@ -155,7 +155,7 @@ mod udp {
         match try_open(port, host).await {
             Ok(socket) => socket,
             Err(error) => {
-                let fallback = crate::__term_hand_back(move || {
+                let fallback = crate::offload_blocking(move || {
                     UdpSocket::bind("127.0.0.1:0")
                         .or_else(|_| UdpSocket::bind("[::1]:0"))
                         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
@@ -192,7 +192,7 @@ mod udp {
         if let Ok(address) = at.parse::<SocketAddr>() {
             return Some(address);
         }
-        crate::__term_hand_back(move || at.to_socket_addrs().ok().and_then(|mut all| all.next())).await
+        crate::offload_blocking(move || at.to_socket_addrs().ok().and_then(|mut all| all.next())).await
     }
 
     pub async fn send(

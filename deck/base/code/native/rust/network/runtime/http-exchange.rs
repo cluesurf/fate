@@ -3,7 +3,7 @@
 mod http_exchange {
     // runtime-include: ../../runtime/http-dns-pin.rs
 
-    type Header = ::std::rc::Rc<::std::cell::RefCell<crate::TermMap<String, String>>>;
+    type Header = ::std::rc::Rc<::std::cell::RefCell<crate::OrderedMap<String, String>>>;
 
     struct Held {
         response: Option<::reqwest::blocking::Response>,
@@ -129,7 +129,7 @@ mod http_exchange {
         // the headers read out on this thread: the map is the program's, and never crosses to a worker
         let pairs: Vec<(String, String)> =
             header.borrow().iter().map(|(name, value)| (name.clone(), value.clone())).collect();
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             match within(deadline, move || ask(method, url, body, pairs, timeout, allow_loopback)) {
                 Ok(out) => out,
                 Err(true) => late(timeout),
@@ -198,7 +198,7 @@ mod http_exchange {
         // the headers read out on this thread: the map is the program's, and never crosses to a worker
         let pairs: Vec<(String, String)> =
             header.borrow().iter().map(|(name, value)| (name.clone(), value.clone())).collect();
-        let sent = crate::__term_hand_back(move || {
+        let sent = crate::offload_blocking(move || {
             match within(deadline, move || send(method, url, body, pairs, timeout, follow, allow_loopback)) {
                 Ok(said) => said,
                 Err(true) => Err(late(timeout)),
@@ -283,7 +283,7 @@ mod http_exchange {
             Some((Some(response), deadline, timeout)) => (response, deadline, timeout),
         };
         let room = room.max(0) as u64;
-        let (bytes, back, fault) = crate::__term_hand_back(move || {
+        let (bytes, back, fault) = crate::offload_blocking(move || {
             let reading = within(deadline, move || {
                 let mut response = response;
                 let mut bytes = Vec::new();
@@ -363,7 +363,7 @@ mod http_exchange {
         } else {
             (deadline, false, timeout)
         };
-        let (bytes, back, fault) = crate::__term_hand_back(move || {
+        let (bytes, back, fault) = crate::offload_blocking(move || {
             let reading = within(eff_deadline, move || {
                 let mut response = response;
                 if cap == 0 {

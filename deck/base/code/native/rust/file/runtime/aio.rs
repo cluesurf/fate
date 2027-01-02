@@ -35,7 +35,7 @@ mod aio {
     // U+FFFD. open(2) is the `open` step and the reads the `read` step, as node names them: a folder opens and its read
     // is refused
     pub async fn file_read(path: String) -> Vec<String> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut file = match std::fs::File::open(&path) {
                 Ok(file) => file,
                 Err(failure) => return refused(&failure, "open"),
@@ -56,13 +56,13 @@ mod aio {
     }
 
     pub async fn file_read_bytes(path: String) -> Vec<u8> {
-        crate::__term_hand_back(move || std::fs::read(&path).unwrap_or_default()).await
+        crate::offload_blocking(move || std::fs::read(&path).unwrap_or_default()).await
     }
 
     // the file made or cut, then the whole text written, as node's writeFile: open(2) is the `open` step, the writes
     // the `write` step
     pub async fn file_write(path: String, data: String) -> Vec<String> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut file = match std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -82,14 +82,14 @@ mod aio {
     }
 
     pub async fn file_write_bytes(path: String, data: Vec<u8>) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let _ = std::fs::write(&path, data);
         })
         .await
     }
 
     pub async fn file_append(path: String, data: String) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = file.write_all(data.as_bytes());
             }
@@ -117,7 +117,7 @@ mod aio {
     // `deep` copies a directory tree; without it this is a single file copy, the same split node's `cp` /
     // `copyFile` pair makes
     pub async fn file_copy(from: String, to: String, deep: bool) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if deep {
                 let mut visited = std::collections::HashSet::new();
                 copy_tree(from.into(), to.into(), &mut visited);
@@ -167,7 +167,7 @@ mod aio {
     }
 
     pub async fn file_move(from: String, to: String) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let _ = std::fs::rename(&from, &to);
         })
         .await
@@ -176,7 +176,7 @@ mod aio {
     // `deep` removes a directory tree. Without it a directory is still removed when empty, so `remove` means the
     // same thing on a file and on a directory, the way node's `rm` does.
     pub async fn file_remove(path: String, deep: bool) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if deep {
                 if std::fs::remove_dir_all(&path).is_ok() {
                     return;
@@ -200,7 +200,7 @@ mod aio {
     // asked of the link itself (`symlink_metadata`), everything else follows it, which is what node's `stat` /
     // `lstat` split does.
     pub async fn file_test(path: String, kind: String) -> bool {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if kind == "link" {
                 return std::fs::symlink_metadata(&path)
                     .map(|meta| meta.file_type().is_symlink())
@@ -225,7 +225,7 @@ mod aio {
     // ---- link ----
 
     pub async fn link_make(from: String, to: String, hard: bool) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if hard {
                 let _ = std::fs::hard_link(&from, &to);
             } else {
@@ -254,7 +254,7 @@ mod aio {
     }
 
     pub async fn link_read(path: String) -> String {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             std::fs::read_link(&path)
                 .map(|target| target.to_string_lossy().to_string())
                 .unwrap_or_default()
@@ -266,7 +266,7 @@ mod aio {
 
     // The mode is the full `st_mode`, kind bits and all, the number node's `stat().mode` reads on each system.
     pub async fn permission_read(path: String) -> i64 {
-        crate::__term_hand_back(move || std::fs::metadata(&path).map(|meta| mode_of(&meta)).unwrap_or(0)).await
+        crate::offload_blocking(move || std::fs::metadata(&path).map(|meta| mode_of(&meta)).unwrap_or(0)).await
     }
 
     #[cfg(unix)]
@@ -292,7 +292,7 @@ mod aio {
     }
 
     pub async fn permission_write(path: String, mode: i64) {
-        crate::__term_hand_back(move || mode_write(&path, mode)).await
+        crate::offload_blocking(move || mode_write(&path, mode)).await
     }
 
     #[cfg(unix)]
@@ -313,11 +313,11 @@ mod aio {
     }
 
     pub async fn owner_user(path: String) -> i64 {
-        crate::__term_hand_back(move || std::fs::metadata(&path).map(|meta| owner_of(&meta).0).unwrap_or(0)).await
+        crate::offload_blocking(move || std::fs::metadata(&path).map(|meta| owner_of(&meta).0).unwrap_or(0)).await
     }
 
     pub async fn owner_group(path: String) -> i64 {
-        crate::__term_hand_back(move || std::fs::metadata(&path).map(|meta| owner_of(&meta).1).unwrap_or(0)).await
+        crate::offload_blocking(move || std::fs::metadata(&path).map(|meta| owner_of(&meta).1).unwrap_or(0)).await
     }
 
     #[cfg(unix)]
@@ -335,7 +335,7 @@ mod aio {
 
     // Uses std::os::unix::fs::chown so ownership changes require no unsafe FFI or external crate.
     pub async fn owner_write(path: String, user: i64, group: i64) {
-        crate::__term_hand_back(move || owner_change(path, user, group)).await
+        crate::offload_blocking(move || owner_change(path, user, group)).await
     }
 
     #[cfg(unix)]
@@ -365,7 +365,7 @@ mod aio {
         let name = format!("{}{}{}", prefix, uuid::Uuid::new_v4(), suffix);
         let path = std::env::temp_dir().join(name);
 
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let created = if kind == "directory" {
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
@@ -456,7 +456,7 @@ mod aio {
 
         options.create(create).truncate(clear);
 
-        let opened = crate::__term_hand_back(move || options.open(&path)).await;
+        let opened = crate::offload_blocking(move || options.open(&path)).await;
 
         match opened {
             Ok(file) => Arc::new(Mutex::new(HandleState {
@@ -488,7 +488,7 @@ mod aio {
     // Idempotent close: takes `Option<File>` once so the OS descriptor closes immediately and every alias observes
     // `None` (EBADF) on subsequent operations.
     pub async fn handle_close(file: Handle) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return,
@@ -507,7 +507,7 @@ mod aio {
     }
 
     pub async fn handle_read(file: Handle, size: i64) -> String {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return String::new(),
@@ -560,7 +560,7 @@ mod aio {
     }
 
     pub async fn handle_read_bytes(file: Handle, size: i64) -> Vec<u8> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return Vec::new(),
@@ -595,7 +595,7 @@ mod aio {
     }
 
     pub async fn handle_write(file: Handle, data: String) -> i64 {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return 0,
@@ -631,7 +631,7 @@ mod aio {
             _ => std::io::SeekFrom::Start(offset.max(0) as u64),
         };
 
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return,
@@ -655,7 +655,7 @@ mod aio {
     }
 
     pub async fn handle_flush(file: Handle) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return,
@@ -678,7 +678,7 @@ mod aio {
     }
 
     pub async fn handle_clear(file: Handle, size: i64) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match file.lock() {
                 Ok(state) => state,
                 Err(_) => return,
@@ -740,7 +740,7 @@ mod aio {
     }
 
     pub async fn reader_open(path: String, start: i64, size: i64) -> Reader {
-        let file = crate::__term_hand_back(move || {
+        let file = crate::offload_blocking(move || {
             std::fs::File::open(&path).ok().map(|mut file| {
                 if start > 0 {
                     let _ = file.seek(std::io::SeekFrom::Start(start as u64));
@@ -762,7 +762,7 @@ mod aio {
     // character, held in `tail` for the next one; at the end the held bytes are flushed (as U+FFFD, being incomplete).
     // A chunk that decoded to nothing while bytes were read reads on, so "" only ever means the end
     pub async fn reader_next(stream: Reader) -> String {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match stream.lock() {
                 Ok(state) => state,
                 Err(_) => return String::new(),
@@ -808,7 +808,7 @@ mod aio {
     }
 
     pub async fn reader_next_bytes(stream: Reader) -> Vec<u8> {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             let mut state = match stream.lock() {
                 Ok(state) => state,
                 Err(_) => return Vec::new(),
@@ -837,7 +837,7 @@ mod aio {
     }
 
     pub async fn reader_close(stream: Reader) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if let Ok(mut state) = stream.lock() {
                 state.tail.clear();
                 if let Some(mut file) = state.file.take() {
@@ -852,7 +852,7 @@ mod aio {
     pub type Writer = Arc<Mutex<Option<std::fs::File>>>;
 
     pub async fn writer_open(path: String, append: bool) -> Writer {
-        let file = crate::__term_hand_back(move || {
+        let file = crate::offload_blocking(move || {
             std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -867,7 +867,7 @@ mod aio {
     }
 
     pub async fn writer_push(stream: Writer, data: String) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if let Ok(mut guard) = stream.lock() {
                 if let Some(held) = guard.as_mut() {
                     let _ = held.write_all(data.as_bytes());
@@ -878,7 +878,7 @@ mod aio {
     }
 
     pub async fn writer_close(stream: Writer) {
-        crate::__term_hand_back(move || {
+        crate::offload_blocking(move || {
             if let Ok(mut guard) = stream.lock() {
                 if let Some(mut held) = guard.take() {
                     let _ = held.flush();

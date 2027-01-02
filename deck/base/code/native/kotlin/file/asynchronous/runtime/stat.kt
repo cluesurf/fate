@@ -18,7 +18,7 @@ object stat {
   fun metaLink(raw: StatRawMetadata): Boolean = raw.link
 
   suspend fun metaRead(path: String, follow: Boolean): StatRawMetadata =
-    fateLoop.handBack {
+    eventLoop.handBack {
       try {
         val options = if (follow) kotlin.emptyArray<LinkOption>() else kotlin.arrayOf(LinkOption.NOFOLLOW_LINKS)
         val info = Files.readAttributes(Paths.get(path), PosixFileAttributes::class.java, *options)

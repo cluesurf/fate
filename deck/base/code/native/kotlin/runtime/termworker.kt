@@ -1,17 +1,17 @@
-// Worker runtime for kotlin (ruling 1747): a worker is a Thread of its own, started for an entry the program marked
+// Worker runtime for kotlin: a worker is a Thread of its own, started for an entry the program marked
 // `worker` and found by name through the compiler's `__fateWorkerEntry` (compile/worker-dispatch.tree), whose closure
 // is built and called on the worker thread and nowhere else. Its inbox and its outbox are two LinkedBlockingQueues of
-// text, so the two sides share no Term value. The entry is synchronous and never touches `fateLoop`, which stays the
+// text, so the two sides share no value. The entry is synchronous and never touches `eventLoop`, which stays the
 // starter's.
 //
-// A starter's `receive` and `join` block, so each is HANDED BACK (`fateLoop.handBack`,
+// A starter's `receive` and `join` block, so each is HANDED BACK (`eventLoop.handBack`,
 // the design notes): the wait runs on the runtime's pool and the
 // loop runs everything else meanwhile. Ending a worker puts a marker after every message sent before it. The worker's
 // last message is its end marker, after every message it sent. A raise is read for its form (the exception carrier's
 // `form`, by reflection, since a program that raises nothing has no carrier class), and anything else that ends the
 // entry is a `defect`. `java.lang.Exception` is written out: a program's own `exception` form is a class `Exception`. A thread shares its process's heap, so
 // a worker has no memory limit of its own. Reached only through the public worker API.
-class TermWorker(val entry: String) {
+class WorkerHandle(val entry: String) {
     val inbox = java.util.concurrent.LinkedBlockingQueue<Any>()
     val outbox = java.util.concurrent.LinkedBlockingQueue<Any>()
     @Volatile var taken: String = ""
@@ -22,7 +22,7 @@ class TermWorker(val entry: String) {
 }
 
 // the worker thread's own side
-class TermWorkerOwn(val worker: TermWorker) {
+class WorkerOwn(val worker: WorkerHandle) {
     var taken: String = ""
     var closed: Boolean = false
 }
@@ -56,12 +56,12 @@ class FateThreadLocal<T>(private val initial: () -> T) {
     }
 }
 
-object TermWorkerClosed
+object WorkerClosed
 
-object TermWorkerEnded
+object WorkerEnded
 
 object termworker {
-    private val own = ThreadLocal<TermWorkerOwn?>()
+    private val own = ThreadLocal<WorkerOwn?>()
 
     // whether this thread is a worker's, which holds its own module state (FateThreadLocal)
     fun inWorker(): Boolean = own.get() != null
@@ -75,10 +75,10 @@ object termworker {
         return "defect"
     }
 
-    fun start(entry: String): TermWorker {
-        val worker = TermWorker(entry)
+    fun start(entry: String): WorkerHandle {
+        val worker = WorkerHandle(entry)
         val thread = Thread(null, {
-            own.set(TermWorkerOwn(worker))
+            own.set(WorkerOwn(worker))
             var form = ""
             try {
                 val entered = __fateWorkerEntry(entry)
@@ -88,28 +88,28 @@ object termworker {
             }
             own.set(null)
             worker.form = form
-            worker.outbox.put(TermWorkerEnded)
-        }, "term-worker $entry", 1L shl 30)
+            worker.outbox.put(WorkerEnded)
+        }, "worker $entry", 1L shl 30)
         worker.thread = thread
         thread.isDaemon = true
         thread.start()
         return worker
     }
 
-    fun post(target: TermWorker, message: String) {
+    fun post(target: WorkerHandle, message: String) {
         target.inbox.put(message)
     }
 
-    fun close(target: TermWorker) {
-        target.inbox.put(TermWorkerClosed)
+    fun close(target: WorkerHandle) {
+        target.inbox.put(WorkerClosed)
     }
 
     // true once the worker sent a message, false once it ended with none left
-    suspend fun take(source: TermWorker): Boolean {
+    suspend fun take(source: WorkerHandle): Boolean {
         if (source.ended) return false
-        return fateLoop.handBack {
+        return eventLoop.handBack {
             val got = source.outbox.take()
-            if (got === TermWorkerEnded) {
+            if (got === WorkerEnded) {
                 source.ended = true
                 false
             } else {
@@ -119,13 +119,13 @@ object termworker {
         }
     }
 
-    fun taken(source: TermWorker): String = source.taken
+    fun taken(source: WorkerHandle): String = source.taken
 
     // the worker's outcome once its thread has ended: empty, or the form of what it raised
-    suspend fun join(source: TermWorker): String {
+    suspend fun join(source: WorkerHandle): String {
         source.outcome?.let { return it }
         val running = source.thread
-        if (running != null) fateLoop.handBack { running.join() }
+        if (running != null) eventLoop.handBack { running.join() }
         val form = source.form
         source.outcome = form
         return form
@@ -136,7 +136,7 @@ object termworker {
         val mine = own.get() ?: return false
         if (mine.closed) return false
         val got = mine.worker.inbox.take()
-        if (got === TermWorkerClosed) {
+        if (got === WorkerClosed) {
             mine.closed = true
             return false
         }

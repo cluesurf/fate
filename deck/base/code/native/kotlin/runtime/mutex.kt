@@ -1,4 +1,4 @@
-// Mutex runtime. The opaque handle a seed mutex holds is a TermMutex. Reached only through the public mutex API.
+// Mutex runtime. The opaque handle a seed mutex holds is a AsyncMutex. Reached only through the public mutex API.
 //
 // A waiter SUSPENDS, it never blocks a thread. The lock this replaced was a ReentrantLock held from `lock` to
 // `unlock`: a coroutine holding it across a suspension parked every waiter's thread, and the unlock could run on
@@ -8,7 +8,7 @@
 // next waiter in arrival order. Only the Kotlin standard library's `suspendCoroutine`: kotlinx.coroutines is not on
 // every classpath this runs on. The queue is java.util.ArrayDeque, read with `pollFirst`: `removeFirst` names the JDK
 // 21 List method on Android below API 35 (test/compile/kotlin-android.ts)
-class TermMutex {
+class AsyncMutex {
     private var held = false
     private val waiting = java.util.ArrayDeque<kotlin.coroutines.Continuation<Unit>>()
 
@@ -47,11 +47,11 @@ class TermMutex {
 }
 
 object mutex {
-    fun make(): TermMutex = TermMutex()
-    suspend fun lock(handle: TermMutex) {
+    fun make(): AsyncMutex = AsyncMutex()
+    suspend fun lock(handle: AsyncMutex) {
         handle.lock()
     }
-    suspend fun unlock(handle: TermMutex) {
+    suspend fun unlock(handle: AsyncMutex) {
         handle.unlock()
     }
 }

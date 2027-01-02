@@ -128,7 +128,7 @@ mod prompt {
                     if ready == 0 {
                         // the loop waits on standard input beside every other descriptor, a hand-back and the next
                         // timer, and this read asks again on the round after it wakes
-                        crate::__term_wait_ready(0, false);
+                        crate::wait_fd_ready(0, false);
                         return std::task::Poll::Pending;
                     }
                     if ready < 0 {
@@ -136,7 +136,7 @@ mod prompt {
                         if error.kind() == std::io::ErrorKind::Interrupted {
                             continue;
                         }
-                        crate::__term_progressed();
+                        crate::record_executor_progress();
                         return std::task::Poll::Ready(Err(error));
                     }
                 }
@@ -149,10 +149,10 @@ mod prompt {
                     if error.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    crate::__term_progressed();
+                    crate::record_executor_progress();
                     return std::task::Poll::Ready(Err(error));
                 }
-                crate::__term_progressed();
+                crate::record_executor_progress();
                 return std::task::Poll::Ready(Ok((count as usize).min(this.chunk.len())));
             }
         }
@@ -177,7 +177,7 @@ mod prompt {
                 input.way
             };
             let arrived: std::io::Result<Vec<u8>> = if way == Way::Handed {
-                crate::__term_hand_back(|| {
+                crate::offload_blocking(|| {
                     let mut chunk = vec![0u8; 8192];
                     loop {
                         // SAFETY: `chunk` is a valid mutable 8192-byte buffer alive for the call; `libc::read` writes at most `chunk.len()` bytes.
@@ -221,7 +221,7 @@ mod prompt {
         if tool.borrow().ended {
             return String::new();
         }
-        let line = crate::__term_hand_back(|| {
+        let line = crate::offload_blocking(|| {
             let mut line = String::new();
             match std::io::stdin().read_line(&mut line) {
                 Ok(0) | Err(_) => None,
