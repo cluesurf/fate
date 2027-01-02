@@ -1,12 +1,31 @@
-# WebSocket client. The clean uniform interface; each backend
-# wraps its platform WebSocket (node global WebSocket, rust
+# WebSocket single-connection primitive. Each backend wraps its
+# platform WebSocket (node global WebSocket, rust
 # tokio-tungstenite, swift URLSessionWebSocketTask, kotlin
 # java.net.http.WebSocket) behind this API, selected at build
-# time. `socket` is a live connection to a peer, with send /
-# receive / close methods; `message` is one received frame. The
-# platform connection lives in the opaque `dock` handle, typed
-# per backend. Every operation is async.
+# time.
+#
+# Ownership boundary: this module owns ONE connection and the
+# canonical typed frame model (`text`, `binary`, and `close`
+# with RFC 6455 status `code` and `reason`). It NEVER reconnects
+# implicitly and carries no heartbeat policy; session-level
+# reconnection, backoff, offline queuing, and heartbeats live in
+# `@fate/network/http/websocket-client`.
 mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-base64
+  find to-base64
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find index-of
+  find substring
+
+load @fate/base/text/number
+  find parse-integer
 
 load @fate/base/native/{platform}/network/websocket
   find websocket-connect
@@ -17,42 +36,454 @@ load @fate/base/native/{platform}/network/websocket/socket
   find websocket-socket-receive
   find websocket-socket-close
 
-# one received WebSocket frame: `kind` is "text" or "close",
-# `data` is the payload (empty on close)
+# Flat wire message kept for backwards compatibility with
+# existing `socket.receive()` callers (`kind` is 'text',
+# 'binary', or 'close'; `data` carries UTF-8 text, base64 bytes,
+# or `code:reason` close metadata). Prefer `websocket-frame` and
+# `socket.receive-frame()`.
 form message
   link kind, like text
   link data, like text
 
-# a live WebSocket connection
+# Canonical typed WebSocket frame union covering UTF-8 text, raw
+# binary bytes, and RFC 6455 close frames carrying explicit
+# status `code` and `reason`.
+form websocket-frame
+  case text
+    link data, like text
+  case binary
+    link data, like bytes
+  case close
+    link code, like number
+    link reason, like text
+
+# Construct a UTF-8 text frame.
+task make-text-frame
+  take data, like text
+  like websocket-frame
+
+  back
+    make websocket-frame.text
+      bind data
+
+# Construct a raw binary frame carrying `bytes`.
+task make-binary-frame
+  take data, like bytes
+  like websocket-frame
+
+  back
+    make websocket-frame.binary
+      bind data
+
+# Construct a close frame with RFC 6455 `code` and `reason`.
+task make-close-frame
+  take code, like number, fall 1000
+  take reason, like text, fall ''
+  like websocket-frame
+
+  back
+    make websocket-frame.close
+      bind code
+      bind reason
+
+# Return whether `code` is a valid RFC 6455 close status code
+# that an endpoint may transmit on the wire (1000-1003,
+# 1007-1011, or 3000-4999).
+task is-valid-close-code
+  take code, like number
+  like boolean
+
+  case
+    or
+      and
+        is-minimum(code, 1000)
+        is-maximum(code, 1003)
+      and
+        is-minimum(code, 1007)
+        is-maximum(code, 1011)
+      and
+        is-minimum(code, 3000)
+        is-maximum(code, 4999)
+
+    back true
+
+  back false
+
+# Return whether `code` is a valid RFC 6455 close status code
+# that may be observed locally on disconnect (including 1005,
+# 1006, and 1015).
+task is-valid-received-close-code
+  take code, like number
+  like boolean
+
+  case
+    or
+      is-valid-close-code(code)
+      is-same(code, 1005)
+      is-same(code, 1006)
+      is-same(code, 1015)
+
+    back true
+
+  back false
+
+# Encode a close `code` and `reason` into a flat wire payload.
+task encode-close-payload
+  take code, like number
+  take reason, like text
+  like text
+
+  back '{code}:{reason}'
+
+task parse-close-code-text, mark private
+  take raw, like text
+  like number
+
+  case is-absent(raw)
+    back 1000
+
+  flex parsed, 1000
+
+  risk
+    firm candidate
+      parse-integer
+        bind value, raw
+        bind radix, 10
+
+    case is-valid-received-close-code(candidate)
+      save parsed, candidate
+
+    hook halt
+      take problem
+
+      read problem
+
+  back parsed
+
+# Decode the RFC 6455 close status code from a flat close
+# payload (defaulting empty legacy payloads to 1000).
+task decode-close-code
+  take payload, like text
+  like number
+
+  case is-absent(payload)
+    back 1000
+
+  firm separator
+    index-of
+      bind value, payload
+      bind search, ':'
+
+  case is-below(separator, 0)
+    back parse-close-code-text(payload)
+
+  firm head
+    substring
+      bind value, payload
+      bind start-index, 0
+      bind end-index, separator
+
+  back parse-close-code-text(head)
+
+# Decode the UTF-8 close reason from a flat close payload.
+task decode-close-reason
+  take payload, like text
+  like text
+
+  case is-absent(payload)
+    back ''
+
+  firm separator
+    index-of
+      bind value, payload
+      bind search, ':'
+
+  case is-below(separator, 0)
+    back ''
+
+  back
+    substring
+      bind value, payload
+      bind start-index, add(separator, 1)
+      bind end-index, payload.length
+
+# Project a typed `websocket-frame` losslessly into a legacy
+# flat `message`.
+task frame-to-message
+  take frame, like websocket-frame
+  like message
+
+  sift frame
+    case text
+      take data
+
+      back
+        make message
+          bind kind, 'text'
+          bind data
+
+    case binary
+      take data
+
+      back
+        make message
+          bind kind, 'binary'
+          bind data, to-base64(data)
+
+    case close
+      take code
+      take reason
+
+      back
+        make message
+          bind kind, 'close'
+          bind data, encode-close-payload(code, reason)
+
+# Lift a legacy flat `message` losslessly into a typed
+# `websocket-frame`.
+task message-to-frame
+  take received, like message
+  like websocket-frame
+
+  sift received.kind
+    case 'binary'
+      back make-binary-frame(from-base64(received.data))
+
+    case 'close'
+      back
+        make-close-frame
+          bind code, decode-close-code(received.data)
+          bind reason, decode-close-reason(received.data)
+
+    miss back make-text-frame(received.data)
+
+# Deterministic in-memory single-connection framed channel for
+# testing and local peers. Guarantees single-connection
+# semantics: never reconnects after close and rejects sends once
+# closed.
+form websocket-channel, mark shared
+  link url, like text
+
+  link open, like boolean
+    fall true
+
+  link closed, like boolean
+    fall false
+
+  link close-code, like number
+    fall 1000
+
+  link close-reason, like text
+    fall ''
+
+  link reconnect-count, like number
+    fall 0
+
+  link inbound-frames, like list websocket-frame
+    fall make list
+
+  link inbound-head, like number
+    fall 0
+
+  link outbound-frames, like list websocket-frame
+    fall make list
+
+  # Send a typed frame on this single connection. Returns false
+  # once closed and never reconnects implicitly.
+  task send-frame
+    take self
+    take frame, like websocket-frame
+    like boolean
+
+    case or(not(self.open), self.closed)
+      back false
+
+    sift frame
+      case text
+        take data
+
+        self.outbound-frames.push(make-text-frame(data))
+        back true
+
+      case binary
+        take data
+
+        self.outbound-frames.push(make-binary-frame(data))
+        back true
+
+      case close
+        take code
+        take reason
+
+        save self.open, false
+        save self.closed, true
+        save self.close-code, code
+        save self.close-reason, reason
+
+        self.outbound-frames.push(make-close-frame(code, reason))
+        back true
+
+  # Send a UTF-8 text frame on this single connection.
+  task send-text
+    take self
+    take data, like text
+    like boolean
+
+    back self.send-frame(make-text-frame(data))
+
+  # Send a raw binary bytes frame on this single connection.
+  task send-bytes
+    take self
+    take data, like bytes
+    like boolean
+
+    back self.send-frame(make-binary-frame(data))
+
+  # Close this single connection with explicit `code` and
+  # `reason`. Idempotent and never triggers reconnection.
+  task close
+    take self
+    take code, like number, fall 1000
+    take reason, like text, fall ''
+    like boolean
+
+    back
+      self.send-frame
+        make-close-frame
+          bind code
+          bind reason
+
+  # Enqueue a peer-delivered frame. A close frame marks the
+  # connection closed without scheduling any reconnection.
+  task deliver-inbound
+    take self
+    take frame, like websocket-frame
+
+    self.inbound-frames.push(frame)
+
+    sift frame
+      case close
+        take code
+        take reason
+
+        save self.open, false
+        save self.closed, true
+        save self.close-code, code
+        save self.close-reason, reason
+
+      miss save self.open, self.open
+
+  # Receive the next queued frame in FIFO order without O(n)
+  # shifting. Once drained and closed, returns the recorded
+  # close frame with code and reason.
+  task receive-frame
+    take self
+    like websocket-frame
+
+    case is-below(self.inbound-head, self.inbound-frames.length)
+      firm next-frame, self.inbound-frames.get(self.inbound-head)
+      save self.inbound-head, add(self.inbound-head, 1)
+
+      back next-frame
+
+    back
+      make-close-frame
+        bind code, self.close-code
+        bind reason, self.close-reason
+
+# Construct an open single-connection `websocket-channel` for
+# `url`.
+task make-websocket-channel
+  take url, like text
+  like websocket-channel
+
+  back
+    make websocket-channel
+      bind url
+
+# A live single WebSocket connection. Never reconnects
+# implicitly; layer `@fate/network/http/websocket-client` when
+# session reconnection or heartbeats are desired.
 form socket
   link dock, like websocket-handle
   link url, like text
 
-  # send a text message to the peer
+  # Send a UTF-8 text message to the peer.
   task send, mark async
     take self, like socket
     take data, like text
-    like void
 
-    websocket-socket-send self, data, wait true
+    websocket-socket-send(self, data)
 
-  # wait for and return the next message from the peer
+  # Send raw binary bytes over this single connection.
+  task send-bytes, mark async
+    take self, like socket
+    take data, like bytes
+
+    websocket-socket-send(self, to-base64(data))
+
+  # Send a typed `websocket-frame` (`text`, `binary`, or
+  # `close`) over this single connection.
+  task send-frame, mark async
+    take self, like socket
+    take frame, like websocket-frame
+
+    sift frame
+      case text
+        take data
+        websocket-socket-send(self, data)
+      case binary
+        take data
+        websocket-socket-send(self, to-base64(data))
+
+      case close
+        take code
+        take reason
+
+        code
+        reason
+        websocket-socket-close(self)
+
+  # Wait for and return the next legacy flat `message`.
   task receive, mark async
     take self, like socket
     like message
 
-    back websocket-socket-receive(self, wait true)
+    back websocket-socket-receive(self)
 
-  # close the connection
+  # Wait for and return the next typed `websocket-frame`
+  # (`text`, `binary`, or `close` with `code` and `reason`).
+  task receive-frame, mark async
+    take self, like socket
+    like websocket-frame
+
+    firm received, websocket-socket-receive(self)
+    back message-to-frame(received)
+
+  # Close this single connection without reconnecting.
   task close, mark async
     take self, like socket
-    like void
 
-    websocket-socket-close self, wait true
+    websocket-socket-close(self)
 
-# open a WebSocket connection to `url` (ws:// or wss://)
+  # Close this single connection and return the close frame
+  # carrying the requested RFC 6455 `code` and `reason`.
+  task close-with, mark async
+    take self, like socket
+    take code, like number, fall 1000
+    take reason, like text, fall ''
+    like websocket-frame
+
+    websocket-socket-close(self)
+
+    back
+      make-close-frame
+        bind code
+        bind reason
+
+# Open a single WebSocket connection to `url` (ws:// or wss://).
 task connect, mark async
   take url, like text
   like socket
 
-  back websocket-connect(url, wait true)
+  back websocket-connect(url)

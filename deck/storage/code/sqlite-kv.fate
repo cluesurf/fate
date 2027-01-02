@@ -1,8 +1,8 @@
 # Persistent SQL / SQLite key-value store wearing the canonical
 # async `@fate/storage/kv` `mask key-value-store`. Uses strictly
 # parameterized SQL over `@fate/database` (`database-handle` or
-# `sqlite-database`) with safe identifier validation, optional TTL
-# expiration, and sorted prefix/cursor pagination.
+# `sqlite-database`) with safe identifier validation, optional
+# TTL expiration, and sorted prefix/cursor pagination.
 mark stable
 
 load @fate/base/bytes
@@ -10,14 +10,14 @@ load @fate/base/bytes
   find from-text
   find length, name bytes-length
 
-load @fate/base/clock
-  find current-time
-
 load @fate/base/list
   find list
 
 load @fate/base/maybe
   find maybe
+
+load @fate/base/ordering
+  find from-texts
 
 load @fate/base/result
   find result
@@ -26,9 +26,13 @@ load @fate/base/text
   find starts-with
   find trim
 
+load @fate/base/time
+  find now-instant
+
 load @fate/database/value
   find sql-number
   find sql-param
+  find sql-row
   find sql-text
 
 load @fate/database/mask
@@ -50,12 +54,11 @@ load ./kv
   find key-value-store
   find validate-kv-key
 
-# Validate a SQL table name against `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
+# Validate a SQL table name against
+# `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
 task validate-sql-table-name, mark private
   take raw-name, like text
-  like result
-    like text
-    like storage-error
+  like result text, storage-error
 
   firm trimmed, trim(raw-name)
   firm octets, from-text(trimmed)
@@ -66,7 +69,8 @@ task validate-sql-table-name, mark private
       make error
         bind value
           make storage-error.invalid-key
-            bind reason, 'SQL KV table name must be 1..64 ASCII identifier characters'
+            bind reason
+              'SQL KV table name must be 1..64 ASCII identifier characters'
 
   flex index, 0
 
@@ -74,13 +78,15 @@ task validate-sql-table-name, mark private
     firm code
       byte-at-or
         bind value, octets
-        bind index, index
+        bind index
         bind fallback, 0
+
     firm is-alpha
       or
-        and(is-minimum(code, 65), is-maximum(code, 90))
-        and(is-minimum(code, 97), is-maximum(code, 122))
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 97), is-maximum(code, 122)
         is-equal(code, 95)
+
     firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
 
     case and(is-equal(index, 0), not(is-alpha))
@@ -112,41 +118,133 @@ task map-database-storage-error, mark private
   sift problem
     case unsupported
       take reason
+
       back
         make storage-error.unsupported
-          bind reason, reason
+          bind reason
+
+    case unavailable
+      take reason
+
+      back
+        make storage-error.unsupported
+          bind reason
+
     case closed
       back
         make storage-error.backend-failure
           bind message, 'database handle is closed'
+
     case connection-failed
       take message
+
       back
         make storage-error.backend-failure
-          bind message, message
+          bind message
+
     case query-failed
       take statement
       take message
+
       read statement
+
       back
         make storage-error.backend-failure
-          bind message, message
+          bind message
+
     case constraint-violation
       take message
+
       back
         make storage-error.backend-failure
-          bind message, message
+          bind message
+
+    case commit-failed
+      take message
+      take rollback-detail
+
+      read rollback-detail
+
+      back
+        make storage-error.backend-failure
+          bind message
+
+    case commit-uncertain
+      take message
+      take rollback-detail
+
+      read rollback-detail
+
+      back
+        make storage-error.backend-failure
+          bind message
+
+    case transaction-failed
+      take primary-category
+      take primary-message
+      take rollback-detail
+
+      back
+        make storage-error.backend-failure
+          bind message
+            '{primary-category}: {primary-message}; rollback failed: {rollback-detail}'
+
     case failed
       take message
+
       back
         make storage-error.backend-failure
-          bind message, message
+          bind message
 
-# Persistent SQL / SQLite key-value store wearing `mask key-value-store`.
+# Default UTC wall-clock source returning epoch seconds for
+# persistent SQLite TTL evaluation.
+task read-sqlite-wall-seconds, mark private
+  like number
+
+  fork
+    mark unsafe
+    back divide(now-instant().to-epoch-milliseconds(), 1000)
+
+  halt take
+    take problem
+
+    read problem
+    back 0
+
+# Run the validated-table-name key scan query. `table-name` is
+# strictly validated against `^[A-Za-z_][A-Za-z0-9_]{0,63}$` by
+# `validate-sql-table-name` before `sqlite-kv-store` is
+# constructed.
+task query-sqlite-kv-keys
+  mark private
+  mark async
+  mark unsafe
+  take database, like database-handle
+  take table-name, like text
+  take now-seconds, like number
+  like result list(sql-row), database-error
+
+  flex parameters, like list sql-param
+    make list
+
+  parameters.push(sql-number(now-seconds))
+
+  firm sql
+    'SELECT entry_key FROM {table-name} WHERE expires_at_seconds = 0 OR expires_at_seconds > ? ORDER BY entry_key ASC'
+
+  back
+    database.query
+      bind statement, sql
+      bind parameters
+      wait true
+
+# Persistent SQL / SQLite key-value store wearing
+# `mask key-value-store`.
 form sqlite-kv-store
   link database, like database-handle
   link table-name, like text
-  link clock-override-seconds, like list, like number
+  link read-clock-seconds, like task, like number
+  link clock-override-seconds, like list number
 
   task current-seconds, mark private
     take self
@@ -155,9 +253,10 @@ form sqlite-kv-store
     case is-above(self.clock-override-seconds.length, 0)
       back self.clock-override-seconds.get(0)
 
-    back divide(current-time(), 1000)
+    back self.read-clock-seconds()
 
-  # Set a deterministic wall-clock second for TTL expiration tests.
+  # Set a deterministic wall-clock second for TTL expiration
+  # tests.
   task set-clock-seconds
     take self
     take now-seconds, like number
@@ -172,46 +271,56 @@ form sqlite-kv-store
     task get, mark async
       take self
       take key, like text
-      like result
-        like maybe, like text
-        like storage-error
+      like result maybe(text), storage-error
 
       sift validate-kv-key(key)
         case error
           take problem
+
           back
             make error
               bind value, problem
+
         case okay
           take clean-key
-          flex parameters, like list, like sql-param
+
+          flex parameters, like list sql-param
             make list
+
           parameters.push(sql-text(clean-key))
+
           firm sql
             'SELECT value, expires_at_seconds FROM {self.table-name} WHERE entry_key = ?'
+
           firm loaded
             self.database.query-one
               bind statement, sql
-              bind parameters, parameters
+              bind parameters
               wait true
 
           sift loaded
             case error
               take problem
+
               back
                 make error
                   bind value, map-database-storage-error(problem)
+
             case okay
               take maybe-row
+
               sift maybe-row
                 case none
-                  firm absent, like maybe, like text
+                  firm absent, like maybe text
                     make none
+
                   back
                     make okay
                       bind value, absent
+
                 case some
                   take row
+
                   flex expires-at, 0
 
                   sift row.get-number('expires_at_seconds')
@@ -223,10 +332,16 @@ form sqlite-kv-store
 
                   firm now-seconds, self.current-seconds()
 
-                  case and(is-above(expires-at, 0), is-minimum(now-seconds, expires-at))
+                  case
+                    and
+                      is-above(expires-at, 0)
+                      is-minimum(now-seconds, expires-at)
+
                     self.remove(clean-key, wait true)
-                    firm expired-absent, like maybe, like text
+
+                    firm expired-absent, like maybe text
                       make none
+
                     back
                       make okay
                         bind value, expired-absent
@@ -234,168 +349,202 @@ form sqlite-kv-store
                   back
                     make okay
                       bind value, row.get-text('value')
-
     task set, mark async
       take self
       take key, like text
       take value, like text
       take options, like key-value-set-options
         fall default-key-value-set-options()
-      like result
-        like boolean
-        like storage-error
+      like result boolean, storage-error
 
       sift validate-kv-key(key)
         case error
           take problem
+
           back
             make error
               bind value, problem
+
         case okay
           take clean-key
+
           flex expires-at, 0
 
           sift options.ttl-seconds
             case some
               take ttl
+
               case is-maximum(ttl, 0)
                 back
                   make error
                     bind value
-                      make storage-error.invalid-key
+                      make storage-error.invalid-options
                         bind reason, 'ttl-seconds must be positive'
+
               save expires-at, add(self.current-seconds(), ttl)
+
             case none
               code 0
 
-          flex parameters, like list, like sql-param
+          flex parameters, like list sql-param
             make list
+
           parameters.push(sql-text(clean-key))
           parameters.push(sql-text(value))
           parameters.push(sql-number(expires-at))
+
           firm sql
             'INSERT INTO {self.table-name} (entry_key, value, expires_at_seconds) VALUES (?, ?, ?) ON CONFLICT(entry_key) DO UPDATE SET value = excluded.value, expires_at_seconds = excluded.expires_at_seconds'
+
           firm saved
             self.database.execute
               bind statement, sql
-              bind parameters, parameters
+              bind parameters
               wait true
 
           sift saved
             case error
               take problem
+
               back
                 make error
                   bind value, map-database-storage-error(problem)
+
             case okay
               take outcome
+
               read outcome
+
               back
                 make okay
                   bind value, true
-
     task remove, mark async
       take self
       take key, like text
-      like result
-        like boolean
-        like storage-error
+      like result boolean, storage-error
 
       sift validate-kv-key(key)
         case error
           take problem
+
           back
             make error
               bind value, problem
+
         case okay
           take clean-key
-          flex parameters, like list, like sql-param
+
+          flex parameters, like list sql-param
             make list
+
           parameters.push(sql-text(clean-key))
+
           firm sql, 'DELETE FROM {self.table-name} WHERE entry_key = ?'
+
           firm removed
             self.database.execute
               bind statement, sql
-              bind parameters, parameters
+              bind parameters
               wait true
 
           sift removed
             case error
               take problem
+
               back
                 make error
                   bind value, map-database-storage-error(problem)
+
             case okay
               take outcome
+
               back
                 make okay
                   bind value, is-above(outcome.rows-affected, 0)
-
     task list, mark async
       take self
       take options, like key-value-list-options
         fall default-key-value-list-options()
-      like result
-        like key-value-list-page
-        like storage-error
+      like result key-value-list-page, storage-error
+
+      case is-maximum(options.limit, 0)
+        back
+          make error
+            bind value
+              make storage-error.invalid-options
+                bind reason, 'list limit must be positive'
 
       firm now-seconds, self.current-seconds()
-      flex parameters, like list, like sql-param
-        make list
-      parameters.push(sql-number(now-seconds))
-      firm sql
-        'SELECT entry_key FROM {self.table-name} WHERE expires_at_seconds = 0 OR expires_at_seconds > ? ORDER BY entry_key ASC'
+
       firm queried
-        self.database.query
-          bind statement, sql
-          bind parameters, parameters
+        query-sqlite-kv-keys
+          bind database, self.database
+          bind table-name, self.table-name
+          bind now-seconds
           wait true
 
       sift queried
         case error
           take problem
+
           back
             make error
               bind value, map-database-storage-error(problem)
+
         case okay
           take rows
-          flex found-keys, like list, like text
+
+          flex found-keys, like list text
             make list
+
           flex complete, true
-          flex next-cursor, like maybe, like text
+
+          flex next-cursor, like maybe text
             make none
-          flex after-cursor, true
+
+          flex has-cursor, false
           flex cursor-text, ''
 
           sift options.cursor
             case some
               take marker
+
               save cursor-text, marker
-              save after-cursor, false
+              save has-cursor, true
+
             case none
               code 0
 
           walk rows
             take row
+
             sift row.get-text('entry_key')
               case none
                 code 0
+
               case some
                 take entry-key
-                fork
-                  case not(after-cursor)
-                    case is-equal(entry-key, cursor-text)
-                      save after-cursor, true
-                  miss
-                    case or(is-absent(options.prefix), starts-with(entry-key, options.prefix))
-                      fork
-                        case is-minimum(found-keys.length, options.limit)
-                          save complete, false
-                        miss
-                          found-keys.push(entry-key)
-                          save next-cursor
-                            make some
-                              bind value, entry-key
+
+                firm passes-cursor
+                  or
+                    not(has-cursor)
+                    from-texts(entry-key, cursor-text).is-greater()
+
+                case passes-cursor
+                  case
+                    or
+                      is-absent(options.prefix)
+                      starts-with(entry-key, options.prefix)
+
+                    fork
+                      case is-minimum(found-keys.length, options.limit)
+                        save complete, false
+                      miss
+                        found-keys.push(entry-key)
+
+                        save next-cursor
+                          make some
+                            bind value, entry-key
 
           case complete
             save next-cursor, make none
@@ -406,30 +555,36 @@ form sqlite-kv-store
                 make key-value-list-page
                   bind keys, found-keys
                   bind cursor, next-cursor
-                  bind complete, complete
+                  bind complete
 
 # Initialize the KV schema table and return a `sqlite-kv-store`
-# backed by any unified `@fate/database` `database-handle`.
-task open-database-kv, mark async
+# backed by any unified `@fate/database` `database-handle` with
+# an explicit injectable clock function returning UTC epoch
+# seconds.
+task open-database-kv-with-clock, mark async
   take database, like database-handle
+  take read-clock-seconds, like task, like number
   take table-name, like text
     fall 'tool_kv_entries'
-  like result
-    like sqlite-kv-store
-    like storage-error
+  like result sqlite-kv-store, storage-error
 
   sift validate-sql-table-name(table-name)
     case error
       take problem
+
       back
         make error
           bind value, problem
+
     case okay
       take clean-table
-      flex empty, like list, like sql-param
+
+      flex empty, like list sql-param
         make list
+
       firm ddl
         'CREATE TABLE IF NOT EXISTS {clean-table} (entry_key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at_seconds INTEGER NOT NULL DEFAULT 0)'
+
       firm created
         database.execute
           bind statement, ddl
@@ -439,21 +594,59 @@ task open-database-kv, mark async
       sift created
         case error
           take problem
+
           back
             make error
               bind value, map-database-storage-error(problem)
+
         case okay
           take outcome
+
           read outcome
-          flex clock-override-seconds, like list, like number
+
+          flex clock-override-seconds, like list number
             make list
+
           back
             make okay
               bind value
                 make sqlite-kv-store
-                  bind database, database
+                  bind database
                   bind table-name, clean-table
-                  bind clock-override-seconds, clock-override-seconds
+                  bind read-clock-seconds
+                  bind clock-override-seconds
+
+# Initialize the KV schema table and return a `sqlite-kv-store`
+# backed by any unified `@fate/database` `database-handle`.
+task open-database-kv, mark async
+  take database, like database-handle
+  take table-name, like text
+    fall 'tool_kv_entries'
+  like result sqlite-kv-store, storage-error
+
+  back
+    open-database-kv-with-clock
+      bind database
+      bind read-clock-seconds, read-sqlite-wall-seconds
+      bind table-name
+      wait true
+
+# Initialize the KV schema table and return a `sqlite-kv-store`
+# backed by a unified async `sqlite-database` with an injectable
+# clock.
+task open-sqlite-kv-with-clock, mark async
+  take database, like sqlite-database
+  take read-clock-seconds, like task, like number
+  take table-name, like text
+    fall 'tool_kv_entries'
+  like result sqlite-kv-store, storage-error
+
+  back
+    open-database-kv-with-clock
+      bind database, database.to-handle()
+      bind read-clock-seconds
+      bind table-name
+      wait true
 
 # Initialize the KV schema table and return a `sqlite-kv-store`
 # backed by a unified async `sqlite-database`.
@@ -461,12 +654,10 @@ task open-sqlite-kv, mark async
   take database, like sqlite-database
   take table-name, like text
     fall 'tool_kv_entries'
-  like result
-    like sqlite-kv-store
-    like storage-error
+  like result sqlite-kv-store, storage-error
 
   back
     open-database-kv
       bind database, database.to-handle()
-      bind table-name, table-name
+      bind table-name
       wait true

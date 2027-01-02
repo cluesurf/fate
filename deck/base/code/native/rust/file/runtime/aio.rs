@@ -1,91 +1,43 @@
-// Asynchronous filesystem runtime for the rust target: the standard library's blocking `std::fs` calls, each HANDED
-// BACK (the design notes). `crate::__term_hand_back` runs the call
-// on the runtime's pool of 4 worker threads and the waiting task resumes on the program's one thread when the answer
-// comes back, so a read that blocks (a FIFO, a slow disk) stalls no other job. Uses plain `std::fs` on the runtime's
-// blocking pool with no external async runtime crate, so file programs build directly with `rustc`.
-//
-// TOTAL, LIKE THE REST OF THE NATIVE SURFACE, BUT FOR `file_write` AND `file_read`. std::fs returns `io::Result`, and a
-// failure reads as the empty / false / zero answer here rather than unwinding through emitted code that has no way to
-// catch it. `file_write` and `file_read` answer their refusal instead, as a list of text (refusal.rs: the code name,
-// empty when carried out, the step and the host text, then the read's text), and the binding raises it as `failure`
-// worded in Term, or `absence` for ENOENT (term/compiler decision 021 point 4a, item 1499). A handle op is the other place a failure cannot be papered over, and `handle_open` says so by panicking on a
-// path it cannot open.
-//
-// Reached only through the public file API. See the design notes
+// Asynchronous filesystem runtime for Rust over std::fs on crate::offload_blocking.
 mod aio {
     use std::io::{Read, Seek, Write};
     use std::sync::{Arc, Mutex};
-
-    // an open file, shared so the emitted `file` struct stays Clone (every emitted struct derives it) and close
-    // takes the OS File once so every alias immediately observes the handle as closed (`None`).
-    pub struct HandleState {
-        pub file: Option<std::fs::File>,
-        pub append: bool,
-        pub tail: Vec<u8>,
-        pub refusal: Vec<String>,
-    }
-
+    pub struct HandleState { pub file: Option<std::fs::File>, pub append: bool, pub tail: Vec<u8>, pub refusal: Vec<String> }
     pub type Handle = Arc<Mutex<HandleState>>;
-
     // runtime-include: refusal.rs
 
-    // ---- whole file ----
-
-    // the refusal first (refusal.rs), then the text, decoded as node's readFile decodes: a byte that is not UTF-8 is
-    // U+FFFD. open(2) is the `open` step and the reads the `read` step, as node names them: a folder opens and its read
-    // is refused
     pub async fn file_read(path: String) -> Vec<String> {
         crate::offload_blocking(move || {
-            let mut file = match std::fs::File::open(&path) {
-                Ok(file) => file,
-                Err(failure) => return refused(&failure, "open"),
-            };
-
+            let mut file = match std::fs::File::open(&path) { Ok(f) => f, Err(e) => return refused(&e, "open") };
             let mut bytes = Vec::new();
-
             match file.read_to_end(&mut bytes) {
-                Ok(_) => {
-                    let mut out = carried();
-                    out.push(String::from_utf8_lossy(&bytes).to_string());
-                    out
-                }
-                Err(failure) => refused(&failure, "read"),
+                Ok(_) => { let mut out = carried(); out.push(String::from_utf8_lossy(&bytes).to_string()); out }
+                Err(e) => refused(&e, "read"),
             }
-        })
-        .await
+        }).await
     }
 
     pub async fn file_read_bytes(path: String) -> Vec<u8> {
         crate::offload_blocking(move || std::fs::read(&path).unwrap_or_default()).await
     }
 
-    // the file made or cut, then the whole text written, as node's writeFile: open(2) is the `open` step, the writes
-    // the `write` step
     pub async fn file_write(path: String, data: String) -> Vec<String> {
-        crate::offload_blocking(move || {
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(failure) => return refused(&failure, "open"),
-            };
+        crate::offload_blocking(move || write_bytes_sync(&path, data.as_bytes())).await
+    }
 
-            match file.write_all(data.as_bytes()) {
-                Ok(_) => carried(),
-                Err(failure) => refused(&failure, "write"),
-            }
-        })
-        .await
+    fn write_bytes_sync(path: &str, data: &[u8]) -> Vec<String> {
+        let mut file = match std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path) {
+            Ok(f) => f, Err(e) => return refused(&e, "open"),
+        };
+        match file.write_all(data) { Ok(_) => carried(), Err(e) => refused(&e, "write") }
     }
 
     pub async fn file_write_bytes(path: String, data: Vec<u8>) {
-        crate::offload_blocking(move || {
-            let _ = std::fs::write(&path, data);
-        })
-        .await
+        crate::offload_blocking(move || { let _ = std::fs::write(&path, data); }).await
+    }
+
+    pub async fn file_write_bytes_checked(path: String, data: Vec<u8>) -> Vec<String> {
+        crate::offload_blocking(move || write_bytes_sync(&path, &data)).await
     }
 
     pub async fn file_append(path: String, data: String) {
@@ -93,133 +45,137 @@ mod aio {
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = file.write_all(data.as_bytes());
             }
-        })
-        .await
+        }).await
     }
 
     #[cfg(unix)]
     type DirId = (u64, u64);
-
     #[cfg(not(unix))]
     type DirId = std::path::PathBuf;
-
     #[cfg(unix)]
     fn dir_id(path: &std::path::Path) -> Option<DirId> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
     }
-
     #[cfg(not(unix))]
-    fn dir_id(path: &std::path::Path) -> Option<DirId> {
-        std::fs::canonicalize(path).ok()
-    }
+    fn dir_id(path: &std::path::Path) -> Option<DirId> { std::fs::canonicalize(path).ok() }
 
-    // `deep` copies a directory tree; without it this is a single file copy, the same split node's `cp` /
-    // `copyFile` pair makes
     pub async fn file_copy(from: String, to: String, deep: bool) {
         crate::offload_blocking(move || {
-            if deep {
-                let mut visited = std::collections::HashSet::new();
-                copy_tree(from.into(), to.into(), &mut visited);
-            } else {
-                let _ = std::fs::copy(&from, &to);
-            }
-        })
-        .await
+            if deep { copy_tree(from.into(), to.into(), &mut std::collections::HashSet::new()); }
+            else { let _ = std::fs::copy(&from, &to); }
+        }).await
     }
 
-    fn copy_tree(
-        from: std::path::PathBuf,
-        to: std::path::PathBuf,
-        visited: &mut std::collections::HashSet<DirId>,
-    ) {
-        let meta = match std::fs::metadata(&from) {
-            Ok(meta) => meta,
-            Err(_) => return,
-        };
+    fn apply_file_meta(dest: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
+        let mut times = std::fs::FileTimes::new();
+        if let Ok(a) = meta.accessed() { times = times.set_accessed(a); }
+        if let Ok(m) = meta.modified() { times = times.set_modified(m); }
+        dest.set_times(times)?;
+        dest.set_permissions(meta.permissions())
+    }
 
-        if !meta.is_dir() {
-            let _ = std::fs::copy(&from, &to);
+    fn copy_one_configured(from: &std::path::Path, to: &std::path::Path, overwrite: bool, preserve: bool) -> Vec<String> {
+        let mut src = match std::fs::File::open(from) { Ok(f) => f, Err(e) => return refused(&e, "copyfile") };
+        let meta = match src.metadata() { Ok(m) => m, Err(e) => return refused(&e, "copyfile") };
+        if meta.is_dir() { return vec!["EISDIR".into(), "copyfile".into(), "illegal operation on a directory".into()]; }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        if overwrite { opts.create(true).truncate(true); } else { opts.create_new(true); }
+        let mut dst = match opts.open(to) { Ok(f) => f, Err(e) => return refused(&e, "copyfile") };
+        if let Err(e) = std::io::copy(&mut src, &mut dst) { return refused(&e, "copyfile"); }
+        if preserve { if let Err(e) = apply_file_meta(&dst, &meta) { return refused(&e, "copyfile"); } }
+        carried()
+    }
 
-            return;
-        }
-
-        if let Some(id) = dir_id(&from) {
-            if !visited.insert(id) {
-                return;
-            }
-        }
-
-        let _ = std::fs::create_dir_all(&to);
-        // guard against copying a directory into a subdirectory of itself
-        if let Some(dest_id) = dir_id(&to) {
-            visited.insert(dest_id);
-        }
-
-        let entries = match std::fs::read_dir(&from) {
-            Ok(entries) => entries,
-            Err(_) => return,
-        };
-
+    fn copy_tree_configured(from: &std::path::Path, to: &std::path::Path, overwrite: bool, preserve: bool, visited: &mut std::collections::HashSet<DirId>) -> Vec<String> {
+        let meta = match std::fs::metadata(from) { Ok(m) => m, Err(e) => return refused(&e, "copyfile") };
+        if !meta.is_dir() { return copy_one_configured(from, to, overwrite, preserve); }
+        if let Some(id) = dir_id(from) { if !visited.insert(id) { return carried(); } }
+        let mk = if overwrite { std::fs::create_dir_all(to) } else { std::fs::create_dir(to) };
+        if let Err(e) = mk { return refused(&e, "mkdir"); }
+        if let Some(dest_id) = dir_id(to) { visited.insert(dest_id); }
+        let entries = match std::fs::read_dir(from) { Ok(e) => e, Err(e) => return refused(&e, "scandir") };
         for entry in entries.flatten() {
-            copy_tree(entry.path(), to.join(entry.file_name()), visited);
+            let res = copy_tree_configured(&entry.path(), &to.join(entry.file_name()), overwrite, preserve, visited);
+            if !res[0].is_empty() { return res; }
         }
+        if preserve { let _ = std::fs::set_permissions(to, meta.permissions()); }
+        carried()
+    }
+
+    pub async fn file_copy_configured(from: String, to: String, deep: bool, overwrite: bool, preserve_metadata: bool) -> Vec<String> {
+        crate::offload_blocking(move || {
+            let src = std::path::PathBuf::from(&from);
+            let dst = std::path::PathBuf::from(&to);
+            if deep { copy_tree_configured(&src, &dst, overwrite, preserve_metadata, &mut std::collections::HashSet::new()) }
+            else { copy_one_configured(&src, &dst, overwrite, preserve_metadata) }
+        }).await
+    }
+
+    fn copy_tree(from: std::path::PathBuf, to: std::path::PathBuf, visited: &mut std::collections::HashSet<DirId>) {
+        let meta = match std::fs::metadata(&from) { Ok(m) => m, Err(_) => return };
+        if !meta.is_dir() { let _ = std::fs::copy(&from, &to); return; }
+        if let Some(id) = dir_id(&from) { if !visited.insert(id) { return; } }
+        let _ = std::fs::create_dir_all(&to);
+        if let Some(dest_id) = dir_id(&to) { visited.insert(dest_id); }
+        let entries = match std::fs::read_dir(&from) { Ok(e) => e, Err(_) => return };
+        for entry in entries.flatten() { copy_tree(entry.path(), to.join(entry.file_name()), visited); }
     }
 
     pub async fn file_move(from: String, to: String) {
-        crate::offload_blocking(move || {
-            let _ = std::fs::rename(&from, &to);
-        })
-        .await
+        crate::offload_blocking(move || { let _ = std::fs::rename(&from, &to); }).await
     }
 
-    // `deep` removes a directory tree. Without it a directory is still removed when empty, so `remove` means the
-    // same thing on a file and on a directory, the way node's `rm` does.
     pub async fn file_remove(path: String, deep: bool) {
         crate::offload_blocking(move || {
-            if deep {
-                if std::fs::remove_dir_all(&path).is_ok() {
-                    return;
-                }
-
-                let _ = std::fs::remove_file(&path);
-
-                return;
-            }
-
-            if std::fs::remove_file(&path).is_ok() {
-                return;
-            }
-
+            if deep { if std::fs::remove_dir_all(&path).is_ok() { return; } let _ = std::fs::remove_file(&path); return; }
+            if std::fs::remove_file(&path).is_ok() { return; }
             let _ = std::fs::remove_dir(&path);
-        })
-        .await
+        }).await
     }
 
-    // an empty `kind` asks only whether the path exists; "file" / "directory" / "link" ask what it is. A link is
-    // asked of the link itself (`symlink_metadata`), everything else follows it, which is what node's `stat` /
-    // `lstat` split does.
+    pub async fn file_remove_configured(path: String, deep: bool) -> Vec<String> {
+        crate::offload_blocking(move || {
+            if deep {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => carried(),
+                    Err(e) if code_name(&e) == "ENOTDIR" => match std::fs::remove_file(&path) {
+                        Ok(()) => carried(), Err(e2) => refused(&e2, "unlink"),
+                    },
+                    Err(e) => refused(&e, "rmdir"),
+                }
+            } else {
+                match std::fs::remove_file(&path) { Ok(()) => carried(), Err(e) => refused(&e, "unlink") }
+            }
+        }).await
+    }
+
+    fn ms_to_system_time(ms: i64) -> std::time::SystemTime {
+        if ms >= 0 { std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64) }
+        else { std::time::UNIX_EPOCH - std::time::Duration::from_millis(ms.unsigned_abs()) }
+    }
+
+    pub async fn file_set_timestamps(path: String, accessed_ms: i64, modified_ms: i64) -> Vec<String> {
+        crate::offload_blocking(move || {
+            let file = match std::fs::OpenOptions::new().write(true).open(&path).or_else(|_| std::fs::File::open(&path)) {
+                Ok(f) => f, Err(e) => return refused(&e, "utimes"),
+            };
+            let times = std::fs::FileTimes::new()
+                .set_accessed(ms_to_system_time(accessed_ms))
+                .set_modified(ms_to_system_time(modified_ms));
+            match file.set_times(times) { Ok(()) => carried(), Err(e) => refused(&e, "utimes") }
+        }).await
+    }
+
     pub async fn file_test(path: String, kind: String) -> bool {
         crate::offload_blocking(move || {
             if kind == "link" {
-                return std::fs::symlink_metadata(&path)
-                    .map(|meta| meta.file_type().is_symlink())
-                    .unwrap_or(false);
+                return std::fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
             }
-
-            let meta = match std::fs::metadata(&path) {
-                Ok(meta) => meta,
-                Err(_) => return false,
-            };
-
-            match kind.as_str() {
-                "" => true,
-                "file" => meta.is_file(),
-                "directory" => meta.is_dir(),
-                _ => true,
-            }
-        })
-        .await
+            let meta = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => return false };
+            match kind.as_str() { "" => true, "file" => meta.is_file(), "directory" => meta.is_dir(), _ => true }
+        }).await
     }
 
     // ---- link ----
@@ -703,9 +659,8 @@ mod aio {
 
     // ---- streams ----
 
-    // A read stream is the open file plus how many bytes of the window are left. `size` 0 means to the end. `tail` holds
-    // the bytes of a character a chunk boundary split, until the next chunk completes it (decision 067 section 3,
-    // term-self-host-001-0380).
+    // A read stream is the open file plus remaining window bytes (`size` 0 means to EOF).
+    // `tail` holds trailing bytes of a split UTF-8 codepoint until the next chunk completes it.
     pub type Reader = Arc<Mutex<ReaderState>>;
 
     pub struct ReaderState {

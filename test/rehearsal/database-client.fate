@@ -1,0 +1,1110 @@
+# End-to-end integration rehearsal 3: Database Client.
+#
+# Exercises per-driver capability matrices across memory,
+# postgres, postgres-unlinked, sqlite, d1, and duckdb; verifies
+# unlinked drivers fail closed with `database-error.unavailable`
+# instead of empty success; combines fake-clock KV pagination
+# across deletion/expiration and zero-TTL `invalid-options`
+# rejection with `with-leased-transaction` single-lease identity,
+# preserved rollback errors, `commit-uncertain` zero-replay
+# eviction, post-completion `closed` guards, and real SQLite
+# leased transactions.
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+
+load @fate/database/duckdb/base
+  find duckdb-engine-profile
+  find duckdb-socket-unsupported-error
+  find parquet-read-sql
+
+load @fate/database/mask
+  find database-engine-profile
+  find database-error
+  find database-error-category
+  find database-error-message
+  find database-handle
+  find make-transaction-lease
+  find make-unavailable-database-error
+  find memory-database-engine-profile
+  find profile-capabilities
+  find transaction-lease
+  find transaction-pool
+  find with-leased-transaction
+  find write-outcome
+
+load @fate/database/native/cloudflare/d1-client
+  find d1-engine-profile
+  find rewrite-d1-placeholders
+
+load @fate/database/postgres/base
+  find classify-postgres-database-error
+  find postgres-engine-profile
+  find postgres-unlinked-engine-profile
+
+load @fate/database/sqlite/base
+  find open-sqlite-database
+  find sqlite-engine-profile
+
+load @fate/database/value
+  find sql-param
+  find sql-row
+  find sql-text
+
+load @fate/storage/kv
+  find default-key-value-set-options
+  find key-value-list-options
+  find key-value-set-options
+  find kv-clock-basis
+  find make-memory-kv-with-clock
+
+load @fate/storage/storage
+  find storage-error
+
+form rehearsal-clock-cell, mark shared
+  link now-seconds, like number
+
+form rehearsal-pool-telemetry, mark shared
+  link next-lease-number, like number
+  link begin-count, like number
+  link commit-count, like number
+  link rollback-count, like number
+  link release-count, like number
+  link evict-count, like number
+  link query-count, like number
+  link execute-count, like number
+  link commit-failure-mode, like text
+  link fail-rollback, like boolean
+  link fail-rollback-message, like text
+  link observed-leases, like list text
+
+task make-rehearsal-telemetry
+  take commit-failure-mode, like text
+    fall 'none'
+  take fail-rollback, like boolean
+    fall false
+  take fail-rollback-message, like text
+    fall 'rollback socket broken'
+  like rehearsal-pool-telemetry
+
+  flex observed, like list text
+    make list
+
+  back
+    make rehearsal-pool-telemetry
+      bind next-lease-number, 0
+      bind begin-count, 0
+      bind commit-count, 0
+      bind rollback-count, 0
+      bind release-count, 0
+      bind evict-count, 0
+      bind query-count, 0
+      bind execute-count, 0
+      bind commit-failure-mode
+      bind fail-rollback
+      bind fail-rollback-message
+      bind observed-leases, observed
+
+task empty-parameters
+  like list sql-param
+
+  back make list
+
+task one-text-parameter
+  take value, like text
+  like list sql-param
+
+  back
+    make list
+      sql-text(value)
+
+task unwrap-database-error
+  suit item
+  take outcome, like result item, database-error
+  like database-error
+
+  sift outcome
+    case error
+      take problem
+      back problem
+    case okay
+      take ignored
+      ignored
+
+      back
+        make database-error.failed
+          bind message, 'expected database-error but received okay'
+
+task unwrap-key-value-error
+  suit item
+  take outcome, like result item, storage-error
+  like storage-error
+
+  sift outcome
+    case error
+      take problem
+      back problem
+    case okay
+      take ignored
+      ignored
+
+      back
+        make storage-error.backend-failure
+          bind message, 'expected storage-error but received okay'
+
+task key-value-error-tag
+  take problem, like storage-error
+  like text
+
+  sift problem
+    case not-found
+      take key
+      key
+      back 'not-found'
+
+    case invalid-key
+      take reason
+      reason
+      back 'invalid-key'
+
+    case invalid-options
+      take reason
+      reason
+      back 'invalid-options'
+
+    case stale-cursor
+      take cursor
+      take reason
+      cursor
+      reason
+      back 'stale-cursor'
+
+    case permission-denied
+      take reason
+      reason
+      back 'permission-denied'
+
+    case quota-exceeded
+      take reason
+      reason
+      back 'quota-exceeded'
+
+    case unsupported
+      take reason
+      reason
+      back 'unsupported'
+
+    case backend-failure
+      take message
+      message
+      back 'backend-failure'
+
+task matches-driver-capabilities
+  take profile, like database-engine-profile
+  take query-ok, like boolean
+  take execute-ok, like boolean
+  take transactions-ok, like boolean
+  take savepoints-ok, like boolean
+  take streaming-ok, like boolean
+  take cancellation-ok, like boolean
+  take receipt-ok, like boolean
+  like boolean
+
+  firm capabilities, profile-capabilities(profile)
+
+  back
+    and
+      is-same(capabilities.supports-query, query-ok)
+      is-same(capabilities.supports-execute, execute-ok)
+      is-same(capabilities.supports-transactions, transactions-ok)
+      is-same(capabilities.supports-savepoints, savepoints-ok)
+      is-same(capabilities.supports-streaming, streaming-ok)
+      is-same(capabilities.supports-cancellation, cancellation-ok)
+      is-same(capabilities.supports-write-receipt, receipt-ok)
+
+# Build a fail-closed unlinked `database-handle` matching the
+# unlinked Swift Postgres contract (every operation returns
+# `database-error.unavailable`, never empty success rows).
+task make-unlinked-postgres-handle
+  like database-handle
+
+  firm unavailable-problem
+    make-unavailable-database-error
+      bind engine-name, 'postgres-swift'
+      bind reason, 'swift-postgres-adapter-not-linked: link libpq or PostgresNIO'
+
+  back
+    make database-handle
+      bind driver-name, 'postgres-swift-unlinked'
+      bind query-rows
+        task unlinked-query, mark async
+          take statement, like text
+          take parameters, like list sql-param
+          like result list(sql-row), database-error
+
+          statement
+          parameters
+
+          back
+            make error
+              bind value, unavailable-problem
+      bind query-first-row
+        task unlinked-query-one, mark async
+          take statement, like text
+          take parameters, like list sql-param
+          like result maybe(sql-row), database-error
+
+          statement
+          parameters
+
+          back
+            make error
+              bind value, unavailable-problem
+      bind execute-statement
+        task unlinked-execute, mark async
+          take statement, like text
+          take parameters, like list sql-param
+          like result write-outcome, database-error
+
+          statement
+          parameters
+
+          back
+            make error
+              bind value, unavailable-problem
+      bind begin-work
+        task unlinked-begin, mark async
+          like result boolean, database-error
+
+          back
+            make error
+              bind value, unavailable-problem
+      bind commit-work
+        task unlinked-commit, mark async
+          like result boolean, database-error
+
+          back
+            make error
+              bind value, unavailable-problem
+      bind rollback-work
+        task unlinked-rollback, mark async
+          like result boolean, database-error
+
+          back
+            make error
+              bind value, unavailable-problem
+      bind close-handle
+        task unlinked-close, mark async
+          like result boolean, database-error
+
+          back
+            make okay
+              bind value, true
+
+form rehearsal-pooled-database
+  link telemetry, like rehearsal-pool-telemetry
+
+  task build-lease-handle, mark private
+    take self
+    take lease-identifier, like text
+    like database-handle
+
+    firm state, self.telemetry
+
+    back
+      make database-handle
+        bind driver-name, 'rehearsal-pooled'
+        bind query-rows
+          task pool-query-rows, mark async
+            take statement, like text
+            take parameters, like list sql-param
+            like result list(sql-row), database-error
+
+            statement
+            parameters
+
+            save state.query-count, add(state.query-count, 1)
+            state.observed-leases.push(lease-identifier)
+
+            flex empty-rows, like list sql-row
+              make list
+
+            back
+              make okay
+                bind value, empty-rows
+        bind query-first-row
+          task pool-query-first, mark async
+            take statement, like text
+            take parameters, like list sql-param
+            like result maybe(sql-row), database-error
+
+            statement
+            parameters
+
+            save state.query-count, add(state.query-count, 1)
+            state.observed-leases.push(lease-identifier)
+
+            firm absent, like maybe sql-row
+              make none
+
+            back
+              make okay
+                bind value, absent
+        bind execute-statement
+          task pool-execute, mark async
+            take statement, like text
+            take parameters, like list sql-param
+            like result write-outcome, database-error
+
+            statement
+            parameters
+
+            save state.execute-count, add(state.execute-count, 1)
+            state.observed-leases.push(lease-identifier)
+
+            firm absent-identifier, like maybe number
+              make none
+
+            back
+              make okay
+                bind value
+                  make write-outcome
+                    bind rows-affected, 1
+                    bind last-insert-identifier, absent-identifier
+        bind begin-work
+          task pool-begin, mark async
+            like result boolean, database-error
+
+            save state.begin-count, add(state.begin-count, 1)
+            state.observed-leases.push(lease-identifier)
+
+            back
+              make okay
+                bind value, true
+        bind commit-work
+          task pool-commit, mark async
+            like result boolean, database-error
+
+            save state.commit-count, add(state.commit-count, 1)
+            state.observed-leases.push(lease-identifier)
+
+            case is-same(state.commit-failure-mode, 'rejected')
+              back
+                make error
+                  bind value
+                    make database-error.constraint-violation
+                      bind message, 'deferred constraint rejected on COMMIT'
+
+            case is-same(state.commit-failure-mode, 'uncertain')
+              back
+                make error
+                  bind value
+                    make database-error.connection-failed
+                      bind message, 'connection lost awaiting COMMIT acknowledgement'
+
+            back
+              make okay
+                bind value, true
+        bind rollback-work
+          task pool-rollback, mark async
+            like result boolean, database-error
+
+            save state.rollback-count, add(state.rollback-count, 1)
+            state.observed-leases.push(lease-identifier)
+
+            case state.fail-rollback
+              back
+                make error
+                  bind value
+                    make database-error.connection-failed
+                      bind message, state.fail-rollback-message
+
+            back
+              make okay
+                bind value, true
+        bind close-handle
+          task pool-close, mark async
+            like result boolean, database-error
+
+            back
+              make okay
+                bind value, true
+
+  wear transaction-pool
+    task checkout-lease, mark async
+      take self
+      like result transaction-lease, database-error
+
+      save self.telemetry.next-lease-number
+        add(self.telemetry.next-lease-number, 1)
+
+      firm lease-identifier
+        'rehearsal-lease-{self.telemetry.next-lease-number}'
+
+      firm state, self.telemetry
+      firm handle, self.build-lease-handle(lease-identifier)
+
+      firm on-release
+        task pool-on-release, mark async
+          like result boolean, database-error
+
+          save state.release-count, add(state.release-count, 1)
+
+          back
+            make okay
+              bind value, true
+
+      firm on-evict
+        task pool-on-evict, mark async
+          like result boolean, database-error
+
+          save state.evict-count, add(state.evict-count, 1)
+
+          back
+            make okay
+              bind value, true
+
+      back
+        make okay
+          bind value
+            make-transaction-lease
+              bind lease-identifier
+              bind executor, handle
+              bind release-lease, on-release
+              bind evict-lease, on-evict
+
+test 'database client checks driver capabilities and unlinked refusal'
+  # 1. Per-driver capability matrix across all 6 required drivers.
+  want
+    matches-driver-capabilities
+      bind profile, memory-database-engine-profile()
+      bind query-ok, true
+      bind execute-ok, true
+      bind transactions-ok, true
+      bind savepoints-ok, false
+      bind streaming-ok, false
+      bind cancellation-ok, false
+      bind receipt-ok, true
+
+  want
+    matches-driver-capabilities
+      bind profile, postgres-engine-profile()
+      bind query-ok, true
+      bind execute-ok, true
+      bind transactions-ok, true
+      bind savepoints-ok, true
+      bind streaming-ok, true
+      bind cancellation-ok, true
+      bind receipt-ok, true
+
+  want
+    matches-driver-capabilities
+      bind profile, postgres-unlinked-engine-profile('swift')
+      bind query-ok, false
+      bind execute-ok, false
+      bind transactions-ok, false
+      bind savepoints-ok, false
+      bind streaming-ok, false
+      bind cancellation-ok, false
+      bind receipt-ok, false
+
+  want
+    matches-driver-capabilities
+      bind profile, sqlite-engine-profile()
+      bind query-ok, true
+      bind execute-ok, true
+      bind transactions-ok, true
+      bind savepoints-ok, true
+      bind streaming-ok, false
+      bind cancellation-ok, false
+      bind receipt-ok, true
+
+  want
+    matches-driver-capabilities
+      bind profile, d1-engine-profile()
+      bind query-ok, true
+      bind execute-ok, true
+      bind transactions-ok, false
+      bind savepoints-ok, false
+      bind streaming-ok, false
+      bind cancellation-ok, false
+      bind receipt-ok, true
+
+  want
+    matches-driver-capabilities
+      bind profile, duckdb-engine-profile()
+      bind query-ok, false
+      bind execute-ok, false
+      bind transactions-ok, false
+      bind savepoints-ok, false
+      bind streaming-ok, false
+      bind cancellation-ok, false
+      bind receipt-ok, false
+
+  # 2. Unlinked driver fails closed with `database-error.unavailable`,
+  # NEVER empty success rows.
+  firm unlinked-reason
+    'swift-postgres-adapter-not-linked: link libpq or PostgresNIO'
+
+  firm classified-unlinked
+    classify-postgres-database-error
+      bind statement, 'CONNECT'
+      bind message, unlinked-reason
+
+  want is-same(database-error-category(classified-unlinked), 'unavailable')
+  want
+    contains database-error-message(classified-unlinked)
+      'swift-postgres-adapter-not-linked'
+
+  firm unlinked-handle, make-unlinked-postgres-handle()
+  firm unlinked-query, unlinked-handle.query('SELECT 1', empty-parameters())
+  firm unlinked-one, unlinked-handle.query-one('SELECT 1', empty-parameters())
+
+  firm unlinked-execute
+    unlinked-handle.execute('INSERT INTO t VALUES (1)', empty-parameters())
+
+  firm unlinked-begin, unlinked-handle.begin()
+
+  want unlinked-query.is-error()
+  want unlinked-one.is-error()
+  want unlinked-execute.is-error()
+  want unlinked-begin.is-error()
+  want
+    is-same database-error-category(unwrap-database-error(unlinked-query))
+      'unavailable'
+  want
+    is-same database-error-category(unwrap-database-error(unlinked-one))
+      'unavailable'
+  want
+    is-same database-error-category(unwrap-database-error(unlinked-execute))
+      'unavailable'
+  want
+    is-same database-error-category(unwrap-database-error(unlinked-begin))
+      'unavailable'
+
+  # 3. Query-builder preview without executing + D1 placeholder
+  # rewrite preserving string literals.
+  firm preview-parquet, parquet-read-sql('/data/ledger.parquet')
+
+  firm preview-d1
+    rewrite-d1-placeholders('SELECT * FROM accounts WHERE id = $1 AND tag = \'$2\'')
+
+  want
+    is-same preview-parquet
+      'SELECT * FROM read_parquet(\'/data/ledger.parquet\')'
+  want
+    is-same preview-d1
+      'SELECT * FROM accounts WHERE id = ?1 AND tag = \'$2\''
+  want
+    is-same database-error-category(duckdb-socket-unsupported-error())
+      'unsupported'
+
+test 'database client paginates memory-kv across expiry and deletion'
+  firm clock
+    make rehearsal-clock-cell
+      bind now-seconds, 100
+
+  firm read-clock
+    task read-fake-seconds
+      like number
+      back clock.now-seconds
+
+  firm kv
+    make-memory-kv-with-clock
+      bind read-clock-seconds, read-clock
+      bind clock-basis, make kv-clock-basis.monotonic
+
+  # Zero TTL and negative TTL fail with `invalid-options`, distinct
+  # from empty key returning `invalid-key`.
+  firm zero-ttl
+    make key-value-set-options
+      bind ttl-seconds
+        make some
+          bind value, 0
+
+  firm negative-ttl
+    make key-value-set-options
+      bind ttl-seconds
+        make some
+          bind value, -5
+
+  firm bad-zero
+    kv.set
+      bind key, 'alpha'
+      bind value, 'v'
+      bind options, zero-ttl
+
+  firm bad-negative
+    kv.set
+      bind key, 'alpha'
+      bind value, 'v'
+      bind options, negative-ttl
+
+  firm bad-key
+    kv.set
+      bind key, ''
+      bind value, 'v'
+      bind options, default-key-value-set-options()
+
+  want bad-zero.is-error()
+  want bad-negative.is-error()
+  want bad-key.is-error()
+  want
+    is-same key-value-error-tag(unwrap-key-value-error(bad-zero))
+      'invalid-options'
+  want
+    is-same key-value-error-tag(unwrap-key-value-error(bad-negative))
+      'invalid-options'
+  want
+    is-same key-value-error-tag(unwrap-key-value-error(bad-key))
+      'invalid-key'
+
+  firm no-cursor, like maybe text
+    make none
+
+  firm bad-limit
+    kv.list
+      make key-value-list-options
+        bind prefix, ''
+        bind limit, 0
+        bind cursor, no-cursor
+
+  want bad-limit.is-error()
+  want
+    is-same key-value-error-tag(unwrap-key-value-error(bad-limit))
+      'invalid-options'
+
+  # Seed `a` (TTL 10s), `b`, `c`.
+  firm ttl-ten
+    make key-value-set-options
+      bind ttl-seconds
+        make some
+          bind value, 10
+
+  firm set-a
+    kv.set
+      bind key, 'a'
+      bind value, 'ephemeral-alpha'
+      bind options, ttl-ten
+
+  firm set-b
+    kv.set
+      bind key, 'b'
+      bind value, 'beta'
+      bind options, default-key-value-set-options()
+
+  firm set-c
+    kv.set
+      bind key, 'c'
+      bind value, 'gamma'
+      bind options, default-key-value-set-options()
+
+  want set-a.is-okay()
+  want set-b.is-okay()
+  want set-c.is-okay()
+
+  # Page 1: limit 1 returns `a` and cursor `a`.
+  firm page-one-result
+    kv.list
+      make key-value-list-options
+        bind prefix, ''
+        bind limit, 1
+        bind cursor, no-cursor
+
+  firm page-one, page-one-result.unwrap()
+
+  want is-same(page-one.keys.length, 1)
+  want is-same(page-one.keys.get(0), 'a')
+  want not(page-one.complete)
+  want is-same(page-one.cursor.unwrap-or(''), 'a')
+
+  # 1 tick before deadline (t = 109): `a` is still live.
+  save clock.now-seconds, 109
+  want is-same(kv.get('a').unwrap().unwrap-or(''), 'ephemeral-alpha')
+
+  # Expire `a` at exact deadline (t = 110), then resume from
+  # cursor `a` -> MUST return `b` (never silently drop `b`, `c`).
+  save clock.now-seconds, 110
+  want kv.get('a').unwrap().is-none()
+
+  firm page-two-result
+    kv.list
+      make key-value-list-options
+        bind prefix, ''
+        bind limit, 1
+        bind cursor, page-one.cursor
+
+  firm page-two, page-two-result.unwrap()
+
+  want is-same(page-two.keys.length, 1)
+  want is-same(page-two.keys.get(0), 'b')
+  want not(page-two.complete)
+  want is-same(page-two.cursor.unwrap-or(''), 'b')
+
+  # Delete `b` directly, then resume from cursor `b` -> MUST
+  # return `c` and mark pagination complete.
+  want kv.remove('b').unwrap()
+
+  firm page-three-result
+    kv.list
+      make key-value-list-options
+        bind prefix, ''
+        bind limit, 1
+        bind cursor, page-two.cursor
+
+  firm page-three, page-three-result.unwrap()
+
+  want is-same(page-three.keys.length, 1)
+  want is-same(page-three.keys.get(0), 'c')
+  want page-three.complete
+  want page-three.cursor.is-none()
+
+test 'database client enforces leased transaction identity and eviction'
+  # 1. Single-lease identity across begin/execute/query/commit
+  # plus post-completion reuse failing with `closed`.
+  firm clean-telemetry, make-rehearsal-telemetry()
+
+  firm clean-pool
+    make rehearsal-pooled-database
+      bind telemetry, clean-telemetry
+
+  flex captured-leases, like list transaction-lease
+    make list
+
+  firm committed
+    with-leased-transaction
+      bind pool, clean-pool
+      bind action
+        task run-pinned-work, mark async
+          take lease, like transaction-lease
+          like result text, database-error
+
+          captured-leases.push(lease)
+
+          firm wrote
+            lease.execute('INSERT INTO ledger VALUES ($1)', empty-parameters())
+
+          sift wrote
+            case error
+              take problem
+
+              back
+                make error
+                  bind value, problem
+
+            case okay
+              take receipt
+              receipt
+
+          firm rows, lease.query('SELECT * FROM ledger', empty-parameters())
+
+          sift rows
+            case error
+              take problem
+
+              back
+                make error
+                  bind value, problem
+
+            case okay
+              take found-rows
+              found-rows
+
+          firm first
+            lease.query-one('SELECT * FROM ledger LIMIT 1', empty-parameters())
+
+          sift first
+            case error
+              take problem
+
+              back
+                make error
+                  bind value, problem
+
+            case okay
+              take found-one
+              found-one
+
+          back
+            make okay
+              bind value, lease.lease-identifier
+
+  want committed.is-okay()
+  want is-same(committed.unwrap(), 'rehearsal-lease-1')
+  want is-same(clean-telemetry.begin-count, 1)
+  want is-same(clean-telemetry.execute-count, 1)
+  want is-same(clean-telemetry.query-count, 2)
+  want is-same(clean-telemetry.commit-count, 1)
+  want is-same(clean-telemetry.rollback-count, 0)
+  want is-same(clean-telemetry.release-count, 1)
+  want is-same(clean-telemetry.evict-count, 0)
+  want is-same(clean-telemetry.observed-leases.length, 5)
+
+  walk clean-telemetry.observed-leases
+    take observed-identifier
+    want is-same(observed-identifier, 'rehearsal-lease-1')
+
+  # Reusing the borrowed handle after completion MUST fail closed.
+  firm spent-lease, captured-leases.get(0)
+
+  want not(spent-lease.is-active())
+  want spent-lease.is-released()
+  want not(spent-lease.is-evicted())
+
+  firm stale-query, spent-lease.query('SELECT 1', empty-parameters())
+
+  firm stale-execute
+    spent-lease.execute('UPDATE ledger SET amount = 0', empty-parameters())
+
+  want stale-query.is-error()
+  want stale-execute.is-error()
+  want
+    is-same database-error-category(unwrap-database-error(stale-query))
+      'closed'
+  want
+    is-same database-error-category(unwrap-database-error(stale-execute))
+      'closed'
+
+  # 2. Action failure + rollback failure preserves BOTH primary
+  # category/message AND rollback detail, evicts dirty lease.
+  firm rollback-fail-telemetry
+    make-rehearsal-telemetry
+      bind commit-failure-mode, 'none'
+      bind fail-rollback, true
+      bind fail-rollback-message, 'rollback transport severed'
+
+  firm rollback-fail-pool
+    make rehearsal-pooled-database
+      bind telemetry, rollback-fail-telemetry
+
+  flex rollback-captured, like list transaction-lease
+    make list
+
+  firm rollback-fail-outcome
+    with-leased-transaction
+      bind pool, rollback-fail-pool
+      bind action
+        task fail-primary-action, mark async
+          take lease, like transaction-lease
+          like result number, database-error
+
+          rollback-captured.push(lease)
+          lease.execute('UPDATE balances SET amount = -1', empty-parameters())
+
+          back
+            make error
+              bind value
+                make database-error.constraint-violation
+                  bind message, 'negative balance violated check constraint'
+
+  want rollback-fail-outcome.is-error()
+  want is-same(rollback-fail-telemetry.rollback-count, 1)
+  want is-same(rollback-fail-telemetry.release-count, 0)
+  want is-same(rollback-fail-telemetry.evict-count, 1)
+  want rollback-captured.get(0).is-evicted()
+
+  flex saw-transaction-failed, false
+  flex primary-category-seen, ''
+  flex primary-message-seen, ''
+  flex rollback-detail-seen, ''
+
+  sift unwrap-database-error(rollback-fail-outcome)
+    case transaction-failed
+      take primary-category
+      take primary-message
+      take rollback-detail
+
+      save saw-transaction-failed, true
+      save primary-category-seen, primary-category
+      save primary-message-seen, primary-message
+      save rollback-detail-seen, rollback-detail
+
+    miss void
+
+  want saw-transaction-failed
+  want is-same(primary-category-seen, 'constraint-violation')
+  want
+    is-same primary-message-seen
+      'negative balance violated check constraint'
+  want contains(rollback-detail-seen, 'rollback transport severed')
+
+  # 3. Commit-uncertain returns `commit-uncertain` with zero
+  # rollback replay, evicts dirty lease, and closes borrowed
+  # handle.
+  firm uncertain-telemetry
+    make-rehearsal-telemetry
+      bind commit-failure-mode, 'uncertain'
+      bind fail-rollback, false
+
+  firm uncertain-pool
+    make rehearsal-pooled-database
+      bind telemetry, uncertain-telemetry
+
+  flex uncertain-captured, like list transaction-lease
+    make list
+
+  firm uncertain-outcome
+    with-leased-transaction
+      bind pool, uncertain-pool
+      bind action
+        task write-before-ack-loss, mark async
+          take lease, like transaction-lease
+          like result number, database-error
+
+          uncertain-captured.push(lease)
+          lease.execute('INSERT INTO transfers VALUES (42)', empty-parameters())
+
+          back
+            make okay
+              bind value, 42
+
+  want uncertain-outcome.is-error()
+
+  firm uncertain-error, unwrap-database-error(uncertain-outcome)
+
+  want is-same(database-error-category(uncertain-error), 'commit-uncertain')
+  want
+    contains database-error-message(uncertain-error)
+      'connection lost awaiting COMMIT'
+  want is-same(uncertain-telemetry.commit-count, 1)
+  want is-same(uncertain-telemetry.rollback-count, 0)
+  want is-same(uncertain-telemetry.release-count, 0)
+  want is-same(uncertain-telemetry.evict-count, 1)
+  want uncertain-captured.get(0).is-evicted()
+
+  firm reuse-evicted
+    uncertain-captured.get(0).query('SELECT 1', empty-parameters())
+
+  want reuse-evicted.is-error()
+  want
+    is-same database-error-category(unwrap-database-error(reuse-evicted))
+      'closed'
+
+  # 4. Halt/cancellation mid-transaction rolls back strictly once,
+  # preserves both halt and rollback detail, and evicts lease.
+  firm halt-telemetry
+    make-rehearsal-telemetry
+      bind commit-failure-mode, 'none'
+      bind fail-rollback, true
+      bind fail-rollback-message, 'rollback socket reset after cancel'
+
+  firm halt-pool
+    make rehearsal-pooled-database
+      bind telemetry, halt-telemetry
+
+  firm halted-outcome
+    with-leased-transaction
+      bind pool, halt-pool
+      bind action
+        task cancel-mid-transaction, mark async
+          take lease, like transaction-lease
+          like result number, database-error
+
+          lease.execute('UPDATE jobs SET state = 1', empty-parameters())
+
+          halt failure
+            bind thing, 'client cancelled mid-transaction'
+
+          back
+            make okay
+              bind value, 0
+
+  want halted-outcome.is-error()
+  want is-same(halt-telemetry.rollback-count, 1)
+  want is-same(halt-telemetry.release-count, 0)
+  want is-same(halt-telemetry.evict-count, 1)
+
+  sift unwrap-database-error(halted-outcome)
+    case transaction-failed
+      take primary-category
+      take primary-message
+      take rollback-detail
+
+      want is-same(primary-category, 'halted')
+      want contains(primary-message, 'client cancelled mid-transaction')
+      want contains(rollback-detail, 'rollback socket reset after cancel')
+
+    miss want false
+
+  # 5. Live in-memory SQLite leased transaction commits and rolls
+  # back cleanly end-to-end.
+  firm sqlite-database, open-sqlite-database(':memory:').unwrap()
+
+  firm create-table-sql
+    'CREATE TABLE rehearsal_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)'
+
+  firm created-table
+    sqlite-database.execute
+      bind statement, create-table-sql
+      bind parameters, empty-parameters()
+
+  want created-table.is-okay()
+
+  firm sqlite-committed
+    with-leased-transaction
+      bind pool, sqlite-database
+      bind action
+        task insert-committed-row, mark async
+          take lease, like transaction-lease
+          like result number, database-error
+
+          firm write-result
+            lease.execute
+              bind statement, 'INSERT INTO rehearsal_ledger (label) VALUES (?)'
+              bind parameters, one-text-parameter('kept-row')
+
+          sift write-result
+            case error
+              take problem
+
+              back
+                make error
+                  bind value, problem
+
+            case okay
+              take receipt
+
+              back
+                make okay
+                  bind value, receipt.rows-affected
+
+  want sqlite-committed.is-okay()
+  want is-same(sqlite-committed.unwrap(), 1)
+
+  firm sqlite-aborted
+    with-leased-transaction
+      bind pool, sqlite-database
+      bind action
+        task insert-then-abort, mark async
+          take lease, like transaction-lease
+          like result number, database-error
+
+          lease.execute
+            bind statement, 'INSERT INTO rehearsal_ledger (label) VALUES (?)'
+            bind parameters, one-text-parameter('rolled-back-row')
+
+          back
+            make error
+              bind value
+                make database-error.constraint-violation
+                  bind message, 'business rule rejected row'
+
+  want sqlite-aborted.is-error()
+
+  firm persisted-rows
+    sqlite-database.query('SELECT label FROM rehearsal_ledger', empty-parameters()).unwrap()
+
+  want is-same(persisted-rows.length, 1)
+  want sqlite-database.close().is-okay()

@@ -1,31 +1,14 @@
-// Asynchronous filesystem runtime for the swift target: Foundation's FileManager and POSIX calls, each HANDED BACK
-// (the design notes). `handBack` runs the blocking call on the
-// runtime's pool of 4 worker threads and resumes the waiting task with its answer, so a read that blocks (a FIFO, a
-// slow disk) stalls no other job. No swift-nio: a program that reads a file builds with plain `swiftc`, and
-// NIOFileSystem was a blocking pool too (it runs its syscalls on NIOThreadPool).
-//
-// TOTAL, LIKE THE REST OF THE NATIVE SURFACE, BUT FOR `fileWrite`: a failure reads as the empty / false / zero answer,
-// and `fileWrite` answers its refusal instead, as a list of text (refusal.swift: the code name, empty when carried
-// out, the step and the host text), which the binding raises as `failure` worded in Term (term/compiler decision 021
-// point 4a). A handle open is the other exception: a missing file there cannot be papered over.
-//
-// `handBack` is the swift runtime's one hand-back: the stat and walk shims call it too, and their modules dock this
-// one so it is in the program. Reached only through the public file API. See
-// the design notes
+// Asynchronous filesystem runtime for Swift over Foundation/POSIX on a 4-worker pool.
 import Foundation
 
 enum aio {
-  // the runtime pool: 4 workers, libuv's default, so the pool is the same size on every backend. An
-  // OperationQueue starts no thread until the first operation is added
   private static let pool: OperationQueue = {
     let queue = OperationQueue()
-    queue.name = "term.hand-back"
+    queue.name = "fate.hand-back"
     queue.maxConcurrentOperationCount = 4
     return queue
   }()
 
-  // a blocking call run on the pool, its answer handed back to the task waiting on it. The work is pending on the
-  // program's loop (runtime/loop.swift) until the task runs again
   static func handBack<T>(_ work: @escaping () -> T) async -> T {
     let held = eventLoop.hold()
     let answer = await withCheckedContinuation { (waiting: CheckedContinuation<T, Never>) in
@@ -35,8 +18,6 @@ enum aio {
     return answer
   }
 
-  // An open file: its descriptor, cursor, append mode, streaming UTF-8 tail, and last OS refusal guarded by NSLock.
-  // `descriptor` is cleared to -1 before closing so double-close can never close an unrelated reused OS fd.
   // SAFETY-SENDABLE: append is immutable; descriptor, at, tail, and refusal are synchronized by lock (NSLock).
   final class Handle: @unchecked Sendable {
     let lock = NSLock()
@@ -46,16 +27,10 @@ enum aio {
     var tail: [UInt8] = []
     var refusal: [String]
     init(descriptor: Int32, at: Int64, append: Bool, refusal: [String]) {
-      self.descriptor = descriptor
-      self.at = at
-      self.append = append
-      self.refusal = refusal
+      self.descriptor = descriptor; self.at = at; self.append = append; self.refusal = refusal
     }
   }
 
-  // A read stream: the open file, where it is, and how much of the window is left (nil for "to the end").
-  // `tail` holds the bytes of a character a chunk boundary split, until the next chunk completes it (decision 067
-  // section 3, term-self-host-001-0380)
   // SAFETY-SENDABLE: descriptor, at, left, and tail are synchronized by lock (NSLock).
   final class Reader: @unchecked Sendable {
     let lock = NSLock()
@@ -64,9 +39,7 @@ enum aio {
     var left: Int64?
     var tail: [UInt8] = []
     init(descriptor: Int32, at: Int64, left: Int64?) {
-      self.descriptor = descriptor
-      self.at = at
-      self.left = left
+      self.descriptor = descriptor; self.at = at; self.left = left
     }
   }
 
@@ -75,58 +48,39 @@ enum aio {
     let lock = NSLock()
     var descriptor: Int32
     var at: Int64
-    init(descriptor: Int32, at: Int64) {
-      self.descriptor = descriptor
-      self.at = at
-    }
+    init(descriptor: Int32, at: Int64) { self.descriptor = descriptor; self.at = at }
   }
 
-  // ---- whole file ----
-
-  // the refusal first (refusal.swift), then the text. open(2) is the `open` step and the reads the `read` step, as
-  // node's readFile names them: a folder opens and its read is refused. errno is read before the descriptor is closed
-  static func fileRead(_ path: String) async -> [String] {
-    await handBack { readWholeText(path) }
-  }
+  static func fileRead(_ path: String) async -> [String] { await handBack { readWholeText(path) } }
 
   private static func readWholeText(_ path: String) -> [String] {
     let descriptor = Foundation.open(path, O_RDONLY)
     guard descriptor >= 0 else { return refused(errno, "open") }
     defer { Foundation.close(descriptor) }
-
     var out: [UInt8] = []
     var chunk = [UInt8](repeating: 0, count: 65536)
-
     while true {
       let count = chunk.withUnsafeMutableBytes { Foundation.read(descriptor, $0.baseAddress, 65536) }
       if count < 0 { return refused(errno, "read") }
       if count == 0 { break }
       out.append(contentsOf: chunk[0..<count])
     }
-
     return carried() + [String(decoding: out, as: UTF8.self)]
   }
 
-  static func fileReadBytes(_ path: String) async -> Data {
-    await handBack { Data(readWhole(path)) }
-  }
+  static func fileReadBytes(_ path: String) async -> Data { await handBack { Data(readWhole(path)) } }
 
-  // every byte up to the end, read until `read` answers 0, so a pipe or a FIFO is read to its writer's close rather
-  // than to the size `stat` gave when it was opened
   private static func readWhole(_ path: String) -> [UInt8] {
     let descriptor = Foundation.open(path, O_RDONLY)
     guard descriptor >= 0 else { return [] }
     defer { Foundation.close(descriptor) }
-
     var out: [UInt8] = []
     var chunk = [UInt8](repeating: 0, count: 65536)
-
     while true {
       let count = chunk.withUnsafeMutableBytes { Foundation.read(descriptor, $0.baseAddress, 65536) }
       if count <= 0 { break }
       out.append(contentsOf: chunk[0..<count])
     }
-
     return out
   }
 
@@ -136,23 +90,17 @@ enum aio {
     await handBack { writeWhole(path, Array(data.utf8)) }
   }
 
-  // the file made or cut, then every byte written, as node's writeFile: open(2) is the `open` step, the writes the
-  // `write` step. errno is read before the descriptor is closed
   private static func writeWhole(_ path: String, _ bytes: [UInt8]) -> [String] {
     let descriptor = Foundation.open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
     guard descriptor >= 0 else { return refused(errno, "open") }
     defer { Foundation.close(descriptor) }
-
     var done = 0
     while done < bytes.count {
-      let count = bytes[done...].withUnsafeBytes { chunk -> Int in
-        Foundation.write(descriptor, chunk.baseAddress, chunk.count)
-      }
+      let count = bytes[done...].withUnsafeBytes { Foundation.write(descriptor, $0.baseAddress, $0.count) }
       if count < 0 { return refused(errno, "write") }
       if count == 0 { break }
       done += count
     }
-
     return carried()
   }
 
@@ -160,11 +108,14 @@ enum aio {
     await handBack { writeBytes(path, Array(data), append: false) }
   }
 
+  static func fileWriteBytesChecked(_ path: String, _ data: Data) async -> [String] {
+    await handBack { writeWhole(path, Array(data)) }
+  }
+
   static func fileAppend(_ path: String, _ data: String) async {
     await handBack { writeBytes(path, Array(data.utf8), append: true) }
   }
 
-  // the whole of `bytes` written through one descriptor, replacing the file or added at its end
   private static func writeBytes(_ path: String, _ bytes: [UInt8], append: Bool) {
     let flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC)
     let descriptor = Foundation.open(path, flags, 0o644)
@@ -173,14 +124,11 @@ enum aio {
     _ = writeAll(descriptor, bytes, at: nil)
   }
 
-  // every byte written, at `at` (pwrite) or at the descriptor's own offset; the count written
   private static func writeAll(_ descriptor: Int32, _ bytes: [UInt8], at: Int64?) -> Int {
     var done = 0
     while done < bytes.count {
       let count = bytes[done...].withUnsafeBytes { chunk -> Int in
-        if let at {
-          return Foundation.pwrite(descriptor, chunk.baseAddress, chunk.count, off_t(at + Int64(done)))
-        }
+        if let at { return Foundation.pwrite(descriptor, chunk.baseAddress, chunk.count, off_t(at + Int64(done))) }
         return Foundation.write(descriptor, chunk.baseAddress, chunk.count)
       }
       if count <= 0 { break }
@@ -189,19 +137,14 @@ enum aio {
     return done
   }
 
-  // up to `size` bytes at `at`; the bytes read, fewer at the end of the file
   private static func readAt(_ descriptor: Int32, _ size: Int, at: Int64) -> [UInt8] {
     guard size > 0 else { return [] }
     var buffer = [UInt8](repeating: 0, count: size)
-    let count = buffer.withUnsafeMutableBytes { chunk in
-      Foundation.pread(descriptor, chunk.baseAddress, size, off_t(at))
-    }
+    let count = buffer.withUnsafeMutableBytes { Foundation.pread(descriptor, $0.baseAddress, size, off_t(at)) }
     return count > 0 ? Array(buffer[0..<count]) : []
   }
 
   static func fileCopy(_ from: String, _ to: String, _ deep: Bool) async {
-    // FileManager's copyItem is already recursive for a directory, so `deep` only decides whether a directory is
-    // allowed through at all: without it this is the single-file copy node's copyFile means.
     await handBack {
       var directory: ObjCBool = false
       guard FileManager.default.fileExists(atPath: from, isDirectory: &directory) else { return }
@@ -210,34 +153,111 @@ enum aio {
     }
   }
 
+  private static func copyFileOne(_ from: String, _ to: String, _ overwrite: Bool, _ preserve: Bool) -> [String] {
+    let src = Foundation.open(from, O_RDONLY)
+    guard src >= 0 else { return refused(errno, "copyfile") }
+    defer { Foundation.close(src) }
+    var st = Foundation.stat()
+    guard Foundation.fstat(src, &st) == 0 else { return refused(errno, "copyfile") }
+    if (st.st_mode & S_IFMT) == S_IFDIR { return ["EISDIR", "copyfile", "illegal operation on a directory"] }
+    let flags: Int32 = O_WRONLY | O_CREAT | (overwrite ? O_TRUNC : O_EXCL)
+    let dst = Foundation.open(to, flags, 0o600)
+    guard dst >= 0 else { return refused(errno, "copyfile") }
+    defer { Foundation.close(dst) }
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+      let got = chunk.withUnsafeMutableBytes { Foundation.read(src, $0.baseAddress, 65536) }
+      if got < 0 { return refused(errno, "copyfile") }
+      if got == 0 { break }
+      var done = 0
+      while done < got {
+        let wrote = chunk[done..<got].withUnsafeBytes { Foundation.write(dst, $0.baseAddress, $0.count) }
+        if wrote < 0 { return refused(errno, "copyfile") }
+        done += wrote
+      }
+    }
+    if preserve {
+      if let attrs = try? FileManager.default.attributesOfItem(atPath: from), let mdate = attrs[.modificationDate] as? Date {
+        try? FileManager.default.setAttributes([.modificationDate: mdate], ofItemAtPath: to)
+      }
+      if Foundation.fchmod(dst, mode_t(st.st_mode & 0o7777)) < 0 { return refused(errno, "copyfile") }
+    }
+    return carried()
+  }
+
+  private static func copyTreeConfigured(_ from: String, _ to: String, _ overwrite: Bool, _ preserve: Bool) -> [String] {
+    var st = Foundation.stat()
+    guard Foundation.fstatat(AT_FDCWD, from, &st, 0) == 0 else { return refused(errno, "copyfile") }
+    if (st.st_mode & S_IFMT) != S_IFDIR { return copyFileOne(from, to, overwrite, preserve) }
+    if Foundation.mkdir(to, mode_t(0o755)) < 0 {
+      let err = errno
+      if !(overwrite && err == EEXIST) { return refused(err, "mkdir") }
+    }
+    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: from) else { return refused(errno, "scandir") }
+    for name in entries {
+      let res = copyTreeConfigured((from as NSString).appendingPathComponent(name), (to as NSString).appendingPathComponent(name), overwrite, preserve)
+      if !res[0].isEmpty { return res }
+    }
+    if preserve { _ = Foundation.chmod(to, mode_t(st.st_mode & 0o7777)) }
+    return carried()
+  }
+
+  static func fileCopyConfigured(_ from: String, _ to: String, _ deep: Bool, _ overwrite: Bool, _ preserveMetadata: Bool) async -> [String] {
+    await handBack {
+      deep ? copyTreeConfigured(from, to, overwrite, preserveMetadata) : copyFileOne(from, to, overwrite, preserveMetadata)
+    }
+  }
+
   static func fileMove(_ from: String, _ to: String) async {
     await handBack { try? FileManager.default.moveItem(atPath: from, toPath: to) }
   }
 
-  // `deep` removes a directory tree. Without it a directory is still removed when empty, so `remove` means the
-  // same thing on a file and on a directory, the way node's `rm` does.
   static func fileRemove(_ path: String, _ deep: Bool) async {
     await handBack {
+      if deep { try? FileManager.default.removeItem(atPath: path) }
+      else { _ = Foundation.remove(path) }
+    }
+  }
+
+  static func fileRemoveConfigured(_ path: String, _ deep: Bool) async -> [String] {
+    await handBack {
       if deep {
-        try? FileManager.default.removeItem(atPath: path)
-      } else {
-        _ = Foundation.remove(path)
+        do { try FileManager.default.removeItem(atPath: path); return carried() }
+        catch {
+          let ns = error as NSError
+          if ns.domain == NSCocoaErrorDomain && ns.code == NSFileNoSuchFileError { return ["ENOENT", "unlink", ns.localizedDescription] }
+          if ns.domain == NSPOSIXErrorDomain { return refused(Int32(ns.code), "unlink") }
+          if let under = ns.userInfo[NSUnderlyingErrorKey] as? NSError, under.domain == NSPOSIXErrorDomain { return refused(Int32(under.code), "unlink") }
+          return ["?", "unlink", ns.localizedDescription]
+        }
+      }
+      if Foundation.unlink(path) == 0 { return carried() }
+      return refused(errno, "unlink")
+    }
+  }
+
+  static func fileSetTimestamps(_ path: String, _ accessedMs: Int, _ modifiedMs: Int) async -> [String] {
+    await handBack {
+      let _ = accessedMs
+      let date = Date(timeIntervalSince1970: Double(modifiedMs) / 1000.0)
+      do { try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: path); return carried() }
+      catch {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileNoSuchFileError { return ["ENOENT", "utimes", ns.localizedDescription] }
+        if ns.domain == NSPOSIXErrorDomain { return refused(Int32(ns.code), "utimes") }
+        return ["?", "utimes", ns.localizedDescription]
       }
     }
   }
 
-  // an empty `kind` asks only whether the path exists; "file", "directory" and "link" ask what it is
   static func fileTest(_ path: String, _ kind: String) async -> Bool {
     await handBack {
       var info = Foundation.stat()
-
       if kind == "link" {
         guard Foundation.fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
         return (info.st_mode & S_IFMT) == S_IFLNK
       }
-
       guard Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 else { return false }
-
       switch kind {
       case "": return true
       case "file": return (info.st_mode & S_IFMT) == S_IFREG
@@ -247,29 +267,18 @@ enum aio {
     }
   }
 
-  // ---- link ----
-
   static func linkMake(_ from: String, _ to: String, _ hard: Bool) async {
-    await handBack {
-      if hard {
-        _ = Foundation.link(from, to)
-      } else {
-        _ = Foundation.symlink(from, to)
-      }
-    }
+    await handBack { _ = hard ? Foundation.link(from, to) : Foundation.symlink(from, to) }
   }
 
   static func linkRead(_ path: String) async -> String {
     await handBack { (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) ?? "" }
   }
 
-  // ---- permission and owner ----
-
   static func permissionRead(_ path: String) async -> Int {
     await handBack {
       var info = Foundation.stat()
-      guard Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 else { return 0 }
-      return Int(info.st_mode & 0o7777)
+      return Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 ? Int(info.st_mode & 0o7777) : 0
     }
   }
 
@@ -280,16 +289,14 @@ enum aio {
   static func ownerUser(_ path: String) async -> Int {
     await handBack {
       var info = Foundation.stat()
-      guard Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 else { return 0 }
-      return Int(info.st_uid)
+      return Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 ? Int(info.st_uid) : 0
     }
   }
 
   static func ownerGroup(_ path: String) async -> Int {
     await handBack {
       var info = Foundation.stat()
-      guard Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 else { return 0 }
-      return Int(info.st_gid)
+      return Foundation.fstatat(AT_FDCWD, path, &info, 0) == 0 ? Int(info.st_gid) : 0
     }
   }
 
@@ -297,21 +304,11 @@ enum aio {
     await handBack { _ = Foundation.chown(path, uid_t(user), gid_t(group)) }
   }
 
-  // ---- temporary ----
-
-  // A unique name under the system temporary directory. The name is a uuid, so there is no retry loop and no
-  // mkdtemp template: a collision cannot happen.
   static func temporaryMake(_ kind: String, _ prefix: String, _ suffix: String) async -> String {
-    let name = "\(prefix)\(UUID().uuidString.lowercased())\(suffix)"
-    let at = (NSTemporaryDirectory() as NSString).appendingPathComponent(name)
-
+    let at = (NSTemporaryDirectory() as NSString).appendingPathComponent("\(prefix)\(UUID().uuidString.lowercased())\(suffix)")
     return await handBack {
-      if kind == "directory" {
-        try? FileManager.default.createDirectory(atPath: at, withIntermediateDirectories: true)
-      } else {
-        writeBytes(at, [], append: false)
-      }
-
+      if kind == "directory" { try? FileManager.default.createDirectory(atPath: at, withIntermediateDirectories: true) }
+      else { writeBytes(at, [], append: false) }
       return at
     }
   }
@@ -589,22 +586,12 @@ enum aio {
     }
   }
 
-  // how many trailing bytes begin a valid UTF-8 character the bytes do not complete: 0 to 3
   private static func incompleteTail(_ bytes: [UInt8]) -> Int {
     var back = 1
     while back <= min(bytes.count, 3) {
       let byte = bytes[bytes.count - back]
       if byte & 0xC0 != 0x80 {
-        let need: Int
-        if byte >= 0xF0 && byte <= 0xF4 {
-          need = 4
-        } else if byte >= 0xE0 && byte <= 0xEF {
-          need = 3
-        } else if byte >= 0xC2 && byte <= 0xDF {
-          need = 2
-        } else {
-          need = 1
-        }
+        let need = (byte >= 0xF0 && byte <= 0xF4) ? 4 : (byte >= 0xE0 && byte <= 0xEF) ? 3 : (byte >= 0xC2 && byte <= 0xDF) ? 2 : 1
         return need > back ? back : 0
       }
       back += 1

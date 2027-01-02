@@ -1,44 +1,72 @@
-# Deterministic public API surface auditor across live `.term`
-# decks. Scans authored decks for `mark private` ratios, public
-# host `bind` leaks, forbidden verbs (`enqueue`/`dequeue`/
-# `execute`/`create`/`char`), banned abbreviations, raw numeric
-# timeouts, `ok: boolean` result structs, positional bloat, and
-# same-deck sibling symbol collisions.
+# Deterministic public API surface auditor and snapshot emitter
+# across all Fate library decks under `deck/`.
+#
+# Dynamically discovers library decks (skipping `platform`,
+# generated `provider` schemas, and `native/` adapters by
+# default), scans `.fate` files, enforces `mark private`
+# encapsulation, verb reconciliation (allowing SQL `execute` in
+# `database`, `contains` for values, `has` for map keys),
+# fail-closed `B001` boundary-leak and `S001` shelved-import
+# rules, and emits deterministic sorted JSON API snapshots via
+# `--snapshot`.
 #
 # Run via:
-#   sh task/run.sh task/check/api-surface.term -- api-surface [--root <dir>] [--deck <name>] [--strict]
+#   sh task/run.sh task/check/api-surface.fate -- api-surface \
+#     [--root <directory>] [--deck <name>] [--strict] [--snapshot]
 
 load @fate/base/console
   find log
 
+load @fate/base/environment
+  find directory, name current-directory
+  find has-variable
+  find variable
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-entries
+  find read, name read-file
+  find try-path-kind-name
+
+load @fate/base/json
+  find from-number
+  find from-text
+  find make-array
+  find make-object
+  find push-item
+  find set-field
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load @fate/base/list
+  find join, name list-join
+  find list
+  find sort, name list-sort
+
+load @fate/base/ordering
+  find from-texts
+  find ordering
+
+load @fate/base/path
+  find directory, name path-directory
+  find join, name path-join
+  find resolve-path
+
 load @fate/base/process
   find exit
 
-load @fate/base/path
-  find join, name path-join
-
-load @fate/base/file/blocking
-  find read, name read-file
-  find exists, name path-exists
-  find list, name list-entries
-  find entry-kind
-
 load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-at
+  find rune-count
   find split
   find starts-with
-  find ends-with
-  find contains, name text-contains
-  find index-of
-  find trim
   find substring
-  find rune-count
-
-load @fate/base/list
-  find list
-  find get
-
-load ../lib/root
-  find term-root
+  find to-lower-case
 
 form api-finding
   link rule, like text
@@ -53,21 +81,38 @@ form deck-summary, mark shared
   link public-count, like number
   link private-count, like number
   link finding-count, like number
+  link shelved-count, like number
+  link skipped-generated, like number
 
-form prop-entry
+form property-entry, mark shared
   link name, like text
   link type-name, like text
   link line, like number
 
-form decl-cursor, mark shared
+form snapshot-property
+  link name, like text
+  link type-name, like text
+
+form snapshot-symbol, mark shared
+  link deck, like text
+  link module, like text
+  link kind, like text
+  link name, like text
+  link takes, like list snapshot-property
+  link links, like list snapshot-property
+  link stability, like text
+  link private-count, like number
+
+form declaration-cursor, mark shared
   link active, like boolean
   link kind, like text
   link name, like text
+  link owner-name, like text
   link line, like number
   link is-private, like boolean
   link is-deprecated, like boolean
-  link takes, like list, like prop-entry
-  link links, like list, like prop-entry
+  link takes, like list property-entry
+  link links, like list property-entry
 
 form symbol-owner
   link deck, like text
@@ -76,84 +121,229 @@ form symbol-owner
   link file, like text
   link line, like number
 
-form audit-collector, mark shared
-  link findings, like list, like api-finding
-  link owners, like list, like symbol-owner
+form file-metadata
+  link exists, like boolean
+  link stability, like text
+  link shelved, like boolean
+  link is-native, like boolean
 
-task authored-decks, mark private
-  like list, like text
+form file-scan-state, mark shared
+  link private-count, like number
+  link symbols, like list snapshot-symbol
+
+form audit-collector, mark shared
+  link findings, like list api-finding
+  link owners, like list symbol-owner
+  link symbols, like list snapshot-symbol
+  link metadata-cache, like hash text, file-metadata
+
+form api-audit-options
+  link root, like text
+  link deck, like text
+  link include-platform, like boolean
+  link include-generated, like boolean
+  link include-native, like boolean
+  link skip-boundaries, like boolean
+
+form api-audit-report
+  link decks-root, like text
+  link total-files, like number
+  link total-public, like number
+  link total-private, like number
+  link total-shelved, like number
+  link total-skipped-generated, like number
+  link summaries, like list deck-summary
+  link findings, like list api-finding
+  link symbols, like list snapshot-symbol
+
+# Construct standard audit options rooted at `root`.
+task default-audit-options
+  take root, like text
+  like api-audit-options
 
   back
-    make list
-      'application'
-      'audit'
-      'base'
-      'benchmark'
-      'command'
-      'compiler'
-      'data'
-      'grammar'
-      'interface'
-      'language-server'
-      'native'
-      'package'
-      'test'
+    make api-audit-options
+      bind root
+      bind deck, ''
+      bind include-platform, false
+      bind include-generated, false
+      bind include-native, false
+      bind skip-boundaries, false
+
+task is-filesystem-top, mark private
+  take parent-path, like text
+  take current-path, like text
+  like boolean
+
+  back
+    or
+      is-same(parent-path, current-path)
+      is-absent(parent-path)
+
+task is-repository-root, mark private
+  take candidate, like text
+  like boolean
+
+  firm has-manifest, path-exists(path-join(candidate, 'deck.fate'))
+
+  firm has-command
+    path-exists(path-join(path-join(candidate, 'deck'), 'command'))
+
+  case and(has-manifest, has-command)
+    back true
+
+  firm lib-root
+    path-join(path-join(path-join(candidate, 'task'), 'lib'), 'root.fate')
+
+  case path-exists(lib-root)
+    back true
+
+  firm compiler-manifest
+    path-join path-join(path-join(candidate, 'deck'), 'compiler')
+      'deck.fate'
+
+  back path-exists(compiler-manifest)
+
+task resolve-repository-root, mark private
+  like text
+
+  case has-variable('FATE_ROOT')
+    firm given, variable('FATE_ROOT').trim()
+
+    case is-present(given)
+      back resolve-path(current-directory(), given)
+
+  firm start, current-directory()
+
+  flex cursor, start
+  flex depth, 0
+
+  walk case, is-below(depth, 128)
+    case is-repository-root(cursor)
+      back cursor
+
+    firm parent, path-directory(cursor)
+
+    case is-filesystem-top(parent, cursor)
+      back start
+
+    save cursor, parent
+    save depth, add(depth, 1)
+
+  back start
+
+task normalize-slashes, mark private
+  take value, like text
+  like text
+
+  back
+    replace-all
+      bind value
+      bind search, '\\'
+      bind replacement, '/'
 
 task is-skipped-directory, mark private
   take name, like text
   like boolean
 
-  back
-    or
-      is-equal(name, '.base')
-      is-equal(name, 'host')
-      is-equal(name, 'tmp')
-      is-equal(name, 'node_modules')
-      is-equal(name, '.git')
-      is-equal(name, 'target')
-      is-equal(name, '.build')
-      is-equal(name, 'dist')
-      is-equal(name, 'fixture')
-      is-equal(name, 'fixtures')
+  sift name
+    case '.base'
+      back true
+    case 'host'
+      back true
+    case 'tmp'
+      back true
+    case 'node_modules'
+      back true
+    case '.git'
+      back true
+    case 'target'
+      back true
+    case '.build'
+      back true
+    case 'dist'
+      back true
+    case 'fixture'
+      back true
+    case 'fixtures'
+      back true
+    miss back false
 
-task collect-term-files, mark private
-  mark roam
-  take directory, like text
-  take include-native, like boolean
-  take collected, like list, like text
-  like list, like text
+# Dynamically discover all library decks under `decks-root`
+# sorted alphabetically, skipping `platform` unless requested.
+task discover-decks
+  take decks-root, like text
+  take include-platform, like boolean
+  like list text
 
-  fork test, not(path-exists(directory))
-    hold back collected
+  flex discovered, like list text
+    make list
 
-  flex entries, list-entries(directory)
+  case not(path-exists(decks-root))
+    back discovered
 
-  walk entries
+  walk list-entries(decks-root)
     take entry
 
-    fork test, is-skipped-directory(entry.name)
-      hold turn next
+    case is-skipped-directory(entry.name)
+      turn next
 
-    firm full, path-join(directory, entry.name)
-
-    fork test
+    case
       and
-        not(include-native)
-        is-equal(entry.name, 'native')
-        text-contains(full, '/deck/base/code/native')
-      hold turn next
+        not(include-platform)
+        is-same(entry.name, 'platform')
+
+      turn next
 
     sift entry.kind
       case directory
-        save collected, collect-term-files(full, include-native, collected)
+        firm code-directory
+          path-join(path-join(decks-root, entry.name), 'code')
+
+        case is-same(try-path-kind-name(code-directory), 'directory')
+          discovered.push(entry.name)
+
+      miss turn next
+
+  back list-sort(discovered, from-texts)
+
+task collect-fate-files
+  mark private
+  mark roam
+  take directory, like text
+  take include-native, like boolean
+  take collected, like list text
+  like list text
+
+  case not(path-exists(directory))
+    back collected
+
+  walk list-entries(directory)
+    take entry
+
+    case is-skipped-directory(entry.name)
+      turn next
+
+    firm full, path-join(directory, entry.name)
+
+    sift entry.kind
+      case directory
+        case
+          and
+            not(include-native)
+            is-same(entry.name, 'native')
+
+          turn next
+
+        save collected
+          collect-fate-files
+            bind directory, full
+            bind include-native
+            bind collected
+
       case file
-        fork test
-          or
-            ends-with(entry.name, '.fate')
-            ends-with(entry.name, '.term')
-            ends-with(entry.name, '.tree')
-          hold
-            collected.push(full)
+        case ends-with(entry.name, '.fate')
+          collected.push(full)
       miss turn next
 
   back collected
@@ -162,15 +352,15 @@ task leading-spaces, mark private
   take line, like text
   like number
 
-  firm trimmed, trim(line)
+  firm trimmed, line.trim()
 
-  fork test, is-equal(trimmed, '')
-    hold back 0
+  case is-absent(trimmed)
+    back 0
 
-  firm at, index-of(line, substring(trimmed, 0, 1))
+  firm at, index-of(line, rune-at(trimmed, 0))
 
-  fork test, is-below(at, 0)
-    hold back 0
+  case is-below(at, 0)
+    back 0
 
   back at
 
@@ -180,14 +370,18 @@ task first-word, mark private
 
   firm parts, split(text-value, ' ')
 
-  fork test, is-equal(parts.length, 0)
-    hold back ''
+  case is-absent(parts)
+    back ''
 
-  firm head, get(parts, 0)
+  firm head, parts.get(0)
   firm comma, index-of(head, ',')
 
-  fork test, is-minimum(comma, 0)
-    hold back substring(head, 0, comma)
+  case is-minimum(comma, 0)
+    back
+      substring
+        bind value, head
+        bind start-index, 0
+        bind end-index, comma
 
   back head
 
@@ -197,14 +391,18 @@ task second-word, mark private
 
   firm parts, split(text-value, ' ')
 
-  fork test, is-below(parts.length, 2)
-    hold back ''
+  case is-below(parts.length, 2)
+    back ''
 
-  firm word, get(parts, 1)
+  firm word, parts.get(1)
   firm comma, index-of(word, ',')
 
-  fork test, is-minimum(comma, 0)
-    hold back substring(word, 0, comma)
+  case is-minimum(comma, 0)
+    back
+      substring
+        bind value, word
+        bind start-index, 0
+        bind end-index, comma
 
   back word
 
@@ -214,150 +412,745 @@ task parse-like-type, mark private
 
   firm at, index-of(text-value, 'like ')
 
-  fork test, is-below(at, 0)
-    hold back ''
+  case is-below(at, 0)
+    back ''
 
-  firm rest, substring(text-value, add(at, 5), rune-count(text-value))
+  firm rest
+    substring
+      bind value, text-value
+      bind start-index, add(at, 5)
+      bind end-index, rune-count(text-value)
+
   back first-word(rest)
 
-task is-forbidden-verb, mark private
+task is-shelved-boundary-rune, mark private
+  take rune-value, like text
+  like boolean
+
+  sift rune-value
+    case ' '
+      back true
+    case ':'
+      back true
+    case ','
+      back true
+    case '.'
+      back true
+    case ';'
+      back true
+    case '-'
+      back true
+    case '\t'
+      back true
+    miss back false
+
+task is-shelved-comment-line, mark private
+  take trimmed, like text
+  like boolean
+
+  case not(starts-with(trimmed, '#'))
+    back false
+
+  firm after-hash
+    substring
+      bind value, trimmed
+      bind start-index, 1
+      bind end-index, rune-count(trimmed)
+
+  firm body, after-hash.trim()
+
+  case not(starts-with(body, 'SHELVED'))
+    back false
+  case is-same(rune-count(body), 7)
+    back true
+
+  back is-shelved-boundary-rune(rune-at(body, 7))
+
+task parse-stability-directive, mark private
+  take trimmed, like text
+  like text
+
+  firm head, first-word(trimmed)
+
+  case
+    and
+      is-different(head, 'mark')
+      is-different(head, 'note')
+
+    back ''
+
+  firm level, second-word(trimmed)
+
+  sift level
+    case 'stable'
+      back 'stable'
+    case 'unstable'
+      back 'unstable'
+    case 'draft'
+      back 'draft'
+    miss back ''
+
+task is-header-stop-declaration, mark private
+  take trimmed, like text
+  like boolean
+
+  case is-absent(second-word(trimmed))
+    back false
+
+  sift first-word(trimmed)
+    case 'task'
+      back true
+    case 'form'
+      back true
+    case 'mask'
+      back true
+    case 'suit'
+      back true
+    case 'host'
+      back true
+    case 'view'
+      back true
+    case 'bind'
+      back true
+    case 'mine'
+      back true
+    case 'mint'
+      back true
+    case 'mold'
+      back true
+    miss back false
+
+task extract-file-metadata, mark private
+  take file-path, like text
+  take lines, like list text
+  like file-metadata
+
+  firm normalized, normalize-slashes(file-path)
+  firm is-native, text-contains(normalized, '/native/')
+
+  flex shelved, false
+  flex shelved-limit, lines.length
+
+  case is-above(shelved-limit, 25)
+    save shelved-limit, 25
+
+  flex shelved-index, 0
+
+  walk case, is-below(shelved-index, shelved-limit)
+    firm trimmed-line, lines.get(shelved-index).trim()
+    save shelved-index, add(shelved-index, 1)
+
+    case is-shelved-comment-line(trimmed-line)
+      save shelved, true
+      halt
+
+  flex stability, ''
+  flex index, 0
+  flex limit, lines.length
+
+  case is-above(limit, 120)
+    save limit, 120
+
+  walk case, is-below(index, limit)
+    firm raw, lines.get(index)
+    firm trimmed, raw.trim()
+    save index, add(index, 1)
+
+    case or(is-absent(trimmed), starts-with(trimmed, '#'))
+      turn next
+
+    case is-header-stop-declaration(trimmed)
+      halt
+
+    firm directive, parse-stability-directive(trimmed)
+
+    case is-present(directive)
+      save stability, directive
+      halt
+
+  case is-absent(stability)
+    save stability, 'unstable'
+
+  back
+    make file-metadata
+      bind exists, true
+      bind stability
+      bind shelved
+      bind is-native
+
+task read-file-metadata, mark private
+  take file-path, like text
+  take cache, like hash text, file-metadata
+  like file-metadata
+
+  case cache.has(file-path)
+    back cache.get(file-path)
+
+  firm normalized, normalize-slashes(file-path)
+  firm is-native, text-contains(normalized, '/native/')
+
+  case is-different(try-path-kind-name(file-path), 'file')
+    firm missing
+      make file-metadata
+        bind exists, false
+        bind stability, 'unknown'
+        bind shelved, false
+        bind is-native
+
+    save cache.{file-path}, missing
+    back missing
+
+  firm content
+    replace-all
+      bind value, read-file(file-path)
+      bind search, '\r\n'
+      bind replacement, '\n'
+
+  firm lines, split(content, '\n')
+  firm metadata, extract-file-metadata(file-path, lines)
+  save cache.{file-path}, metadata
+
+  back metadata
+
+task is-generated-provider-schema, mark private
+  take deck-name, like text
+  take lines, like list text
+  take include-generated, like boolean
+  like boolean
+
+  case
+    or
+      include-generated
+      is-different(deck-name, 'provider')
+
+    back false
+
+  flex limit, lines.length
+
+  case is-above(limit, 8)
+    save limit, 8
+
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    firm lowered, to-lower-case(lines.get(index))
+
+    case
+      or
+        text-contains(lowered, 'generated')
+        text-contains(lowered, 'regenerat')
+
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task resolve-fate-file-candidate, mark private
+  take base-path, like text
+  like text
+
+  firm direct, '{base-path}.fate'
+
+  case is-same(try-path-kind-name(direct), 'file')
+    back direct
+
+  firm index-file, path-join(base-path, 'base.fate')
+
+  case is-same(try-path-kind-name(index-file), 'file')
+    back index-file
+
+  back ''
+
+task resolve-import-path, mark private
+  take from-file, like text
+  take specifier, like text
+  take decks-root, like text
+  like text
+
+  case
+    or
+      is-absent(specifier)
+      text-contains(specifier, '{')
+      text-contains(specifier, '*')
+
+    back ''
+
+  case starts-with(specifier, '@fate/')
+    firm rest
+      substring
+        bind value, specifier
+        bind start-index, 6
+        bind end-index, rune-count(specifier)
+
+    firm parts, split(rest, '/')
+
+    case is-absent(parts)
+      back ''
+
+    firm target-deck, parts.get(0)
+    firm deck-code, path-join(path-join(decks-root, target-deck), 'code')
+
+    case is-same(parts.length, 1)
+      back resolve-fate-file-candidate(path-join(deck-code, 'base'))
+
+    flex sub-parts, like list, like text
+      make list
+    flex index, 1
+
+    walk case, is-below(index, parts.length)
+      sub-parts.push(parts.get(index))
+      save index, add(index, 1)
+
+    firm sub-path, list-join(sub-parts, '/')
+    back resolve-fate-file-candidate(path-join(deck-code, sub-path))
+
+  case
+    or
+      starts-with(specifier, './')
+      starts-with(specifier, '../')
+
+    firm base-path, resolve-path(path-directory(from-file), specifier)
+    back resolve-fate-file-candidate(base-path)
+
+  back ''
+
+task relative-deck-path, mark private
+  take file-path, like text
+  take decks-root, like text
+  like text
+
+  firm clean-file, normalize-slashes(file-path)
+  firm clean-root, normalize-slashes(decks-root)
+  firm prefix, '{clean-root}/'
+
+  case starts-with(clean-file, prefix)
+    firm tail
+      substring
+        bind value, clean-file
+        bind start-index, rune-count(prefix)
+        bind end-index, rune-count(clean-file)
+
+    back 'deck/{tail}'
+
+  back clean-file
+
+task module-name-of, mark private
+  take file-path, like text
+  take code-directory, like text
+  like text
+
+  firm clean-file, normalize-slashes(file-path)
+  firm clean-code, normalize-slashes(code-directory)
+  firm prefix, '{clean-code}/'
+  flex relative, clean-file
+
+  case starts-with(clean-file, prefix)
+    save relative
+      substring
+        bind value, clean-file
+        bind start-index, rune-count(prefix)
+        bind end-index, rune-count(clean-file)
+
+  case ends-with(relative, '.fate')
+    back
+      substring
+        bind value, relative
+        bind start-index, 0
+        bind end-index, subtract(rune-count(relative), 5)
+
+  back relative
+
+task forbidden-verb-detail, mark private
+  take name, like text
+  take deck-name, like text
+  like text
+
+  case starts-with(name, 'char-')
+    back 'use rune instead of char'
+
+  sift name
+    case 'size'
+      back 'use length'
+    case 'count'
+      back 'use length (for collection cardinality)'
+    case 'lookup'
+      back 'use get'
+    case 'holds'
+      back 'use has (map keys) or contains (values)'
+    case 'delete'
+      back 'use remove'
+    case 'erase'
+      back 'use remove'
+    case 'clone'
+      back 'use copy'
+    case 'throw'
+      back 'use raise'
+
+    # Serialization, checks, and lifecycle verbs
+    case 'validate'
+      back 'use check, is-valid, or verify'
+    case 'serialize'
+      back 'use stringify, format, or write'
+    case 'eval'
+      back 'use evaluate'
+    case 'dispose'
+      back 'use close'
+    case 'quit'
+      back 'use exit'
+    case 'enqueue'
+      back 'use push'
+    case 'dequeue'
+      back 'use pop'
+
+    # SQL execute is canonical in database; banned elsewhere
+    case 'execute'
+      case is-same(deck-name, 'database')
+        back ''
+
+      back 'use run (except SQL/database execute write receipts)'
+
+    # Creation, rune, and legacy compound helpers
+    case 'create'
+      back 'use make, open, or new'
+    case 'char'
+      back 'use rune instead of char'
+    case 'get-or-else'
+      back 'use unwrap-or-else'
+    case 'get-or-default'
+      back 'use unwrap-or or get-or'
+    case 'is-equal-to'
+      back 'use is-equal'
+    case 'pad-left'
+      back 'use pad(value, length, fill, side) and mark helper private'
+    case 'pad-right'
+      back 'use pad(value, length, fill, side) and mark helper private'
+    case 'min-by'
+      back 'use minimum(items, by)'
+    case 'max-by'
+      back 'use maximum(items, by)'
+    case 'intersect'
+      back 'use intersection'
+    miss back ''
+
+# Report whether `name` is a forbidden public verb in
+# `deck-name`. Allows SQL `execute` inside `database`,
+# `contains` for values, and `has` for map keys.
+task is-forbidden-verb
+  take name, like text
+  take deck-name, like text
+  like boolean
+
+  back is-present(forbidden-verb-detail(name, deck-name))
+
+task is-banned-abbreviation, mark private
   take name, like text
   like boolean
 
-  fork test, starts-with(name, 'char-')
-    hold back true
+  case starts-with(name, 'char-')
+    back true
 
-  back
-    or
-      is-equal(name, 'size')
-      is-equal(name, 'count')
-      is-equal(name, 'lookup')
-      is-equal(name, 'holds')
-      is-equal(name, 'delete')
-      is-equal(name, 'erase')
-      is-equal(name, 'clone')
-      is-equal(name, 'throw')
-      is-equal(name, 'validate')
-      is-equal(name, 'serialize')
-      is-equal(name, 'eval')
-      is-equal(name, 'dispose')
-      is-equal(name, 'quit')
-      is-equal(name, 'enqueue')
-      is-equal(name, 'dequeue')
-      is-equal(name, 'execute')
-      is-equal(name, 'create')
-      is-equal(name, 'char')
+  sift name
+    # Time, paths, and bounds
+    case 'ms'
+      back true
+    case 'millis'
+      back true
+    case 'dir'
+      back true
+    case 'cwd'
+      back true
+    case 'dest'
+      back true
+    case 'min'
+      back true
+    case 'max'
+      back true
+    case 'src'
+      back true
+    case 'doc'
+      back true
 
-task is-banned-abbrev, mark private
-  take name, like text
-  like boolean
+    # Callables and options
+    case 'fn'
+      back true
+    case 'cb'
+      back true
+    case 'func'
+      back true
+    case 'pred'
+      back true
+    case 'opts'
+      back true
+    case 'cfg'
+      back true
+    case 'buf'
+      back true
+    case 'bufsize'
+      back true
+    case 'nbytes'
+      back true
 
-  fork test, starts-with(name, 'char-')
-    hold back true
+    # Scalars and indices
+    case 'str'
+      back true
+    case 'val'
+      back true
+    case 'num'
+      back true
+    case 'nums'
+      back true
+    case 'idx'
+      back true
+    case 'pos'
+      back true
+    case 'len'
+      back true
+    case 'st'
+      back true
+    case 'ctx'
+      back true
 
-  back
-    or
-      is-equal(name, 'ms')
-      is-equal(name, 'millis')
-      is-equal(name, 'dir')
-      is-equal(name, 'cwd')
-      is-equal(name, 'dest')
-      is-equal(name, 'min')
-      is-equal(name, 'max')
-      is-equal(name, 'src')
-      is-equal(name, 'doc')
-      is-equal(name, 'fn')
-      is-equal(name, 'cb')
-      is-equal(name, 'func')
-      is-equal(name, 'pred')
-      is-equal(name, 'opts')
-      is-equal(name, 'cfg')
-      is-equal(name, 'buf')
-      is-equal(name, 'str')
-      is-equal(name, 'val')
-      is-equal(name, 'num')
-      is-equal(name, 'idx')
-      is-equal(name, 'pos')
-      is-equal(name, 'len')
-      is-equal(name, 'st')
-      is-equal(name, 'ctx')
-      is-equal(name, 'expr')
-      is-equal(name, 'err')
-      is-equal(name, 'msg')
-      is-equal(name, 'params')
-      is-equal(name, 'args')
-      is-equal(name, 'env')
-      is-equal(name, 'char')
-      is-equal(name, 'chars')
-      is-equal(name, 'req')
-      is-equal(name, 'res')
-      is-equal(name, 'ws')
-      is-equal(name, 'tx')
-      is-equal(name, 'db')
-      is-equal(name, 'fs')
-      is-equal(name, 'bool')
-      is-equal(name, 'prog')
-      is-equal(name, 'verts')
-      is-equal(name, 'prev')
-      is-equal(name, 'def')
-      is-equal(name, 'a11y')
-      is-equal(name, 'gov')
-      is-equal(name, 'kids')
-      is-equal(name, 'px')
-      is-equal(name, 'pct')
-      is-equal(name, 'calc')
-      is-equal(name, 'op')
-      is-equal(name, 'dim')
-      is-equal(name, 'decls')
-      is-equal(name, 'cls')
-      is-equal(name, 'trans')
-      is-equal(name, 'execs')
-      is-equal(name, 'vars')
-      is-equal(name, 'init')
-      is-equal(name, 'ob')
-      is-equal(name, 'cond')
-      is-equal(name, 'bv')
-      is-equal(name, 'ident')
-      is-equal(name, 'sub')
-      is-equal(name, 'sup')
-      is-equal(name, 'sqrt')
-      is-equal(name, 'pat')
-      is-equal(name, 'repo')
-      is-equal(name, 'col')
-      is-equal(name, 'cols')
-      is-equal(name, 'ttl-seconds')
-      is-equal(name, 'retry-ms')
-      is-equal(name, 'interval-ms')
-      is-equal(name, 'heartbeat-ms')
-      is-equal(name, 'timeout-ms')
-      is-equal(name, 'now-ms')
-      is-equal(name, 'do-deps')
-      is-equal(name, 'link-dir')
-      is-equal(name, 'store-dir')
-      is-equal(name, 'trust-dir')
-      is-equal(name, 'package-dir')
-      is-equal(name, 'dev-links')
+    # Syntax, errors, and arguments
+    case 'expr'
+      back true
+    case 'stmt'
+      back true
+    case 'decl'
+      back true
+    case 'err'
+      back true
+    case 'msg'
+      back true
+    case 'params'
+      back true
+    case 'args'
+      back true
+    case 'arg'
+      back true
+    case 'env'
+      back true
+
+    # Metadata, visibility, and temporaries
+    case 'info'
+      back true
+    case 'meta'
+      back true
+    case 'extra'
+      back true
+    case 'priv'
+      back true
+    case 'pub'
+      back true
+    case 'tmp'
+      back true
+    case 'temp'
+      back true
+    case 'char'
+      back true
+    case 'chars'
+      back true
+    case 'chr'
+      back true
+    case 'ch'
+      back true
+
+    # Containers and formatting
+    case 'obj'
+      back true
+    case 'arr'
+      back true
+    case 'vec'
+      back true
+    case 'dict'
+      back true
+    case 'tbl'
+      back true
+    case 'fmt'
+      back true
+    case 'sep'
+      back true
+    case 'delim'
+      back true
+    case 'curr'
+      back true
+    case 'cur'
+      back true
+
+    # Compiler and pointer shorthands
+    case 'acc'
+      back true
+    case 'elem'
+      back true
+    case 'el'
+      back true
+    case 'tok'
+      back true
+    case 'sym'
+      back true
+    case 'ty'
+      back true
+    case 'ret'
+      back true
+    case 'out'
+      back true
+    case 'inp'
+      back true
+    case 'ptr'
+      back true
+    case 'ref'
+      back true
+    case 'loc'
+      back true
+
+    # Network and storage shorthands
+    case 'req'
+      back true
+    case 'res'
+      back true
+    case 'resp'
+      back true
+    case 'conn'
+      back true
+    case 'ws'
+      back true
+    case 'tx'
+      back true
+    case 'db'
+      back true
+    case 'fs'
+      back true
+    case 'bool'
+      back true
+    case 'prog'
+      back true
+
+    # UI, geometry, and misc shorthands
+    case 'verts'
+      back true
+    case 'prev'
+      back true
+    case 'def'
+      back true
+    case 'a11y'
+      back true
+    case 'gov'
+      back true
+    case 'kids'
+      back true
+    case 'px'
+      back true
+    case 'pct'
+      back true
+    case 'calc'
+      back true
+    case 'op'
+      back true
+    case 'dim'
+      back true
+
+    # AST and proof shorthands
+    case 'decls'
+      back true
+    case 'cls'
+      back true
+    case 'trans'
+      back true
+    case 'execs'
+      back true
+    case 'vars'
+      back true
+    case 'init'
+      back true
+    case 'ob'
+      back true
+    case 'cond'
+      back true
+    case 'bv'
+      back true
+    case 'ident'
+      back true
+    case 'sub'
+      back true
+    case 'sup'
+      back true
+
+    # Math, repo, and compound shorthands
+    case 'sqrt'
+      back true
+    case 'pat'
+      back true
+    case 'repo'
+      back true
+    case 'col'
+      back true
+    case 'cols'
+      back true
+    case 'ttl-seconds'
+      back true
+    case 'retry-ms'
+      back true
+    case 'interval-ms'
+      back true
+    case 'heartbeat-ms'
+      back true
+    case 'timeout-ms'
+      back true
+    case 'now-ms'
+      back true
+
+    # Package and directory shorthands
+    case 'do-deps'
+      back true
+    case 'link-dir'
+      back true
+    case 'store-dir'
+      back true
+    case 'trust-dir'
+      back true
+    case 'package-dir'
+      back true
+    case 'dev-links'
+      back true
+    miss back false
 
 task is-numeric-type, mark private
   take type-name, like text
   like boolean
 
-  back
-    or
-      is-equal(type-name, 'number')
-      is-equal(type-name, 'u64')
-      is-equal(type-name, 'i64')
-      is-equal(type-name, 'u32')
-      is-equal(type-name, 'i32')
-      is-equal(type-name, 'u16')
-      is-equal(type-name, 'i16')
-      is-equal(type-name, 'u8')
-      is-equal(type-name, 'i8')
-      is-equal(type-name, 'f64')
-      is-equal(type-name, 'f32')
-      is-equal(type-name, 'usize')
-      is-equal(type-name, 'isize')
-      is-equal(type-name, 'float')
+  sift type-name
+    # Unsigned and signed integers
+    case 'number'
+      back true
+    case 'u64'
+      back true
+    case 'i64'
+      back true
+    case 'u32'
+      back true
+    case 'i32'
+      back true
+    case 'u16'
+      back true
+    case 'i16'
+      back true
+
+    # Byte, pointer-sized, and floating types
+    case 'u8'
+      back true
+    case 'i8'
+      back true
+    case 'f64'
+      back true
+    case 'f32'
+      back true
+    case 'usize'
+      back true
+    case 'isize'
+      back true
+    case 'float'
+      back true
+    miss back false
 
 task is-raw-timeout-name, mark private
   take name, like text
@@ -365,7 +1158,7 @@ task is-raw-timeout-name, mark private
 
   back
     or
-      is-equal(name, 'timeout')
+      is-same(name, 'timeout')
       ends-with(name, '-ms')
       ends-with(name, '-millis')
       ends-with(name, '-seconds')
@@ -374,482 +1167,1117 @@ task is-generic-entrypoint, mark private
   take name, like text
   like boolean
 
-  back
-    or
-      is-equal(name, 'make')
-      is-equal(name, 'parse')
-      is-equal(name, 'format')
-      is-equal(name, 'encode')
-      is-equal(name, 'decode')
-      is-equal(name, 'read')
-      is-equal(name, 'write')
-      is-equal(name, 'open')
-      is-equal(name, 'close')
-      is-equal(name, 'run')
-      is-equal(name, 'check')
-      is-equal(name, 'test')
-      is-equal(name, 'list')
-      is-equal(name, 'get')
-      is-equal(name, 'set')
-      is-equal(name, 'remove')
-      is-equal(name, 'exists')
-      is-equal(name, 'copy')
-      is-equal(name, 'move')
-      is-equal(name, 'render')
-      is-equal(name, 'load')
-      is-equal(name, 'save')
-      is-equal(name, 'build')
-      is-equal(name, 'start')
-      is-equal(name, 'stop')
-      is-equal(name, 'main')
-      is-equal(name, 'boot')
-      is-equal(name, 'new')
-      is-equal(name, 'empty')
-      is-equal(name, 'zero')
-      is-equal(name, 'default')
-      is-equal(name, 'compare')
-      is-equal(name, 'is-equal')
-      is-equal(name, 'is-valid')
-      is-equal(name, 'length')
-      is-equal(name, 'clear')
+  sift name
+    # Construction and codecs
+    case 'make'
+      back true
+    case 'parse'
+      back true
+    case 'format'
+      back true
+    case 'encode'
+      back true
+    case 'decode'
+      back true
+    case 'read'
+      back true
+    case 'write'
+      back true
+    case 'open'
+      back true
+    case 'close'
+      back true
+
+    # Execution and checks
+    case 'run'
+      back true
+    case 'execute'
+      back true
+    case 'check'
+      back true
+    case 'test'
+      back true
+    case 'list'
+      back true
+    case 'get'
+      back true
+    case 'set'
+      back true
+    case 'remove'
+      back true
+    case 'exists'
+      back true
+
+    # Lifecycle and rendering
+    case 'copy'
+      back true
+    case 'move'
+      back true
+    case 'render'
+      back true
+    case 'load'
+      back true
+    case 'save'
+      back true
+    case 'build'
+      back true
+    case 'start'
+      back true
+    case 'stop'
+      back true
+    case 'main'
+      back true
+    case 'boot'
+      back true
+
+    # Identity and predicates
+    case 'new'
+      back true
+    case 'empty'
+      back true
+    case 'zero'
+      back true
+    case 'default'
+      back true
+    case 'compare'
+      back true
+    case 'equals'
+      back true
+    case 'is-equal'
+      back true
+    case 'is-valid'
+      back true
+    case 'length'
+      back true
+    case 'clear'
+      back true
+    miss back false
 
 task empty-cursor, mark private
-  like decl-cursor
+  like declaration-cursor
 
   back
-    make decl-cursor
+    make declaration-cursor
       bind active, false
       bind kind, ''
       bind name, ''
+      bind owner-name, ''
       bind line, 0
       bind is-private, false
       bind is-deprecated, false
       bind takes, make list
       bind links, make list
 
+task to-snapshot-properties, mark private
+  take properties, like list property-entry
+  like list snapshot-property
+
+  flex output, like list snapshot-property
+    make list
+
+  walk properties
+    take entry
+
+    output.push
+      make snapshot-property
+        bind name, entry.name
+        bind type-name, entry.type-name
+
+  back output
+
+task record-finding, mark private
+  take collector, like audit-collector
+  take summary, like deck-summary
+  take finding, like api-finding
+
+  collector.findings.push(finding)
+
+  save summary.finding-count, add(summary.finding-count, 1)
+
 task flush-cursor, mark private
-  take cursor, like decl-cursor
+  take cursor, like declaration-cursor
   take deck-name, like text
+  take module-name, like text
   take file-path, like text
+  take stability, like text
   take summary, like deck-summary
   take collector, like audit-collector
-  like void
+  take scan-state, like file-scan-state
 
-  fork test, not(cursor.active)
-    hold back
+  case not(cursor.active)
+    back
 
-  fork test, cursor.is-private
-    hold
-      save summary.private-count, add(summary.private-count, 1)
-      save cursor.active, false
-      back
+  case cursor.is-private
+    save summary.private-count, add(summary.private-count, 1)
+    save scan-state.private-count, add(scan-state.private-count, 1)
+    save cursor.active, false
+
+    back
 
   save summary.public-count, add(summary.public-count, 1)
+  flex snapshot-name, cursor.name
 
-  fork test, or(is-equal(cursor.kind, 'task'), is-equal(cursor.kind, 'form'))
-    hold
-      fork test, not(is-generic-entrypoint(cursor.name))
-        hold
-          collector.owners.push
-            make symbol-owner
-              bind deck, deck-name
-              bind kind, cursor.kind
-              bind name, cursor.name
-              bind file, file-path
-              bind line, cursor.line
+  case
+    and
+      is-same(cursor.kind, 'method')
+      is-present(cursor.owner-name)
 
-  fork test, cursor.is-deprecated
-    hold
-      collector.findings.push
+    save snapshot-name, '{cursor.owner-name}.{cursor.name}'
+
+  scan-state.symbols.push
+    make snapshot-symbol
+      bind deck, deck-name
+      bind module, module-name
+      bind kind, cursor.kind
+      bind name, snapshot-name
+      bind takes, to-snapshot-properties(cursor.takes)
+      bind links, to-snapshot-properties(cursor.links)
+      bind stability
+      bind private-count, 0
+
+  case
+    or
+      is-same(cursor.kind, 'task')
+      is-same(cursor.kind, 'form')
+
+    case not(is-generic-entrypoint(cursor.name))
+      collector.owners.push
+        make symbol-owner
+          bind deck, deck-name
+          bind kind, cursor.kind
+          bind name, cursor.name
+          bind file, file-path
+          bind line, cursor.line
+
+  case cursor.is-deprecated
+    record-finding
+      bind collector
+      bind summary
+      bind finding
         make api-finding
           bind rule, 'deprecated-public'
           bind file, file-path
           bind line, cursor.line
           bind symbol, cursor.name
           bind detail, 'mark deprecated left on public symbol'
-      save summary.finding-count, add(summary.finding-count, 1)
 
-  fork test, is-equal(cursor.kind, 'bind')
-    hold
-      collector.findings.push
+  case is-same(cursor.kind, 'bind')
+    record-finding
+      bind collector
+      bind summary
+      bind finding
         make api-finding
           bind rule, 'public-bind'
           bind file, file-path
           bind line, cursor.line
           bind symbol, cursor.name
           bind detail, 'public host bind exposed without mark private'
-      save summary.finding-count, add(summary.finding-count, 1)
 
-  fork test
+  case
     or
-      is-equal(cursor.kind, 'task')
-      is-equal(cursor.kind, 'method')
-      is-equal(cursor.kind, 'view')
-    hold
-      fork test
-        and
-          is-unequal(cursor.kind, 'view')
-          is-forbidden-verb(cursor.name)
-        hold
-          collector.findings.push
+      is-same(cursor.kind, 'task')
+      is-same(cursor.kind, 'method')
+      is-same(cursor.kind, 'view')
+
+    case is-different(cursor.kind, 'view')
+      firm verb-reason, forbidden-verb-detail(cursor.name, deck-name)
+
+      case is-present(verb-reason)
+        record-finding
+          bind collector
+          bind summary
+          bind finding
             make api-finding
               bind rule, 'synonym-drift'
               bind file, file-path
               bind line, cursor.line
               bind symbol, cursor.name
-              bind detail, 'forbidden verb name'
-          save summary.finding-count, add(summary.finding-count, 1)
+              bind detail, verb-reason
 
-      flex non-self-count, 0
-      flex bool-count, 0
+    flex non-self-count, 0
+    flex boolean-count, 0
 
-      walk cursor.takes
-        take prop
+    walk cursor.takes
+      take entry
 
-        fork test, is-equal(prop.name, 'self')
-          hold turn next
+      case is-same(entry.name, 'self')
+        turn next
 
-        save non-self-count, add(non-self-count, 1)
+      save non-self-count, add(non-self-count, 1)
 
-        fork test, is-equal(prop.type-name, 'boolean')
-          hold
-            save bool-count, add(bool-count, 1)
+      case is-same(entry.type-name, 'boolean')
+        save boolean-count, add(boolean-count, 1)
 
-        fork test, is-banned-abbrev(prop.name)
-          hold
-            collector.findings.push
-              make api-finding
-                bind rule, 'prop-abbrev'
-                bind file, file-path
-                bind line, prop.line
-                bind symbol, '{cursor.name}({prop.name})'
-                bind detail, 'abbreviated public parameter name'
-            save summary.finding-count, add(summary.finding-count, 1)
-
-        fork test
-          and
-            is-raw-timeout-name(prop.name)
-            is-numeric-type(prop.type-name)
-          hold
-            collector.findings.push
-              make api-finding
-                bind rule, 'raw-timeout'
-                bind file, file-path
-                bind line, prop.line
-                bind symbol, '{cursor.name}({prop.name}: {prop.type-name})'
-                bind detail, 'use like duration instead of raw numeric timeout'
-            save summary.finding-count, add(summary.finding-count, 1)
-
-      fork test, is-minimum(non-self-count, 5)
-        hold
-          collector.findings.push
+      case is-banned-abbreviation(entry.name)
+        record-finding
+          bind collector
+          bind summary
+          bind finding
             make api-finding
-              bind rule, 'positional-bloat'
+              bind rule, 'prop-abbrev'
               bind file, file-path
-              bind line, cursor.line
-              bind symbol, cursor.name
-              bind detail, '{non-self-count} positional parameters'
-          save summary.finding-count, add(summary.finding-count, 1)
+              bind line, entry.line
+              bind symbol, '{cursor.name}({entry.name})'
+              bind detail, 'abbreviated public parameter name'
 
-      fork test, is-minimum(bool-count, 2)
-        hold
-          collector.findings.push
+      case
+        and
+          is-raw-timeout-name(entry.name)
+          is-numeric-type(entry.type-name)
+
+        record-finding
+          bind collector
+          bind summary
+          bind finding
             make api-finding
-              bind rule, 'boolean-flag-soup'
+              bind rule, 'raw-timeout'
               bind file, file-path
-              bind line, cursor.line
-              bind symbol, cursor.name
-              bind detail, '{bool-count} positional boolean parameters'
-          save summary.finding-count, add(summary.finding-count, 1)
+              bind line, entry.line
+              bind symbol, '{cursor.name}({entry.name}: {entry.type-name})'
+              bind detail, 'use like duration instead of raw numeric timeout'
 
-  fork test, is-equal(cursor.kind, 'form')
-    hold
-      flex has-ok-boolean, false
+    case is-minimum(non-self-count, 5)
+      record-finding
+        bind collector
+        bind summary
+        bind finding
+          make api-finding
+            bind rule, 'positional-bloat'
+            bind file, file-path
+            bind line, cursor.line
+            bind symbol, cursor.name
+            bind detail, '{non-self-count} positional parameters'
 
-      walk cursor.links
-        take prop
+    case is-minimum(boolean-count, 2)
+      record-finding
+        bind collector
+        bind summary
+        bind finding
+          make api-finding
+            bind rule, 'boolean-flag-soup'
+            bind file, file-path
+            bind line, cursor.line
+            bind symbol, cursor.name
+            bind detail, '{boolean-count} positional boolean parameters'
 
-        fork test, and(is-equal(prop.name, 'ok'), is-equal(prop.type-name, 'boolean'))
-          hold
-            save has-ok-boolean, true
+  case is-same(cursor.kind, 'form')
+    flex has-ok-boolean, false
 
-        fork test, is-banned-abbrev(prop.name)
-          hold
-            collector.findings.push
-              make api-finding
-                bind rule, 'prop-abbrev'
-                bind file, file-path
-                bind line, prop.line
-                bind symbol, '{cursor.name}/{prop.name}'
-                bind detail, 'abbreviated public field name'
-            save summary.finding-count, add(summary.finding-count, 1)
+    walk cursor.links
+      take entry
 
-        fork test
-          and
-            is-raw-timeout-name(prop.name)
-            is-numeric-type(prop.type-name)
-          hold
-            collector.findings.push
-              make api-finding
-                bind rule, 'raw-timeout'
-                bind file, file-path
-                bind line, prop.line
-                bind symbol, '{cursor.name}/{prop.name}: {prop.type-name}'
-                bind detail, 'use like duration instead of raw numeric timeout'
-            save summary.finding-count, add(summary.finding-count, 1)
+      case
+        and
+          is-same(entry.name, 'ok')
+          is-same(entry.type-name, 'boolean')
 
-      fork test, has-ok-boolean
-        hold
-          collector.findings.push
+        save has-ok-boolean, true
+
+      case is-banned-abbreviation(entry.name)
+        record-finding
+          bind collector
+          bind summary
+          bind finding
             make api-finding
-              bind rule, 'ok-boolean-struct'
+              bind rule, 'prop-abbrev'
               bind file, file-path
-              bind line, cursor.line
-              bind symbol, cursor.name
-              bind detail, 'public form carries ok: boolean instead of result'
-          save summary.finding-count, add(summary.finding-count, 1)
+              bind line, entry.line
+              bind symbol, '{cursor.name}/{entry.name}'
+              bind detail, 'abbreviated public field name'
+
+      case
+        and
+          is-raw-timeout-name(entry.name)
+          is-numeric-type(entry.type-name)
+
+        record-finding
+          bind collector
+          bind summary
+          bind finding
+            make api-finding
+              bind rule, 'raw-timeout'
+              bind file, file-path
+              bind line, entry.line
+              bind symbol, '{cursor.name}/{entry.name}: {entry.type-name}'
+              bind detail, 'use like duration instead of raw numeric timeout'
+
+    case has-ok-boolean
+      record-finding
+        bind collector
+        bind summary
+        bind finding
+          make api-finding
+            bind rule, 'ok-boolean-struct'
+            bind file, file-path
+            bind line, cursor.line
+            bind symbol, cursor.name
+            bind detail, 'public form carries ok: boolean instead of result'
 
   save cursor.active, false
 
-task scan-term-file, mark private
-  take deck-name, like text
+task check-import-boundary, mark private
   take file-path, like text
+  take line-number, like number
+  take specifier, like text
+  take source-metadata, like file-metadata
+  take decks-root, like text
   take summary, like deck-summary
   take collector, like audit-collector
-  like void
 
-  firm content, read-file(file-path)
+  firm target-path
+    resolve-import-path
+      bind from-file, file-path
+      bind specifier
+      bind decks-root
+
+  case is-absent(target-path)
+    back
+
+  firm target-metadata
+    read-file-metadata(target-path, collector.metadata-cache)
+
+  firm target-relative, relative-deck-path(target-path, decks-root)
+
+  fork
+    case target-metadata.shelved
+      record-finding
+        bind collector
+        bind summary
+        bind finding
+          make api-finding
+            bind rule, 'shelved-import'
+            bind file, file-path
+            bind line, line-number
+            bind symbol, specifier
+            bind detail, 'S001: imports shelved file {target-relative}'
+    case
+      and
+        is-same(source-metadata.stability, 'stable')
+        or
+          is-different(target-metadata.stability, 'stable')
+          target-metadata.is-native
+
+      flex reason, target-metadata.stability
+
+      case target-metadata.is-native
+        save reason, 'adapter'
+
+      record-finding
+        bind collector
+        bind summary
+        bind finding
+          make api-finding
+            bind rule, 'boundary-leak'
+            bind file, file-path
+            bind line, line-number
+            bind symbol, specifier
+            bind detail
+              'B001: stable module imports {reason} target {target-relative}'
+
+task scan-fate-file, mark private
+  take deck-name, like text
+  take code-directory, like text
+  take file-path, like text
+  take decks-root, like text
+  take options, like api-audit-options
+  take summary, like deck-summary
+  take collector, like audit-collector
+
+  firm raw-content, read-file(file-path)
+
+  firm content
+    replace-all
+      bind value, raw-content
+      bind search, '\r\n'
+      bind replacement, '\n'
+
   firm lines, split(content, '\n')
+
+  case
+    is-generated-provider-schema
+      bind deck-name
+      bind lines
+      bind include-generated, options.include-generated
+
+    save summary.skipped-generated, add(summary.skipped-generated, 1)
+    back
+
+  firm metadata, extract-file-metadata(file-path, lines)
+  save collector.metadata-cache.{file-path}, metadata
+
+  case metadata.shelved
+    save summary.shelved-count, add(summary.shelved-count, 1)
+    back
+
+  save summary.files, add(summary.files, 1)
+  firm module-name, module-name-of(file-path, code-directory)
+
+  firm scan-state
+    make file-scan-state
+      bind private-count, 0
+      bind symbols, make list
+
   flex cursor, empty-cursor()
   flex form-active, false
   flex form-private, false
+  flex form-name, ''
+  flex pending-kind, ''
+  flex pending-indent, 0
   flex line-number, 0
 
   walk lines
     take raw
-    save line-number, add(line-number, 1)
-    firm trimmed, trim(raw)
 
-    fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
-      hold turn next
+    save line-number, add(line-number, 1)
+    firm trimmed, raw.trim()
+
+    case or(is-absent(trimmed), starts-with(trimmed, '#'))
+      turn next
 
     firm indent, leading-spaces(raw)
 
-    fork test, is-equal(indent, 0)
-      hold
-        flush-cursor(cursor, deck-name, file-path, summary, collector)
-        save form-active, false
-        save form-private, false
+    case
+      and
+        is-present(pending-kind)
+        is-above(indent, pending-indent)
 
-        firm head, first-word(trimmed)
-        firm sym, second-word(trimmed)
+      case starts-with(trimmed, 'like ')
+        firm parsed-type, parse-like-type(trimmed)
 
-        fork test
-          and
-            is-unequal(sym, '')
-            or
-              is-equal(head, 'task')
-              is-equal(head, 'form')
-              is-equal(head, 'mask')
-              is-equal(head, 'suit')
-              is-equal(head, 'host')
-              is-equal(head, 'view')
-              is-equal(head, 'bind')
-          hold
-            firm inline-priv, text-contains(trimmed, 'mark private')
-            firm inline-depr, text-contains(trimmed, 'mark deprecated')
-            save cursor.active, true
-            save cursor.kind, head
-            save cursor.name, sym
-            save cursor.line, line-number
-            save cursor.is-private, inline-priv
-            save cursor.is-deprecated, inline-depr
-            save cursor.takes, make list
-            save cursor.links, make list
+        case is-present(parsed-type)
+          fork
+            case
+              and
+                is-same(pending-kind, 'take')
+                is-present(cursor.takes)
 
-            fork test
-              or
-                is-equal(head, 'form')
-                is-equal(head, 'mask')
-                is-equal(head, 'suit')
-              hold
-                save form-active, true
-                save form-private, inline-priv
+              firm last-take, cursor.takes.get(subtract(cursor.takes.length, 1))
+
+              case is-absent(last-take.type-name)
+                save last-take.type-name, parsed-type
+            case
+              and
+                is-same(pending-kind, 'link')
+                is-present(cursor.links)
+
+              firm last-link, cursor.links.get(subtract(cursor.links.length, 1))
+
+              case is-absent(last-link.type-name)
+                save last-link.type-name, parsed-type
+
+        save pending-kind, ''
+
+      turn next
+
+    case
+      and
+        is-present(pending-kind)
+        is-maximum(indent, pending-indent)
+
+      save pending-kind, ''
+
+    case is-same(indent, 0)
+      flush-cursor
+        bind cursor
+        bind deck-name
+        bind module-name
+        bind file-path
+        bind stability, metadata.stability
+        bind summary
+        bind collector
+        bind scan-state
+
+      save form-active, false
+      save form-private, false
+      save form-name, ''
+      firm head, first-word(trimmed)
+      firm symbol-name, second-word(trimmed)
+
+      case
+        and
+          not(options.skip-boundaries)
+          or is-same(head, 'load'), is-same(head, 'bear')
+
+        check-import-boundary
+          bind file-path
+          bind line-number
+          bind specifier, symbol-name
+          bind source-metadata, metadata
+          bind decks-root
+          bind summary
+          bind collector
 
         turn next
 
-    fork test
-      and
-        is-equal(indent, 2)
-        form-active
-        starts-with(trimmed, 'task ')
-      hold
-        firm method-name, second-word(trimmed)
-        flush-cursor(cursor, deck-name, file-path, summary, collector)
+      case
+        and
+          is-present(symbol-name)
+          or
+            is-same(head, 'task')
+            is-same(head, 'form')
+            is-same(head, 'mask')
+            is-same(head, 'suit')
+            is-same(head, 'host')
+            is-same(head, 'view')
+            is-same(head, 'bind')
+
+        firm inline-private, text-contains(trimmed, 'mark private')
+        firm inline-deprecated, text-contains(trimmed, 'mark deprecated')
         save cursor.active, true
-        save cursor.kind, 'method'
-        save cursor.name, method-name
+        save cursor.kind, head
+        save cursor.name, symbol-name
+        save cursor.owner-name, ''
         save cursor.line, line-number
-        save cursor.is-private, or(form-private, text-contains(trimmed, 'mark private'))
-        save cursor.is-deprecated, text-contains(trimmed, 'mark deprecated')
+        save cursor.is-private, inline-private
+        save cursor.is-deprecated, inline-deprecated
         save cursor.takes, make list
         save cursor.links, make list
-        turn next
 
-    fork test, not(cursor.active)
-      hold turn next
+        case
+          or
+            is-same(head, 'form')
+            is-same(head, 'mask')
+            is-same(head, 'suit')
+
+          save form-active, true
+          save form-private, inline-private
+          save form-name, symbol-name
+
+      turn next
+
+    case
+      and
+        is-same(indent, 2)
+        form-active
+        starts-with(trimmed, 'task ')
+
+      firm method-name, second-word(trimmed)
+
+      flush-cursor
+        bind cursor
+        bind deck-name
+        bind module-name
+        bind file-path
+        bind stability, metadata.stability
+        bind summary
+        bind collector
+        bind scan-state
+
+      save cursor.active, true
+      save cursor.kind, 'method'
+      save cursor.name, method-name
+      save cursor.owner-name, form-name
+      save cursor.line, line-number
+
+      save cursor.is-private
+        or
+          form-private
+          text-contains(trimmed, 'mark private')
+
+      save cursor.is-deprecated, text-contains(trimmed, 'mark deprecated')
+      save cursor.takes, make list
+      save cursor.links, make list
+
+      turn next
+
+    case not(cursor.active)
+      turn next
 
     flex body-indent, 2
 
-    fork test, is-equal(cursor.kind, 'method')
-      hold
-        save body-indent, 4
+    case is-same(cursor.kind, 'method')
+      save body-indent, 4
 
-    fork test, is-equal(indent, body-indent)
-      hold
-        fork test, starts-with(trimmed, 'mark private')
-          hold
-            save cursor.is-private, true
+    case is-same(indent, body-indent)
+      case starts-with(trimmed, 'mark private')
+        save cursor.is-private, true
 
-            fork test
-              and
-                form-active
-                is-unequal(cursor.kind, 'method')
-              hold
-                save form-private, true
-
-        fork test, starts-with(trimmed, 'mark deprecated')
-          hold
-            save cursor.is-deprecated, true
-
-        fork test
+        case
           and
-            starts-with(trimmed, 'take ')
-            or
-              is-equal(cursor.kind, 'task')
-              is-equal(cursor.kind, 'method')
-              is-equal(cursor.kind, 'view')
-              is-equal(cursor.kind, 'bind')
-          hold
-            firm prop-name, second-word(trimmed)
+            form-active
+            is-different(cursor.kind, 'method')
 
-            fork test, is-unequal(prop-name, '')
-              hold
-                cursor.takes.push
-                  make prop-entry
-                    bind name, prop-name
-                    bind type-name, parse-like-type(trimmed)
-                    bind line, line-number
+          save form-private, true
 
-        fork test
-          and
-            is-equal(cursor.kind, 'form')
-            starts-with(trimmed, 'link ')
-          hold
-            firm prop-name, second-word(trimmed)
+      case starts-with(trimmed, 'mark deprecated')
+        save cursor.is-deprecated, true
 
-            fork test, is-unequal(prop-name, '')
-              hold
-                cursor.links.push
-                  make prop-entry
-                    bind name, prop-name
-                    bind type-name, parse-like-type(trimmed)
-                    bind line, line-number
+      case
+        and
+          starts-with(trimmed, 'take ')
+          or
+            is-same(cursor.kind, 'task')
+            is-same(cursor.kind, 'method')
+            is-same(cursor.kind, 'view')
+            is-same(cursor.kind, 'bind')
 
-  flush-cursor(cursor, deck-name, file-path, summary, collector)
+        firm property-name, second-word(trimmed)
 
-task api-surface-command, mark roam
-  take root, like text
-  take deck, like text
-  take strict, like boolean
-  like void
+        case is-present(property-name)
+          firm inline-type, parse-like-type(trimmed)
 
-  flex repository-root, trim(root)
+          cursor.takes.push
+            make property-entry
+              bind name, property-name
+              bind type-name, inline-type
+              bind line, line-number
 
-  fork test, is-equal(repository-root, '')
-    hold
-      save repository-root, term-root()
+          case is-absent(inline-type)
+            save pending-kind, 'take'
+            save pending-indent, indent
 
-  flex selected-decks, authored-decks()
-  firm requested-deck, trim(deck)
+      case
+        and
+          is-same(cursor.kind, 'form')
+          starts-with(trimmed, 'link ')
 
-  fork test, is-unequal(requested-deck, '')
-    hold
-      save selected-decks, make list, requested-deck
+        firm property-name, second-word(trimmed)
+
+        case is-present(property-name)
+          firm inline-type, parse-like-type(trimmed)
+
+          cursor.links.push
+            make property-entry
+              bind name, property-name
+              bind type-name, inline-type
+              bind line, line-number
+
+          case is-absent(inline-type)
+            save pending-kind, 'link'
+            save pending-indent, indent
+
+  flush-cursor
+    bind cursor
+    bind deck-name
+    bind module-name
+    bind file-path
+    bind stability, metadata.stability
+    bind summary
+    bind collector
+    bind scan-state
+
+  walk scan-state.symbols
+    take symbol
+
+    save symbol.private-count, scan-state.private-count
+
+    collector.symbols.push(symbol)
+
+task compare-snapshot-symbols, mark private
+  take left, like snapshot-symbol
+  take right, like snapshot-symbol
+  like ordering
+
+  firm by-deck, from-texts(left.deck, right.deck)
+
+  case not(by-deck.is-equal())
+    back by-deck
+
+  firm by-module, from-texts(left.module, right.module)
+
+  case not(by-module.is-equal())
+    back by-module
+
+  firm by-kind, from-texts(left.kind, right.kind)
+
+  case not(by-kind.is-equal())
+    back by-kind
+
+  back from-texts(left.name, right.name)
+
+# Run the public API surface audit over all discovered decks (or
+# one named deck) and return summaries, findings, and sorted
+# normalized public symbol records.
+task audit-api-surface, mark roam
+  take options, like api-audit-options
+  like api-audit-report
+
+  flex repository-root, options.root.trim()
+
+  case is-absent(repository-root)
+    save repository-root, resolve-repository-root()
+
+  firm decks-root, path-join(repository-root, 'deck')
+  firm requested-deck, options.deck.trim()
+
+  flex selected-decks, like list text
+    make list
+
+  fork
+    case is-present(requested-deck)
+      selected-decks.push(requested-deck)
+    miss
+      save selected-decks
+        discover-decks(decks-root, options.include-platform)
 
   firm collector
     make audit-collector
       bind findings, make list
       bind owners, make list
-  flex summaries, like list, like deck-summary
+      bind symbols, make list
+      bind metadata-cache, make hash
+
+  flex summaries, like list deck-summary
     make list
+
   flex total-files, 0
   flex total-public, 0
   flex total-private, 0
+  flex total-shelved, 0
+  flex total-skipped-generated, 0
 
   walk selected-decks
     take deck-name
-    firm code-dir, path-join(path-join(path-join(repository-root, 'deck'), deck-name), 'code')
-    flex files, like list, like text
+
+    firm code-directory, path-join(path-join(decks-root, deck-name), 'code')
+
+    flex raw-files, like list text
       make list
-    save files, collect-term-files(code-dir, false, files)
+
+    save raw-files
+      collect-fate-files
+        bind directory, code-directory
+        bind include-native, options.include-native
+        bind collected, raw-files
+
+    firm files, list-sort(raw-files, from-texts)
 
     firm summary
       make deck-summary
         bind name, deck-name
-        bind files, files.length
+        bind files, 0
         bind public-count, 0
         bind private-count, 0
         bind finding-count, 0
+        bind shelved-count, 0
+        bind skipped-generated, 0
+
     save collector.owners, make list
 
     walk files
       take file-path
-      scan-term-file(deck-name, file-path, summary, collector)
 
-    flex first-owner
-      like hash
-        like text
-        like symbol-owner
+      scan-fate-file
+        bind deck-name
+        bind code-directory
+        bind file-path
+        bind decks-root
+        bind options
+        bind summary
+        bind collector
+
+    flex first-owner, like hash text, symbol-owner
       make hash
 
     walk collector.owners
       take entry
+
       firm key, '{entry.kind}:{entry.name}'
 
-      fork test, first-owner.has(key)
-        hold
-          firm prev, first-owner.get(key)
+      fork
+        case first-owner.has(key)
+          firm previous, first-owner.get(key)
 
-          fork test, is-unequal(prev.file, entry.file)
-            hold
-              collector.findings.push
+          case is-different(previous.file, entry.file)
+            record-finding
+              bind collector
+              bind summary
+              bind finding
                 make api-finding
                   bind rule, 'sibling-collision'
                   bind file, entry.file
                   bind line, entry.line
                   bind symbol, key
                   bind detail, 'collides with sibling in deck {deck-name}'
-              save summary.finding-count, add(summary.finding-count, 1)
         miss
           save first-owner.{key}, entry
 
     summaries.push(summary)
+
     save total-files, add(total-files, summary.files)
     save total-public, add(total-public, summary.public-count)
     save total-private, add(total-private, summary.private-count)
+    save total-shelved, add(total-shelved, summary.shelved-count)
 
-  log 'fate api-surface: {total-files} .fate files | public={total-public} private={total-private} | findings={collector.findings.length}'
+    save total-skipped-generated
+      add(total-skipped-generated, summary.skipped-generated)
 
-  walk summaries
+  firm sorted-symbols
+    list-sort(collector.symbols, compare-snapshot-symbols)
+
+  back
+    make api-audit-report
+      bind decks-root
+      bind total-files
+      bind total-public
+      bind total-private
+      bind total-shelved
+      bind total-skipped-generated
+      bind summaries
+      bind findings, collector.findings
+      bind symbols, sorted-symbols
+
+task properties-to-json, mark private
+  take properties, like list snapshot-property
+  like unknown
+
+  flex array-value, make-array()
+
+  walk properties
+    take entry
+
+    flex object-value, make-object()
+
+    save object-value
+      set-field
+        bind value, object-value
+        bind key, 'name'
+        bind field, from-text(entry.name)
+
+    save object-value
+      set-field
+        bind value, object-value
+        bind key, 'type'
+        bind field, from-text(entry.type-name)
+
+    save array-value, push-item(array-value, object-value)
+
+  back array-value
+
+# Render a deterministic sorted JSON snapshot of all normalized
+# public symbols with zero line-number noise.
+task render-api-snapshot, mark roam
+  take report, like api-audit-report
+  like text
+
+  flex deck-array, make-array()
+
+  walk report.summaries
     take summary
-    log '  {summary.name}: files={summary.files} public={summary.public-count} private={summary.private-count} findings={summary.finding-count}'
 
-  fork test, and(strict, is-above(collector.findings.length, 0))
-    hold
-      exit 1
+    flex deck-object, make-object()
 
-# Audit public API surface across live Term decks
+    save deck-object
+      set-field
+        bind value, deck-object
+        bind key, 'deck'
+        bind field, from-text(summary.name)
+
+    save deck-object
+      set-field
+        bind value, deck-object
+        bind key, 'files'
+        bind field, from-number(summary.files)
+
+    save deck-object
+      set-field
+        bind value, deck-object
+        bind key, 'private_count'
+        bind field, from-number(summary.private-count)
+
+    save deck-object
+      set-field
+        bind value, deck-object
+        bind key, 'public_count'
+        bind field, from-number(summary.public-count)
+
+    save deck-object
+      set-field
+        bind value, deck-object
+        bind key, 'shelved_files'
+        bind field, from-number(summary.shelved-count)
+
+    save deck-object
+      set-field
+        bind value, deck-object
+        bind key, 'skipped_generated'
+        bind field, from-number(summary.skipped-generated)
+
+    save deck-array, push-item(deck-array, deck-object)
+
+  flex symbol-array, make-array()
+
+  walk report.symbols
+    take symbol
+
+    flex symbol-object, make-object()
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'deck'
+        bind field, from-text(symbol.deck)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'kind'
+        bind field, from-text(symbol.kind)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'links'
+        bind field, properties-to-json(symbol.links)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'module'
+        bind field, from-text(symbol.module)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'name'
+        bind field, from-text(symbol.name)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'private_count'
+        bind field, from-number(symbol.private-count)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'stability'
+        bind field, from-text(symbol.stability)
+
+    save symbol-object
+      set-field
+        bind value, symbol-object
+        bind key, 'takes'
+        bind field, properties-to-json(symbol.takes)
+
+    save symbol-array, push-item(symbol-array, symbol-object)
+
+  flex document, make-object()
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'deck_count'
+      bind field, from-number(report.summaries.length)
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'decks'
+      bind field, deck-array
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'file_count'
+      bind field, from-number(report.total-files)
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'private_count'
+      bind field, from-number(report.total-private)
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'public_count'
+      bind field, from-number(report.total-public)
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'schema'
+      bind field, from-number(1)
+
+  save document
+    set-field
+      bind value, document
+      bind key, 'symbols'
+      bind field, symbol-array
+
+  back stringify-indented(document, 2)
+
+task api-surface-command, mark roam
+  take root, like text
+  take deck, like text
+  take strict, like boolean
+  take include-platform, like boolean
+  take include-generated, like boolean
+  take include-native, like boolean
+  take skip-boundaries, like boolean
+  take snapshot, like boolean
+
+  firm options
+    make api-audit-options
+      bind root
+      bind deck
+      bind include-platform
+      bind include-generated
+      bind include-native
+      bind skip-boundaries
+
+  firm report, audit-api-surface(options)
+
+  fork
+    case snapshot
+      log render-api-snapshot(report)
+    miss
+      firm deck-total, report.summaries.length
+      firm generated-total, report.total-skipped-generated
+      firm shelved-total, report.total-shelved
+
+      firm file-part
+        'fate api-surface: {report.total-files} .fate files across {deck-total} decks'
+
+      firm skip-part
+        '(skipped {generated-total} generated, {shelved-total} shelved)'
+
+      firm symbol-part
+        'public={report.total-public} private={report.total-private}'
+
+      firm finding-part, 'findings={report.findings.length}'
+
+      log '{file-part} {skip-part} | {symbol-part} | {finding-part}'
+
+      walk report.summaries
+        take summary
+
+        firm public-total, summary.public-count
+        firm private-total, summary.private-count
+
+        firm counts
+          'files={summary.files} public={public-total} private={private-total}'
+
+        firm extras
+          'shelved={summary.shelved-count} findings={summary.finding-count}'
+
+        log '  {summary.name}: {counts} {extras}'
+
+      flex shown, 0
+
+      walk report.findings
+        take finding
+
+        case is-minimum(shown, 60)
+          halt
+
+        firm relative-file, relative-deck-path(finding.file, report.decks-root)
+        firm location, '{relative-file}:{finding.line}'
+
+        log '  [{finding.rule}] {location} {finding.symbol} -> {finding.detail}'
+
+        save shown, add(shown, 1)
+
+      case is-above(report.findings.length, 60)
+        firm remaining, subtract(report.findings.length, 60)
+
+        log '  ... and {remaining} more'
+
+  case and(strict, is-present(report.findings))
+    exit 1
+
+# Audit public API surface across Fate library decks
 hook api-surface
   # Override repository root directory to audit
   take root
@@ -863,6 +2291,31 @@ hook api-surface
 
   # Exit non-zero when any API surface finding exists
   take strict
+    like boolean
+    bind code false
+
+  # Include generated platform deck bindings
+  take include-platform
+    like boolean
+    bind code false
+
+  # Include generated provider schema files
+  take include-generated
+    like boolean
+    bind code false
+
+  # Include native adapter directories
+  take include-native
+    like boolean
+    bind code false
+
+  # Skip B001 boundary-leak and S001 shelved-import checks
+  take skip-boundaries
+    like boolean
+    bind code false
+
+  # Emit deterministic sorted JSON snapshot of public symbols
+  take snapshot
     like boolean
     bind code false
 

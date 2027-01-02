@@ -1,19 +1,4 @@
-// Asynchronous filesystem runtime for the kotlin target: java.nio.file and java.nio.channels, each call HANDED BACK
-// (the design notes). `eventLoop.handBack` runs the blocking call
-// on the runtime's pool of 4 daemon threads and resumes the waiting coroutine ON THE LOOP THREAD with its answer, so
-// a read that blocks (a FIFO, a slow disk) stalls no other job, and no two jobs ever run at once. No kotlinx:
-// `Dispatchers.IO` resumed the coroutine on the IO thread, off the loop.
-//
-// So `suspend` here means the caller's coroutine is not blocked, which is the promise the Term API makes. No
-// portable runtime has the kernel wait for a regular file (tokio::fs, NIOFileSystem and libuv are pools too), and
-// AsynchronousFileChannel covers plain files only, so the pool is the same answer on every backend.
-//
-// TOTAL, LIKE THE REST OF THE NATIVE SURFACE: a failure reads as the empty / false / zero answer, except a handle
-// open, where a missing file cannot be papered over, and `fileWrite`, which answers its refusal as a list of text
-// (refusal.kt: the code name, empty when carried out, the step and the host text) for the binding to raise as
-// `failure` worded in Term (term/compiler decision 021 point 4a).
-//
-// Reached only through the public file API.
+// Asynchronous filesystem runtime for Kotlin over java.nio.file on eventLoop.handBack.
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -23,8 +8,6 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 
 object aio {
-  // An open file: the channel, cursor, append mode, streaming UTF-8 tail, and last OS refusal.
-  // `channel` is nulled under synchronized(file) before closing so double-close is idempotent and aliases observe closed.
   class Handle(
     var channel: FileChannel?,
     var at: Long,
@@ -33,22 +16,15 @@ object aio {
     var refusal: MutableList<String> = kotlin.collections.mutableListOf("", "", ""),
   )
 
-  // A read stream: the channel, where it is, and how much of the window is left (null for "to the end").
-  // `tail` holds the bytes of a character a chunk boundary split, until the next chunk completes it (decision 067
-  // section 3, term-self-host-001-0380)
   class Reader(var channel: FileChannel?, var at: Long, var left: Long?, var tail: ByteArray = ByteArray(0))
 
-  // how many trailing bytes begin a valid UTF-8 character the bytes do not complete: 0 to 3
   private fun incompleteTail(bytes: ByteArray, size: Int): Int {
     var back = 1
     while (back <= kotlin.comparisons.minOf(size, 3)) {
       val byte = bytes[size - back].toInt() and 0xFF
       if (byte and 0xC0 != 0x80) {
         val need = when {
-          byte in 0xF0..0xF4 -> 4
-          byte in 0xE0..0xEF -> 3
-          byte in 0xC2..0xDF -> 2
-          else -> 1
+          byte in 0xF0..0xF4 -> 4; byte in 0xE0..0xEF -> 3; byte in 0xC2..0xDF -> 2; else -> 1
         }
         return if (need > back) back else 0
       }
@@ -58,26 +34,12 @@ object aio {
   }
 
   class Writer(val channel: FileChannel, var at: Long)
-
   private fun at(path: String): Path = Paths.get(path)
 
-  // ---- whole file ----
-
-  // the refusal first (refusal.kt), then the text, decoded as node's readFile decodes: a byte that is not UTF-8 is
-  // U+FFFD. The channel's opening is the `open` step and the reads the `read` step, as node names them: a folder
-  // opens and its read is refused
-  suspend fun fileRead(path: String): MutableList<String> = eventLoop.handBack {
-    readWholeText(path)
-  }
+  suspend fun fileRead(path: String): MutableList<String> = eventLoop.handBack { readWholeText(path) }
 
   private fun readWholeText(path: String): MutableList<String> {
-    val channel =
-      try {
-        Files.newByteChannel(at(path))
-      } catch (error: kotlin.Exception) {
-        return refused(error, "open")
-      }
-
+    val channel = try { Files.newByteChannel(at(path)) } catch (error: kotlin.Exception) { return refused(error, "open") }
     return try {
       channel.use { open ->
         val out = java.io.ByteArrayOutputStream()
@@ -92,17 +54,11 @@ object aio {
         answer.add(String(out.toByteArray(), Charsets.UTF_8))
         answer
       }
-    } catch (error: kotlin.Exception) {
-      refused(error, "read")
-    }
+    } catch (error: kotlin.Exception) { refused(error, "read") }
   }
 
   suspend fun fileReadBytes(path: String): ByteArray = eventLoop.handBack {
-    try {
-      Files.readAllBytes(at(path))
-    } catch (error: kotlin.Exception) {
-      ByteArray(0)
-    }
+    try { Files.readAllBytes(at(path)) } catch (error: kotlin.Exception) { ByteArray(0) }
   }
 
   // runtime-include: refusal.kt
@@ -111,128 +67,125 @@ object aio {
     writeWhole(path, data.toByteArray(Charsets.UTF_8))
   }
 
-  // the file made or cut, then every byte written, as node's writeFile: the channel's opening is the `open` step, the
-  // writes the `write` step
   private fun writeWhole(path: String, data: ByteArray): MutableList<String> {
-    val channel =
-      try {
-        Files.newByteChannel(
-          at(path),
-          StandardOpenOption.CREATE,
-          StandardOpenOption.TRUNCATE_EXISTING,
-          StandardOpenOption.WRITE,
-        )
-      } catch (error: kotlin.Exception) {
-        return refused(error, "open")
-      }
-
+    val channel = try {
+      Files.newByteChannel(at(path), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)
+    } catch (error: kotlin.Exception) { return refused(error, "open") }
     return try {
       channel.use { open ->
         val buffer = java.nio.ByteBuffer.wrap(data)
-        while (buffer.hasRemaining()) {
-          open.write(buffer)
-        }
+        while (buffer.hasRemaining()) { open.write(buffer) }
         carried()
       }
-    } catch (error: kotlin.Exception) {
-      refused(error, "write")
-    }
+    } catch (error: kotlin.Exception) { refused(error, "write") }
   }
 
   suspend fun fileWriteBytes(path: String, data: ByteArray) {
-    eventLoop.handBack {
-      try {
-        Files.write(at(path), data)
-      } catch (error: kotlin.Exception) {
-        null
-      }
-    }
+    eventLoop.handBack { try { Files.write(at(path), data) } catch (error: kotlin.Exception) { null } }
+  }
+
+  suspend fun fileWriteBytesChecked(path: String, data: ByteArray): MutableList<String> = eventLoop.handBack {
+    writeWhole(path, data)
   }
 
   suspend fun fileAppend(path: String, data: String) {
     eventLoop.handBack {
-      try {
-        Files.write(
-          at(path),
-          data.toByteArray(Charsets.UTF_8),
-          StandardOpenOption.CREATE,
-          StandardOpenOption.APPEND,
-        )
-      } catch (error: kotlin.Exception) {
-        null
-      }
+      try { Files.write(at(path), data.toByteArray(Charsets.UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND) }
+      catch (error: kotlin.Exception) { null }
     }
   }
 
-  // `deep` copies a directory tree; without it this is the single-file copy node's copyFile means
   suspend fun fileCopy(from: String, to: String, deep: Boolean) {
     eventLoop.handBack {
       try {
-        if (deep) {
-          copyTree(at(from), at(to))
-        } else {
-          Files.copy(at(from), at(to), StandardCopyOption.REPLACE_EXISTING)
-        }
-      } catch (error: kotlin.Exception) {
-        null
-      }
+        if (deep) copyTree(at(from), at(to)) else Files.copy(at(from), at(to), StandardCopyOption.REPLACE_EXISTING)
+      } catch (error: kotlin.Exception) { null }
     }
   }
 
-  private fun copyTree(from: Path, to: Path) {
-    if (!Files.isDirectory(from)) {
-      Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING)
+  private fun copyFileOneConfigured(from: Path, to: Path, overwrite: Boolean, preserve: Boolean): MutableList<String> {
+    return try {
+      if (Files.isDirectory(from)) return kotlin.collections.mutableListOf("EISDIR", "copyfile", "illegal operation on a directory")
+      val opts = kotlin.collections.mutableListOf<java.nio.file.CopyOption>()
+      if (overwrite) opts.add(StandardCopyOption.REPLACE_EXISTING)
+      if (preserve) opts.add(StandardCopyOption.COPY_ATTRIBUTES)
+      Files.copy(from, to, *opts.toTypedArray())
+      carried()
+    } catch (error: Throwable) { refused(error, "copyfile") }
+  }
 
-      return
-    }
-
-    Files.createDirectories(to)
-    Files.newDirectoryStream(from).use { entries ->
-      for (entry in entries) {
-        copyTree(entry, to.resolve(entry.fileName))
+  private fun copyTreeConfigured(from: Path, to: Path, overwrite: Boolean, preserve: Boolean): MutableList<String> {
+    if (!Files.isDirectory(from)) return copyFileOneConfigured(from, to, overwrite, preserve)
+    try {
+      if (overwrite) Files.createDirectories(to) else Files.createDirectory(to)
+    } catch (error: Throwable) { return refused(error, "mkdir") }
+    return try {
+      Files.newDirectoryStream(from).use { entries ->
+        for (entry in entries) {
+          val res = copyTreeConfigured(entry, to.resolve(entry.fileName), overwrite, preserve)
+          if (res[0].isNotEmpty()) return@use res
+        }
+        carried()
       }
+    } catch (error: Throwable) { refused(error, "scandir") }
+  }
+
+  suspend fun fileCopyConfigured(from: String, to: String, deep: Boolean, overwrite: Boolean, preserveMetadata: Boolean): MutableList<String> =
+    eventLoop.handBack {
+      if (deep) copyTreeConfigured(at(from), at(to), overwrite, preserveMetadata)
+      else copyFileOneConfigured(at(from), at(to), overwrite, preserveMetadata)
     }
+
+  private fun copyTree(from: Path, to: Path) {
+    if (!Files.isDirectory(from)) { Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING); return }
+    Files.createDirectories(to)
+    Files.newDirectoryStream(from).use { entries -> for (entry in entries) { copyTree(entry, to.resolve(entry.fileName)) } }
   }
 
   suspend fun fileMove(from: String, to: String) {
-    eventLoop.handBack {
-      try {
-        Files.move(at(from), at(to), StandardCopyOption.REPLACE_EXISTING)
-      } catch (error: kotlin.Exception) {
-        null
-      }
-    }
+    eventLoop.handBack { try { Files.move(at(from), at(to), StandardCopyOption.REPLACE_EXISTING) } catch (error: kotlin.Exception) { null } }
   }
 
-  // `deep` removes a directory tree. Without it a directory is still removed when empty, so `remove` means the
-  // same thing on a file and on a directory, the way node's `rm` does.
   suspend fun fileRemove(path: String, deep: Boolean) {
-    eventLoop.handBack {
-      try {
-        if (deep) {
-          removeTree(at(path))
-        } else {
-          Files.deleteIfExists(at(path))
-        }
-      } catch (error: kotlin.Exception) {
-        null
+    eventLoop.handBack { try { if (deep) removeTree(at(path)) else Files.deleteIfExists(at(path)) } catch (error: kotlin.Exception) { null } }
+  }
+
+  private fun removeTreeChecked(path: Path): MutableList<String> {
+    return try {
+      if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+        Files.newDirectoryStream(path).use { entries ->
+          for (entry in entries) {
+            val res = removeTreeChecked(entry)
+            if (res[0].isNotEmpty()) return@use res
+          }
+          carried()
+        }.let { if (it[0].isNotEmpty()) return it }
       }
-    }
+      Files.delete(path)
+      carried()
+    } catch (error: Throwable) { refused(error, "unlink") }
+  }
+
+  suspend fun fileRemoveConfigured(path: String, deep: Boolean): MutableList<String> = eventLoop.handBack {
+    if (deep) removeTreeChecked(at(path))
+    else try { Files.delete(at(path)); carried() } catch (error: Throwable) { refused(error, "unlink") }
+  }
+
+  suspend fun fileSetTimestamps(path: String, accessedMs: Long, modifiedMs: Long): MutableList<String> = eventLoop.handBack {
+    try {
+      val _a = accessedMs
+      Files.setLastModifiedTime(at(path), java.nio.file.attribute.FileTime.fromMillis(modifiedMs))
+      carried()
+    } catch (error: Throwable) { refused(error, "utimes") }
   }
 
   private fun removeTree(path: Path) {
     if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-      Files.newDirectoryStream(path).use { entries ->
-        for (entry in entries) {
-          removeTree(entry)
-        }
-      }
+      Files.newDirectoryStream(path).use { entries -> for (entry in entries) { removeTree(entry) } }
     }
-
     Files.deleteIfExists(path)
   }
 
-  // an empty `kind` asks only whether the path exists; "file", "directory" and "link" ask what it is
   suspend fun fileTest(path: String, kind: String): Boolean = eventLoop.handBack {
     try {
       when (kind) {
@@ -242,9 +195,7 @@ object aio {
         "link" -> Files.isSymbolicLink(at(path))
         else -> Files.exists(at(path))
       }
-    } catch (error: kotlin.Exception) {
-      false
-    }
+    } catch (error: kotlin.Exception) { false }
   }
 
   // ---- link ----

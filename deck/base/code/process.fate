@@ -32,13 +32,14 @@ load ./bytes
 
 load ./duration
   find duration
+  find from-milliseconds
+  find from-nanoseconds
 
 load ./hash
   find get-or
   find hash
 
 load ./list
-  find get
   find list
 
 load ./maybe
@@ -52,13 +53,12 @@ load ./text
 
 task platform
   like text
-
   back get-platform()
 
 task exit
   take code, like number
 
-  exit-with(read code)
+  exit-with(code)
 
 # a spawned child process: the platform process object lives in
 # the opaque `dock` handle, typed per backend. `id` is the
@@ -69,12 +69,16 @@ task exit
 # none), which `wait` names when the limit ends it
 form child
   link dock
+
   link id, like size
     need false
+
   link handle, like number
     fall 0
+
   link command, like text
-    fall text ''
+    fall ''
+
   link limit, like number
     fall 0
 
@@ -114,46 +118,42 @@ form process-error
         back 'command failed: {self.command} ({self.message})'
 
 form process-options
-  link directory
-    like maybe
-      like text
+  link directory, like maybe text
     fall make none
-  link working-directory
-    like maybe
-      like text
+
+  link working-directory, like maybe text
     fall make none
-  link environment
-    like maybe
-      like hash
-        like text
-        like text
+
+  link environment, like maybe hash(text, text)
     fall make none
+
   link clear-environment, like boolean
     fall false
-  link timeout
-    like maybe
-      like duration
+
+  link timeout, like maybe duration
     fall make none
+
   link timeout-milliseconds, like number
     fall 0
+
   link standard-input, like stdio-mode
     fall make null
+
   link standard-output, like stdio-mode
     fall make pipe
+
   link standard-error, like stdio-mode
     fall make pipe
-  link stdin
-    like maybe
-      like stdio-mode
+
+  link stdin, like maybe stdio-mode
     fall make none
-  link stdout
-    like maybe
-      like stdio-mode
+
+  link stdout, like maybe stdio-mode
     fall make none
-  link stderr
-    like maybe
-      like stdio-mode
+
+  link stderr, like maybe stdio-mode
     fall make none
+
   link input, like text
     fall ''
 
@@ -166,47 +166,123 @@ form process-output
     take self
     like boolean
 
-    back is-equal(self.exit-code, 0)
+    back is-same(self.exit-code, 0)
 
   task text
     take self
-    like result
-      like text
-      like text
+    like result text, text
 
     firm decoded, decode-utf8(self.standard-output)
+
     sift decoded
       case some
         take value, name out-text
+
         back
           make okay
             bind value, out-text
+
       case none
         back
           make error
             bind value, 'process output is not valid UTF-8'
 
-task resolve-working-directory, mark private
-  take options, like process-options
+# Explicit timeout policy for subprocess execution:
+#
+# - `none`: no deadline (run until completion)
+# - `immediate`: explicit zero duration (expire immediately, never disabled)
+# - `after`: positive deadline in whole milliseconds (sub-ms rounds up to 1)
+form process-timeout
+  case none
+  case immediate
+  case after
+    link milliseconds, like number
+
+# Diagnostic surfaced when a canonical option field and its
+# legacy duplicate are both supplied with conflicting values.
+form process-option-conflict
+  link canonical-field, like text
+  link legacy-field, like text
+  link winner, like text
+  link message, like text
+
+# Canonicalized snapshot of `process-options` with duplicate
+# legacy fields resolved once under documented precedence:
+#
+# - `working-directory` precedes `directory`
+# - explicit non-default `standard-input` precedes `stdin`
+# - explicit non-default `standard-output` precedes `stdout`
+# - explicit non-default `standard-error` precedes `stderr`
+# - positive `timeout-milliseconds` precedes `timeout`
+form resolved-process-options
+  link working-directory, like maybe text
+  link environment, like hash text, text
+  link clear-environment, like boolean
+  link timeout, like process-timeout
+  link standard-input, like stdio-mode
+  link standard-output, like stdio-mode
+  link standard-error, like stdio-mode
+  link input, like text
+
+task stdio-mode-tag, mark private
+  take mode, like stdio-mode
   like text
+
+  sift mode
+    case inherit
+      back 'inherit'
+    case pipe
+      back 'pipe'
+    case null
+      back 'null'
+    case ignore
+      back 'ignore'
+
+task is-same-stdio-mode, mark private
+  take left, like stdio-mode
+  take right, like stdio-mode
+  like boolean
+
+  back is-same(stdio-mode-tag(left), stdio-mode-tag(right))
+
+task resolve-working-directory-option, mark private
+  take options, like process-options
+  like maybe text
 
   sift options.working-directory
     case some
       take value, name explicit-directory
-      back explicit-directory
+
+      back
+        make some
+          bind value, explicit-directory
+
     case none
       sift options.directory
         case some
           take value, name chosen-directory
-          back chosen-directory
+
+          back
+            make some
+              bind value, chosen-directory
+
         case none
-          back ''
+          back make none
+
+task working-directory-or-empty, mark private
+  take directory, like maybe text
+  like text
+
+  sift directory
+    case some
+      take value, name chosen-directory
+      back chosen-directory
+    case none
+      back ''
 
 task resolve-environment, mark private
   take options, like process-options
-  like hash
-    like text
-    like text
+  like hash text, text
 
   sift options.environment
     case some
@@ -215,38 +291,446 @@ task resolve-environment, mark private
     case none
       back make hash
 
-task resolve-timeout-milliseconds, mark private
-  take options, like process-options
+task ceil-positive-nanoseconds-to-milliseconds, mark private
+  take nanoseconds, like number
   like number
 
+  firm remainder, modulo(nanoseconds, 1000000)
+  firm whole, divide(subtract(nanoseconds, remainder), 1000000)
+
+  case is-above(remainder, 0)
+    back add(whole, 1)
+
+  back whole
+
+task ceil-positive-milliseconds, mark private
+  take milliseconds, like number
+  like number
+
+  firm fraction, modulo(milliseconds, 1)
+  firm whole, subtract(milliseconds, fraction)
+
+  case is-above(fraction, 0)
+    back add(whole, 1)
+
+  back whole
+
+task has-negative-timeout-duration, mark private
+  take timeout, like maybe duration
+  like boolean
+
+  sift timeout
+    case some
+      take value, name checked-span
+      back is-below(checked-span.to-nanoseconds(), 0)
+    case none
+      back false
+
+# Resolve subprocess timeout policy with explicit distinction
+# between absent (`none`), immediate (`immediate` for explicit
+# zero duration), and positive (`after` in whole milliseconds
+# with positive sub-millisecond spans rounded up to 1 ms).
+# Refuses negative durations or negative `timeout-milliseconds`.
+# Precedence: positive `timeout-milliseconds` precedes `timeout`
+# for legacy compatibility; when `timeout-milliseconds` is `0`
+# (default), `timeout` governs.
+task resolve-timeout-policy
+  take options, like process-options
+  like result process-timeout, text
+
+  case is-below(options.timeout-milliseconds, 0)
+    back
+      make error
+        bind value, 'process timeout-milliseconds must not be negative'
+
+  case has-negative-timeout-duration(options.timeout)
+    back
+      make error
+        bind value, 'process timeout duration must not be negative'
+
   case is-above(options.timeout-milliseconds, 0)
-    back options.timeout-milliseconds
+    back
+      make okay
+        bind value
+          make process-timeout.after
+            bind milliseconds
+              ceil-positive-milliseconds(options.timeout-milliseconds)
 
   sift options.timeout
     case some
       take value, name span
-      firm milliseconds, span.to-milliseconds()
 
-      case is-above(milliseconds, 0)
-        back milliseconds
+      firm nanoseconds, span.to-nanoseconds()
 
-      back 0
+      case is-same(nanoseconds, 0)
+        back
+          make okay
+            bind value, make process-timeout.immediate
+
+      back
+        make okay
+          bind value
+            make process-timeout.after
+              bind milliseconds
+                ceil-positive-nanoseconds-to-milliseconds(nanoseconds)
+
     case none
-      back 0
+      back
+        make okay
+          bind value, make process-timeout.none
 
-task resolve-stdio-mode, mark private
-  take override-mode
-    like maybe
-      like stdio-mode
+# Resolve subprocess timeout into `maybe<number>` milliseconds:
+#
+# - `okay(none)`: no timeout configured
+# - `okay(some(0))`: explicit immediate zero timeout
+# - `okay(some(ms))`: positive timeout (`ms >= 1`, sub-ms rounded up)
+# - `error(...)`: negative `timeout` duration or `timeout-milliseconds`
+task resolve-timeout-milliseconds
+  take options, like process-options
+  like result maybe(number), text
+
+  sift resolve-timeout-policy(options)
+    case error
+      take value, name message
+
+      back
+        make error
+          bind value, message
+
+    case okay
+      take value, name policy
+
+      sift policy
+        case none
+          firm no-deadline, like maybe number
+            make none
+
+          back
+            make okay
+              bind value, no-deadline
+
+        case immediate
+          back
+            make okay
+              bind value
+                make some
+                  bind value, 0
+
+        case after
+          back
+            make okay
+              bind value
+                make some
+                  bind value, policy.milliseconds
+
+# Resolve a stream mode pair with documented precedence: an
+# explicitly non-default canonical `standard-*` field precedes
+# legacy `std*`; otherwise a present legacy `std*` override
+# applies.
+task resolve-stream-mode, mark private
+  take canonical, like stdio-mode
   take default-mode, like stdio-mode
+  take legacy, like maybe stdio-mode
   like stdio-mode
 
-  sift override-mode
+  case not(is-same-stdio-mode(canonical, default-mode))
+    back canonical
+
+  sift legacy
     case some
       take value, name chosen-mode
       back chosen-mode
     case none
-      back default-mode
+      back canonical
+
+task append-optional-conflict, mark private
+  take conflicts, like list process-option-conflict
+  take found, like maybe process-option-conflict
+  like list process-option-conflict
+
+  flex updated, conflicts
+
+  sift found
+    case some
+      take value, name conflict
+      updated.push(conflict)
+      back updated
+    case none
+      back updated
+
+task detect-directory-conflict, mark private
+  take options, like process-options
+  like maybe process-option-conflict
+
+  sift options.working-directory
+    case some
+      take value, name canonical-directory
+
+      sift options.directory
+        case some
+          take value, name legacy-directory
+
+          case is-different(canonical-directory, legacy-directory)
+            back
+              make some
+                bind value
+                  make process-option-conflict
+                    bind canonical-field, 'working-directory'
+                    bind legacy-field, 'directory'
+                    bind winner, 'working-directory'
+                    bind message
+                      'working-directory precedes conflicting directory'
+
+          back make none
+        case none
+          back make none
+    case none
+      back make none
+
+task detect-stream-conflict, mark private
+  take canonical, like stdio-mode
+  take default-mode, like stdio-mode
+  take legacy, like maybe stdio-mode
+  take canonical-field, like text
+  take legacy-field, like text
+  like maybe process-option-conflict
+
+  sift legacy
+    case some
+      take value, name legacy-mode
+
+      case
+        and
+          not(is-same-stdio-mode(canonical, default-mode))
+          not(is-same-stdio-mode(canonical, legacy-mode))
+
+        back
+          make some
+            bind value
+              make process-option-conflict
+                bind canonical-field
+                bind legacy-field
+                bind winner, canonical-field
+                bind message
+                  '{canonical-field} precedes conflicting {legacy-field}'
+
+      back make none
+    case none
+      back make none
+
+task detect-timeout-conflict, mark private
+  take options, like process-options
+  like maybe process-option-conflict
+
+  case not(is-above(options.timeout-milliseconds, 0))
+    back make none
+
+  sift options.timeout
+    case some
+      take value, name span
+
+      firm legacy-milliseconds
+        ceil-positive-milliseconds(options.timeout-milliseconds)
+
+      firm nanoseconds, span.to-nanoseconds()
+      flex differs, false
+
+      fork
+        case is-below(nanoseconds, 0)
+          save differs, true
+        case is-same(nanoseconds, 0)
+          save differs, true
+        miss
+          firm canonical-milliseconds
+            ceil-positive-nanoseconds-to-milliseconds(nanoseconds)
+
+          case is-different(canonical-milliseconds, legacy-milliseconds)
+            save differs, true
+
+      case differs
+        back
+          make some
+            bind value
+              make process-option-conflict
+                bind canonical-field, 'timeout'
+                bind legacy-field, 'timeout-milliseconds'
+                bind winner, 'timeout-milliseconds'
+                bind message
+                  'timeout-milliseconds precedes conflicting timeout'
+
+      back make none
+    case none
+      back make none
+
+# Surface deterministic migration diagnostics whenever both a
+# canonical option and its legacy duplicate are supplied with
+# conflicting values.
+task detect-process-option-conflicts
+  take options, like process-options
+  like list process-option-conflict
+
+  flex conflicts, like list process-option-conflict
+    make list
+
+  save conflicts
+    append-optional-conflict
+      bind conflicts
+      bind found, detect-directory-conflict(options)
+
+  save conflicts
+    append-optional-conflict
+      bind conflicts
+      bind found
+        detect-stream-conflict
+          bind canonical, options.standard-input
+          bind default-mode, make stdio-mode.null
+          bind legacy, options.stdin
+          bind canonical-field, 'standard-input'
+          bind legacy-field, 'stdin'
+
+  save conflicts
+    append-optional-conflict
+      bind conflicts
+      bind found
+        detect-stream-conflict
+          bind canonical, options.standard-output
+          bind default-mode, make stdio-mode.pipe
+          bind legacy, options.stdout
+          bind canonical-field, 'standard-output'
+          bind legacy-field, 'stdout'
+
+  save conflicts
+    append-optional-conflict
+      bind conflicts
+      bind found
+        detect-stream-conflict
+          bind canonical, options.standard-error
+          bind default-mode, make stdio-mode.pipe
+          bind legacy, options.stderr
+          bind canonical-field, 'standard-error'
+          bind legacy-field, 'stderr'
+
+  save conflicts
+    append-optional-conflict
+      bind conflicts
+      bind found, detect-timeout-conflict(options)
+
+  back conflicts
+
+# Canonicalize `process-options` once into
+# `resolved-process-options`, enforcing documented precedence
+# and rejecting negative timeouts.
+task resolve-process-options
+  take options, like process-options
+  like result resolved-process-options, text
+
+  sift resolve-timeout-policy(options)
+    case error
+      take value, name message
+
+      back
+        make error
+          bind value, message
+
+    case okay
+      take value, name resolved-timeout
+
+      firm resolved-directory, resolve-working-directory-option(options)
+      firm resolved-environment, resolve-environment(options)
+
+      firm resolved-input
+        resolve-stream-mode
+          bind canonical, options.standard-input
+          bind default-mode, make stdio-mode.null
+          bind legacy, options.stdin
+
+      firm resolved-output
+        resolve-stream-mode
+          bind canonical, options.standard-output
+          bind default-mode, make stdio-mode.pipe
+          bind legacy, options.stdout
+
+      firm resolved-error
+        resolve-stream-mode
+          bind canonical, options.standard-error
+          bind default-mode, make stdio-mode.pipe
+          bind legacy, options.stderr
+
+      back
+        make okay
+          bind value
+            make resolved-process-options
+              bind working-directory, resolved-directory
+              bind environment, resolved-environment
+              bind clear-environment, options.clear-environment
+              bind timeout, resolved-timeout
+              bind standard-input, resolved-input
+              bind standard-output, resolved-output
+              bind standard-error, resolved-error
+              bind input, options.input
+
+task timeout-to-maybe-duration, mark private
+  take policy, like process-timeout
+  like maybe duration
+
+  sift policy
+    case none
+      back make none
+    case immediate
+      back
+        make some
+          bind value, from-nanoseconds(0)
+    case after
+      back
+        make some
+          bind value, from-milliseconds(policy.milliseconds)
+
+# Canonicalize `process-options` into a single-field
+# `process-options` value with all legacy duplicates cleared
+# (`directory`, `stdin`, `stdout`, `stderr`, and
+# `timeout-milliseconds` reset to defaults).
+task normalize-process-options
+  take options, like process-options
+  like result process-options, text
+
+  sift resolve-process-options(options)
+    case error
+      take value, name message
+
+      back
+        make error
+          bind value, message
+
+    case okay
+      take value, name resolved
+
+      firm canonical-timeout, timeout-to-maybe-duration(resolved.timeout)
+
+      firm no-directory, like maybe text
+        make none
+
+      firm no-stdio, like maybe stdio-mode
+        make none
+
+      back
+        make okay
+          bind value
+            make process-options
+              bind directory, no-directory
+              bind working-directory, resolved.working-directory
+              bind environment
+                make some
+                  bind value, resolved.environment
+              bind clear-environment, resolved.clear-environment
+              bind timeout, canonical-timeout
+              bind timeout-milliseconds, 0
+              bind standard-input, resolved.standard-input
+              bind standard-output, resolved.standard-output
+              bind standard-error, resolved.standard-error
+              bind stdin, no-stdio
+              bind stdout, no-stdio
+              bind stderr, no-stdio
+              bind input, resolved.input
 
 task is-discarded-stdio, mark private
   take mode, like stdio-mode
@@ -257,8 +741,7 @@ task is-discarded-stdio, mark private
       back true
     case ignore
       back true
-    miss
-      back false
+    miss back false
 
 task is-inherited-stdio, mark private
   take mode, like stdio-mode
@@ -267,8 +750,7 @@ task is-inherited-stdio, mark private
   sift mode
     case inherit
       back true
-    miss
-      back false
+    miss back false
 
 task is-unix-host, mark private
   like boolean
@@ -277,10 +759,10 @@ task is-unix-host, mark private
 
   back
     or
-      is-equal(host-platform, 'darwin')
-      is-equal(host-platform, 'macos')
-      is-equal(host-platform, 'linux')
-      is-equal(host-platform, 'freebsd')
+      is-same(host-platform, 'darwin')
+      is-same(host-platform, 'macos')
+      is-same(host-platform, 'linux')
+      is-same(host-platform, 'freebsd')
 
 task format-timeout-seconds, mark private
   take milliseconds, like number
@@ -294,8 +776,7 @@ task format-timeout-seconds, mark private
       back '{whole-seconds}.00{remainder}'
     case is-below(remainder, 100)
       back '{whole-seconds}.0{remainder}'
-    miss
-      back '{whole-seconds}.{remainder}'
+    miss back '{whole-seconds}.{remainder}'
 
 task looks-like-not-found, mark private
   take message, like text
@@ -307,50 +788,58 @@ task looks-like-not-found, mark private
       contains(message, 'No such file or directory')
       contains(message, 'not found')
 
-# Run `command` synchronously with full `process-options`
-# enforcement (working directory, environment, clear-environment,
-# timeout, and stdin/stdout/stderr handling).
-task run
+task run-resolved, mark private
   take command, like text
-  take arguments, like list, like text
-    fall make list
-  take options, like process-options
-    fall make process-options
-  like result
-    like process-output
-    like process-error
+  take arguments, like list text
+  take resolved, like resolved-process-options
+  like result process-output, process-error
 
-  firm working-directory, resolve-working-directory(options)
-  firm environment-map, resolve-environment(options)
-  firm timeout-milliseconds, resolve-timeout-milliseconds(options)
-  firm stdin-mode, resolve-stdio-mode(options.stdin, options.standard-input)
-  firm stdout-mode, resolve-stdio-mode(options.stdout, options.standard-output)
-  firm stderr-mode, resolve-stdio-mode(options.stderr, options.standard-error)
+  flex timeout-milliseconds, 0
 
+  sift resolved.timeout
+    case none
+      save timeout-milliseconds, 0
+
+    case immediate
+      back
+        make error
+          bind value
+            make timed-out
+              bind command
+              bind timeout-milliseconds, 0
+
+    case after
+      save timeout-milliseconds, resolved.timeout.milliseconds
+
+  firm working-directory
+    working-directory-or-empty(resolved.working-directory)
+
+  firm environment-map, resolved.environment
+  firm stdin-mode, resolved.standard-input
+  firm stdout-mode, resolved.standard-output
+  firm stderr-mode, resolved.standard-error
   flex stdin-payload, ''
 
   sift stdin-mode
     case pipe
-      save stdin-payload, options.input
-    miss
-      save stdin-payload, ''
+      save stdin-payload, resolved.input
+    miss save stdin-payload, ''
 
   flex spawn-command, command
-  flex spawn-arguments, like list, like text
+
+  flex spawn-arguments, like list text
     make list
 
   walk arguments
     take item
+
     spawn-arguments.push(item)
 
-  flex spawn-environment
-    like hash
-      like text
-      like text
+  flex spawn-environment, like hash text, text
     environment-map
 
-  case and(options.clear-environment, is-unix-host())
-    flex env-arguments, like list, like text
+  case and(resolved.clear-environment, is-unix-host())
+    flex env-arguments, like list text
       make list
 
     env-arguments.push('-i')
@@ -359,6 +848,7 @@ task run
 
     walk env-keys
       take entry-key
+
       firm entry-value, environment-map.get-or(entry-key, '')
 
       env-arguments.push('{entry-key}={entry-value}')
@@ -367,26 +857,32 @@ task run
 
     walk spawn-arguments
       take item
+
       env-arguments.push(item)
 
     save spawn-command, '/usr/bin/env'
     save spawn-arguments, env-arguments
     save spawn-environment, make hash
 
-  case and(is-above(timeout-milliseconds, 0), is-unix-host())
+  case
+    and
+      is-above(timeout-milliseconds, 0)
+      is-unix-host()
+
     firm timeout-script
       't="$1"; shift; timed=0; trap \'timed=1; kill -TERM "$pid" 2>/dev/null\' USR1; "$@" & pid=$!; ( sleep "$t" & sp=$!; trap \'kill "$sp" 2>/dev/null; exit 0\' TERM; wait "$sp"; kill -USR1 $$ 2>/dev/null ) >/dev/null 2>&1 & wd=$!; wait "$pid"; rc=$?; kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null; if [ "$timed" -eq 1 ]; then kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; exit 124; fi; exit "$rc"'
-    flex wrapped-arguments, like list, like text
-      make list
 
-    wrapped-arguments.push('-c')
-    wrapped-arguments.push(timeout-script)
-    wrapped-arguments.push('fate-timeout')
-    wrapped-arguments.push(format-timeout-seconds(timeout-milliseconds))
-    wrapped-arguments.push(spawn-command)
+    flex wrapped-arguments, like list text
+      make list
+        '-c'
+        timeout-script
+        'fate-timeout'
+        format-timeout-seconds(timeout-milliseconds)
+        spawn-command
 
     walk spawn-arguments
       take item
+
       wrapped-arguments.push(item)
 
     save spawn-command, '/bin/sh'
@@ -402,15 +898,19 @@ task run
         bind directory, working-directory
         bind environment, spawn-environment
 
-    case and(is-above(timeout-milliseconds, 0), is-equal(raw.code, 124))
+    case
+      and
+        is-above(timeout-milliseconds, 0)
+        is-same(raw.code, 124)
+
       back
         make error
           bind value
             make timed-out
-              bind command, command
-              bind timeout-milliseconds, timeout-milliseconds
+              bind command
+              bind timeout-milliseconds
 
-    case is-equal(raw.code, 127)
+    case is-same(raw.code, 127)
       firm error-text, to-text(raw.error)
 
       case looks-like-not-found(error-text)
@@ -418,7 +918,7 @@ task run
           make error
             bind value
               make not-found
-                bind command, command
+                bind command
                 bind message, error-text
 
     flex final-output, raw.output
@@ -447,55 +947,100 @@ task run
 
   halt take
     take problem
-    fork
-      case looks-like-not-found(problem.note)
-        firm err-not-found
-          make not-found
-            bind command, command
-            bind message, problem.note
 
-        back
-          make error
-            bind value, err-not-found
-      miss
-        firm err-failed
-          make failed
-            bind command, command
-            bind message, problem.note
+    case looks-like-not-found(problem.note)
+      firm error-not-found
+        make not-found
+          bind command
+          bind message, problem.note
 
-        back
-          make error
-            bind value, err-failed
+      back
+        make error
+          bind value, error-not-found
 
-# Spawn `command` asynchronously using the native child-process
-# handle with full `process-options` support (`clear-environment`,
-# `timeout`, `working-directory`, and stdio modes).
-task start, mark async
+    firm error-failed
+      make failed
+        bind command
+        bind message, problem.note
+
+    back
+      make error
+        bind value, error-failed
+
+# Run `command` synchronously with full `process-options`
+# enforcement (working directory, environment,
+# clear-environment, timeout, and stdin/stdout/stderr handling).
+task run
   take command, like text
-  take arguments, like list, like text
+  take arguments, like list text
     fall make list
   take options, like process-options
     fall make process-options
-  like result
-    like child
-    like process-error
+  like result process-output, process-error
 
-  firm working-directory, resolve-working-directory(options)
-  firm environment-map, resolve-environment(options)
-  firm timeout-milliseconds, resolve-timeout-milliseconds(options)
-  firm stdin-mode, resolve-stdio-mode(options.stdin, options.standard-input)
-  firm stdout-mode, resolve-stdio-mode(options.stdout, options.standard-output)
-  firm stderr-mode, resolve-stdio-mode(options.stderr, options.standard-error)
+  sift resolve-process-options(options)
+    case error
+      take value, name option-message
 
-  flex dropped-keys, like list, like text
+      back
+        make error
+          bind value
+            make failed
+              bind command
+              bind message, option-message
+
+    case okay
+      take value, name resolved
+
+      back
+        run-resolved
+          bind command
+          bind arguments
+          bind resolved
+
+task start-resolved
+  mark async
+  mark private
+  take command, like text
+  take arguments, like list text
+  take resolved, like resolved-process-options
+  like result child, process-error
+
+  flex timeout-milliseconds, 0
+
+  sift resolved.timeout
+    case none
+      save timeout-milliseconds, 0
+
+    case immediate
+      back
+        make error
+          bind value
+            make timed-out
+              bind command
+              bind timeout-milliseconds, 0
+
+    case after
+      save timeout-milliseconds, resolved.timeout.milliseconds
+
+  firm working-directory
+    working-directory-or-empty(resolved.working-directory)
+
+  firm environment-map, resolved.environment
+  firm stdin-mode, resolved.standard-input
+  firm stdout-mode, resolved.standard-output
+  firm stderr-mode, resolved.standard-error
+
+  flex dropped-keys, like list text
     make list
 
-  case options.clear-environment
+  case resolved.clear-environment
     firm inherited, variables()
     firm keys, inherited.keys()
 
     walk keys
       take key-name
+
       dropped-keys.push(key-name)
 
   firm attach-all
@@ -503,6 +1048,7 @@ task start, mark async
       is-inherited-stdio(stdin-mode)
       is-inherited-stdio(stdout-mode)
       is-inherited-stdio(stderr-mode)
+
   firm keep-input
     and
       not(attach-all)
@@ -510,7 +1056,7 @@ task start, mark async
 
   firm handle
     child-start
-      bind command, command
+      bind command
       bind argument-list, arguments
       bind directory, working-directory
       bind environment, environment-map
@@ -518,26 +1064,25 @@ task start, mark async
       bind group, false
       bind attached, attach-all
       bind without, dropped-keys
-      bind keep-input, keep-input
-      wait true
+      bind keep-input
 
   firm refusal, child-refusal(handle)
 
-  case is-unequal(refusal, '')
+  case is-present(refusal)
     fork
       case looks-like-not-found(refusal)
         back
           make error
             bind value
               make not-found
-                bind command, command
+                bind command
                 bind message, refusal
       miss
         back
           make error
             bind value
               make failed
-                bind command, command
+                bind command
                 bind message, refusal
 
   back
@@ -545,81 +1090,111 @@ task start, mark async
       bind value
         make child
           bind dock, handle
-          bind handle, handle
-          bind command, command
+          bind handle
+          bind command
           bind limit, timeout-milliseconds
 
-# Run `command` asynchronously over the native child-process
-# runner with native timeout, cleared environment, and stdio
-# handling.
-task run-async, mark async
+# Spawn `command` asynchronously using the native child-process
+# handle with full `process-options` support
+# (`clear-environment`, `timeout`, `working-directory`, and
+# stdio modes).
+task start, mark async
   take command, like text
-  take arguments, like list, like text
+  take arguments, like list text
     fall make list
   take options, like process-options
     fall make process-options
-  like result
-    like process-output
-    like process-error
+  like result child, process-error
+
+  sift resolve-process-options(options)
+    case error
+      take value, name option-message
+
+      back
+        make error
+          bind value
+            make failed
+              bind command
+              bind message, option-message
+
+    case okay
+      take value, name resolved
+
+      back
+        start-resolved
+          bind command
+          bind arguments
+          bind resolved
+
+task run-async-resolved
+  mark async
+  mark private
+  take command, like text
+  take arguments, like list text
+  take resolved, like resolved-process-options
+  like result process-output, process-error
 
   firm started
-    start
-      bind command, command
-      bind arguments, arguments
-      bind options, options
-      wait true
+    start-resolved
+      bind command
+      bind arguments
+      bind resolved
 
   sift started
     case error
       take value, name start-error
+
       back
         make error
           bind value, start-error
+
     case okay
       take value, name spawned
-      firm stdin-mode, resolve-stdio-mode(options.stdin, options.standard-input)
-      firm stdout-mode, resolve-stdio-mode(options.stdout, options.standard-output)
-      firm stderr-mode, resolve-stdio-mode(options.stderr, options.standard-error)
 
-      sift stdin-mode
-        case pipe
-          case is-unequal(options.input, '')
-            child-write spawned.handle, options.input, wait true
+      firm stdin-mode, resolved.standard-input
+      firm stdout-mode, resolved.standard-output
+      firm stderr-mode, resolved.standard-error
 
-          child-close(spawned.handle)
-        case inherit
-          firm inherited-input, true
-        miss
-          child-close(spawned.handle)
+      case not(is-inherited-stdio(stdin-mode))
+        case
+          and
+            is-same-stdio-mode(stdin-mode, make stdio-mode.pipe)
+            is-present(resolved.input)
+
+          child-write
+            bind handle, spawned.handle
+            bind data, resolved.input
+
+        child-close(spawned.handle)
 
       firm stdout-text
         child-rest
           bind handle, spawned.handle
           bind error, false
-          wait true
+
       firm stderr-text
         child-rest
           bind handle, spawned.handle
           bind error, true
-          wait true
-      firm exit-code, child-wait(spawned.handle, wait true)
 
-      case is-equal(exit-code, -2)
+      firm exit-code, child-wait(spawned.handle)
+
+      case is-same(exit-code, -2)
         back
           make error
             bind value
               make timed-out
-                bind command, command
+                bind command
                 bind timeout-milliseconds, spawned.limit
 
-      case is-equal(exit-code, -1)
+      case is-same(exit-code, -1)
         firm refusal, child-refusal(spawned.handle)
 
         back
           make error
             bind value
               make failed
-                bind command, command
+                bind command
                 bind message, refusal
 
       flex final-output, from-text(stdout-text)
@@ -635,6 +1210,37 @@ task run-async, mark async
         make okay
           bind value
             make process-output
-              bind exit-code, exit-code
+              bind exit-code
               bind standard-output, final-output
               bind standard-error, final-error
+
+# Run `command` asynchronously over the native child-process
+# runner with native timeout, cleared environment, and stdio
+# handling.
+task run-async, mark async
+  take command, like text
+  take arguments, like list text
+    fall make list
+  take options, like process-options
+    fall make process-options
+  like result process-output, process-error
+
+  sift resolve-process-options(options)
+    case error
+      take value, name option-message
+
+      back
+        make error
+          bind value
+            make failed
+              bind command
+              bind message, option-message
+
+    case okay
+      take value, name resolved
+
+      back
+        run-async-resolved
+          bind command
+          bind arguments
+          bind resolved
