@@ -23,7 +23,7 @@ struct SendSession(InteractiveSessionState);
 unsafe impl Send for SendSession {}
 
 struct InteractiveApp {
-    manifest_path: String, hud_enabled: bool, load_size: (u32, u32), boot_start: Instant,
+    manifest_path: String, hud_enabled: bool, occluded: bool, load_size: (u32, u32), boot_start: Instant,
     window: Option<Arc<Window>>, surface: Option<wgpu::Surface<'static>>, surface_config: Option<wgpu::SurfaceConfiguration>,
     device: Option<wgpu::Device>, queue: Option<wgpu::Queue>, session: Option<InteractiveSessionState>,
     loader_rx: Option<mpsc::Receiver<std::result::Result<SendSession, String>>>,
@@ -31,7 +31,7 @@ struct InteractiveApp {
 
 impl InteractiveApp {
     fn new(manifest_path: String, hud_enabled: bool) -> Self {
-        Self { manifest_path, hud_enabled, window: None, surface: None, surface_config: None, device: None, queue: None, session: None, loader_rx: None, load_size: (0, 0), boot_start: Instant::now() }
+        Self { manifest_path, hud_enabled, occluded: false, window: None, surface: None, surface_config: None, device: None, queue: None, session: None, loader_rx: None, load_size: (0, 0), boot_start: Instant::now() }
     }
 
     fn acquire_frame(&self) -> Option<wgpu::SurfaceTexture> {
@@ -49,10 +49,7 @@ impl InteractiveApp {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cluesurf.loading_clear") });
         drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cluesurf.loading_clear_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view, depth_slice: None, resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.045, g: 0.055, b: 0.072, a: 1.0 }), store: wgpu::StoreOp::Store },
-            })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.045, g: 0.055, b: 0.072, a: 1.0 }), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         }));
         queue.submit(std::iter::once(enc.finish()));
@@ -63,19 +60,14 @@ impl InteractiveApp {
         let size = window.inner_size();
         let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = inst.create_surface(window.clone())?;
-        let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false, apply_limit_buckets: false,
-        })).context("Requesting window-compatible GPU adapter")?;
+        let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false, apply_limit_buckets: false })).context("Requesting window-compatible GPU adapter")?;
         let (device, queue) = gpu_leaf::request_device_for_adapter(&adapter, "cluesurf.engine.window_device")?;
         let caps = surface.get_capabilities(&adapter);
         let fallback_fmt = caps.formats.first().copied().context("Surface reported no supported texture formats")?;
         let format = caps.formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm)).unwrap_or(fallback_fmt);
         let alpha_mode = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
         let (w, h) = (size.width.max(1), size.height.max(1));
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format, color_space: wgpu::SurfaceColorSpace::Auto,
-            width: w, height: h, present_mode: wgpu::PresentMode::Fifo, alpha_mode, view_formats: vec![], desired_maximum_frame_latency: 2,
-        };
+        let surface_config = wgpu::SurfaceConfiguration { usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format, color_space: wgpu::SurfaceColorSpace::Auto, width: w, height: h, present_mode: wgpu::PresentMode::Fifo, alpha_mode, view_formats: vec![], desired_maximum_frame_latency: 1 };
         surface.configure(&device, &surface_config);
         let dev_id = gpu_leaf::register_device_queue(device.clone(), queue.clone());
         self.window = Some(window.clone()); self.surface = Some(surface); self.surface_config = Some(surface_config);
@@ -113,10 +105,12 @@ impl ApplicationHandler for InteractiveApp {
             self.init_gpu(window).expect("Initialize GPU engine");
         } else if let Some(ref w) = self.window { w.request_redraw(); }
     }
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) { if let Some(ref w) = self.window { w.request_redraw(); } }
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) { if !self.occluded { if let Some(ref w) = self.window { w.request_redraw(); } } }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => { self.shutdown_session(); event_loop.exit(); }
+            WindowEvent::Occluded(occ) => { self.occluded = occ; event_loop.set_control_flow(if occ { ControlFlow::Wait } else { ControlFlow::Poll }); if !occ { if let Some(ref w) = self.window { w.request_redraw(); } } }
+            WindowEvent::Focused(true) => { self.occluded = false; event_loop.set_control_flow(ControlFlow::Poll); if let Some(ref w) = self.window { w.request_redraw(); } }
             WindowEvent::Resized(ns) => if ns.width > 0 && ns.height > 0 {
                 if let (Some(surface), Some(cfg), Some(device)) = (self.surface.as_ref(), self.surface_config.as_mut(), self.device.as_ref()) {
                     cfg.width = ns.width; cfg.height = ns.height; surface.configure(device, cfg);
@@ -138,6 +132,7 @@ impl ApplicationHandler for InteractiveApp {
                 } else if code == KeyCode::Escape && event.state == ElementState::Pressed { self.shutdown_session(); event_loop.exit(); }
             },
             WindowEvent::RedrawRequested => {
+                if self.occluded { return; }
                 if self.session.is_none() {
                     match self.loader_rx.as_ref().map(|rx| rx.try_recv()) {
                         Some(Ok(Ok(SendSession(mut s)))) => {
