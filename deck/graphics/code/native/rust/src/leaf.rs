@@ -1219,38 +1219,34 @@ pub mod asset_leaf {
         let mut lod_counts = [lod0_count; 5];
         if lod0_count > 3000 {
             let tri_count = lod0_count / 3;
-            let quad_pairs = (tri_count % 2 == 0) && tri_count >= 4;
-            let denoms = [lod1_d.max(1) as usize, lod2_d.max(1) as usize, lod3_d.max(1) as usize];
+            let vc = verts.len() / 12;
+            let mut par: Vec<u32> = (0..vc as u32).collect();
+            let find = |par: &mut [u32], mut x: u32| -> u32 {
+                while par[x as usize] != x { par[x as usize] = par[par[x as usize] as usize]; x = par[x as usize]; }
+                x
+            };
+            for tri in indices[..lod0_count].chunks_exact(3) {
+                let (a, b, c) = (tri[0], tri[1], tri[2]);
+                if (a as usize) < vc && (b as usize) < vc && (c as usize) < vc {
+                    let ra = find(&mut par, a); let rb = find(&mut par, b); let rc = find(&mut par, c);
+                    let r = ra.min(rb).min(rc);
+                    par[ra as usize] = r; par[rb as usize] = r; par[rc as usize] = r;
+                }
+            }
+            let denoms = [lod1_d.max(1) as u32, lod2_d.max(1) as u32, lod3_d.max(1) as u32];
             for (slot, &denom) in denoms.iter().enumerate() {
                 if denom > 1 {
                     let off = indices.len();
-                    indices.reserve((tri_count / denom + 2) * 3);
-                    let mut ti = 0usize;
-                    if quad_pairs {
-                        let step = denom * 2;
-                        while ti + 1 < tri_count {
-                            let b = ti * 3;
-                            indices.extend_from_slice(&[
-                                indices[b], indices[b + 1], indices[b + 2],
-                                indices[b + 3], indices[b + 4], indices[b + 5],
-                            ]);
-                            ti += step;
-                        }
-                    } else {
-                        while ti < tri_count {
-                            let b = ti * 3;
-                            indices.push(indices[b]);
-                            indices.push(indices[b + 1]);
-                            indices.push(indices[b + 2]);
-                            ti += denom;
-                        }
+                    indices.reserve((tri_count / denom as usize + 64) * 3);
+                    for ti in 0..tri_count {
+                        let b = ti * 3;
+                        let r = find(&mut par, indices[b]);
+                        if (r.wrapping_mul(2654435761) >> 16) % denom == 0 { indices.extend_from_slice(&indices[b..b + 3]); }
                     }
-                    lod_offsets[slot + 1] = off;
-                    lod_counts[slot + 1] = indices.len() - off;
+                    if indices.len() > off { lod_offsets[slot + 1] = off; lod_counts[slot + 1] = indices.len() - off; }
                 }
             }
-            lod_offsets[4] = lod_offsets[3];
-            lod_counts[4] = lod_counts[3];
+            lod_offsets[4] = lod_offsets[3]; lod_counts[4] = lod_counts[3];
         }
         Some(PackedGltfPrim { verts, indices, lod0_count, lod_offsets, lod_counts, min, max })
     }
