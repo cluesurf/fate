@@ -1101,15 +1101,15 @@ pub mod asset_leaf {
                 let lo = n.to_ascii_lowercase();
                 lo.contains("bark") || lo.contains("trunk") || lo.contains("branch")
             }).unwrap_or(false);
-        if is_opaque_bark && !raw_uv.is_empty() && eff_sc[1].abs() < 0.25 {
+        if is_opaque_bark && !raw_uv.is_empty() && eff_sc[1].abs() < 0.05 {
             let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
             for uv in &raw_uv {
                 if uv[1] < min_v { min_v = uv[1]; }
                 if uv[1] > max_v { max_v = uv[1]; }
             }
             let raw_v_span = (max_v - min_v).max(0.25);
-            if raw_v_span * eff_sc[1].abs() < 0.85 {
-                let target_sc = (2.4 / raw_v_span).clamp(1.2, 4.0);
+            if raw_v_span * eff_sc[1].abs() < 0.25 {
+                let target_sc = (0.45 / raw_v_span).clamp(0.12, 0.35);
                 eff_sc[1] = if eff_sc[1] < 0.0 { -target_sc } else { target_sc };
             }
         }
